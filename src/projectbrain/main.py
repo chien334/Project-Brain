@@ -1589,6 +1589,10 @@ def cli_main() -> None:
         run_server()
     elif len(sys.argv) > 1 and sys.argv[1] == "mcp":
         run_mcp()
+    elif len(sys.argv) > 1 and sys.argv[1] == "mcp-proxy":
+        from .mcp_proxy import cli_main as run_mcp_proxy
+
+        run_mcp_proxy(sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] == "hardware-status":
         run_hardware_status(
             device=_get_flag("--device", None),
@@ -1924,6 +1928,7 @@ def cli_main() -> None:
         print("Usage:")
         print("  python -m projectbrain.main serve                                         # Start REST API & Dashboard")
         print("  python -m projectbrain.main mcp                                           # Start stdio MCP server")
+        print("  python -m projectbrain.main mcp-proxy --url URL --token TOK [--transport auto|streamable-http|sse] [--project-id P] [--check]")
         print("  python -m projectbrain.main hardware-status [--device auto|gpu|cuda|mps|cpu] [--ocr-device D] [--semantic-engine E]")
         print("  python -m projectbrain.main graphify-sync <project_id> [path] [--branch B] [--url URL] [--scoped P1,P2] [--dirty] [--local-only] [--device D] [--workers N] [--semantic-engine E]")
         print("  python -m projectbrain.main graphify-diff <project_id> [--base main] [--target branch] [--local] [--path .] [--url URL]")

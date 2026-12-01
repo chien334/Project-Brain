@@ -531,3 +531,16 @@ async def download_install_ps1(request: Request) -> PlainTextResponse:
     base_url = _sanitize_base_url(str(request.base_url).rstrip("/"))
     rendered = _inject_ps1_default_server_url(raw, base_url)
     return PlainTextResponse(content=rendered, media_type="text/plain; charset=utf-8")
+
+
+@router.get("/client-kit/mcp-proxy.py")
+async def download_mcp_stdio_proxy() -> PlainTextResponse:
+    """Serve the standalone zero-heavy-dependency Local Stdio MCP Proxy script."""
+    proxy_path = Path(__file__).resolve().parents[2] / "mcp_proxy.py"
+    if not proxy_path.is_file():
+        raise HTTPException(status_code=404, detail="mcp_proxy.py not found.")
+    return PlainTextResponse(
+        content=proxy_path.read_text(encoding="utf-8"),
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="mcp_proxy.py"'},
+    )

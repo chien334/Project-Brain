@@ -409,7 +409,12 @@ class _McpAsgiMiddleware:
         logged_status = 500
         req = Request(scope)
         token = auth.extract_bearer_token(req)
-        req_project_id = req.query_params.get("project_id") or req.query_params.get("user_id")
+        req_project_id = (
+            req.query_params.get("project_id")
+            or req.query_params.get("user_id")
+            or (req.headers.get("X-PB-Project-Id") or "").strip()
+            or None
+        )
 
         try:
             body_bytes = b""

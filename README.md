@@ -157,9 +157,9 @@ python3 -m projectbrain.main serve
 
 Open the Web Dashboard at **[http://localhost:8080/dashboard/](http://localhost:8080/dashboard/)**.
 
-### 4. Connect MCP (Local Stdio vs. Remote SSE/HTTP)
+### 4. Connect MCP (Local Stdio, Local Stdio Proxy, or Remote SSE/HTTP)
 
-- **Local Stdio** (Cursor / Claude Desktop local workspace):
+- **Local Stdio** (local database & workspace):
   ```json
   {
     "mcpServers": {
@@ -173,9 +173,82 @@ Open the Web Dashboard at **[http://localhost:8080/dashboard/](http://localhost:
     }
   }
   ```
-- **Remote HTTP/SSE** (shared server with token-scoped RBAC):
-  - SSE Endpoint: `http://<host>:8080/mcp/sse?project_id=my-app:main` with header `Authorization: Bearer <PB_API_KEY>`.
-  - Or run local Stdio in remote proxy mode with `PB_MODE=remote`, `PB_URL=http://<host>:8080`, and `PB_API_KEY=<token>`.
+- **Local Stdio MCP Proxy — Recommended when connecting to a Remote ProjectBrain Server** (`src/projectbrain/mcp_proxy.py`):
+
+  When coding agents (CodeVista, Claude Code, Cursor, Antigravity, Codex, Windsurf, Cline) have trouble connecting directly to remote HTTP/SSE MCP endpoints (blocked/buffered SSE connections, stripped `Authorization` headers, corporate proxies, self-signed TLS, or lack of native remote MCP support), run the **Local Stdio MCP Proxy**. It connects to the remote ProjectBrain server (`/mcp-http` Streamable HTTP with automatic fallback to `/mcp/sse`), auto-reconnects on idle drops, preserves server-side RBAC tool filtering (`allowed_tools` / `reader` / `admin`), and dynamically maps **all remote tools, resources, and prompts** onto a standard local `stdio` MCP server.
+
+  **Option A — Lightweight Standalone (no need to clone or install ProjectBrain on dev laptops; only needs `mcp` & `httpx` or `uv`):**
+  ```bash
+  # Download the single standalone proxy file directly from your running ProjectBrain server
+  mkdir -p ~/.projectbrain
+  curl -sSL http://<SERVER_IP>:8080/client-kit/mcp-proxy.py -o ~/.projectbrain/mcp_proxy.py
+
+  # Install minimal dependencies (skip if using `uv run`)
+  pip install "mcp>=1.2.0,<2.0.0" httpx
+
+  # Verify connectivity, negotiated transport, auth, and mapped tool list
+  python3 ~/.projectbrain/mcp_proxy.py --url http://<SERVER_IP>:8080 --token <PB_TOKEN> --project-id my-app --check
+  ```
+
+  Copy-paste MCP config (works in CodeVista, Claude Code, Cursor, Antigravity, Windsurf, Cline):
+  ```json
+  {
+    "mcpServers": {
+      "projectbrain": {
+        "command": "python3",
+        "args": [
+          "/Users/<you>/.projectbrain/mcp_proxy.py",
+          "--url", "http://<SERVER_IP>:8080",
+          "--transport", "auto"
+        ],
+        "env": {
+          "PB_API_KEY": "<PB_TOKEN>",
+          "PB_PROJECT_ID": "my-app"
+        }
+      }
+    }
+  }
+  ```
+  *(With `uv`, set `"command": "uv"` and `"args": ["run", "/Users/<you>/.projectbrain/mcp_proxy.py", "--url", "http://<SERVER_IP>:8080"]` — `uv` auto-installs `mcp` and `httpx` from the inline PEP 723 metadata.)*
+
+  **Option B — From an installed ProjectBrain checkout (`pip install -e .`):**
+  ```json
+  {
+    "mcpServers": {
+      "projectbrain": {
+        "command": "projectbrain-mcp-proxy",
+        "args": ["--url", "http://<SERVER_IP>:8080", "--transport", "auto"],
+        "env": {
+          "PB_API_KEY": "<PB_TOKEN>",
+          "PB_PROJECT_ID": "my-app"
+        }
+      }
+    }
+  }
+  ```
+  *(Or use `"command": "python3", "args": ["-m", "projectbrain.main", "mcp-proxy", ...]` or `"args": ["path/to/Project-Brain/src/projectbrain/mcp_proxy.py", ...]`.)*
+
+  **Proxy Options & Environment Variables:**
+
+  | Flag | Env Variable | Default | Purpose |
+  | :--- | :--- | :--- | :--- |
+  | `--url` | `PB_MCP_URL` / `PB_URL` | `http://localhost:8080` | Base server URL (`http://host:8080`) or explicit `/mcp/sse` / `/mcp-http` URL. |
+  | `--token` | `PB_API_KEY` / `PB_TOKEN` | *(empty)* | Bearer token / Personal Access Token (`pb_tok_*`, `pb_pat_*`, `pb_sess_*`). |
+  | `--transport` | `PB_MCP_TRANSPORT` | `auto` | `auto` (Streamable HTTP `/mcp-http` -> SSE `/mcp/sse` fallback), `streamable-http`, or `sse`. |
+  | `--project-id` | `PB_PROJECT_ID` / `PB_DEFAULT_USER_ID` | *(empty)* | Default project scope sent via `?project_id=` and `X-PB-Project-Id`. |
+  | `--source-id` | `PB_SOURCE_ID` | *(empty)* | Optional default multi-source ID sent via `?source_id=` and `X-PB-Source-Id`. |
+  | `--timeout` | `PB_MCP_TIMEOUT` | `60` | Per-request / tool-call timeout (seconds). |
+  | `--sse-read-timeout` | `PB_MCP_SSE_READ_TIMEOUT` | `300` | SSE stream idle read timeout (seconds) before transparent reconnect. |
+  | `--insecure` | `PB_MCP_INSECURE` | `false` | Skip TLS certificate verification for internal self-signed HTTPS servers. |
+  | `--header "K: V"` | `PB_MCP_HEADERS` (JSON) | *(empty)* | Extra HTTP headers for corporate gateways/WAFs (repeatable). |
+  | `--tool-prefix` | `PB_MCP_TOOL_PREFIX` | *(empty)* | Optional prefix prepended to every mapped local tool name. |
+  | `--include-tools` / `--exclude-tools` | `PB_MCP_INCLUDE_TOOLS` / `PB_MCP_EXCLUDE_TOOLS` | *(all)* | Optional client-side comma-separated tool filter on top of server RBAC. |
+  | `--check` | — | `false` | Test connection, print JSON diagnostics + mapped tools, and exit. |
+
+- **Direct Remote HTTP/SSE** (if your agent supports native remote MCP directly):
+  - **Streamable HTTP:** `http://<host>:8080/mcp-http` with headers `Authorization: Bearer <PB_API_KEY>` and `X-PB-Project-Id: my-app:main`.
+  - **SSE:** `http://<host>:8080/mcp/sse?token=<PB_API_KEY>&project_id=my-app:main` with header `Authorization: Bearer <PB_API_KEY>`.
+  - Or run the full local Stdio server in REST proxy mode with `PB_MODE=remote`, `PB_URL=http://<host>:8080`, and `PB_API_KEY=<token>`.
 
 ## Essential CLI Commands
 
@@ -185,6 +258,7 @@ All commands run via `python3 -m projectbrain.main <command>`:
 | :--- | :--- | :--- |
 | `serve` | `serve` | Start FastAPI REST server, Web Dashboard, and mounted HTTP/SSE MCP. |
 | `mcp` | `mcp` | Start the local Stdio FastMCP server (core + v3.0 + `extensions_mcp/`). |
+| `mcp-proxy` | `mcp-proxy --url URL --token TOK [--transport auto\|streamable-http\|sse] [--project-id P] [--insecure] [--check]` | Map a remote ProjectBrain HTTP/SSE MCP server into a local Stdio MCP server (also available standalone as `projectbrain-mcp-proxy` or `src/projectbrain/mcp_proxy.py`). |
 | `hardware-status` | `hardware-status [--device auto\|gpu\|cuda\|mps\|cpu] [--ocr-device D] [--semantic-engine E]` | Print unified JSON readiness for OCR, Graphify GPU/MPS/CUDA/CPU backends, and Local AI servers. |
 | `graphify-sync` | `graphify-sync <project_id> [path] [--branch B] [--base-branch BASE] [--scoped P1,P2] [--dirty] [--local-only] [--device D] [--workers N] [--semantic-engine E] [--url URL]` | Extract zero-token Tree-sitter AST + Leiden clusters, cache locally, and sync branch delta. |
 | `graphify-diff` | `graphify-diff <project_id> [--base main] [--target B] [--local] [--path .] [--url URL]` | Compute `O(Delta)` structural diff between branches or local vs. remote overlay. |

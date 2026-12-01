@@ -85,6 +85,7 @@ graphify-cuda = [
 
 [project.scripts]
 projectbrain = "projectbrain.main:cli_main"
+projectbrain-mcp-proxy = "projectbrain.mcp_proxy:cli_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/projectbrain", "extensions_mcp"]
