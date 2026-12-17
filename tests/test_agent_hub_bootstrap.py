@@ -520,6 +520,12 @@ async def test_rest_hub_discover_bootstrap_and_reader_rbac(
             },
         )
         assert res_reader_acc.status_code == 200, res_reader_acc.text
+        res_reader_prof = await ac.put(
+            "/auth/personas/hub_reader",
+            json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+            headers={"Authorization": "Bearer pb_tok_admin"},
+        )
+        assert res_reader_prof.status_code == 200, res_reader_prof.text
         res_collab_acc = await ac.post(
             "/auth/accounts",
             json={

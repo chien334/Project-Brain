@@ -165,6 +165,13 @@ async def test_v3_sec_01_admin_only_plugin_control_plane_rest_and_mcp(
         )
         assert acc.status_code == 200, acc.text
 
+    r_prof = client.put(
+        "/auth/personas/sec_v3_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_sec_v3_admin"},
+    )
+    assert r_prof.status_code == 200, r_prof.text
+
     monkeypatch.setenv("PB_REQUIRE_REST_AUTH", "true")
 
     reader_hdrs = {"Authorization": "Bearer pb_tok_sec_v3_reader"}

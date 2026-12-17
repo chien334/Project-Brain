@@ -130,6 +130,13 @@ def live_server_url(isolated_mcp_db):
         timeout=5.0,
     )
     assert res_acc.status_code == 200, res_acc.text
+    res_prof = httpx.put(
+        f"{base_url}/auth/personas/desola_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+        timeout=5.0,
+    )
+    assert res_prof.status_code == 200, res_prof.text
 
     try:
         yield base_url
@@ -498,7 +505,10 @@ async def test_live_streamable_http_transport_admin_and_reader(live_server_url: 
                 "jsonrpc": "2.0",
                 "id": 11,
                 "method": "tools/call",
-                "params": {"name": "projectbrain_store", "arguments": {"content": "blocked"}},
+                "params": {
+                    "name": "projectbrain_store",
+                    "arguments": {"content": "blocked", "project_id": "desola-planning"},
+                },
             },
             headers=reader_sess_headers,
         )

@@ -733,6 +733,14 @@ def test_rest_api_project_sources_relations_shared_bindings_and_rbac(
         == 200
     )
     assert (
+        client.put(
+            "/auth/personas/erp_reader",
+            json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+            headers={"Authorization": "Bearer pb_tok_admin"},
+        ).status_code
+        == 200
+    )
+    assert (
         client.post(
             "/auth/accounts",
             json={

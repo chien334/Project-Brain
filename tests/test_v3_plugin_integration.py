@@ -141,15 +141,15 @@ def test_plugins_rest_list_toggle_config_and_hot_reload(
 ) -> None:
     ws: Path = isolated_v3_env["workspace"]
 
-    # 1. List all 26 built-in plugins
+    # 1. List all 31 built-in plugins
     res = client.get("/plugins")
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["status"] == "healthy"
-    assert body["total_plugins"] == 26
-    assert body["enabled_plugins"] == 26
-    assert len(body["plugins"]) == 26
-    assert len(body["by_category"]) == 9
+    assert body["total_plugins"] == 31
+    assert body["enabled_plugins"] == 31
+    assert len(body["plugins"]) == 31
+    assert len(body["by_category"]) == 10
 
     # Filter by category
     cat_res = client.get("/plugins", params={"category": "brain_consumer"})
@@ -244,7 +244,7 @@ def test_plugins_rest_list_toggle_config_and_hot_reload(
     assert "exporter.custom_e2e" in rel_res.json()["reloaded_plugins"]
 
     after_list = client.get("/plugins")
-    assert after_list.json()["total_plugins"] == 27
+    assert after_list.json()["total_plugins"] == 32
     assert any(p["plugin_id"] == "exporter.custom_e2e" for p in after_list.json()["plugins"])
 
     # Update plugin version and hot-reload again without server restart
@@ -342,6 +342,13 @@ def test_plugins_and_v3_rest_auth_rbac_matrix(
             json={"username": uname, "token": tok, "role": role, "allowed_tools": "*"},
         )
         assert acc_res.status_code == 200, acc_res.text
+
+    r_prof = client.put(
+        "/auth/personas/v3_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_v3_admin"},
+    )
+    assert r_prof.status_code == 200, r_prof.text
 
     monkeypatch.setenv("PB_REQUIRE_REST_AUTH", "true")
 
@@ -1041,6 +1048,9 @@ async def test_fastmcp_v3_tools_rbac_and_execution(isolated_v3_env: Dict[str, An
     assert filtered_names == set(read_tools)
 
     # 4. Verify HTTP /mcp/messages/ middleware blocks write tools (403) and permits read tools for reader
+    from projectbrain.server.routes import auth as auth_routes
+
+    auth_routes.init_auth_system()
     app = create_app()
     sync_client = TestClient(app)
     acc = sync_client.post(
@@ -1053,6 +1063,12 @@ async def test_fastmcp_v3_tools_rbac_and_execution(isolated_v3_env: Dict[str, An
         },
     )
     assert acc.status_code == 200
+    r_mcp_prof = sync_client.put(
+        "/auth/personas/mcp_v3_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+    )
+    assert r_mcp_prof.status_code == 200, r_mcp_prof.text
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
         hdrs = {"Authorization": "Bearer pb_tok_mcp_v3_reader"}
@@ -1086,7 +1102,7 @@ async def test_fastmcp_v3_tools_rbac_and_execution(isolated_v3_env: Dict[str, An
     # 5. Direct Python invocation of all 10 FastMCP tools
     list_res = json.loads(await projectbrain_list_plugins())
     assert list_res["status"] == "ok"
-    assert list_res["count"] == 26
+    assert list_res["count"] == 31
 
     toggle_res = json.loads(
         await projectbrain_toggle_plugin(
