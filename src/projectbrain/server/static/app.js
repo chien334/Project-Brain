@@ -1,6 +1,20 @@
-document.addEventListener('DOMContentLoaded', () => {
+import DOMPurify from './vendor/dompurify.min.js';
+import { PBWorkbench } from './modules/workbench_bridge.js';
+import { initPersonaNav, syncPersonaNav, enforcePortalRouteGuard } from './modules/persona_nav.js';
+
+export { PBWorkbench, DOMPurify };
+export const getContext = () => PBWorkbench.getContext();
+export const getAccount = () => PBWorkbench.getAccount();
+export const escapeHTML = (str) => PBWorkbench.escapeHTML(str);
+export const showToast = (msg, type = 'info', durationMs = 4500) => PBWorkbench.showToast(msg, type, durationMs);
+export const confirmAction = (opts) => PBWorkbench.confirmAction(opts);
+export const apiFetch = (url, options = {}) => PBWorkbench.apiFetch(url, options);
+export const registerRoutes = (routeDefs) => PBWorkbench.registerRoutes(routeDefs);
+export const registerTabHooks = (tabId, onActivateFn) => PBWorkbench.registerTabHooks(tabId, onActivateFn);
+
+function bootWorkbenchApp() {
     // =========================================================================
-    // 1. Safe Storage & Authenticated Fetch Wrapper
+    // 1. Safe Storage & Authenticated Fetch Wrapper (HttpOnly Cookie Session)
     // =========================================================================
     function createSafeStorage(backingStore) {
         return {
@@ -35,16 +49,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const safeSessionStorage = createSafeStorage(window.sessionStorage);
     const localStorage = safeStorage;
 
+    // Session tokens rely on HttpOnly cookies (`credentials: 'same-origin'`).
+    // Only manually entered PAT/API keys are held transiently in memory (never persisted to localStorage).
+    let manualBearerToken = '';
+    localStorage.removeItem('pb_auth_token');
+    safeSessionStorage.removeItem('pb_auth_token');
+
     function getStoredToken() {
-        return localStorage.getItem('pb_auth_token') || safeSessionStorage.getItem('pb_auth_token') || '';
+        return manualBearerToken || '';
     }
 
-    function setStoredToken(token) {
-        if (token) {
-            localStorage.setItem('pb_auth_token', token);
+    function setStoredToken(token, { cookieSessionActive = false } = {}) {
+        localStorage.removeItem('pb_auth_token');
+        safeSessionStorage.removeItem('pb_auth_token');
+        if (token && !cookieSessionActive) {
+            manualBearerToken = String(token).trim();
         } else {
-            localStorage.removeItem('pb_auth_token');
-            safeSessionStorage.removeItem('pb_auth_token');
+            manualBearerToken = '';
         }
     }
 
@@ -638,60 +659,222 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const DOMAINS = {
         workspace: { slug: 'workspace', label: 'Workspace', defaultPath: '/app/overview' },
+        ba: { slug: 'ba', label: 'BA & Specs', defaultPath: '/app/ba/workspace' },
+        delivery: { slug: 'delivery', label: 'Delivery & AI Learning', defaultPath: '/app/pm/release-hub' },
         graph: { slug: 'graph', label: 'Code & Knowledge', defaultPath: '/app/graph/explorer' },
         platform: { slug: 'platform', label: 'Platform & QA', defaultPath: '/app/platform/plugins' },
-        settings: { slug: 'settings', label: 'Settings & IAM', defaultPath: '/app/settings/ai' }
+        settings: { slug: 'settings', label: 'Settings & IAM', defaultPath: '/app/settings/ai' },
+        portal: { slug: 'portal', label: 'Client Portal', defaultPath: '/app/portal' }
     };
 
     const DOMAIN_DEFAULT_ROUTE = {
         Workspace: '/app/overview',
+        'BA & Specs': '/app/ba/workspace',
+        'Delivery & AI Learning': '/app/pm/release-hub',
         'Code & Knowledge': '/app/graph/explorer',
         'Platform & QA': '/app/platform/plugins',
-        'Settings & IAM': '/app/settings/ai'
+        'Settings & IAM': '/app/settings/ai',
+        'Client Portal': '/app/portal'
     };
 
     const ROUTES = [
         { path: '/app/overview', tabId: 'dashboardTab', title: 'Overview', icon: 'fa-gauge-high', domainSlug: 'workspace', domainLabel: 'Workspace' },
+        { path: '/app/copilot', tabId: 'copilotTab', title: 'Workspace Copilot', icon: 'fa-sparkles', domainSlug: 'workspace', domainLabel: 'Workspace', modulePath: './modules/pm_copilot.js' },
+        { path: '/app/docs', tabId: 'docHubTab', title: 'Document Hub', icon: 'fa-file-lines', domainSlug: 'workspace', domainLabel: 'Workspace', modulePath: './modules/doc_hub.js' },
         { path: '/app/workspace/projects', tabId: 'projectRegistryTab', title: 'Projects & Databases', icon: 'fa-folder-tree', domainSlug: 'workspace', domainLabel: 'Workspace' },
         { path: '/app/workspace/sources', tabId: 'sourcesHubTab', title: 'Sources & Relations', icon: 'fa-sitemap', domainSlug: 'workspace', domainLabel: 'Workspace' },
-        { path: '/app/workspace/memories', tabId: 'memoriesTab', title: 'Memories & Docs', icon: 'fa-layer-group', domainSlug: 'workspace', domainLabel: 'Workspace' },
-        { path: '/app/workspace/search', tabId: 'searchTab', title: 'Semantic Search', icon: 'fa-magnifying-glass', domainSlug: 'workspace', domainLabel: 'Workspace' },
+        { path: '/app/workspace/memories', tabId: 'memoriesTab', title: 'Memories & Docs', icon: 'fa-layer-group', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true },
+        { path: '/app/workspace/search', tabId: 'searchTab', title: 'Semantic Search', icon: 'fa-magnifying-glass', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true },
+
+        { path: '/app/ba/workspace', tabId: 'baWorkspaceTab', title: 'BA Workspace', icon: 'fa-list-check', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/ba_workspace.js' },
+        { path: '/app/ba/rtm', tabId: 'baRtmTab', title: 'RTM Matrix', icon: 'fa-table-cells', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/ba_rtm.js' },
+        { path: '/app/ba/spec-studio', tabId: 'baSpecStudioTab', title: 'Spec Studio', icon: 'fa-compass-drafting', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/spec_studio.js' },
+
+        { path: '/app/pm/release-hub', tabId: 'pmReleaseHubTab', title: 'PM Release Hub', icon: 'fa-rocket', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/pm_release_hub.js' },
+        { path: '/app/learning', tabId: 'learningHubTab', title: 'AI Learning Hub', icon: 'fa-brain', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/learning_hub.js' },
 
         { path: '/app/graph/explorer', tabId: 'codeGraphTab', title: 'Graph Explorer', icon: 'fa-circle-nodes', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
         { path: '/app/graph/diff', tabId: 'compareTab', title: 'Branch Diff', icon: 'fa-code-compare', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
         { path: '/app/kb', tabId: 'kbTab', title: 'Unified KB & Trace', icon: 'fa-book-atlas', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
-        { path: '/app/copilot', tabId: 'copilotTab', title: 'PM Copilot', icon: 'fa-file-pen', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
 
         { path: '/app/platform/plugins', tabId: 'pluginsTab', title: 'Plugins & Hardware', icon: 'fa-cubes', domainSlug: 'platform', domainLabel: 'Platform & QA' },
-        { path: '/app/platform/qa', tabId: 'v3TestingTab', title: 'v3.0 QA Layer 1', icon: 'fa-vial-circle-check', domainSlug: 'platform', domainLabel: 'Platform & QA' },
+        { path: '/app/platform/qa', tabId: 'v3TestingTab', title: 'v3.0 QA Layer 1', icon: 'fa-vial-circle-check', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true },
+        { path: '/app/qa/workbench', tabId: 'qcWorkbenchTab', title: 'QC Workbench', icon: 'fa-flask-vial', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_workbench.js' },
+        { path: '/app/qa/uat', tabId: 'qcUatTab', title: 'UAT Cycles', icon: 'fa-clipboard-check', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_uat.js' },
+        { path: '/app/qa/rca', tabId: 'qcRcaTab', title: 'RCA Triage', icon: 'fa-bug-slash', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_rca.js' },
         { path: '/app/platform/mcp', tabId: 'mcpTab', title: 'MCP Clients', icon: 'fa-network-wired', domainSlug: 'platform', domainLabel: 'Platform & QA' },
 
         { path: '/app/settings/ai', tabId: 'aiSettingsTab', title: 'AI & LLM Settings', icon: 'fa-wand-magic-sparkles', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
         { path: '/app/settings/profile', tabId: 'profileTab', title: 'My Profile & Keys', icon: 'fa-id-badge', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
-        { path: '/app/settings/iam', tabId: 'authAdminTab', title: 'Identity & RBAC', icon: 'fa-user-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true }
+        { path: '/app/settings/iam', tabId: 'authAdminTab', title: 'Identity & RBAC', icon: 'fa-user-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true },
+
+        { path: '/app/portal', tabId: 'clientPortalTab', title: 'Client Portal', icon: 'fa-building-user', domainSlug: 'portal', domainLabel: 'Client Portal', portalAllowed: true, modulePath: './modules/client_portal.js' }
     ];
 
     const ROUTE_ALIASES = {
         '/': '/app/overview',
         '/app': '/app/overview',
         '/app/workspace': '/app/overview',
+        '/app/documents': '/app/docs',
         '/app/projects': '/app/workspace/projects',
         '/app/sources': '/app/workspace/sources',
         '/app/memories': '/app/workspace/memories',
         '/app/search': '/app/workspace/search',
+        '/app/ba': '/app/ba/workspace',
+        '/app/ba/requirements': '/app/ba/workspace',
+        '/app/ba/specs': '/app/ba/spec-studio',
+        '/app/pm': '/app/pm/release-hub',
+        '/app/pm/release-gate': '/app/pm/release-hub',
+        '/app/pm/release-notes': '/app/pm/release-hub',
+        '/app/feedback': '/app/learning',
         '/app/graph': '/app/graph/explorer',
         '/app/diff': '/app/graph/diff',
         '/app/platform': '/app/platform/plugins',
         '/app/plugins': '/app/platform/plugins',
         '/app/qa': '/app/platform/qa',
+        '/app/qa/diff-to-tests': '/app/qa/workbench',
         '/app/v3': '/app/platform/qa',
         '/app/mcp': '/app/platform/mcp',
         '/app/settings': '/app/settings/ai',
         '/app/ai': '/app/settings/ai',
         '/app/profile': '/app/settings/profile',
         '/app/iam': '/app/settings/iam',
-        '/app/auth': '/app/settings/iam'
+        '/app/auth': '/app/settings/iam',
+        '/app/client': '/app/portal'
     };
+
+    const tabHooksMap = new Map();
+    const loadedModuleCache = new Map();
+
+    function registerTabHooksInternal(tabId, onActivateFn) {
+        if (!tabId || typeof onActivateFn !== 'function') return () => {};
+        if (!tabHooksMap.has(tabId)) {
+            tabHooksMap.set(tabId, new Set());
+        }
+        const hookSet = tabHooksMap.get(tabId);
+        hookSet.add(onActivateFn);
+        return () => {
+            hookSet.delete(onActivateFn);
+        };
+    }
+
+    function registerRoutesInternal(routeDefs) {
+        const list = Array.isArray(routeDefs) ? routeDefs : [routeDefs];
+        list.forEach(def => {
+            if (!def || typeof def !== 'object' || !def.path || !def.tabId) return;
+            const cleanPath = String(def.path).trim().replace(/\/+$/, '') || '/app/overview';
+            const domainSlug = def.domainSlug || 'workspace';
+            const domainLabel = def.domainLabel || DOMAINS[domainSlug]?.label || 'Workspace';
+
+            if (!DOMAINS[domainSlug]) {
+                DOMAINS[domainSlug] = { slug: domainSlug, label: domainLabel, defaultPath: cleanPath };
+                DOMAIN_DEFAULT_ROUTE[domainLabel] = cleanPath;
+            }
+
+            const existingIdx = ROUTES.findIndex(r => r.path === cleanPath);
+            const normalizedDef = {
+                path: cleanPath,
+                tabId: def.tabId,
+                title: def.title || def.tabId,
+                icon: def.icon || 'fa-cube',
+                domainSlug,
+                domainLabel,
+                adminOnly: Boolean(def.adminOnly),
+                portalAllowed: Boolean(def.portalAllowed),
+                modulePath: def.modulePath || ''
+            };
+            if (existingIdx >= 0) {
+                ROUTES[existingIdx] = { ...ROUTES[existingIdx], ...normalizedDef };
+            } else {
+                ROUTES.push(normalizedDef);
+            }
+
+            if (Array.isArray(def.aliases)) {
+                def.aliases.forEach(alias => {
+                    const cleanAlias = String(alias || '').trim().replace(/\/+$/, '');
+                    if (cleanAlias && cleanAlias.startsWith('/')) {
+                        ROUTE_ALIASES[cleanAlias] = cleanPath;
+                    }
+                });
+            }
+
+            if (typeof def.onActivate === 'function') {
+                registerTabHooksInternal(def.tabId, def.onActivate);
+            }
+        });
+    }
+
+    async function activateModularTab(route, targetContent, queryContext) {
+        const modPath = route?.modulePath || targetContent?.dataset?.module || '';
+        let loadedMod = null;
+
+        if (modPath) {
+            if (loadedModuleCache.has(modPath)) {
+                loadedMod = loadedModuleCache.get(modPath);
+            } else {
+                try {
+                    loadedMod = await import(modPath);
+                    loadedModuleCache.set(modPath, loadedMod);
+                    if (loadedMod && typeof loadedMod.init === 'function') {
+                        await loadedMod.init({
+                            workbench: PBWorkbench,
+                            container: targetContent,
+                            route
+                        });
+                    } else if (loadedMod && typeof loadedMod.default === 'function') {
+                        await loadedMod.default({
+                            workbench: PBWorkbench,
+                            container: targetContent,
+                            route
+                        });
+                    }
+                } catch (_) {
+                    // Optional Wave 2/3 module not yet present — fail silently without console errors
+                    loadedModuleCache.set(modPath, null);
+                    loadedMod = null;
+                }
+            }
+        }
+
+        const hookPayload = {
+            route,
+            tabEl: targetContent,
+            container: targetContent,
+            queryContext,
+            context: PBWorkbench.getContext(),
+            account: PBWorkbench.getAccount(),
+            searchParams: new URLSearchParams(window.location.search)
+        };
+
+        const hooks = tabHooksMap.get(route.tabId);
+        if (hooks && hooks.size > 0) {
+            for (const fn of Array.from(hooks)) {
+                try {
+                    await fn(hookPayload);
+                } catch (err) {
+                    console.warn(`Tab hook error for ${route.tabId}:`, err);
+                }
+            }
+        } else if (loadedMod && typeof loadedMod.onActivate === 'function') {
+            try {
+                await loadedMod.onActivate(hookPayload);
+            } catch (err) {
+                console.warn(`Module onActivate error for ${route.tabId}:`, err);
+            }
+        } else if (loadedMod && typeof loadedMod.activate === 'function') {
+            try {
+                await loadedMod.activate(targetContent, hookPayload);
+            } catch (err) {
+                console.warn(`Module activate error for ${route.tabId}:`, err);
+            }
+        } else if (loadedMod && typeof loadedMod.mount === 'function') {
+            try {
+                await loadedMod.mount(targetContent, hookPayload);
+            } catch (err) {
+                console.warn(`Module mount error for ${route.tabId}:`, err);
+            }
+        }
+    }
 
     let activeRoutePath = '/app/overview';
 
@@ -1308,8 +1491,9 @@ document.addEventListener('DOMContentLoaded', () => {
     let paletteActiveIndex = 0;
 
     function getCommandPaletteItems() {
+        const portalOnly = PBWorkbench.isPortalOnly();
         const viewCommands = ROUTES
-            .filter(route => !route.adminOnly || userRole === 'admin')
+            .filter(route => (!route.adminOnly || userRole === 'admin') && (!portalOnly || route.portalAllowed))
             .map(route => ({
                 id: `view:${route.tabId}`,
                 title: `${route.title} — ${route.path}`,
@@ -1318,6 +1502,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 icon: route.icon || 'fa-arrow-right',
                 run: () => navigateTo(buildContextualHref(route.path))
             }));
+
+        if (portalOnly) {
+            return viewCommands;
+        }
 
         const actionCommands = [
             {
@@ -1724,19 +1912,43 @@ document.addEventListener('DOMContentLoaded', () => {
         securitySeedBanner.hidden = !needsHardening;
     }
 
-    async function handleSuccessfulLogin(userData, tokenOverride = '', { fromInitialVerify = false } = {}) {
+    async function refreshCurrentAccount() {
+        try {
+            const res = await fetch('/auth/me', { credentials: 'same-origin' });
+            if (!res.ok) return currentAccount;
+            const data = await res.json();
+            const acct = data?.account || data;
+            if (acct && typeof acct === 'object') {
+                currentAccount = acct;
+                userRole = (acct.role || 'reader').toLowerCase();
+                if (userAvatarInitials) userAvatarInitials.textContent = computeInitials(acct);
+                if (userProfileName) userProfileName.textContent = toDisplayText(acct.display_name || acct.username, 'unknown');
+                if (userProfileRole) userProfileRole.textContent = toDisplayText(acct.active_persona || acct.primary_persona || userRole, 'reader');
+                applyRoleRestrictions();
+                PBWorkbench.notifyAccountChanged(currentAccount);
+            }
+            return PBWorkbench.getAccount();
+        } catch (_) {
+            return PBWorkbench.getAccount();
+        }
+    }
+
+    async function handleSuccessfulLogin(userData, tokenOverride = '', { fromInitialVerify = false, manualTokenLogin = false } = {}) {
         const account = userData.account || {};
         currentAccount = account;
         userRole = (account.role || 'reader').toLowerCase();
 
-        const effectiveToken = userData.session_token || tokenOverride || getStoredToken();
-        if (effectiveToken) {
-            setStoredToken(effectiveToken);
+        // Keep HttpOnly cookie sessions out of localStorage; hold manual PAT/API key in memory only if needed
+        const isCookieSession = account.auth_method === 'session' || (!manualTokenLogin && !tokenOverride);
+        if (isCookieSession) {
+            setStoredToken('', { cookieSessionActive: true });
+        } else if (manualTokenLogin && tokenOverride) {
+            setStoredToken(tokenOverride, { cookieSessionActive: false });
         }
 
         if (userAvatarInitials) userAvatarInitials.textContent = computeInitials(account);
         if (userProfileName) userProfileName.textContent = toDisplayText(account.display_name || account.username, 'unknown');
-        if (userProfileRole) userProfileRole.textContent = toDisplayText(userRole, 'reader');
+        if (userProfileRole) userProfileRole.textContent = toDisplayText(account.active_persona || account.primary_persona || userRole, 'reader');
         if (userProfileWidget) userProfileWidget.style.display = 'flex';
 
         if (currentUser) {
@@ -1750,14 +1962,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
         applyRoleRestrictions();
         updateSeedSecurityBanner(account);
+        PBWorkbench.notifyAccountChanged(currentAccount);
 
         if (loginScreen) loginScreen.style.display = 'none';
         if (dashboardContainer) dashboardContainer.style.display = 'grid';
 
         updateLocalProjectConfig();
 
+        const portalOnly = PBWorkbench.isPortalOnly();
+        const defaultHomePath = portalOnly ? '/app/portal' : '/app/overview';
+
         if (!fromInitialVerify) {
-            const targetDestination = resolvedNext || buildContextualHref('/app/overview');
+            const candidateDest = resolvedNext || buildContextualHref(defaultHomePath);
+            const targetDestination = portalOnly ? buildContextualHref('/app/portal') : candidateDest;
             window.history.replaceState({}, '', targetDestination);
             try {
                 const destUrl = new URL(targetDestination, window.location.origin);
@@ -1848,7 +2065,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 const data = await res.json();
                 if (loginPassword) loginPassword.value = '';
-                handleSuccessfulLogin(data, data.session_token || '');
+                handleSuccessfulLogin(data, '', { manualTokenLogin: false });
                 showToast(`Signed in as ${data.account?.username || identifier}`, 'success');
             } catch (err) {
                 showLoginError(err.message);
@@ -1884,7 +2101,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 const data = await res.json();
                 if (loginToken) loginToken.value = '';
-                handleSuccessfulLogin(data, data.session_token || token);
+                handleSuccessfulLogin(data, token, { manualTokenLogin: true });
                 showToast(`Signed in as ${data.account?.username || 'user'}`, 'success');
             } catch (err) {
                 showLoginError(err.message);
@@ -1927,7 +2144,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 const data = await res.json();
                 registerForm.reset();
-                handleSuccessfulLogin(data, data.session_token || '');
+                handleSuccessfulLogin(data, '', { manualTokenLogin: false });
                 showToast(`Welcome, ${data.account?.username || username}!`, 'success');
             } catch (err) {
                 showLoginError(err.message);
@@ -1952,6 +2169,7 @@ document.addEventListener('DOMContentLoaded', () => {
             userRole = 'reader';
             isInitialized = false;
             pendingNextUrl = '';
+            PBWorkbench.notifyAccountChanged(null);
             if (loginToken) loginToken.value = '';
             if (loginPassword) loginPassword.value = '';
             await loadAuthConfig();
@@ -2115,8 +2333,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderDomainSubnav(activeRoute) {
         if (!domainSubnavList || !activeRoute) return;
+        const portalOnly = PBWorkbench.isPortalOnly();
         const siblings = ROUTES.filter(r =>
-            r.domainSlug === activeRoute.domainSlug && (!r.adminOnly || userRole === 'admin')
+            r.domainSlug === activeRoute.domainSlug &&
+            (!r.hiddenFromNav || r.path === activeRoute.path) &&
+            (!r.adminOnly || userRole === 'admin') &&
+            (!portalOnly || r.portalAllowed)
         );
         domainSubnavList.innerHTML = siblings.map(r => {
             const isCurrent = r.path === activeRoute.path;
@@ -2404,7 +2626,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (contextChanged) {
             recalculateActiveUser({ skipHistorySync: true });
-            syncActiveProjectOnServer();
+            if (!PBWorkbench.isPortalOnly()) {
+                syncActiveProjectOnServer();
+            }
+            PBWorkbench.notifyContextChanged();
             if (cgProjectSelect) {
                 if (activeUser !== 'default' && !Array.from(cgProjectSelect.options).some(o => o.value === activeUser)) {
                     const optCg = document.createElement('option');
@@ -2430,6 +2655,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function activateRoute(route, { skipTransition = false, skipFocus = false, queryContext = null, autoRunQuery = false } = {}) {
         if (!route) return;
+        if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
+            navigateTo(buildContextualHref('/app/portal'), { replace: true, skipTransition: true });
+            return;
+        }
         if (route.adminOnly && userRole !== 'admin') {
             showToast('Admin privileges required for Identity & RBAC.', 'warning');
             navigateTo(buildContextualHref('/app/overview'), { replace: true, skipTransition: true });
@@ -2440,7 +2669,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const targetContent = document.getElementById(targetTabId);
         if (!targetContent) return;
 
-        const prevActiveContent = Array.from(tabContents).find(c => c.classList.contains('active'));
+        const liveTabLinks = document.querySelectorAll('.menu-link');
+        const liveTabContents = document.querySelectorAll('.tab-content');
+        const prevActiveContent = Array.from(liveTabContents).find(c => c.classList.contains('active'));
         const prevTabId = prevActiveContent ? prevActiveContent.id : '';
 
         if (targetTabId !== 'codeGraphTab' && graphLayout?.classList.contains('is-fullscreen')) {
@@ -2450,16 +2681,20 @@ document.addEventListener('DOMContentLoaded', () => {
         activeRoutePath = route.path;
 
         const runDomSwitch = () => {
-            tabLinks.forEach(link => {
+            const navAdvancedGroup = document.getElementById('navAdvancedGroup');
+            liveTabLinks.forEach(link => {
                 const isMatch = link.getAttribute('data-tab') === targetTabId;
                 link.classList.toggle('active', isMatch);
                 if (isMatch) {
                     link.setAttribute('aria-current', 'page');
+                    if (navAdvancedGroup && navAdvancedGroup.contains(link)) {
+                        navAdvancedGroup.open = true;
+                    }
                 } else {
                     link.removeAttribute('aria-current');
                 }
             });
-            tabContents.forEach(content => {
+            liveTabContents.forEach(content => {
                 content.classList.toggle('active', content === targetContent);
             });
             updateBreadcrumbsForRoute(route);
@@ -2584,6 +2819,9 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (targetTabId === 'authAdminTab') {
             loadAuthAdminView();
         }
+
+        // Lazy-load optional v3.1 ES module and invoke registered tab activation hooks
+        activateModularTab(route, targetContent, queryContext);
     }
 
     function navigateTo(rawUrl, { replace = false, skipTransition = false, skipFocus = false, autoRunQuery = true } = {}) {
@@ -2594,7 +2832,8 @@ document.addEventListener('DOMContentLoaded', () => {
             parsed = new URL('/app/overview', window.location.origin);
         }
 
-        const normPath = normalizePathname(parsed.pathname);
+        const guardedPathname = enforcePortalRouteGuard(parsed.pathname);
+        const normPath = normalizePathname(guardedPathname);
         if (normPath === '/login' || normPath === '/register') {
             const nextFull = normPath + parsed.search;
             if (nextFull !== window.location.pathname + window.location.search) {
@@ -2605,7 +2844,10 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const route = getRouteByPath(normPath);
+        let route = getRouteByPath(normPath);
+        if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
+            route = getRouteByPath('/app/portal');
+        }
         if (route.adminOnly && userRole !== 'admin') {
             showToast('Admin privileges required for Identity & RBAC.', 'warning');
             return;
@@ -2643,8 +2885,10 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        let route = getRouteByPath(normPath);
-        if (route.adminOnly && userRole !== 'admin') {
+        let route = getRouteByPath(enforcePortalRouteGuard(normPath));
+        if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
+            route = getRouteByPath('/app/portal');
+        } else if (route.adminOnly && userRole !== 'admin') {
             showToast('Admin privileges required for Identity & RBAC.', 'warning');
             route = ROUTES[0];
         }
@@ -2752,18 +2996,20 @@ document.addEventListener('DOMContentLoaded', () => {
             autoRunQuery: true
         });
 
-        loadStats();
-        loadMemories();
-        loadIngestedDocuments();
-        loadPluginSummary();
-        loadHardwareStatus();
-        loadAiSettings({ probeOllama: false });
-        if (userRole === 'admin') {
-            loadMcpStatus();
-        }
+        if (!PBWorkbench.isPortalOnly()) {
+            loadStats();
+            loadMemories();
+            loadIngestedDocuments();
+            loadPluginSummary();
+            loadHardwareStatus();
+            loadAiSettings({ probeOllama: false });
+            if (userRole === 'admin') {
+                loadMcpStatus();
+            }
 
-        syncActiveProjectOnServer();
-        updateLocalProjectConfig();
+            syncActiveProjectOnServer();
+            updateLocalProjectConfig();
+        }
     }
 
     function syncActiveProjectOnServer() {
@@ -2776,6 +3022,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function onWorkspaceContextChanged() {
         syncCurrentRouteUrl({ replace: true });
+        PBWorkbench.notifyContextChanged();
+        if (PBWorkbench.isPortalOnly()) {
+            return;
+        }
         syncActiveProjectOnServer();
         loadStats();
         loadMemories();
@@ -4136,6 +4386,31 @@ document.addEventListener('DOMContentLoaded', () => {
         return pills.length > 0 ? `<div class="provenance-pills-row">${pills.join('')}</div>` : '';
     }
 
+    function buildActiveScopeBadgeHtml(activeScope) {
+        if (!activeScope) return '';
+        let text = '';
+        if (typeof activeScope === 'string') {
+            text = activeScope.trim();
+        } else if (typeof activeScope === 'object') {
+            const scopedCount = activeScope.selected_count ?? activeScope.effective_docs_count ?? activeScope.doc_count ?? (Array.isArray(activeScope.doc_keys) ? activeScope.doc_keys.length : null);
+            const authCount = activeScope.authorized_docs_count ?? activeScope.authorized_count ?? activeScope.total_authorized ?? null;
+            const scopeName = toDisplayText(activeScope.working_set_name ?? activeScope.name ?? '', '').trim();
+            const isScoped = Boolean(activeScope.working_set_id || (Array.isArray(activeScope.doc_keys) && activeScope.doc_keys.length > 0) || scopeName || (scopedCount !== null && authCount !== null && Number(scopedCount) < Number(authCount)));
+            if (scopedCount !== null && authCount !== null) {
+                const prefix = isScoped ? '🎯 Scoped to' : '📚 Scoped to';
+                text = `${prefix} ${scopedCount} / ${authCount} authorized docs${scopeName ? ` (${scopeName})` : ''}`;
+            } else if (scopedCount !== null) {
+                text = `🎯 Scoped to ${scopedCount} docs${scopeName ? ` (${scopeName})` : ''}`;
+            } else if (authCount !== null) {
+                text = `📚 Scoped to All ${authCount} authorized docs`;
+            } else if (activeScope.label) {
+                text = toDisplayText(activeScope.label, '').trim();
+            }
+        }
+        if (!text) return '';
+        return `<div class="active-scope-pill" style="display:inline-flex;align-items:center;gap:0.4rem;padding:0.24rem 0.65rem;margin-bottom:0.6rem;border-radius:999px;border:1px solid var(--border-subtle);background:var(--brand-tint);color:var(--brand);font-size:0.78rem;font-weight:600;">${escapeHTML(text)}</div>`;
+    }
+
     async function performSearch({ skipUrlSync = false } = {}) {
         const query = (searchQuery?.value || '').trim();
         if (!query || !searchResults) return;
@@ -4147,6 +4422,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const modeEl = document.querySelector('input[name="searchMode"]:checked');
         const mode = modeEl ? modeEl.value : 'rag';
         const { sourceId } = getProjectContext();
+        const wbCtx = PBWorkbench.getContext();
+        const scopedDocKeys = Array.isArray(wbCtx.selectedDocKeys) && wbCtx.selectedDocKeys.length > 0
+            ? wbCtx.selectedDocKeys
+            : null;
         const includeSharedDocs = searchIncludeSharedDocs ? Boolean(searchIncludeSharedDocs.checked) : true;
         const parsedDepth = searchRelationDepth ? parseInt(searchRelationDepth.value, 10) : 1;
         const relationDepth = Number.isFinite(parsedDepth) ? parsedDepth : 1;
@@ -4162,7 +4441,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         author: (currentUser?.value || '').trim(),
                         source_id: sourceId || null,
                         include_shared_docs: includeSharedDocs,
-                        relation_depth: relationDepth
+                        relation_depth: relationDepth,
+                        working_set_id: wbCtx.workingSetId || null,
+                        doc_keys: scopedDocKeys
                     })
                 });
                 if (!res.ok) {
@@ -4172,6 +4453,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
 
                 searchResults.innerHTML = '';
+                const scopeBadgeHtml = buildActiveScopeBadgeHtml(data.active_scope);
+                if (scopeBadgeHtml) {
+                    searchResults.insertAdjacentHTML('beforeend', scopeBadgeHtml);
+                }
                 const providerLabel = toDisplayText(data.provider_label, 'AI RAG Synthesis');
                 const modelUsed = toDisplayText(data.model_used, '');
                 const fallbackReason = toDisplayText(data.fallback_reason, '').trim();
@@ -4249,13 +4534,19 @@ document.addEventListener('DOMContentLoaded', () => {
                         author: (currentUser?.value || '').trim(),
                         source_id: sourceId || null,
                         include_shared_docs: includeSharedDocs,
-                        relation_depth: relationDepth
+                        relation_depth: relationDepth,
+                        working_set_id: wbCtx.workingSetId || null,
+                        doc_keys: scopedDocKeys
                     })
                 });
                 if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to perform raw search.'));
                 const data = await res.json();
 
                 searchResults.innerHTML = '';
+                const scopeBadgeHtml = buildActiveScopeBadgeHtml(data.active_scope);
+                if (scopeBadgeHtml) {
+                    searchResults.insertAdjacentHTML('beforeend', scopeBadgeHtml);
+                }
                 const countHeader = document.createElement('h3');
                 countHeader.style.marginBottom = '0.5rem';
                 const rows = data.results || [];
@@ -4334,6 +4625,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (copilotResults) copilotResults.style.display = 'none';
 
         try {
+            const wbCtx = PBWorkbench.getContext();
+            const scopedDocKeys = Array.isArray(wbCtx.selectedDocKeys) && wbCtx.selectedDocKeys.length > 0
+                ? wbCtx.selectedDocKeys
+                : null;
             const res = await fetch('/pm/generate-doc', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -4341,7 +4636,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     prompt,
                     doc_type: docType ? docType.value : 'status_report',
                     user_id: activeUser,
-                    author: (currentUser?.value || '').trim()
+                    author: (currentUser?.value || '').trim(),
+                    working_set_id: wbCtx.workingSetId || null,
+                    doc_keys: scopedDocKeys
                 })
             });
             if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to generate document.'));
@@ -4354,6 +4651,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (existingFallback) existingFallback.remove();
                 const existingProviderBadge = docViewer.querySelector('.doc-provider-tag');
                 if (existingProviderBadge) existingProviderBadge.remove();
+                const existingScopePill = docViewer.querySelector('.active-scope-pill');
+                if (existingScopePill) existingScopePill.remove();
+
+                const scopeBadgeHtml = buildActiveScopeBadgeHtml(data.active_scope);
+                if (scopeBadgeHtml && generatedDocContent) {
+                    generatedDocContent.insertAdjacentHTML('beforebegin', scopeBadgeHtml);
+                }
 
                 const providerLabel = toDisplayText(data.provider_label, '');
                 const docHeader = docViewer.querySelector('.doc-header');
@@ -4433,19 +4737,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const projectDisplay = document.getElementById('activeProjectDisplay');
         if (!copilotConfigPre && !claudeConfigPre && !stdioLocalConfigPre && !stdioRemoteConfigPre) return;
 
-        const token = getStoredToken() || 'YOUR_AUTH_TOKEN';
         const project = activeUser || 'default';
         if (projectDisplay) projectDisplay.textContent = project;
 
         const serverOrigin = window.location.origin;
-        const sseUrl = `${serverOrigin}/mcp/sse?token=${token}&project_id=${project}`;
+        const sseUrl = `${serverOrigin}/mcp/sse?project_id=${encodeURIComponent(project)}`;
+        const token = getStoredToken() || 'YOUR_PAT_OR_API_KEY';
 
         if (copilotConfigPre) {
             copilotConfigPre.textContent = JSON.stringify({
                 servers: {
                     projectbrain: {
                         type: 'http',
-                        url: sseUrl
+                        url: sseUrl,
+                        headers: {
+                            Authorization: 'Bearer YOUR_PAT_OR_API_KEY'
+                        }
                     }
                 }
             }, null, 2);
@@ -4456,7 +4763,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 mcpServers: {
                     projectbrain: {
                         command: 'npx',
-                        args: ['-y', 'mcp-remote', sseUrl]
+                        args: [
+                            '-y',
+                            'mcp-remote',
+                            sseUrl,
+                            '--header',
+                            'Authorization: Bearer YOUR_PAT_OR_API_KEY'
+                        ]
                     }
                 }
             }, null, 2);
@@ -5469,6 +5782,25 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadProjects() {
+        if (PBWorkbench.isPortalOnly()) {
+            const rawAllowed = String(currentAccount?.allowed_projects || '').trim();
+            const allowedList = rawAllowed && rawAllowed !== '*' && rawAllowed !== '__none__'
+                ? rawAllowed.split(',').map(s => s.trim()).filter(Boolean)
+                : ['default'];
+            if (currentProjectSelect) {
+                currentProjectSelect.innerHTML = '';
+                allowedList.forEach(pid => {
+                    const opt = document.createElement('option');
+                    opt.value = pid;
+                    opt.textContent = pid;
+                    currentProjectSelect.appendChild(opt);
+                });
+                const savedProj = localStorage.getItem('activeProject');
+                currentProjectSelect.value = allowedList.includes(savedProj) ? savedProj : allowedList[0];
+            }
+            recalculateActiveUser({ skipHistorySync: true });
+            return;
+        }
         try {
             const topology = await fetchMergedTopology();
             const projects = topology.legacyProjects || [];
@@ -7800,6 +8132,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 currentAccount = null;
                 userRole = 'reader';
                 isInitialized = false;
+                PBWorkbench.notifyAccountChanged(null);
                 window.history.pushState({ auth: true }, '', '/login');
                 showLoginGate({ preserveAuthUrl: true });
                 showToast('Current session revoked.', 'info');
@@ -8300,18 +8633,51 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function formatMarkdownLike(mdText) {
-        if (!mdText) return '';
-        let html = escapeHTML(mdText);
-        html = html.replace(/^### (.*$)/gim, '<h3>$1</h3>');
-        html = html.replace(/^## (.*$)/gim, '<h2>$1</h2>');
-        html = html.replace(/^# (.*$)/gim, '<h1>$1</h1>');
-        html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-        html = html.replace(/^\s*-\s+(.*$)/gim, '<li>$1</li>');
-        html = html.replace(/(<li>.*<\/li>)/gim, '<ul>$1</ul>');
-        html = html.replace(/<\/ul>\s*<ul>/g, '');
-        return html;
+        return PBWorkbench.renderSafeMarkdown(mdText);
     }
+
+    // Bind live SPA runtime into `PBWorkbench` bridge and initialize Persona Navigation
+    PBWorkbench._bindAppRuntime({
+        fetchImpl: window.fetch.bind(window),
+        getContext: () => {
+            const ctx = getProjectContext();
+            return {
+                projectId: ctx.baseProject,
+                sourceId: ctx.sourceId,
+                branch: ctx.branch,
+                rawBranch: ctx.rawBranch,
+                scopedId: ctx.scopedId,
+                userId: currentAccount?.username || activeUser || 'default'
+            };
+        },
+        getAccount: () => currentAccount,
+        refreshAccount: refreshCurrentAccount,
+        showToast,
+        confirmAction,
+        escapeHTML,
+        registerRoutes: registerRoutesInternal,
+        registerTabHooks: registerTabHooksInternal,
+        navigateTo,
+        onUnauthorized: () => {
+            if (currentAccount) {
+                setStoredToken('');
+                currentAccount = null;
+                userRole = 'reader';
+                PBWorkbench.notifyAccountChanged(null);
+                showLoginGate({ preserveAuthUrl: false });
+            }
+        }
+    });
+
+    initPersonaNav();
+    syncPersonaNav(currentAccount);
 
     // Boot Auth Gate
     checkAuth();
-});
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootWorkbenchApp, { once: true });
+} else {
+    bootWorkbenchApp();
+}
