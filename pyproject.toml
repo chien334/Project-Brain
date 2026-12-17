@@ -35,6 +35,7 @@ dependencies = [
     "python-pptx>=1.0.0",
     "networkx>=3.0",
     "graphifyy>=0.3.28",
+    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]

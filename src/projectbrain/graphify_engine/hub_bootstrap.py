@@ -22,6 +22,7 @@ from ..memory.hsg import (
     invalidate_query_cache,
     invalidate_source_query_cache,
 )
+from . import doc_governance
 from .cross_source_linker import CrossSourceLinker
 from .doc_versioning import derive_doc_key, ingest_document_versioned
 from .extractor import CODE_EXTENSIONS, GraphifyExtractor
@@ -1484,6 +1485,32 @@ async def _sync_source_hsg_memories(
     return created
 
 
+def _is_env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_bootstrap_auth_context(
+    *,
+    is_authenticated: Optional[bool] = None,
+    auth_method: Optional[str] = None,
+    actor_username: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """Resolve authenticated caller context from explicit args or request ContextVars."""
+    ctx: Dict[str, Any] = {}
+    try:
+        from ..server.routes.auth import get_current_request_auth_context
+
+        ctx = get_current_request_auth_context() or {}
+    except Exception:
+        ctx = {}
+    ctx_user = str(ctx.get("username") or "").strip()
+    ctx_method = str(ctx.get("auth_method") or "").strip()
+    eff_is_auth = bool(is_authenticated) if is_authenticated is not None else bool(ctx_user)
+    eff_method = (str(auth_method).strip() if auth_method is not None else "") or ctx_method or "internal"
+    eff_actor = (str(actor_username).strip() if actor_username is not None else "") or ctx_user or "system"
+    return eff_is_auth, eff_method, eff_actor
+
+
 async def bootstrap_project_hub(
     project_id: str,
     workspace_root: str = ".",
@@ -1497,6 +1524,10 @@ async def bootstrap_project_hub(
     root_branch: str = "main",
     author: str = "agent",
     description: Optional[str] = None,
+    *,
+    is_authenticated: Optional[bool] = None,
+    auth_method: Optional[str] = None,
+    actor_username: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One-shot zero-touch ProjectBrain Multi-Source Hub bootstrapper."""
     if not isinstance(project_id, str) or not project_id.strip():
@@ -1516,6 +1547,25 @@ async def bootstrap_project_hub(
         root_branch=eff_root_branch,
     )
     db_name = proj_info.get("db_name")
+
+    # Q1 Conditional Governance Auto-Seed (preserves unauthenticated baseline tests)
+    eff_is_auth, eff_auth_method, eff_actor_user = _resolve_bootstrap_auth_context(
+        is_authenticated=is_authenticated,
+        auth_method=auth_method,
+        actor_username=actor_username,
+    )
+    if (
+        _is_env_flag("PB_REQUIRE_REST_AUTH")
+        or _is_env_flag("PB_REQUIRE_DOC_APPROVAL")
+        or eff_is_auth
+        or eff_auth_method == "session"
+    ):
+        doc_governance.auto_seed_governance_policy_if_needed(
+            base_proj,
+            auth_method=eff_auth_method,
+            is_authenticated=eff_is_auth,
+            actor_username=eff_actor_user,
+        )
 
     # Step 2: Auto-discover sources & shared docs when omitted
     discovered: Optional[Dict[str, Any]] = None
@@ -1724,6 +1774,8 @@ async def bootstrap_project_hub(
                 source_id="__shared__",
                 scope="project_shared",
                 doc_role=doc_role,
+                created_by_username=eff_actor_user if eff_is_auth else None,
+                auth_method=eff_auth_method if eff_is_auth else None,
             )
 
             eff_md = str(ver_res.get("markdown_content") or explicit_content or "")

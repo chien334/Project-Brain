@@ -16,7 +16,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import psycopg2
 import psycopg2.extras
@@ -557,12 +557,45 @@ class GraphStore(ABC):
         """O(Delta_A cup Delta_B) diff comparing two branch overlays."""
         pass
 
+    @staticmethod
+    def _build_promote_summary(
+        status: str,
+        project_id: str,
+        branch_name: str,
+        target_branch: str,
+        overlay: Dict[str, Any],
+        *,
+        dry_run: bool = False,
+        has_pre_drop_result: bool = False,
+        pre_drop_result: Any = None,
+    ) -> Dict[str, Any]:
+        summary: Dict[str, Any] = {
+            "status": status,
+            "project_id": project_id,
+            "branch": branch_name,
+            "target_branch": target_branch,
+            "upserted_nodes": len(overlay["node_upserts"]),
+            "deleted_nodes": len(overlay["node_tombstones"]),
+            "upserted_edges": len(overlay["edge_upserts"]),
+            "deleted_edges": len(overlay["edge_tombstones"]),
+            "upserted_hyperedges": len(overlay.get("hyperedge_upserts", {})),
+            "deleted_hyperedges": len(overlay.get("hyperedge_tombstones", set())),
+        }
+        if dry_run:
+            summary["dry_run"] = True
+        if has_pre_drop_result:
+            summary["pre_drop_result"] = pre_drop_result
+        return summary
+
     @abstractmethod
     def promote_branch_to_root(
         self,
         project_id: str,
         branch_name: str,
         target_branch: Optional[str] = None,
+        pre_drop_callback: Optional[Callable[[], Any]] = None,
+        rollback_callback: Optional[Callable[[Any], None]] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Atomically merge branch overlay mutations into canonical root or target parent branch and drop schema."""
         pass
@@ -2346,6 +2379,9 @@ class SqliteOverlayGraphStore(GraphStore):
         project_id: str,
         branch_name: str,
         target_branch: Optional[str] = None,
+        pre_drop_callback: Optional[Callable[[], Any]] = None,
+        rollback_callback: Optional[Callable[[Any], None]] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         if self.is_root_branch(branch_name):
             return {"status": "noop", "message": "Already root branch"}
@@ -2355,231 +2391,253 @@ class SqliteOverlayGraphStore(GraphStore):
             return {"status": "noop", "message": "Source and target branch are identical"}
 
         overlay = self._get_branch_overlay(project_id, branch_name)
+        if dry_run:
+            return self._build_promote_summary(
+                "dry_run", project_id, branch_name, effective_target, overlay, dry_run=True
+            )
+
+        has_pre_drop_result = False
+        pre_drop_result: Any = None
+        if pre_drop_callback is not None:
+            pre_drop_result = pre_drop_callback()
+            has_pre_drop_result = True
+
         schema_name = overlay["schema_name"]
         conn = self.get_conn()
 
-        if self.is_root_branch(effective_target):
-            with conn:
-                # 1. Apply node tombstones
-                for tid in overlay["node_tombstones"]:
-                    conn.execute("DELETE FROM root_nodes WHERE project_id = ? AND id = ?", (project_id, tid))
+        try:
+            if self.is_root_branch(effective_target):
+                with conn:
+                    # 1. Apply node tombstones
+                    for tid in overlay["node_tombstones"]:
+                        conn.execute("DELETE FROM root_nodes WHERE project_id = ? AND id = ?", (project_id, tid))
 
-                # 2. Apply node upserts
-                for nid, n in overlay["node_upserts"].items():
-                    meta_json = json.dumps(n["metadata"]) if isinstance(n.get("metadata"), dict) else str(n.get("metadata", "{}"))
-                    conn.execute(
-                        """
-                        INSERT INTO root_nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                        ON CONFLICT (project_id, id) DO UPDATE SET
-                            label = excluded.label,
-                            file_type = excluded.file_type,
-                            source_file = excluded.source_file,
-                            source_location = excluded.source_location,
-                            community = excluded.community,
-                            metadata = excluded.metadata,
-                            updated_at = datetime('now')
-                        """,
-                        (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), meta_json),
-                    )
-
-                # 3. Apply edge tombstones
-                for s, t, rel in overlay["edge_tombstones"]:
-                    conn.execute("DELETE FROM root_edges WHERE project_id = ? AND source = ? AND target = ? AND relation = ?", (project_id, s, t, rel))
-
-                # 4. Apply edge upserts
-                for ekey, e in overlay["edge_upserts"].items():
-                    edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
-                    conn.execute(
-                        """
-                        INSERT INTO root_edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                            confidence = excluded.confidence,
-                            confidence_score = excluded.confidence_score,
-                            source_file = excluded.source_file,
-                            source_location = excluded.source_location,
-                            weight = excluded.weight,
-                            metadata = excluded.metadata
-                        """,
-                        (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
-                    )
-
-                # 4b. Apply hyperedge tombstones
-                for htid in overlay.get("hyperedge_tombstones", set()):
-                    conn.execute("DELETE FROM root_hyperedges WHERE project_id = ? AND id = ?", (project_id, htid))
-
-                # 4c. Apply hyperedge upserts
-                for hid, h in overlay.get("hyperedge_upserts", {}).items():
-                    nodes_val = json.dumps(h["nodes"]) if not isinstance(h.get("nodes"), str) else h["nodes"]
-                    conn.execute(
-                        """
-                        INSERT INTO root_hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (project_id, id) DO UPDATE SET
-                            label = excluded.label,
-                            nodes = excluded.nodes,
-                            relation = excluded.relation,
-                            confidence = excluded.confidence,
-                            confidence_score = excluded.confidence_score,
-                            source_file = excluded.source_file
-                        """,
-                        (h["id"], project_id, h["label"], nodes_val, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
-                    )
-
-                # 5. Drop overlay tables & views
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_nodes")
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_edges")
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_hyperedges")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_synced_files")
-
-                # 6. Delete branch registration & reparent children to root
-                conn.execute("DELETE FROM graph_branches WHERE project_id = ? AND branch_name = ?", (project_id, branch_name))
-                conn.execute(
-                    "UPDATE graph_branches SET base_branch = ?, updated_at = datetime('now') WHERE project_id = ? AND base_branch = ?",
-                    (self.root_branch, project_id, branch_name),
-                )
-        else:
-            target_schema = self.ensure_branch_schema(project_id, effective_target)
-            target_lineage = self.get_branch_lineage(project_id, effective_target)
-            target_parent = target_lineage[-2] if len(target_lineage) >= 2 else self.root_branch
-            target_parent_state = self.get_resolved_subgraph(project_id, target_parent, limit=1_000_000)
-            target_parent_node_ids = {n["id"] for n in target_parent_state.get("nodes", [])}
-            target_parent_edge_keys = {(e["source"], e["target"], e["relation"]) for e in target_parent_state.get("edges", [])}
-            target_parent_hyperedge_ids = {h["id"] for h in target_parent_state.get("hyperedges", [])}
-
-            with conn:
-                # 1. Node tombstones into target_branch overlay
-                for tid in overlay["node_tombstones"]:
-                    conn.execute(f"DELETE FROM {target_schema}_node_upserts WHERE project_id = ? AND id = ?", (project_id, tid))
-                    if tid in target_parent_node_ids:
+                    # 2. Apply node upserts
+                    for nid, n in overlay["node_upserts"].items():
+                        meta_json = json.dumps(n["metadata"]) if isinstance(n.get("metadata"), dict) else str(n.get("metadata", "{}"))
                         conn.execute(
-                            f"INSERT OR IGNORE INTO {target_schema}_node_tombstones (project_id, id) VALUES (?, ?)",
-                            (project_id, tid),
+                            """
+                            INSERT INTO root_nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                            ON CONFLICT (project_id, id) DO UPDATE SET
+                                label = excluded.label,
+                                file_type = excluded.file_type,
+                                source_file = excluded.source_file,
+                                source_location = excluded.source_location,
+                                community = excluded.community,
+                                metadata = excluded.metadata,
+                                updated_at = datetime('now')
+                            """,
+                            (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), meta_json),
                         )
 
-                # 2. Node upserts into target_branch overlay
-                for nid, n in overlay["node_upserts"].items():
-                    meta_json = json.dumps(n["metadata"]) if isinstance(n.get("metadata"), dict) else str(n.get("metadata", "{}"))
-                    conn.execute(f"DELETE FROM {target_schema}_node_tombstones WHERE project_id = ? AND id = ?", (project_id, nid))
-                    conn.execute(
-                        f"""
-                        INSERT INTO {target_schema}_node_upserts
-                        (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                        ON CONFLICT (project_id, id) DO UPDATE SET
-                            label = excluded.label,
-                            file_type = excluded.file_type,
-                            source_file = excluded.source_file,
-                            source_location = excluded.source_location,
-                            community = excluded.community,
-                            metadata = excluded.metadata,
-                            updated_at = datetime('now')
-                        """,
-                        (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), meta_json),
-                    )
+                    # 3. Apply edge tombstones
+                    for s, t, rel in overlay["edge_tombstones"]:
+                        conn.execute("DELETE FROM root_edges WHERE project_id = ? AND source = ? AND target = ? AND relation = ?", (project_id, s, t, rel))
 
-                # 3. Edge tombstones into target_branch overlay
-                for s, t, rel in overlay["edge_tombstones"]:
-                    conn.execute(
-                        f"DELETE FROM {target_schema}_edge_upserts WHERE project_id = ? AND source = ? AND target = ? AND relation = ?",
-                        (project_id, s, t, rel),
-                    )
-                    if (s, t, rel) in target_parent_edge_keys:
+                    # 4. Apply edge upserts
+                    for ekey, e in overlay["edge_upserts"].items():
+                        edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
                         conn.execute(
-                            f"INSERT OR IGNORE INTO {target_schema}_edge_tombstones (project_id, source, target, relation) VALUES (?, ?, ?, ?)",
+                            """
+                            INSERT INTO root_edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                                confidence = excluded.confidence,
+                                confidence_score = excluded.confidence_score,
+                                source_file = excluded.source_file,
+                                source_location = excluded.source_location,
+                                weight = excluded.weight,
+                                metadata = excluded.metadata
+                            """,
+                            (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
+                        )
+
+                    # 4b. Apply hyperedge tombstones
+                    for htid in overlay.get("hyperedge_tombstones", set()):
+                        conn.execute("DELETE FROM root_hyperedges WHERE project_id = ? AND id = ?", (project_id, htid))
+
+                    # 4c. Apply hyperedge upserts
+                    for hid, h in overlay.get("hyperedge_upserts", {}).items():
+                        nodes_val = json.dumps(h["nodes"]) if not isinstance(h.get("nodes"), str) else h["nodes"]
+                        conn.execute(
+                            """
+                            INSERT INTO root_hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (project_id, id) DO UPDATE SET
+                                label = excluded.label,
+                                nodes = excluded.nodes,
+                                relation = excluded.relation,
+                                confidence = excluded.confidence,
+                                confidence_score = excluded.confidence_score,
+                                source_file = excluded.source_file
+                            """,
+                            (h["id"], project_id, h["label"], nodes_val, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                        )
+
+                    # 5. Drop overlay tables & views
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_nodes")
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_edges")
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_hyperedges")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_synced_files")
+
+                    # 6. Delete branch registration & reparent children to root
+                    conn.execute("DELETE FROM graph_branches WHERE project_id = ? AND branch_name = ?", (project_id, branch_name))
+                    conn.execute(
+                        "UPDATE graph_branches SET base_branch = ?, updated_at = datetime('now') WHERE project_id = ? AND base_branch = ?",
+                        (self.root_branch, project_id, branch_name),
+                    )
+            else:
+                target_schema = self.ensure_branch_schema(project_id, effective_target)
+                target_lineage = self.get_branch_lineage(project_id, effective_target)
+                target_parent = target_lineage[-2] if len(target_lineage) >= 2 else self.root_branch
+                target_parent_state = self.get_resolved_subgraph(project_id, target_parent, limit=1_000_000)
+                target_parent_node_ids = {n["id"] for n in target_parent_state.get("nodes", [])}
+                target_parent_edge_keys = {(e["source"], e["target"], e["relation"]) for e in target_parent_state.get("edges", [])}
+                target_parent_hyperedge_ids = {h["id"] for h in target_parent_state.get("hyperedges", [])}
+
+                with conn:
+                    # 1. Node tombstones into target_branch overlay
+                    for tid in overlay["node_tombstones"]:
+                        conn.execute(f"DELETE FROM {target_schema}_node_upserts WHERE project_id = ? AND id = ?", (project_id, tid))
+                        if tid in target_parent_node_ids:
+                            conn.execute(
+                                f"INSERT OR IGNORE INTO {target_schema}_node_tombstones (project_id, id) VALUES (?, ?)",
+                                (project_id, tid),
+                            )
+
+                    # 2. Node upserts into target_branch overlay
+                    for nid, n in overlay["node_upserts"].items():
+                        meta_json = json.dumps(n["metadata"]) if isinstance(n.get("metadata"), dict) else str(n.get("metadata", "{}"))
+                        conn.execute(f"DELETE FROM {target_schema}_node_tombstones WHERE project_id = ? AND id = ?", (project_id, nid))
+                        conn.execute(
+                            f"""
+                            INSERT INTO {target_schema}_node_upserts
+                            (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                            ON CONFLICT (project_id, id) DO UPDATE SET
+                                label = excluded.label,
+                                file_type = excluded.file_type,
+                                source_file = excluded.source_file,
+                                source_location = excluded.source_location,
+                                community = excluded.community,
+                                metadata = excluded.metadata,
+                                updated_at = datetime('now')
+                            """,
+                            (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), meta_json),
+                        )
+
+                    # 3. Edge tombstones into target_branch overlay
+                    for s, t, rel in overlay["edge_tombstones"]:
+                        conn.execute(
+                            f"DELETE FROM {target_schema}_edge_upserts WHERE project_id = ? AND source = ? AND target = ? AND relation = ?",
                             (project_id, s, t, rel),
                         )
+                        if (s, t, rel) in target_parent_edge_keys:
+                            conn.execute(
+                                f"INSERT OR IGNORE INTO {target_schema}_edge_tombstones (project_id, source, target, relation) VALUES (?, ?, ?, ?)",
+                                (project_id, s, t, rel),
+                            )
 
-                # 4. Edge upserts into target_branch overlay
-                for ekey, e in overlay["edge_upserts"].items():
-                    edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
-                    conn.execute(
-                        f"DELETE FROM {target_schema}_edge_tombstones WHERE project_id = ? AND source = ? AND target = ? AND relation = ?",
-                        (project_id, e["source"], e["target"], e["relation"]),
-                    )
-                    conn.execute(
-                        f"""
-                        INSERT INTO {target_schema}_edge_upserts
-                        (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                            confidence = excluded.confidence,
-                            confidence_score = excluded.confidence_score,
-                            source_file = excluded.source_file,
-                            source_location = excluded.source_location,
-                            weight = excluded.weight,
-                            metadata = excluded.metadata
-                        """,
-                        (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
-                    )
-
-                # 4b. Hyperedge tombstones into target_branch overlay
-                for htid in overlay.get("hyperedge_tombstones", set()):
-                    conn.execute(f"DELETE FROM {target_schema}_hyperedge_upserts WHERE project_id = ? AND id = ?", (project_id, htid))
-                    if htid in target_parent_hyperedge_ids:
+                    # 4. Edge upserts into target_branch overlay
+                    for ekey, e in overlay["edge_upserts"].items():
+                        edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
                         conn.execute(
-                            f"INSERT OR IGNORE INTO {target_schema}_hyperedge_tombstones (project_id, id) VALUES (?, ?)",
-                            (project_id, htid),
+                            f"DELETE FROM {target_schema}_edge_tombstones WHERE project_id = ? AND source = ? AND target = ? AND relation = ?",
+                            (project_id, e["source"], e["target"], e["relation"]),
+                        )
+                        conn.execute(
+                            f"""
+                            INSERT INTO {target_schema}_edge_upserts
+                            (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                                confidence = excluded.confidence,
+                                confidence_score = excluded.confidence_score,
+                                source_file = excluded.source_file,
+                                source_location = excluded.source_location,
+                                weight = excluded.weight,
+                                metadata = excluded.metadata
+                            """,
+                            (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
                         )
 
-                # 4c. Hyperedge upserts into target_branch overlay
-                for hid, h in overlay.get("hyperedge_upserts", {}).items():
-                    nodes_val = json.dumps(h["nodes"]) if not isinstance(h.get("nodes"), str) else h["nodes"]
-                    conn.execute(f"DELETE FROM {target_schema}_hyperedge_tombstones WHERE project_id = ? AND id = ?", (project_id, hid))
+                    # 4b. Hyperedge tombstones into target_branch overlay
+                    for htid in overlay.get("hyperedge_tombstones", set()):
+                        conn.execute(f"DELETE FROM {target_schema}_hyperedge_upserts WHERE project_id = ? AND id = ?", (project_id, htid))
+                        if htid in target_parent_hyperedge_ids:
+                            conn.execute(
+                                f"INSERT OR IGNORE INTO {target_schema}_hyperedge_tombstones (project_id, id) VALUES (?, ?)",
+                                (project_id, htid),
+                            )
+
+                    # 4c. Hyperedge upserts into target_branch overlay
+                    for hid, h in overlay.get("hyperedge_upserts", {}).items():
+                        nodes_val = json.dumps(h["nodes"]) if not isinstance(h.get("nodes"), str) else h["nodes"]
+                        conn.execute(f"DELETE FROM {target_schema}_hyperedge_tombstones WHERE project_id = ? AND id = ?", (project_id, hid))
+                        conn.execute(
+                            f"""
+                            INSERT INTO {target_schema}_hyperedge_upserts
+                            (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (project_id, id) DO UPDATE SET
+                                label = excluded.label,
+                                nodes = excluded.nodes,
+                                relation = excluded.relation,
+                                confidence = excluded.confidence,
+                                confidence_score = excluded.confidence_score,
+                                source_file = excluded.source_file
+                            """,
+                            (h["id"], project_id, h["label"], nodes_val, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                        )
+
+                    # 5. Drop source overlay tables & views
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_nodes")
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_edges")
+                    conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_hyperedges")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_upserts")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_tombstones")
+                    conn.execute(f"DROP TABLE IF EXISTS {schema_name}_synced_files")
+
+                    # 6. Delete source branch registration & reparent children to target_branch
+                    conn.execute("DELETE FROM graph_branches WHERE project_id = ? AND branch_name = ?", (project_id, branch_name))
                     conn.execute(
-                        f"""
-                        INSERT INTO {target_schema}_hyperedge_upserts
-                        (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (project_id, id) DO UPDATE SET
-                            label = excluded.label,
-                            nodes = excluded.nodes,
-                            relation = excluded.relation,
-                            confidence = excluded.confidence,
-                            confidence_score = excluded.confidence_score,
-                            source_file = excluded.source_file
-                        """,
-                        (h["id"], project_id, h["label"], nodes_val, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                        "UPDATE graph_branches SET base_branch = ?, updated_at = datetime('now') WHERE project_id = ? AND base_branch = ? AND branch_name != ?",
+                        (effective_target, project_id, branch_name, effective_target),
                     )
+        except Exception:
+            if has_pre_drop_result and rollback_callback is not None:
+                try:
+                    rollback_callback(pre_drop_result)
+                except Exception as rb_exc:
+                    logger.exception(
+                        "Rollback callback failed after promote_branch_to_root error (%s:%s -> %s): %s",
+                        project_id,
+                        branch_name,
+                        effective_target,
+                        rb_exc,
+                    )
+            raise
 
-                # 5. Drop source overlay tables & views
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_nodes")
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_edges")
-                conn.execute(f"DROP VIEW IF EXISTS {schema_name}_v_resolved_hyperedges")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_node_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_edge_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_upserts")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_hyperedge_tombstones")
-                conn.execute(f"DROP TABLE IF EXISTS {schema_name}_synced_files")
-
-                # 6. Delete source branch registration & reparent children to target_branch
-                conn.execute("DELETE FROM graph_branches WHERE project_id = ? AND branch_name = ?", (project_id, branch_name))
-                conn.execute(
-                    "UPDATE graph_branches SET base_branch = ?, updated_at = datetime('now') WHERE project_id = ? AND base_branch = ? AND branch_name != ?",
-                    (effective_target, project_id, branch_name, effective_target),
-                )
-
-        return {
-            "status": "promoted",
-            "project_id": project_id,
-            "branch": branch_name,
-            "target_branch": effective_target,
-            "upserted_nodes": len(overlay["node_upserts"]),
-            "deleted_nodes": len(overlay["node_tombstones"]),
-            "upserted_edges": len(overlay["edge_upserts"]),
-            "deleted_edges": len(overlay["edge_tombstones"]),
-            "upserted_hyperedges": len(overlay.get("hyperedge_upserts", {})),
-            "deleted_hyperedges": len(overlay.get("hyperedge_tombstones", set())),
-        }
+        return self._build_promote_summary(
+            "promoted",
+            project_id,
+            branch_name,
+            effective_target,
+            overlay,
+            has_pre_drop_result=has_pre_drop_result,
+            pre_drop_result=pre_drop_result,
+        )
 
     def get_resolved_subgraph(
         self,
@@ -3983,6 +4041,9 @@ class PostgresSchemaGraphStore(GraphStore):
         project_id: str,
         branch_name: str,
         target_branch: Optional[str] = None,
+        pre_drop_callback: Optional[Callable[[], Any]] = None,
+        rollback_callback: Optional[Callable[[Any], None]] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         if self.is_root_branch(branch_name):
             return {"status": "noop", "message": "Already root branch"}
@@ -3992,250 +4053,272 @@ class PostgresSchemaGraphStore(GraphStore):
             return {"status": "noop", "message": "Source and target branch are identical"}
 
         overlay = self._get_branch_overlay(project_id, branch_name)
+        if dry_run:
+            return self._build_promote_summary(
+                "dry_run", project_id, branch_name, effective_target, overlay, dry_run=True
+            )
+
+        has_pre_drop_result = False
+        pre_drop_result: Any = None
+        if pre_drop_callback is not None:
+            pre_drop_result = pre_drop_callback()
+            has_pre_drop_result = True
+
         schema_name = overlay["schema_name"]
         schema_id = psql.Identifier(schema_name)
         rs = self._root_schema_sql()
         conn = self.get_conn()
         is_autocommit = getattr(conn, "autocommit", False)
 
-        if self.is_root_branch(effective_target):
-            try:
-                with conn.cursor() as cur:
-                    if is_autocommit:
-                        cur.execute("BEGIN;")
-
-                    # 1. Apply node tombstones
-                    if overlay["node_tombstones"]:
-                        cur.execute(
-                            psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
-                            (project_id, list(overlay["node_tombstones"])),
-                        )
-
-                    # 2. Apply node upserts
-                    for nid, n in overlay["node_upserts"].items():
-                        cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {rs}.nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                            ON CONFLICT (project_id, id) DO UPDATE SET
-                                label = EXCLUDED.label,
-                                file_type = EXCLUDED.file_type,
-                                source_file = EXCLUDED.source_file,
-                                source_location = EXCLUDED.source_location,
-                                community = EXCLUDED.community,
-                                metadata = EXCLUDED.metadata,
-                                updated_at = NOW()
-                            """).format(rs=rs),
-                            (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), json.dumps(n.get("metadata", {}))),
-                        )
-
-                    # 3. Apply edge tombstones
-                    for s, t, rel in overlay["edge_tombstones"]:
-                        cur.execute(
-                            psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source = %s AND target = %s AND relation = %s").format(rs=rs),
-                            (project_id, s, t, rel),
-                        )
-
-                    # 4. Apply edge upserts
-                    for ekey, e in overlay["edge_upserts"].items():
-                        edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
-                        cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {rs}.edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                                confidence = EXCLUDED.confidence,
-                                confidence_score = EXCLUDED.confidence_score,
-                                source_file = EXCLUDED.source_file,
-                                source_location = EXCLUDED.source_location,
-                                weight = EXCLUDED.weight,
-                                metadata = EXCLUDED.metadata
-                            """).format(rs=rs),
-                            (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
-                        )
-
-                    # 4b. Apply hyperedge tombstones
-                    if overlay.get("hyperedge_tombstones"):
-                        cur.execute(
-                            psql.SQL("DELETE FROM {rs}.hyperedges WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
-                            (project_id, list(overlay["hyperedge_tombstones"])),
-                        )
-
-                    # 4c. Apply hyperedge upserts
-                    for hid, h in overlay.get("hyperedge_upserts", {}).items():
-                        nodes_list = h["nodes"] if isinstance(h["nodes"], list) else json.loads(h["nodes"])
-                        cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {rs}.hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (project_id, id) DO UPDATE SET
-                                label = EXCLUDED.label,
-                                nodes = EXCLUDED.nodes,
-                                relation = EXCLUDED.relation,
-                                confidence = EXCLUDED.confidence,
-                                confidence_score = EXCLUDED.confidence_score,
-                                source_file = EXCLUDED.source_file
-                            """).format(rs=rs),
-                            (h["id"], project_id, h["label"], nodes_list, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
-                        )
-
-                    # 5. Drop schema
-                    cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {schema} CASCADE;").format(schema=schema_id))
-
-                    # 6. Delete branch registration & reparent children to root
-                    cur.execute(psql.SQL("DELETE FROM {rs}.graph_branches WHERE project_id = %s AND branch_name = %s").format(rs=rs), (project_id, branch_name))
-                    cur.execute(
-                        psql.SQL("UPDATE {rs}.graph_branches SET base_branch = %s, updated_at = NOW() WHERE project_id = %s AND base_branch = %s").format(rs=rs),
-                        (self.root_branch, project_id, branch_name),
-                    )
-
-                    if is_autocommit:
-                        cur.execute("COMMIT;")
-                    elif hasattr(conn, "commit"):
-                        conn.commit()
-            except Exception:
+        try:
+            if self.is_root_branch(effective_target):
                 try:
-                    if is_autocommit:
-                        with conn.cursor() as cur:
-                            cur.execute("ROLLBACK;")
-                    elif hasattr(conn, "rollback"):
-                        conn.rollback()
-                except Exception:
-                    pass
-                raise
-        else:
-            target_schema = self.ensure_branch_schema(project_id, effective_target)
-            target_schema_id = psql.Identifier(target_schema)
-            target_lineage = self.get_branch_lineage(project_id, effective_target)
-            target_parent = target_lineage[-2] if len(target_lineage) >= 2 else self.root_branch
-            target_parent_state = self.get_resolved_subgraph(project_id, target_parent, limit=1_000_000)
-            target_parent_node_ids = {n["id"] for n in target_parent_state.get("nodes", [])}
-            target_parent_edge_keys = {(e["source"], e["target"], e["relation"]) for e in target_parent_state.get("edges", [])}
-            target_parent_hyperedge_ids = {h["id"] for h in target_parent_state.get("hyperedges", [])}
+                    with conn.cursor() as cur:
+                        if is_autocommit:
+                            cur.execute("BEGIN;")
 
-            try:
-                with conn.cursor() as cur:
-                    if is_autocommit:
-                        cur.execute("BEGIN;")
-
-                    for tid in overlay["node_tombstones"]:
-                        cur.execute(psql.SQL("DELETE FROM {schema}.node_upserts WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, tid))
-                        if tid in target_parent_node_ids:
+                        # 1. Apply node tombstones
+                        if overlay["node_tombstones"]:
                             cur.execute(
-                                psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
-                                (project_id, tid),
+                                psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
+                                (project_id, list(overlay["node_tombstones"])),
                             )
 
-                    for nid, n in overlay["node_upserts"].items():
-                        cur.execute(psql.SQL("DELETE FROM {schema}.node_tombstones WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, nid))
-                        cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {schema}.node_upserts (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                            ON CONFLICT (project_id, id) DO UPDATE SET
-                                label = EXCLUDED.label,
-                                file_type = EXCLUDED.file_type,
-                                source_file = EXCLUDED.source_file,
-                                source_location = EXCLUDED.source_location,
-                                community = EXCLUDED.community,
-                                metadata = EXCLUDED.metadata,
-                                updated_at = NOW();
-                            """).format(schema=target_schema_id),
-                            (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), json.dumps(n.get("metadata", {}))),
-                        )
-
-                    for s, t, rel in overlay["edge_tombstones"]:
-                        cur.execute(
-                            psql.SQL("DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=target_schema_id),
-                            (project_id, s, t, rel),
-                        )
-                        if (s, t, rel) in target_parent_edge_keys:
+                        # 2. Apply node upserts
+                        for nid, n in overlay["node_upserts"].items():
                             cur.execute(
-                                psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
+                                psql.SQL("""
+                                INSERT INTO {rs}.nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                                ON CONFLICT (project_id, id) DO UPDATE SET
+                                    label = EXCLUDED.label,
+                                    file_type = EXCLUDED.file_type,
+                                    source_file = EXCLUDED.source_file,
+                                    source_location = EXCLUDED.source_location,
+                                    community = EXCLUDED.community,
+                                    metadata = EXCLUDED.metadata,
+                                    updated_at = NOW()
+                                """).format(rs=rs),
+                                (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), json.dumps(n.get("metadata", {}))),
+                            )
+
+                        # 3. Apply edge tombstones
+                        for s, t, rel in overlay["edge_tombstones"]:
+                            cur.execute(
+                                psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source = %s AND target = %s AND relation = %s").format(rs=rs),
                                 (project_id, s, t, rel),
                             )
 
-                    for ekey, e in overlay["edge_upserts"].items():
-                        edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
-                        cur.execute(
-                            psql.SQL("DELETE FROM {schema}.edge_tombstones WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=target_schema_id),
-                            (project_id, e["source"], e["target"], e["relation"]),
-                        )
-                        cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {schema}.edge_upserts (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                                confidence = EXCLUDED.confidence,
-                                confidence_score = EXCLUDED.confidence_score,
-                                source_file = EXCLUDED.source_file,
-                                source_location = EXCLUDED.source_location,
-                                weight = EXCLUDED.weight,
-                                metadata = EXCLUDED.metadata;
-                            """).format(schema=target_schema_id),
-                            (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
-                        )
-
-                    for htid in overlay.get("hyperedge_tombstones", set()):
-                        cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, htid))
-                        if htid in target_parent_hyperedge_ids:
+                        # 4. Apply edge upserts
+                        for ekey, e in overlay["edge_upserts"].items():
+                            edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
                             cur.execute(
-                                psql.SQL("INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
-                                (project_id, htid),
+                                psql.SQL("""
+                                INSERT INTO {rs}.edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                                    confidence = EXCLUDED.confidence,
+                                    confidence_score = EXCLUDED.confidence_score,
+                                    source_file = EXCLUDED.source_file,
+                                    source_location = EXCLUDED.source_location,
+                                    weight = EXCLUDED.weight,
+                                    metadata = EXCLUDED.metadata
+                                """).format(rs=rs),
+                                (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
                             )
 
-                    for hid, h in overlay.get("hyperedge_upserts", {}).items():
-                        nodes_list = h["nodes"] if isinstance(h["nodes"], list) else json.loads(h["nodes"])
-                        cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, hid))
+                        # 4b. Apply hyperedge tombstones
+                        if overlay.get("hyperedge_tombstones"):
+                            cur.execute(
+                                psql.SQL("DELETE FROM {rs}.hyperedges WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
+                                (project_id, list(overlay["hyperedge_tombstones"])),
+                            )
+
+                        # 4c. Apply hyperedge upserts
+                        for hid, h in overlay.get("hyperedge_upserts", {}).items():
+                            nodes_list = h["nodes"] if isinstance(h["nodes"], list) else json.loads(h["nodes"])
+                            cur.execute(
+                                psql.SQL("""
+                                INSERT INTO {rs}.hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (project_id, id) DO UPDATE SET
+                                    label = EXCLUDED.label,
+                                    nodes = EXCLUDED.nodes,
+                                    relation = EXCLUDED.relation,
+                                    confidence = EXCLUDED.confidence,
+                                    confidence_score = EXCLUDED.confidence_score,
+                                    source_file = EXCLUDED.source_file
+                                """).format(rs=rs),
+                                (h["id"], project_id, h["label"], nodes_list, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                            )
+
+                        # 5. Drop schema
+                        cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {schema} CASCADE;").format(schema=schema_id))
+
+                        # 6. Delete branch registration & reparent children to root
+                        cur.execute(psql.SQL("DELETE FROM {rs}.graph_branches WHERE project_id = %s AND branch_name = %s").format(rs=rs), (project_id, branch_name))
                         cur.execute(
-                            psql.SQL("""
-                            INSERT INTO {schema}.hyperedge_upserts (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (project_id, id) DO UPDATE SET
-                                label = EXCLUDED.label,
-                                nodes = EXCLUDED.nodes,
-                                relation = EXCLUDED.relation,
-                                confidence = EXCLUDED.confidence,
-                                confidence_score = EXCLUDED.confidence_score,
-                                source_file = EXCLUDED.source_file;
-                            """).format(schema=target_schema_id),
-                            (h["id"], project_id, h["label"], nodes_list, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                            psql.SQL("UPDATE {rs}.graph_branches SET base_branch = %s, updated_at = NOW() WHERE project_id = %s AND base_branch = %s").format(rs=rs),
+                            (self.root_branch, project_id, branch_name),
                         )
 
-                    cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {schema} CASCADE;").format(schema=schema_id))
-                    cur.execute(psql.SQL("DELETE FROM {rs}.graph_branches WHERE project_id = %s AND branch_name = %s").format(rs=rs), (project_id, branch_name))
-                    cur.execute(
-                        psql.SQL("UPDATE {rs}.graph_branches SET base_branch = %s, updated_at = NOW() WHERE project_id = %s AND base_branch = %s AND branch_name != %s").format(rs=rs),
-                        (effective_target, project_id, branch_name, effective_target),
-                    )
-
-                    if is_autocommit:
-                        cur.execute("COMMIT;")
-                    elif hasattr(conn, "commit"):
-                        conn.commit()
-            except Exception:
-                try:
-                    if is_autocommit:
-                        with conn.cursor() as cur:
-                            cur.execute("ROLLBACK;")
-                    elif hasattr(conn, "rollback"):
-                        conn.rollback()
+                        if is_autocommit:
+                            cur.execute("COMMIT;")
+                        elif hasattr(conn, "commit"):
+                            conn.commit()
                 except Exception:
-                    pass
-                raise
+                    try:
+                        if is_autocommit:
+                            with conn.cursor() as cur:
+                                cur.execute("ROLLBACK;")
+                        elif hasattr(conn, "rollback"):
+                            conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+            else:
+                target_schema = self.ensure_branch_schema(project_id, effective_target)
+                target_schema_id = psql.Identifier(target_schema)
+                target_lineage = self.get_branch_lineage(project_id, effective_target)
+                target_parent = target_lineage[-2] if len(target_lineage) >= 2 else self.root_branch
+                target_parent_state = self.get_resolved_subgraph(project_id, target_parent, limit=1_000_000)
+                target_parent_node_ids = {n["id"] for n in target_parent_state.get("nodes", [])}
+                target_parent_edge_keys = {(e["source"], e["target"], e["relation"]) for e in target_parent_state.get("edges", [])}
+                target_parent_hyperedge_ids = {h["id"] for h in target_parent_state.get("hyperedges", [])}
 
-        return {
-            "status": "promoted",
-            "project_id": project_id,
-            "branch": branch_name,
-            "target_branch": effective_target,
-            "upserted_nodes": len(overlay["node_upserts"]),
-            "deleted_nodes": len(overlay["node_tombstones"]),
-            "upserted_edges": len(overlay["edge_upserts"]),
-            "deleted_edges": len(overlay["edge_tombstones"]),
-            "upserted_hyperedges": len(overlay.get("hyperedge_upserts", {})),
-            "deleted_hyperedges": len(overlay.get("hyperedge_tombstones", set())),
-        }
+                try:
+                    with conn.cursor() as cur:
+                        if is_autocommit:
+                            cur.execute("BEGIN;")
+
+                        for tid in overlay["node_tombstones"]:
+                            cur.execute(psql.SQL("DELETE FROM {schema}.node_upserts WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, tid))
+                            if tid in target_parent_node_ids:
+                                cur.execute(
+                                    psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
+                                    (project_id, tid),
+                                )
+
+                        for nid, n in overlay["node_upserts"].items():
+                            cur.execute(psql.SQL("DELETE FROM {schema}.node_tombstones WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, nid))
+                            cur.execute(
+                                psql.SQL("""
+                                INSERT INTO {schema}.node_upserts (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                                ON CONFLICT (project_id, id) DO UPDATE SET
+                                    label = EXCLUDED.label,
+                                    file_type = EXCLUDED.file_type,
+                                    source_file = EXCLUDED.source_file,
+                                    source_location = EXCLUDED.source_location,
+                                    community = EXCLUDED.community,
+                                    metadata = EXCLUDED.metadata,
+                                    updated_at = NOW();
+                                """).format(schema=target_schema_id),
+                                (n["id"], project_id, n["label"], n["file_type"], n["source_file"], n.get("source_location"), n.get("community"), json.dumps(n.get("metadata", {}))),
+                            )
+
+                        for s, t, rel in overlay["edge_tombstones"]:
+                            cur.execute(
+                                psql.SQL("DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=target_schema_id),
+                                (project_id, s, t, rel),
+                            )
+                            if (s, t, rel) in target_parent_edge_keys:
+                                cur.execute(
+                                    psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
+                                    (project_id, s, t, rel),
+                                )
+
+                        for ekey, e in overlay["edge_upserts"].items():
+                            edge_meta_json = _serialize_edge_metadata(e.get("metadata"))
+                            cur.execute(
+                                psql.SQL("DELETE FROM {schema}.edge_tombstones WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=target_schema_id),
+                                (project_id, e["source"], e["target"], e["relation"]),
+                            )
+                            cur.execute(
+                                psql.SQL("""
+                                INSERT INTO {schema}.edge_upserts (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                                    confidence = EXCLUDED.confidence,
+                                    confidence_score = EXCLUDED.confidence_score,
+                                    source_file = EXCLUDED.source_file,
+                                    source_location = EXCLUDED.source_location,
+                                    weight = EXCLUDED.weight,
+                                    metadata = EXCLUDED.metadata;
+                                """).format(schema=target_schema_id),
+                                (project_id, e["source"], e["target"], e["relation"], e["confidence"], e["confidence_score"], e.get("source_file"), e.get("source_location"), e["weight"], edge_meta_json),
+                            )
+
+                        for htid in overlay.get("hyperedge_tombstones", set()):
+                            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, htid))
+                            if htid in target_parent_hyperedge_ids:
+                                cur.execute(
+                                    psql.SQL("INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=target_schema_id),
+                                    (project_id, htid),
+                                )
+
+                        for hid, h in overlay.get("hyperedge_upserts", {}).items():
+                            nodes_list = h["nodes"] if isinstance(h["nodes"], list) else json.loads(h["nodes"])
+                            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = %s;").format(schema=target_schema_id), (project_id, hid))
+                            cur.execute(
+                                psql.SQL("""
+                                INSERT INTO {schema}.hyperedge_upserts (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (project_id, id) DO UPDATE SET
+                                    label = EXCLUDED.label,
+                                    nodes = EXCLUDED.nodes,
+                                    relation = EXCLUDED.relation,
+                                    confidence = EXCLUDED.confidence,
+                                    confidence_score = EXCLUDED.confidence_score,
+                                    source_file = EXCLUDED.source_file;
+                                """).format(schema=target_schema_id),
+                                (h["id"], project_id, h["label"], nodes_list, h["relation"], h["confidence"], h["confidence_score"], h.get("source_file")),
+                            )
+
+                        cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {schema} CASCADE;").format(schema=schema_id))
+                        cur.execute(psql.SQL("DELETE FROM {rs}.graph_branches WHERE project_id = %s AND branch_name = %s").format(rs=rs), (project_id, branch_name))
+                        cur.execute(
+                            psql.SQL("UPDATE {rs}.graph_branches SET base_branch = %s, updated_at = NOW() WHERE project_id = %s AND base_branch = %s AND branch_name != %s").format(rs=rs),
+                            (effective_target, project_id, branch_name, effective_target),
+                        )
+
+                        if is_autocommit:
+                            cur.execute("COMMIT;")
+                        elif hasattr(conn, "commit"):
+                            conn.commit()
+                except Exception:
+                    try:
+                        if is_autocommit:
+                            with conn.cursor() as cur:
+                                cur.execute("ROLLBACK;")
+                        elif hasattr(conn, "rollback"):
+                            conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+        except Exception:
+            if has_pre_drop_result and rollback_callback is not None:
+                try:
+                    rollback_callback(pre_drop_result)
+                except Exception as rb_exc:
+                    logger.exception(
+                        "Rollback callback failed after promote_branch_to_root error (%s:%s -> %s): %s",
+                        project_id,
+                        branch_name,
+                        effective_target,
+                        rb_exc,
+                    )
+            raise
+
+        return self._build_promote_summary(
+            "promoted",
+            project_id,
+            branch_name,
+            effective_target,
+            overlay,
+            has_pre_drop_result=has_pre_drop_result,
+            pre_drop_result=pre_drop_result,
+        )
 
     def get_resolved_subgraph(
         self,
@@ -4745,54 +4828,75 @@ class MultiProjectGraphStore(GraphStore):
         branch_name: str,
         target_branch: Optional[str] = None,
         source_id: Optional[str] = None,
+        pre_drop_callback: Optional[Callable[[], Any]] = None,
+        rollback_callback: Optional[Callable[[Any], None]] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         from ..core.tenant_manager import tenant_manager
 
         proj, eff_src, _ = self._parse_project_and_source(project_id, source_id=source_id)
         delegate, target = self._resolve_store_for_project(proj, source_id=eff_src)
         res = delegate.promote_branch_to_root(
-            proj, branch_name, target_branch=target_branch
+            proj,
+            branch_name,
+            target_branch=target_branch,
+            pre_drop_callback=pre_drop_callback,
+            rollback_callback=rollback_callback,
+            dry_run=dry_run,
         )
-        if res.get("status") == "promoted" and not delegate.is_root_branch(branch_name):
-            effective_target = str(res.get("target_branch") or delegate.root_branch)
-            if _is_child_subsource(eff_src):
-                tenant_manager.ensure_source_branch_schema(
-                    proj,
-                    eff_src,
-                    effective_target,
-                    base_branch=delegate.root_branch,
-                    has_graph=True,
-                )
-                now_ms = int(time.time() * 1000)
-                tenant_manager._master_execute(
-                    "UPDATE master_source_branches SET base_branch = ?, updated_at = ? "
-                    "WHERE project_id = ? AND source_id = ? AND base_branch = ? AND branch_name != ?",
-                    (effective_target, now_ms, proj, eff_src, branch_name, effective_target),
-                )
-                tenant_manager._master_execute(
-                    "DELETE FROM master_source_branches "
-                    "WHERE project_id = ? AND source_id = ? AND branch_name = ?",
-                    (proj, eff_src, branch_name),
-                )
-            else:
-                tenant_manager.ensure_branch_schema(
-                    proj,
-                    effective_target,
-                    base_branch=delegate.root_branch,
-                    has_graph=True,
-                    record_lineage=False,
-                    preserve_existing_base=True,
-                )
-                now_ms = int(time.time() * 1000)
-                tenant_manager._master_execute(
-                    "UPDATE master_branches SET base_branch = ?, updated_at = ? "
-                    "WHERE project_id = ? AND base_branch = ? AND branch_name != ?",
-                    (effective_target, now_ms, proj, branch_name, effective_target),
-                )
-                try:
-                    tenant_manager.drop_branch_schema(proj, branch_name)
-                except Exception as exc:
-                    logger.debug("Master branch drop warning on promote %s:%s (%s)", proj, branch_name, exc)
+        if not dry_run and res.get("status") == "promoted" and not delegate.is_root_branch(branch_name):
+            try:
+                effective_target = str(res.get("target_branch") or delegate.root_branch)
+                if _is_child_subsource(eff_src):
+                    tenant_manager.ensure_source_branch_schema(
+                        proj,
+                        eff_src,
+                        effective_target,
+                        base_branch=delegate.root_branch,
+                        has_graph=True,
+                    )
+                    now_ms = int(time.time() * 1000)
+                    tenant_manager._master_execute(
+                        "UPDATE master_source_branches SET base_branch = ?, updated_at = ? "
+                        "WHERE project_id = ? AND source_id = ? AND base_branch = ? AND branch_name != ?",
+                        (effective_target, now_ms, proj, eff_src, branch_name, effective_target),
+                    )
+                    tenant_manager._master_execute(
+                        "DELETE FROM master_source_branches "
+                        "WHERE project_id = ? AND source_id = ? AND branch_name = ?",
+                        (proj, eff_src, branch_name),
+                    )
+                else:
+                    tenant_manager.ensure_branch_schema(
+                        proj,
+                        effective_target,
+                        base_branch=delegate.root_branch,
+                        has_graph=True,
+                        record_lineage=False,
+                        preserve_existing_base=True,
+                    )
+                    now_ms = int(time.time() * 1000)
+                    tenant_manager._master_execute(
+                        "UPDATE master_branches SET base_branch = ?, updated_at = ? "
+                        "WHERE project_id = ? AND base_branch = ? AND branch_name != ?",
+                        (effective_target, now_ms, proj, branch_name, effective_target),
+                    )
+                    try:
+                        tenant_manager.drop_branch_schema(proj, branch_name)
+                    except Exception as exc:
+                        logger.debug("Master branch drop warning on promote %s:%s (%s)", proj, branch_name, exc)
+            except Exception:
+                if pre_drop_callback is not None and rollback_callback is not None and "pre_drop_result" in res:
+                    try:
+                        rollback_callback(res.get("pre_drop_result"))
+                    except Exception as rb_exc:
+                        logger.exception(
+                            "Rollback callback failed after MultiProjectGraphStore promote error (%s:%s): %s",
+                            proj,
+                            branch_name,
+                            rb_exc,
+                        )
+                raise
         res["db_name"] = target["db_name"]
         res["source_id"] = eff_src
         return res

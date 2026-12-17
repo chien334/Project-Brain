@@ -11,11 +11,23 @@ import mimetypes
 import os
 import re
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import yaml
+
+try:
+    from projectbrain.server.security_guards import safe_parse_xml
+except ImportError:  # pragma: no cover - defensive fallback
+    import defusedxml.ElementTree as _DefusedET
+
+    def safe_parse_xml(xml_bytes_or_str: Union[bytes, str]) -> Any:
+        return _DefusedET.fromstring(
+            xml_bytes_or_str,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
 
 # ---------------------------------------------------------------------------
 # Concurrency-Safe Defensive Base Import Pattern (Plan Section 3.2)
@@ -1168,10 +1180,10 @@ class LegacyTestcaseETLPlugin(ETLParserPlugin):
         return rows
 
     def _rows_from_testrail_xml(self, text: str) -> List[Dict[str, Any]]:
-        root = ET.fromstring(text)
+        root = safe_parse_xml(text)
         rows: List[Dict[str, Any]] = []
 
-        def extract_case(elem: ET.Element, section_name: Optional[str] = None) -> Dict[str, Any]:
+        def extract_case(elem: Any, section_name: Optional[str] = None) -> Dict[str, Any]:
             row: Dict[str, Any] = {}
             for attr_k, attr_v in elem.attrib.items():
                 row[attr_k] = attr_v
@@ -1204,7 +1216,7 @@ class LegacyTestcaseETLPlugin(ETLParserPlugin):
                         row[tag] = child.text.strip()
             return row
 
-        def walk_section_elem(sec_elem: ET.Element, trail: List[str]) -> None:
+        def walk_section_elem(sec_elem: Any, trail: List[str]) -> None:
             sec_name = (sec_elem.findtext("name") or sec_elem.attrib.get("name") or "").strip()
             new_trail = trail + ([sec_name] if sec_name else [])
             sec_label = " / ".join(new_trail) if new_trail else None
@@ -1921,12 +1933,12 @@ class CppEmbeddedETLPlugin(ETLParserPlugin):
         project_id: str,
         version_tag: Optional[str],
     ) -> Tuple[List[GraphNode], List[GraphEdge], List[Dict[str, Any]]]:
-        root = ET.fromstring(text)
+        root = safe_parse_xml(text)
         nodes: List[GraphNode] = []
         edges: List[GraphEdge] = []
         widgets: List[Dict[str, Any]] = []
 
-        def walk_widget(elem: ET.Element, parent_nid: Optional[str]) -> None:
+        def walk_widget(elem: Any, parent_nid: Optional[str]) -> None:
             cls = elem.attrib.get("class", "QWidget")
             wname = elem.attrib.get("name", f"anon_{len(widgets)}")
             text_prop = ""

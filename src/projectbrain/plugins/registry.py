@@ -41,6 +41,7 @@ BUILTIN_SUBMODULES: Tuple[str, ...] = (
     "etl_and_flow_plugins",
     "cache_and_artifact_plugins",
     "brain_consumer_plugins",
+    "tracker_bridges",
 )
 
 
@@ -382,7 +383,11 @@ class PluginRegistry:
             self._override_context = override
             self._registration_log = log
             try:
-                reg_fn(self)
+                sig = inspect.signature(reg_fn)
+                if "override" in sig.parameters:
+                    reg_fn(self, override=override)
+                else:
+                    reg_fn(self)
             finally:
                 self._override_context = prev_override
                 self._registration_log = prev_log

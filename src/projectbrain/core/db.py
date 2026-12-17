@@ -32,6 +32,9 @@ _MASTER_ONLY_TABLES = (
     "auth_api_keys",
     "auth_audit_logs",
     "auth_settings",
+    "account_persona_profiles",
+    "document_templates",
+    "project_governance_policies",
     "master_projects",
     "master_branches",
     "master_project_sources",
@@ -48,11 +51,29 @@ _PROJECT_ROOT_TABLES = (
     "memory_branch_links",
     "cross_source_relations",
     "cross_source_contract_artifacts",
+    "v3_rca_incidents",
+    "document_reviews",
+    "document_comments",
+    "document_baselines",
+    "document_baseline_items",
+    "governance_audit_logs",
+    "requirements",
+    "requirement_revisions",
+    "requirement_links",
+    "uat_cycles",
+    "uat_executions",
+    "release_waivers",
+    "ai_feedback_records",
+    "learned_knowledge_rules",
+    "learned_rule_applications",
+    "learned_rule_votes",
+    "document_access_rules",
+    "document_working_sets",
+    "document_working_set_items",
 )
 
 _PROJECT_NO_BRANCH_TABLES = (
     "plugin_project_configs",
-    "v3_rca_incidents",
     "udcp_script_cache",
     "telemetry_artifacts",
     "v3_script_cache",
@@ -118,6 +139,7 @@ class _RouteDecision:
     memory_hint_source: Optional[str] = None
     primary_table: str = ""
     op: str = ""
+    root_only: bool = False
 
 
 def _strip_sql_comments(sql: str) -> str:
@@ -160,6 +182,9 @@ def _find_placeholders(sql: str) -> List[int]:
                 continue
             in_sq = not in_sq
         elif ch == '"' and not in_sq:
+            if in_dq and i + 1 < n and sql[i + 1] == '"':
+                i += 2
+                continue
             in_dq = not in_dq
         elif not in_sq and not in_dq:
             if ch == "?":
@@ -190,6 +215,10 @@ def _split_top_level_csv(text: str) -> List[str]:
             in_sq = not in_sq
             buf.append(ch)
         elif ch == '"' and not in_sq:
+            if in_dq and i + 1 < n and text[i + 1] == '"':
+                buf.append('""')
+                i += 2
+                continue
             in_dq = not in_dq
             buf.append(ch)
         elif not in_sq and not in_dq:
@@ -228,6 +257,9 @@ def _extract_balanced_parens(sql: str, open_paren_idx: int) -> str:
                 continue
             in_sq = not in_sq
         elif ch == '"' and not in_sq:
+            if in_dq and i + 1 < n and sql[i + 1] == '"':
+                i += 2
+                continue
             in_dq = not in_dq
         elif not in_sq and not in_dq:
             if ch == "(":
@@ -421,6 +453,14 @@ class DB:
 
             if not already_applied:
                 logger.info(f"[DB] Applying migration {f}")
+                if f.startswith("014_"):
+                    # Ensure source_id + DMS v2 columns exist before 014 creates composite indexes
+                    tenant_manager._ensure_source_columns_on_conn(
+                        c,
+                        self.is_postgres,
+                        tables=("memories", "document_versions", "document_units", "memory_branch_links"),
+                    )
+                    tenant_manager._ensure_doc_v2_columns_on_conn(c, self.is_postgres)
                 sql = None
                 try:
                     from importlib import resources
@@ -465,6 +505,15 @@ class DB:
                         logger.error(f"[DB] SQLite Migration {f} failed: {e}")
                         raise e
 
+        # Idempotent v3.1 schema safeguards for existing/upgraded Master DBs
+        tenant_manager._ensure_source_columns_on_conn(
+            c,
+            self.is_postgres,
+            tables=("memories", "document_versions", "document_units", "memory_branch_links"),
+        )
+        tenant_manager._ensure_doc_v2_columns_on_conn(c, self.is_postgres)
+        tenant_manager._ensure_v2_project_root_tables_on_conn(c, self.is_postgres)
+
     def init_schema(self):
         self.run_migrations()
 
@@ -472,8 +521,17 @@ class DB:
         if not self.is_postgres:
             return sql
 
-        # 1. Replace placeholder ? with %s
-        sql = sql.replace("?", "%s")
+        # 1. Replace placeholder ? with %s (quote-aware so '?' inside literals is preserved)
+        q_positions = [pos for pos in _find_placeholders(sql) if sql[pos] == "?"]
+        if q_positions:
+            parts: List[str] = []
+            last = 0
+            for pos in q_positions:
+                parts.append(sql[last:pos])
+                parts.append("%s")
+                last = pos + 1
+            parts.append(sql[last:])
+            sql = "".join(parts)
 
         # 2. Replace SQLite-specific INSERT OR IGNORE / INSERT OR REPLACE
         if "INSERT OR IGNORE INTO users" in sql:
@@ -517,7 +575,12 @@ class DB:
                 "INSERT OR REPLACE INTO document_versions",
                 "INSERT INTO document_versions",
             )
-            sql += " ON CONFLICT (project_id, branch, doc_key, version) DO UPDATE SET parent_version=EXCLUDED.parent_version, base_branch=EXCLUDED.base_branch, filename=EXCLUDED.filename, file_sha256=EXCLUDED.file_sha256, total_units=EXCLUDED.total_units, reused_units=EXCLUDED.reused_units, new_units=EXCLUDED.new_units, deleted_units=EXCLUDED.deleted_units, status=EXCLUDED.status, created_at=EXCLUDED.created_at"
+            conflict_cols = (
+                "(project_id, source_id, branch, doc_key, version)"
+                if "source_id" in sql.split("VALUES", 1)[0].lower()
+                else "(project_id, branch, doc_key, version)"
+            )
+            sql += f" ON CONFLICT {conflict_cols} DO UPDATE SET parent_version=EXCLUDED.parent_version, base_branch=EXCLUDED.base_branch, filename=EXCLUDED.filename, file_sha256=EXCLUDED.file_sha256, total_units=EXCLUDED.total_units, reused_units=EXCLUDED.reused_units, new_units=EXCLUDED.new_units, deleted_units=EXCLUDED.deleted_units, status=EXCLUDED.status, created_at=EXCLUDED.created_at"
 
         elif "INSERT OR REPLACE INTO document_units" in sql:
             sql = sql.replace(
@@ -563,6 +626,7 @@ class DB:
                     source_id="__default__",
                     primary_table=primary_table,
                     op=op,
+                    root_only=True,
                 )
             if br == "%":
                 return _RouteDecision(
@@ -611,6 +675,7 @@ class DB:
                             source_id="__default__",
                             primary_table=tbl,
                             op=op,
+                            root_only=True,
                         )
                     if tbl in _PROJECT_NO_BRANCH_TABLES:
                         br = root_branch
@@ -779,12 +844,14 @@ class DB:
                     source_id="__default__",
                     primary_table=primary_table,
                     op=op,
+                    root_only=True,
                 )
             return _RouteDecision(
                 mode="fanout",
                 source_id="__default__",
                 primary_table=primary_table,
                 op=op,
+                root_only=True,
             )
 
         if explicit_targets:
@@ -1130,11 +1197,17 @@ class DB:
             return last_res
 
         if route.mode == "id_scan":
-            branches = (
-                [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
-                if route.source_id == "__default__"
-                else tenant_manager.list_all_registered_branch_targets()
-            )
+            if route.root_only:
+                branches = [
+                    (p, "__default__", b)
+                    for p, b in tenant_manager.list_all_registered_root_branches()
+                ]
+            else:
+                branches = (
+                    [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
+                    if route.source_id == "__default__"
+                    else tenant_manager.list_all_registered_branch_targets()
+                )
             targets = self._collect_existing_targets(branches, include_master=True)
             last_res = None
             total_rc = 0
@@ -1154,11 +1227,17 @@ class DB:
             return last_res
 
         # fanout
-        branches = (
-            [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
-            if route.source_id == "__default__"
-            else tenant_manager.list_all_registered_branch_targets()
-        )
+        if route.root_only:
+            branches = [
+                (p, "__default__", b)
+                for p, b in tenant_manager.list_all_registered_root_branches()
+            ]
+        else:
+            branches = (
+                [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
+                if route.source_id == "__default__"
+                else tenant_manager.list_all_registered_branch_targets()
+            )
         targets = self._collect_existing_targets(branches, include_master=True)
         last_res = None
         total_rc = 0
@@ -1242,11 +1321,17 @@ class DB:
                 branches, include_master=True, source_id=route.source_id
             )
         else:
-            branches = (
-                [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
-                if route.source_id == "__default__"
-                else tenant_manager.list_all_registered_branch_targets()
-            )
+            if route.root_only:
+                branches = [
+                    (p, "__default__", b)
+                    for p, b in tenant_manager.list_all_registered_root_branches()
+                ]
+            else:
+                branches = (
+                    [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
+                    if route.source_id == "__default__"
+                    else tenant_manager.list_all_registered_branch_targets()
+                )
             targets = self._collect_existing_targets(branches, include_master=True)
 
         eff_sql, eff_params, lim_val, off_val = _rewrite_fanout_limit_offset(sql, params)
@@ -1307,11 +1392,17 @@ class DB:
             return rows[0] if rows else None
 
         if route.mode == "id_scan":
-            branches = (
-                [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
-                if route.source_id == "__default__"
-                else tenant_manager.list_all_registered_branch_targets()
-            )
+            if route.root_only:
+                branches = [
+                    (p, "__default__", b)
+                    for p, b in tenant_manager.list_all_registered_root_branches()
+                ]
+            else:
+                branches = (
+                    [(p, "__default__", b) for p, b in tenant_manager.list_all_registered_branches()]
+                    if route.source_id == "__default__"
+                    else tenant_manager.list_all_registered_branch_targets()
+                )
             targets = self._collect_existing_targets(branches, include_master=True)
             for tenant_pair, t_src, t_conn, t_is_pg in targets:
                 rows = self._fetchall_on_conn(t_conn, t_is_pg, sql, params)
@@ -1651,8 +1742,15 @@ def ensure_doc_versioning_tables() -> None:
         "new_units INTEGER DEFAULT 0, deleted_units INTEGER DEFAULT 0, "
         "status TEXT DEFAULT 'active', created_at BIGINT NOT NULL, "
         "source_id TEXT DEFAULT '__default__', scope TEXT DEFAULT 'source', "
-        "doc_role TEXT DEFAULT 'general', "
-        "UNIQUE(project_id, branch, doc_key, version))"
+        "doc_role TEXT DEFAULT 'general', title TEXT, author TEXT DEFAULT 'system', "
+        "created_by_username TEXT DEFAULT 'system', change_summary TEXT DEFAULT '', "
+        "tags_json TEXT DEFAULT '[]', folder_path TEXT DEFAULT '/', owner TEXT, "
+        "approval_status TEXT DEFAULT 'auto_approved', approved_by TEXT, approved_at BIGINT, "
+        "rollback_from_version TEXT, content_mime TEXT DEFAULT 'text/markdown', "
+        "raw_blob_path TEXT, language TEXT DEFAULT 'en', translation_source_ref TEXT, "
+        "supersedes_doc_keys_json TEXT DEFAULT '[]', archived_at BIGINT, "
+        "updated_at BIGINT DEFAULT 0, "
+        "UNIQUE(project_id, source_id, branch, doc_key, version))"
     )
     db.execute(
         "CREATE TABLE IF NOT EXISTS document_units "
@@ -1665,22 +1763,35 @@ def ensure_doc_versioning_tables() -> None:
     )
     if is_multi_db_enabled() and get_current_tenant() is not None:
         proj, br = get_current_tenant()  # type: ignore[misc]
-        t_conn, t_is_pg, _, _ = tenant_manager.get_tenant_connection(
+        t_conn, t_is_pg, _, t_schema = tenant_manager.get_tenant_connection(
             proj, br, source_id=get_current_source()
         )
         tenant_manager._ensure_source_columns_on_conn(
             t_conn, t_is_pg, tables=("document_versions", "document_units")
         )
+        tenant_manager._ensure_doc_v2_columns_on_conn(t_conn, t_is_pg)
+        if t_schema == "pb_root":
+            tenant_manager._ensure_v2_project_root_tables_on_conn(t_conn, t_is_pg)
     elif db.conn is not None:
         tenant_manager._ensure_source_columns_on_conn(
             db.conn, db.is_postgres, tables=("document_versions", "document_units")
         )
+        tenant_manager._ensure_doc_v2_columns_on_conn(db.conn, db.is_postgres)
+        tenant_manager._ensure_v2_project_root_tables_on_conn(db.conn, db.is_postgres)
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_doc_units_lookup "
         "ON document_units(project_id, doc_key, unit_sha256)"
     )
     db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_doc_units_version "
+        "ON document_units(project_id, source_id, branch, doc_key, version, unit_index)"
+    )
+    db.execute(
         "CREATE INDEX IF NOT EXISTS idx_doc_versions_lookup "
         "ON document_versions(project_id, branch, doc_key, status)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_doc_versions_scope_status "
+        "ON document_versions(project_id, source_id, branch, status, approval_status, doc_key)"
     )
     db.commit()

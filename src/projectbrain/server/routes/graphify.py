@@ -7,16 +7,19 @@ subgraph retrieval, and branch lifecycle management.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import os
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
 
 from ...core.db import db
@@ -190,6 +193,9 @@ class PromoteRequest(BaseModel):
     project_id: str
     branch: str
     target_branch: Optional[str] = None
+    source_id: Optional[str] = None
+    include_documents: bool = True
+    dry_run: bool = False
 
 
 class QueryRequest(BaseModel):
@@ -522,22 +528,181 @@ async def diff_graph(
 
 
 @router.post("/promote")
-async def promote_branch(req: PromoteRequest):
+async def promote_branch(req: PromoteRequest, request: Request = None):
     _check_read_only()
     try:
+        from .auth import _require_capability
+
+        base_proj, eff_branch, eff_source_id = _normalize_graph_route_spec(
+            req.project_id,
+            branch=req.branch,
+            source_id=req.source_id,
+        )
+        account = _require_capability(
+            request,
+            min_role="collaborator",
+            capability="code:sync",
+            project_id=base_proj,
+            source_id=eff_source_id,
+        )
+        if account:
+            actor_username = str(account.get("username") or "system")
+            actor_role = str(account.get("role") or "collaborator")
+            actor_persona = str(account.get("primary_persona") or "developer")
+            auth_method = str(account.get("auth_method") or "internal")
+        else:
+            actor_username = "system"
+            actor_role = "system"
+            actor_persona = "developer"
+            auth_method = "internal"
+
         store = _get_store()
         try:
-            res = store.promote_branch_to_root(
-                project_id=req.project_id,
-                branch_name=req.branch,
-                target_branch=req.target_branch,
+            promote_fn = store.promote_branch_to_root
+            sig = inspect.signature(promote_fn)
+            accepts_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
             )
+            src_kwargs: Dict[str, Any] = {}
+            if eff_source_id is not None and (
+                "source_id" in sig.parameters or accepts_kw
+            ):
+                src_kwargs["source_id"] = eff_source_id
+
+            effective_target = (
+                req.target_branch.strip()
+                if (req.target_branch and req.target_branch.strip())
+                else store.root_branch
+            )
+
+            if req.dry_run:
+                dry_kwargs: Dict[str, Any] = dict(src_kwargs)
+                if "dry_run" in sig.parameters or accepts_kw:
+                    dry_kwargs["dry_run"] = True
+                res = promote_fn(
+                    project_id=base_proj,
+                    branch_name=eff_branch,
+                    target_branch=req.target_branch,
+                    **dry_kwargs,
+                )
+                if (
+                    req.include_documents
+                    and not store.is_root_branch(eff_branch)
+                    and eff_branch != effective_target
+                ):
+                    from ...graphify_engine.doc_versioning import promote_branch_documents
+
+                    doc_dry = await promote_branch_documents(
+                        project_id=base_proj,
+                        source_branch=eff_branch,
+                        target_branch=effective_target,
+                        source_id=eff_source_id,
+                        dry_run=True,
+                        actor_username=actor_username,
+                        actor_role=actor_role,
+                        actor_persona=actor_persona,
+                        auth_method=auth_method,
+                    )
+                    if isinstance(res, dict):
+                        res["documents"] = doc_dry
+                return res
+
+            if req.include_documents and ("pre_drop_callback" in sig.parameters or accepts_kw):
+                from ...graphify_engine.doc_versioning import (
+                    promote_branch_documents,
+                    rollback_promoted_documents,
+                )
+
+                loop = asyncio.get_running_loop()
+
+                def _pre_drop_cb() -> Dict[str, Any]:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        promote_branch_documents(
+                            project_id=base_proj,
+                            source_branch=eff_branch,
+                            target_branch=effective_target,
+                            source_id=eff_source_id,
+                            dry_run=False,
+                            actor_username=actor_username,
+                            actor_role=actor_role,
+                            actor_persona=actor_persona,
+                            auth_method=auth_method,
+                        ),
+                        loop,
+                    )
+                    return fut.result()
+
+                def _rollback_cb(pre_drop_result: Any) -> None:
+                    if not isinstance(pre_drop_result, dict):
+                        return
+                    snapshot = pre_drop_result.get("promotion_snapshot")
+                    if not snapshot:
+                        return
+                    fut = asyncio.run_coroutine_threadsafe(
+                        rollback_promoted_documents(snapshot),
+                        loop,
+                    )
+                    fut.result()
+
+                call_kwargs: Dict[str, Any] = dict(src_kwargs)
+                call_kwargs["pre_drop_callback"] = _pre_drop_cb
+                if "rollback_callback" in sig.parameters or accepts_kw:
+                    call_kwargs["rollback_callback"] = _rollback_cb
+                if "dry_run" in sig.parameters or accepts_kw:
+                    call_kwargs["dry_run"] = False
+
+                def _run_promote() -> Dict[str, Any]:
+                    return promote_fn(
+                        project_id=base_proj,
+                        branch_name=eff_branch,
+                        target_branch=req.target_branch,
+                        **call_kwargs,
+                    )
+
+                res = await asyncio.to_thread(_run_promote)
+                if isinstance(res, dict) and isinstance(res.get("pre_drop_result"), dict):
+                    doc_summary = {
+                        k: v
+                        for k, v in res["pre_drop_result"].items()
+                        if k != "promotion_snapshot"
+                    }
+                    res["documents"] = doc_summary
+                    res["pre_drop_result"] = doc_summary
+            else:
+                call_kwargs = dict(src_kwargs)
+                if "dry_run" in sig.parameters or accepts_kw:
+                    call_kwargs["dry_run"] = False
+                res = promote_fn(
+                    project_id=base_proj,
+                    branch_name=eff_branch,
+                    target_branch=req.target_branch,
+                    **call_kwargs,
+                )
+
+            invalidate_source_query_cache(base_proj, eff_source_id)
+            invalidate_query_cache()
             return res
         finally:
             store.close()
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        logger.error(f"Failed to promote branch {req.branch} for {req.project_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Branch promotion failed: {str(e)}")
+        correlation_id = uuid.uuid4().hex[:12]
+        logger.error(
+            f"Failed to promote branch {req.branch} for {req.project_id} "
+            f"[correlation_id={correlation_id}]: {e}",
+            exc_info=True,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": "Branch promotion failed.",
+                "correlation_id": correlation_id,
+            },
+        )
 
 
 @router.post("/query")

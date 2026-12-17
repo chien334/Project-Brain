@@ -134,6 +134,104 @@ def _resolve_project_source_branch(
     return proj, eff_src, eff_branch
 
 
+def _resolve_dms_mcp_target(
+    project_id: Optional[str],
+    branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    *,
+    default_branch: Optional[str] = "main",
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Resolve `(project_id, source_id, branch)` using `parse_tenant_spec`."""
+    from ..core.tenant_manager import parse_tenant_spec
+
+    raw_proj = (
+        project_id.strip()
+        if isinstance(project_id, str) and project_id.strip()
+        else resolve_mcp_user_id(project_id)
+    )
+    raw_src = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
+    has_branch_in_spec = ":" in raw_proj
+    fallback_br = (branch.strip() if isinstance(branch, str) and branch.strip() else None) or (
+        default_branch or "main"
+    )
+    target_proj, parsed_src, parsed_br = parse_tenant_spec(
+        raw_proj,
+        default_branch=fallback_br,
+        default_source=raw_src,
+    )
+    if raw_src is not None and "@" not in raw_proj:
+        eff_source = raw_src
+    else:
+        eff_source = parsed_src
+
+    if branch is not None and str(branch).strip():
+        eff_branch: Optional[str] = str(branch).strip()
+    elif has_branch_in_spec:
+        eff_branch = parsed_br
+    else:
+        eff_branch = default_branch
+    return target_proj, eff_source, eff_branch
+
+
+def _check_mcp_auth_context(
+    resolved_project_id: str,
+    *,
+    write: bool = False,
+    allow_portal: bool = False,
+    allow_portal_approved_only: bool = False,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Enforce `allowed_projects`, `role`, and `portal:only` when an auth context is active."""
+    from ..server.routes.auth import get_current_request_auth_context, is_project_allowed
+
+    ctx = get_current_request_auth_context()
+    username = ctx.get("username")
+    role = ctx.get("role")
+    persona = (ctx.get("primary_persona") or "").strip().lower()
+    capabilities = set(ctx.get("capabilities") or [])
+    allowed_projects = ctx.get("allowed_projects")
+
+    has_auth_ctx = any(
+        v is not None for v in (username, role, ctx.get("auth_method"), allowed_projects)
+    ) or bool(capabilities)
+    if not has_auth_ctx:
+        return None, {
+            "authenticated": False,
+            "approved_only": False,
+            "client_only": False,
+        }
+
+    if allowed_projects is not None and not is_project_allowed(
+        resolved_project_id, allowed_projects
+    ):
+        return (
+            f"Permission denied: Account is not authorized for project '{resolved_project_id}'.",
+            ctx,
+        )
+
+    eff_role = (role or "reader").strip().lower()
+    is_portal = eff_role != "admin" and (
+        "portal:only" in capabilities or persona == "client"
+    )
+    if is_portal and not allow_portal and not allow_portal_approved_only:
+        return (
+            "Permission denied: Client portal-only accounts cannot access this tool.",
+            ctx,
+        )
+
+    if write and eff_role == "reader" and not (is_portal and allow_portal):
+        return (
+            "Permission denied: Read-only accounts cannot perform mutating operations.",
+            ctx,
+        )
+
+    return None, {
+        **ctx,
+        "authenticated": True,
+        "approved_only": is_portal and allow_portal_approved_only,
+        "client_only": is_portal,
+    }
+
+
 def _format_graph_target(
     project_id: str,
     source_id: Optional[str] = None,
@@ -264,7 +362,150 @@ def _record_source_upgrade_and_auto_link(
     return out
 
 
-@mcp_server.tool(name="projectbrain_query", description="Query ProjectBrain for contextual memories (HSG) and/or temporal facts")
+def _resolve_mcp_scope_actor(auth_info: Dict[str, Any]) -> Tuple[str, str, str, bool]:
+    """Resolve `(username, role, persona, approved_only)` consistently for M9 ACL & working-set calls."""
+    username = (
+        str(
+            auth_info.get("username")
+            or os.getenv("PB_USER_NAME")
+            or os.getenv("OM_USER_NAME")
+            or os.getenv("USER")
+            or "mcp"
+        ).strip()
+        or "mcp"
+    )
+    role = str(auth_info.get("role") or "collaborator").strip().lower() or "collaborator"
+    persona = str(auth_info.get("primary_persona") or "developer").strip().lower() or "developer"
+    approved_only = bool(auth_info.get("approved_only") or auth_info.get("client_only"))
+    return username, role, persona, approved_only
+
+
+def _resolve_query_doc_scope(
+    *,
+    target_proj: str,
+    target_branch: str,
+    target_source: Optional[str],
+    doc_keys: Optional[List[str]],
+    working_set_id: Optional[str],
+) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[List[str]], Optional[List[str]]]:
+    """Resolve M9 ACL & working-set scope for `projectbrain_query` and `projectbrain_hybrid_query`."""
+    auth_err, auth_info = _check_mcp_auth_context(
+        target_proj,
+        write=False,
+        allow_portal_approved_only=True,
+    )
+    if auth_err:
+        return auth_err, None, None, None
+
+    is_authenticated = bool(auth_info.get("authenticated"))
+    has_explicit_doc_keys = doc_keys is not None
+    has_ws_id = working_set_id is not None and bool(str(working_set_id).strip())
+    if not (is_authenticated or has_explicit_doc_keys or has_ws_id):
+        return None, None, None, None
+
+    clean_explicit_keys = (
+        [str(k).strip() for k in doc_keys if str(k).strip()]
+        if doc_keys is not None
+        else None
+    )
+    if is_pb_remote_mode():
+        return None, None, clean_explicit_keys, None
+
+    if has_explicit_doc_keys and clean_explicit_keys == []:
+        empty_scope: Dict[str, Any] = {
+            "is_scoped": True,
+            "restricted_by_acl": False,
+            "working_set_id": None,
+            "working_set_name": None,
+            "doc_keys": [],
+            "allowed_doc_keys": [],
+            "denied_doc_keys": [],
+            "total_project_docs": 0,
+            "authorized_docs_count": 0,
+            "selected_docs_count": 0,
+            "effective_docs_count": 0,
+            "revoked_count": 0,
+            "revoked_or_unauthorized_doc_keys": [],
+            "acl_mode": "explicit_empty",
+        }
+        return None, empty_scope, [], None
+
+    from ..graphify_engine.doc_scope_engine import resolve_effective_doc_scope
+
+    actor_user, actor_role, actor_persona, approved_only = _resolve_mcp_scope_actor(auth_info)
+    eff_branch = "main" if (not target_branch or "%" in target_branch) else target_branch
+    scope_res = resolve_effective_doc_scope(
+        target_proj,
+        username=actor_user,
+        role=actor_role,
+        persona=actor_persona,
+        branch=eff_branch,
+        source_id=target_source,
+        working_set_id=working_set_id,
+        doc_keys=clean_explicit_keys,
+        use_active_working_set=True,
+        approved_only=approved_only,
+    )
+    eff_allowed = scope_res.get("allowed_doc_keys")
+    eff_denied = scope_res.get("denied_doc_keys") or []
+    active_scope: Optional[Dict[str, Any]] = None
+    if scope_res.get("is_scoped") or scope_res.get("restricted_by_acl"):
+        active_scope = {
+            "is_scoped": bool(scope_res.get("is_scoped")),
+            "restricted_by_acl": bool(scope_res.get("restricted_by_acl")),
+            "working_set_id": scope_res.get("working_set_id"),
+            "working_set_name": scope_res.get("working_set_name"),
+            "doc_keys": eff_allowed,
+            "allowed_doc_keys": eff_allowed,
+            "denied_doc_keys": eff_denied,
+            "total_project_docs": scope_res.get("total_project_docs", 0),
+            "authorized_docs_count": scope_res.get("authorized_docs_count", 0),
+            "selected_docs_count": scope_res.get("selected_docs_count", 0),
+            "effective_docs_count": scope_res.get("effective_docs_count", 0),
+            "revoked_count": scope_res.get("revoked_count", 0),
+            "revoked_or_unauthorized_doc_keys": scope_res.get("revoked_or_unauthorized_doc_keys") or [],
+            "acl_mode": scope_res.get("acl_mode"),
+        }
+    return None, active_scope, eff_allowed, (eff_denied if eff_denied else None)
+
+
+def _filter_graph_nodes_by_doc_scope(
+    nodes: List[Dict[str, Any]],
+    allowed_doc_keys: Optional[List[str]],
+    denied_doc_keys: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    """Filter document graph nodes against M9 `allowed_doc_keys` and `denied_doc_keys`."""
+    if allowed_doc_keys is None and not denied_doc_keys:
+        return nodes
+    allowed_set = set(allowed_doc_keys) if allowed_doc_keys is not None else None
+    denied_set = set(denied_doc_keys or [])
+    filtered: List[Dict[str, Any]] = []
+    for n in nodes:
+        meta = n.get("metadata") if isinstance(n.get("metadata"), dict) else {}
+        is_doc_node = (
+            n.get("file_type") == "document"
+            or "chunk_id" in meta
+            or bool(n.get("doc_key") or meta.get("doc_key"))
+        )
+        if not is_doc_node:
+            filtered.append(n)
+            continue
+        dk = str(n.get("doc_key") or meta.get("doc_key") or "").strip()
+        if not dk and n.get("source_file"):
+            dk = Path(str(n.get("source_file"))).stem
+        if denied_set and dk in denied_set:
+            continue
+        if allowed_set is not None and (not dk or dk not in allowed_set):
+            continue
+        filtered.append(n)
+    return filtered
+
+
+@mcp_server.tool(
+    name="projectbrain_query",
+    description="Query ProjectBrain for contextual memories (HSG) and/or temporal facts",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def projectbrain_query(
     query: str,
     type: str = "contextual",
@@ -278,6 +519,8 @@ async def projectbrain_query(
     include_shared_docs: bool = True,
     relation_depth: int = 1,
     relation_types: Optional[List[str]] = None,
+    doc_keys: Optional[List[str]] = None,
+    working_set_id: Optional[str] = None,
 ) -> str:
     """
     Query ProjectBrain for contextual memories (HSG) and/or temporal facts.
@@ -295,6 +538,8 @@ async def projectbrain_query(
         include_shared_docs: Include project-shared documents (default True).
         relation_depth: Cross-source relation expansion depth (0 disables expansion, default 1).
         relation_types: Optional list of cross-source relation types to traverse.
+        doc_keys: Optional list of document keys to scope retrieval to (intersected with user ACL).
+        working_set_id: Optional working set ID to scope retrieval to (intersected with user ACL).
     """
     try:
         import getpass
@@ -311,12 +556,26 @@ async def projectbrain_query(
 
         limit = k
         uid = resolve_mcp_user_id(user_id)
-        
+        target_proj, target_source, target_branch = _resolve_project_source_branch(
+            user_id, source_id=source_id
+        )
+        scope_err, active_scope, eff_doc_keys, eff_denied_doc_keys = _resolve_query_doc_scope(
+            target_proj=target_proj,
+            target_branch=target_branch,
+            target_source=target_source,
+            doc_keys=doc_keys,
+            working_set_id=working_set_id,
+        )
+        if scope_err:
+            return f"Error: {scope_err}"
+
         at_date = datetime.datetime.fromisoformat(at) if at else datetime.datetime.now()
         at_ts = int(at_date.timestamp() * 1000)
-        
-        results = {"type": qtype, "query": query}
-        
+
+        results: Dict[str, Any] = {"type": qtype, "query": query}
+        if active_scope is not None:
+            results["active_scope"] = active_scope
+
         # contextual (hsg) query
         if qtype in ["contextual", "unified"]:
             filters: Dict[str, Any] = {}
@@ -336,6 +595,10 @@ async def projectbrain_query(
                 filters["relation_depth"] = relation_depth
                 if relation_types is not None:
                     filters["relation_types"] = relation_types
+            if eff_doc_keys is not None:
+                filters["doc_keys"] = eff_doc_keys
+            if eff_denied_doc_keys:
+                filters["denied_doc_keys"] = eff_denied_doc_keys
 
             if is_pb_remote_mode():
                 import httpx
@@ -354,6 +617,10 @@ async def projectbrain_query(
                     payload["source_id"] = source_id
                 if relation_types is not None:
                     payload["relation_types"] = relation_types
+                if eff_doc_keys is not None:
+                    payload["doc_keys"] = eff_doc_keys
+                if working_set_id is not None and str(working_set_id).strip():
+                    payload["working_set_id"] = str(working_set_id).strip()
                 async with httpx.AsyncClient(timeout=60.0) as client:
                     resp = await client.post(
                         f"{server_url}/memory/search",
@@ -361,7 +628,10 @@ async def projectbrain_query(
                         headers=headers,
                     )
                     resp.raise_for_status()
-                    contextual = resp.json().get("results") or []
+                    resp_data = resp.json()
+                    contextual = resp_data.get("results") or []
+                    if resp_data.get("active_scope") is not None:
+                        results["active_scope"] = resp_data["active_scope"]
             else:
                 contextual = await mem.search(query, user_id=uid, limit=limit, **filters)
 
@@ -1917,7 +2187,8 @@ async def projectbrain_local_graphify_diff(
 
 @mcp_server.tool(
     name="projectbrain_hybrid_query",
-    description="Execute 3-tier Hybrid Knowledge Base query combining Graphify structural graph traversal and HSG cognitive memories."
+    description="Execute 3-tier Hybrid Knowledge Base query combining Graphify structural graph traversal and HSG cognitive memories.",
+    annotations=ToolAnnotations(readOnlyHint=True),
 )
 async def projectbrain_hybrid_query(
     query: str,
@@ -1931,6 +2202,8 @@ async def projectbrain_hybrid_query(
     include_shared_docs: bool = True,
     relation_depth: int = 1,
     relation_types: Optional[List[str]] = None,
+    doc_keys: Optional[List[str]] = None,
+    working_set_id: Optional[str] = None,
 ) -> str:
     """
     Execute 3-tier Hybrid Knowledge Base query combining Graphify structural graph traversal and HSG cognitive memories.
@@ -1939,6 +2212,15 @@ async def projectbrain_hybrid_query(
         target_proj, target_source, target_branch = _resolve_project_source_branch(
             project_id, source_id=source_id, branch=branch
         )
+        scope_err, active_scope, eff_doc_keys, eff_denied_doc_keys = _resolve_query_doc_scope(
+            target_proj=target_proj,
+            target_branch=target_branch,
+            target_source=target_source,
+            doc_keys=doc_keys,
+            working_set_id=working_set_id,
+        )
+        if scope_err:
+            return f"Error: {scope_err}"
 
         if is_pb_remote_mode():
             import httpx
@@ -1960,6 +2242,10 @@ async def projectbrain_hybrid_query(
                 payload["source_id"] = target_source
             if relation_types is not None:
                 payload["relation_types"] = relation_types
+            if eff_doc_keys is not None:
+                payload["doc_keys"] = eff_doc_keys
+            if working_set_id is not None and str(working_set_id).strip():
+                payload["working_set_id"] = str(working_set_id).strip()
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     f"{server_url}/graphify/hybrid-query",
@@ -1979,6 +2265,8 @@ async def projectbrain_hybrid_query(
                     "include_shared_docs": include_shared_docs,
                     "relation_depth": relation_depth,
                     "relation_types": relation_types,
+                    "doc_keys": eff_doc_keys,
+                    "denied_doc_keys": eff_denied_doc_keys,
                 },
             )
             q_proj = target_proj if "source_id" in extra_q else graph_target
@@ -2012,6 +2300,10 @@ async def projectbrain_hybrid_query(
                     mem_filters["relation_depth"] = relation_depth
                     if relation_types is not None:
                         mem_filters["relation_types"] = relation_types
+                if eff_doc_keys is not None:
+                    mem_filters["doc_keys"] = eff_doc_keys
+                if eff_denied_doc_keys:
+                    mem_filters["denied_doc_keys"] = eff_denied_doc_keys
                 memories = await mem.search(query=query, user_id=mem_user_id, limit=5, **mem_filters)
             except Exception as me:
                 logger.debug(f"Memory search error in hybrid query: {me}")
@@ -2032,12 +2324,20 @@ async def projectbrain_hybrid_query(
             except Exception as rel_exc:
                 logger.debug(f"Cross-source relations lookup skipped in hybrid query: {rel_exc}")
 
-        matched_nodes = graph_res.get("nodes", [])
+        matched_nodes = _filter_graph_nodes_by_doc_scope(
+            list(graph_res.get("nodes", [])),
+            eff_doc_keys,
+            eff_denied_doc_keys,
+        )
         linked_doc_chunks = [
             n for n in matched_nodes
             if n.get("file_type") == "document" or "chunk_id" in (n.get("metadata") or {})
         ]
-        shared_doc_chunks = list(graph_res.get("shared_doc_chunks") or [])
+        shared_doc_chunks = _filter_graph_nodes_by_doc_scope(
+            list(graph_res.get("shared_doc_chunks") or []),
+            eff_doc_keys,
+            eff_denied_doc_keys,
+        )
         if not shared_doc_chunks:
             shared_doc_chunks = [
                 n for n in linked_doc_chunks
@@ -2062,6 +2362,8 @@ async def projectbrain_hybrid_query(
             "cognitive_memories_count": len(memories),
             "cognitive_memories": memories,
         }
+        if active_scope is not None:
+            output["active_scope"] = active_scope
         return json.dumps(output, default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
@@ -2392,31 +2694,26 @@ async def projectbrain_push_processed_document(
 
 @mcp_server.tool(
     name="projectbrain_list_document_versions",
-    description="List version history for a versioned document (doc_key) in a ProjectBrain project and optional branch."
+    description="List version history for a versioned document (doc_key) in a ProjectBrain project, optional branch, and optional source_id.",
+    annotations=ToolAnnotations(readOnlyHint=True),
 )
 async def projectbrain_list_document_versions(
     doc_key: str,
     project_id: Optional[str] = None,
     branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    include_archived: bool = False,
 ) -> str:
     """List version history for a specific doc_key."""
     try:
-        if project_id and project_id.strip():
-            raw_proj = project_id.strip()
-            if ":" in raw_proj:
-                target_proj, proj_br = raw_proj.split(":", 1)
-                target_branch = branch if branch is not None else proj_br
-            else:
-                target_proj = raw_proj
-                target_branch = branch
-        else:
-            resolved_proj = resolve_mcp_user_id(project_id)
-            if ":" in resolved_proj:
-                target_proj, proj_br = resolved_proj.split(":", 1)
-                target_branch = branch if branch is not None else proj_br
-            else:
-                target_proj = resolved_proj
-                target_branch = branch
+        target_proj, eff_source, target_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch=None
+        )
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             import httpx
@@ -2425,6 +2722,10 @@ async def projectbrain_list_document_versions(
             params: Dict[str, Any] = {"project_id": target_proj}
             if target_branch:
                 params["branch"] = target_branch
+            if eff_source:
+                params["source_id"] = eff_source
+            if include_archived:
+                params["include_archived"] = True
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.get(
                     f"{server_url}/sources/documents/{doc_key}/versions",
@@ -2439,20 +2740,25 @@ async def projectbrain_list_document_versions(
                 project_id=target_proj,
                 doc_key=doc_key,
                 branch=target_branch,
+                source_id=eff_source,
+                include_archived=include_archived,
+                approved_only=bool(auth_info.get("approved_only")),
             )
             return json.dumps({
                 "project_id": target_proj,
                 "doc_key": doc_key,
+                "source_id": eff_source,
                 "branch": target_branch,
                 "versions": versions,
-            }, indent=2)
+            }, default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_list_document_versions: {str(e)}"
 
 @mcp_server.tool(
     name="projectbrain_diff_document_versions",
-    description="Compute unit-level diff (unchanged, modified, added, removed pages/sections/slides/sheets) between two versions of a document."
+    description="Compute unit-level diff (unchanged, modified, added, removed pages/sections/slides/sheets) between two versions of a document.",
+    annotations=ToolAnnotations(readOnlyHint=True),
 )
 async def projectbrain_diff_document_versions(
     doc_key: str,
@@ -2462,25 +2768,25 @@ async def projectbrain_diff_document_versions(
     branch: Optional[str] = None,
     from_branch: Optional[str] = None,
     to_branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    from_source_id: Optional[str] = None,
+    to_source_id: Optional[str] = None,
+    include_content: bool = False,
+    include_line_diff: bool = False,
+    unit_offset: int = 0,
+    unit_limit: int = 50,
 ) -> str:
     """Compute unit-level diff between two versions of a document."""
     try:
-        if project_id and project_id.strip():
-            raw_proj = project_id.strip()
-            if ":" in raw_proj:
-                target_proj, proj_br = raw_proj.split(":", 1)
-                target_branch = branch or proj_br or "main"
-            else:
-                target_proj = raw_proj
-                target_branch = branch or "main"
-        else:
-            resolved_proj = resolve_mcp_user_id(project_id)
-            if ":" in resolved_proj:
-                target_proj, proj_br = resolved_proj.split(":", 1)
-                target_branch = branch or proj_br or "main"
-            else:
-                target_proj = resolved_proj
-                target_branch = branch or "main"
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             import httpx
@@ -2491,11 +2797,21 @@ async def projectbrain_diff_document_versions(
                 "from_version": from_version,
                 "to_version": to_version,
                 "branch": target_branch,
+                "include_content": include_content,
+                "include_line_diff": include_line_diff,
+                "unit_offset": unit_offset,
+                "unit_limit": unit_limit,
             }
             if from_branch:
                 params["from_branch"] = from_branch
             if to_branch:
                 params["to_branch"] = to_branch
+            if eff_source:
+                params["source_id"] = eff_source
+            if from_source_id:
+                params["from_source_id"] = from_source_id
+            if to_source_id:
+                params["to_source_id"] = to_source_id
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.get(
                     f"{server_url}/sources/documents/{doc_key}/diff",
@@ -2514,8 +2830,16 @@ async def projectbrain_diff_document_versions(
                 branch=target_branch,
                 from_branch=from_branch,
                 to_branch=to_branch,
+                source_id=eff_source,
+                from_source_id=from_source_id,
+                to_source_id=to_source_id,
+                include_content=include_content,
+                include_line_diff=include_line_diff,
+                unit_offset=unit_offset,
+                unit_limit=unit_limit,
+                approved_only=bool(auth_info.get("approved_only")),
             )
-            return json.dumps(diff_res, indent=2)
+            return json.dumps(diff_res, default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_diff_document_versions: {str(e)}"
@@ -4011,6 +4335,10 @@ async def projectbrain_cross_source_impact(
         base_proj, parsed_src, parsed_br = parse_tenant_spec(
             project_id, default_branch=branch or "main", default_source=source_id
         )
+        auth_err, _ = _check_mcp_auth_context(base_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
         eff_source = (
             str(source_id).strip()
             if isinstance(source_id, str) and source_id.strip()
@@ -4034,122 +4362,128 @@ async def projectbrain_cross_source_impact(
                 params={"project_id": base_proj},
             )
             all_bindings = list((bind_resp or {}).get("bindings") or [])
-        else:
-            all_rels = tenant_manager.list_cross_source_relations(
-                base_proj, branch=eff_branch
-            )
-            all_bindings = tenant_manager.list_shared_doc_bindings(base_proj)
 
-        active_rels = [r for r in all_rels if r.get("status") != "rejected"]
-        t_low = (target or "").strip().lower()
+            active_rels = [r for r in all_rels if r.get("status") != "rejected"]
+            t_low = (target or "").strip().lower()
 
-        def _rel_matches_target(rel: Dict[str, Any]) -> bool:
-            if not t_low:
-                return True
-            haystack = " ".join(
-                str(rel.get(k) or "")
-                for k in (
-                    "contract_key",
-                    "src_node_id",
-                    "dst_node_id",
-                    "src_file_path",
-                    "dst_doc_key",
-                    "relation_type",
-                    "contract_metadata_json",
-                )
-            ).lower()
-            return t_low in haystack
+            def _rel_matches_target(rel: Dict[str, Any]) -> bool:
+                if not t_low:
+                    return True
+                haystack = " ".join(
+                    str(rel.get(k) or "")
+                    for k in (
+                        "contract_key",
+                        "src_node_id",
+                        "dst_node_id",
+                        "src_file_path",
+                        "dst_doc_key",
+                        "relation_type",
+                        "contract_metadata_json",
+                    )
+                ).lower()
+                return t_low in haystack
 
-        direct_relations: List[Dict[str, Any]] = []
-        seed_sources: set = set()
-        if eff_source:
-            seed_sources.add(eff_source)
+            direct_relations: List[Dict[str, Any]] = []
+            seed_sources: set = set()
+            if eff_source:
+                seed_sources.add(eff_source)
 
-        for rel in active_rels:
-            src_s = str(rel.get("src_source_id") or "")
-            dst_s = str(rel.get("dst_source_id") or "")
-            if _rel_matches_target(rel):
-                if eff_source is None or eff_source in (src_s, dst_s):
-                    direct_relations.append(rel)
-                    if src_s:
-                        seed_sources.add(src_s)
-                    if dst_s:
-                        seed_sources.add(dst_s)
-
-        visited_sources: set = set(seed_sources)
-        propagated_relations: List[Dict[str, Any]] = []
-        seen_rel_ids: set = set()
-        queue = deque([(s, 0) for s in sorted(seed_sources)])
-
-        while queue:
-            curr_src, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
             for rel in active_rels:
                 src_s = str(rel.get("src_source_id") or "")
                 dst_s = str(rel.get("dst_source_id") or "")
-                if curr_src not in (src_s, dst_s):
-                    continue
-                if depth == 0 and direct_relations and rel not in direct_relations and eff_source is None:
-                    continue
-                rid = rel.get("id") or f"{src_s}->{dst_s}:{rel.get('relation_type')}:{rel.get('contract_key')}"
-                if rid not in seen_rel_ids:
-                    seen_rel_ids.add(rid)
-                    propagated_relations.append({**rel, "hop": depth + 1})
-                other_s = dst_s if curr_src == src_s else src_s
-                if other_s and other_s not in visited_sources:
-                    visited_sources.add(other_s)
-                    queue.append((other_s, depth + 1))
+                if _rel_matches_target(rel):
+                    if eff_source is None or eff_source in (src_s, dst_s):
+                        direct_relations.append(rel)
+                        if src_s:
+                            seed_sources.add(src_s)
+                        if dst_s:
+                            seed_sources.add(dst_s)
 
-        drifted_relations = [
-            r for r in (propagated_relations or direct_relations)
-            if r.get("status") == "drifted"
-        ]
-        matching_bindings = [
-            b for b in all_bindings
-            if (
-                b.get("target_source_id") in (visited_sources | {"*"})
-                or (t_low and t_low in str(b.get("doc_key") or "").lower())
+            visited_sources: set = set(seed_sources)
+            propagated_relations: List[Dict[str, Any]] = []
+            seen_rel_ids: set = set()
+            queue = deque([(s, 0) for s in sorted(seed_sources)])
+
+            while queue:
+                curr_src, depth = queue.popleft()
+                if depth >= max_depth:
+                    continue
+                for rel in active_rels:
+                    src_s = str(rel.get("src_source_id") or "")
+                    dst_s = str(rel.get("dst_source_id") or "")
+                    if curr_src not in (src_s, dst_s):
+                        continue
+                    if depth == 0 and direct_relations and rel not in direct_relations and eff_source is None:
+                        continue
+                    rid = rel.get("id") or f"{src_s}->{dst_s}:{rel.get('relation_type')}:{rel.get('contract_key')}"
+                    if rid not in seen_rel_ids:
+                        seen_rel_ids.add(rid)
+                        propagated_relations.append({**rel, "hop": depth + 1})
+                    other_s = dst_s if curr_src == src_s else src_s
+                    if other_s and other_s not in visited_sources:
+                        visited_sources.add(other_s)
+                        queue.append((other_s, depth + 1))
+
+            drifted_relations = [
+                r for r in (propagated_relations or direct_relations)
+                if r.get("status") == "drifted"
+            ]
+            matching_bindings = [
+                b for b in all_bindings
+                if (
+                    b.get("target_source_id") in (visited_sources | {"*"})
+                    or (t_low and t_low in str(b.get("doc_key") or "").lower())
+                )
+            ]
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "project_id": base_proj,
+                    "target": target,
+                    "source_id": eff_source,
+                    "branch": eff_branch,
+                    "relation_depth": max_depth,
+                    "affected_sources": sorted(visited_sources),
+                    "direct_relations": direct_relations,
+                    "propagated_relations": propagated_relations,
+                    "drifted_relations": drifted_relations,
+                    "shared_doc_bindings": matching_bindings,
+                    "intra_source_impact": None,
+                },
+                default=str,
+                indent=2,
             )
-        ]
+
+        impact_res = tenant_manager.analyze_cross_source_impact(
+            project_id=project_id,
+            target=target,
+            source_id=source_id,
+            branch=branch,
+            relation_depth=relation_depth,
+        )
 
         intra_source_impact: Optional[Dict[str, Any]] = None
-        if not is_pb_remote_mode():
-            resolver = get_hybrid_resolver()
-            try:
-                graph_target = _format_graph_target(base_proj, eff_source)
-                cand_impact = resolver.get_impact_radius(
-                    project_id=graph_target,
-                    node_id=target,
-                    max_hops=max(1, max_depth),
-                    branch=eff_branch,
-                )
-                if isinstance(cand_impact, dict) and cand_impact.get("found"):
-                    intra_source_impact = cand_impact
-            except Exception:
-                intra_source_impact = None
-            finally:
-                if getattr(resolver, "store", None) is not None:
-                    resolver.store.close()
+        resolver = get_hybrid_resolver()
+        try:
+            graph_target = _format_graph_target(
+                impact_res["project_id"], impact_res.get("source_id")
+            )
+            cand_impact = resolver.get_impact_radius(
+                project_id=graph_target,
+                node_id=target,
+                max_hops=max(1, int(impact_res.get("relation_depth") or max_depth)),
+                branch=impact_res.get("branch") or eff_branch,
+            )
+            if isinstance(cand_impact, dict) and cand_impact.get("found"):
+                intra_source_impact = cand_impact
+        except Exception:
+            intra_source_impact = None
+        finally:
+            if getattr(resolver, "store", None) is not None:
+                resolver.store.close()
 
-        return json.dumps(
-            {
-                "status": "ok",
-                "project_id": base_proj,
-                "target": target,
-                "source_id": eff_source,
-                "branch": eff_branch,
-                "relation_depth": max_depth,
-                "affected_sources": sorted(visited_sources),
-                "direct_relations": direct_relations,
-                "propagated_relations": propagated_relations,
-                "drifted_relations": drifted_relations,
-                "shared_doc_bindings": matching_bindings,
-                "intra_source_impact": intra_source_impact,
-            },
-            default=str,
-            indent=2,
-        )
+        impact_res["intra_source_impact"] = intra_source_impact
+        return json.dumps(impact_res, default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_cross_source_impact: {str(e)}"
@@ -4347,6 +4681,1073 @@ def agent_multi_source_setup_resource() -> str:
     from ..graphify_engine.hub_bootstrap import build_agent_setup_playbook
 
     return json.dumps(build_agent_setup_playbook(), default=str, indent=2)
+
+
+# ===========================================================================
+# v3.1.0 DMS v2, BA/RTM, QC/UAT, PM Release & M8 Self-Learning MCP Tools
+# ===========================================================================
+
+
+@mcp_server.tool(
+    name="projectbrain_get_document_content",
+    description="Read paginated markdown content and unit breakdown for a versioned document (doc_key and version).",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_get_document_content(
+    doc_key: str,
+    version: Optional[str] = None,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    unit_offset: int = 0,
+    unit_limit: int = 50,
+    format: str = "both",
+) -> str:
+    """Read document metadata, reconstructed markdown, and paginated units."""
+    try:
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        eff_version = str(version).strip() if version else ""
+        if is_pb_remote_mode():
+            if not eff_version or eff_version.lower() == "latest":
+                ver_params: Dict[str, Any] = {"project_id": target_proj, "branch": target_branch}
+                if eff_source:
+                    ver_params["source_id"] = eff_source
+                ver_resp = await _pb_remote_v3_request(
+                    "GET",
+                    f"/sources/documents/{doc_key}/versions",
+                    params=ver_params,
+                )
+                vers = list((ver_resp or {}).get("versions") or [])
+                if not vers:
+                    return f"Error executing projectbrain_get_document_content: No versions found for '{doc_key}'."
+                active_vers = [v for v in vers if v.get("status") == "active"]
+                eff_version = str((active_vers[0] if active_vers else vers[0]).get("version") or "")
+            res = await _pb_remote_v3_request(
+                "GET",
+                f"/sources/documents/{doc_key}/versions/{eff_version}/content",
+                params={
+                    "project_id": target_proj,
+                    "branch": target_branch,
+                    "source_id": eff_source,
+                    "unit_offset": unit_offset,
+                    "unit_limit": unit_limit,
+                    "format": format,
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.doc_versioning import (
+            get_document_content,
+            list_document_versions,
+        )
+
+        if not eff_version or eff_version.lower() == "latest":
+            vers = list_document_versions(
+                project_id=target_proj,
+                doc_key=doc_key,
+                branch=target_branch,
+                source_id=eff_source,
+                approved_only=bool(auth_info.get("approved_only")),
+            )
+            if not vers:
+                return f"Error executing projectbrain_get_document_content: Document '{doc_key}' has no versions on branch '{target_branch}'."
+            active_vers = [v for v in vers if v.get("status") == "active"]
+            eff_version = str((active_vers[0] if active_vers else vers[0]).get("version") or "")
+
+        res = get_document_content(
+            project_id=target_proj,
+            doc_key=doc_key,
+            version=eff_version,
+            branch=target_branch,
+            source_id=eff_source,
+            unit_offset=unit_offset,
+            unit_limit=unit_limit,
+            format=format,
+            approved_only=bool(auth_info.get("approved_only")),
+        )
+        return json.dumps(res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_get_document_content: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_rollback_document_version",
+    description="Non-destructive rollback of a document (doc_key) from target_version into a new version (vN+1) with zero re-OCR and smart vector reuse.",
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_rollback_document_version(
+    doc_key: str,
+    target_version: str,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    scope: Optional[str] = None,
+    activate: bool = True,
+    new_version: Optional[str] = None,
+    reason: str = "",
+    expected_parent_version: Optional[str] = None,
+    expected_active_version: Optional[str] = None,
+) -> str:
+    """Rollback a versioned document non-destructively to `target_version`."""
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(target_proj, write=True)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            payload: Dict[str, Any] = {
+                "project_id": target_proj,
+                "branch": target_branch,
+                "target_version": target_version,
+                "activate": activate,
+                "reason": reason,
+            }
+            if eff_source:
+                payload["source_id"] = eff_source
+            if scope:
+                payload["scope"] = scope
+            if new_version:
+                payload["new_version"] = new_version
+            if expected_parent_version:
+                payload["expected_parent_version"] = expected_parent_version
+            if expected_active_version:
+                payload["expected_active_version"] = expected_active_version
+            res = await _pb_remote_v3_request(
+                "POST",
+                f"/sources/documents/{doc_key}/rollback",
+                json_body=payload,
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine import doc_governance as _doc_gov_mod  # noqa: F401
+        from ..graphify_engine.doc_versioning import rollback_document_version
+
+        res = await rollback_document_version(
+            project_id=target_proj,
+            doc_key=doc_key,
+            target_version=target_version,
+            branch=target_branch,
+            source_id=eff_source,
+            scope=scope,
+            activate=activate,
+            new_version=new_version,
+            actor_username=auth_info.get("username") or os.getenv("PB_USER_NAME") or "mcp",
+            actor_role=auth_info.get("role") or "collaborator",
+            actor_persona=auth_info.get("primary_persona") or "developer",
+            auth_method=auth_info.get("auth_method") or "mcp",
+            reason=reason,
+            expected_active_version=expected_active_version,
+            expected_parent_version=expected_parent_version,
+        )
+        return json.dumps(res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_rollback_document_version: {str(e)}"
+
+
+async def _run_doc_version_impact_tool(
+    doc_key: str,
+    from_version: str,
+    to_version: str,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    relation_depth: int = 2,
+    tool_name: str = "projectbrain_doc_version_impact",
+) -> str:
+    """Shared handler for document version impact analysis."""
+    try:
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                f"/sources/documents/{doc_key}/impact",
+                params={
+                    "project_id": target_proj,
+                    "from_version": from_version,
+                    "to_version": to_version,
+                    "branch": target_branch,
+                    "source_id": eff_source,
+                    "relation_depth": relation_depth,
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.ba_rtm import analyze_document_version_impact
+
+        res = analyze_document_version_impact(
+            project_id=target_proj,
+            doc_key=doc_key,
+            from_version=from_version,
+            to_version=to_version,
+            branch=target_branch,
+            source_id=eff_source,
+            relation_depth=relation_depth,
+        )
+        return json.dumps(res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing {tool_name}: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_doc_version_impact",
+    description="Analyze end-to-end blast radius of a document version change (v1 -> v2) across OpenAPI breaking changes, BA requirements, code symbols, cross-source contracts, and suggested test DAG.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_doc_version_impact(
+    doc_key: str,
+    from_version: str,
+    to_version: str,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    relation_depth: int = 2,
+) -> str:
+    """Analyze blast radius between two versions of `doc_key`."""
+    return await _run_doc_version_impact_tool(
+        doc_key=doc_key,
+        from_version=from_version,
+        to_version=to_version,
+        project_id=project_id,
+        branch=branch,
+        source_id=source_id,
+        relation_depth=relation_depth,
+        tool_name="projectbrain_doc_version_impact",
+    )
+
+
+@mcp_server.tool(
+    name="projectbrain_analyze_document_impact",
+    description="Alias for projectbrain_doc_version_impact: analyze blast radius of a document version change across requirements, OpenAPI contracts, code, cross-source links, and tests.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_analyze_document_impact(
+    doc_key: str,
+    from_version: str,
+    to_version: str,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    relation_depth: int = 2,
+) -> str:
+    """Analyze blast radius between two versions of `doc_key`."""
+    return await _run_doc_version_impact_tool(
+        doc_key=doc_key,
+        from_version=from_version,
+        to_version=to_version,
+        project_id=project_id,
+        branch=branch,
+        source_id=source_id,
+        relation_depth=relation_depth,
+        tool_name="projectbrain_analyze_document_impact",
+    )
+
+
+@mcp_server.tool(
+    name="projectbrain_query_rtm",
+    description="Query the Requirements Traceability Matrix (RTM) with coverage summary, drift detection, and UAT status.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_query_rtm(
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    filter_mode: str = "all",
+    priority: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    offset: int = 0,
+    limit: int = 100,
+) -> str:
+    """Query Requirements Traceability Matrix (RTM) for a project and branch."""
+    try:
+        target_proj, _, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/ba/rtm",
+                params={
+                    "project_id": target_proj,
+                    "branch": target_branch,
+                    "filter": filter_mode,
+                    "priority": priority,
+                    "doc_key": doc_key,
+                    "offset": offset,
+                    "limit": limit,
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine import qc_uat as _qc_uat_mod  # noqa: F401
+        from ..graphify_engine.ba_rtm import build_rtm
+
+        res = build_rtm(
+            project_id=target_proj,
+            branch=target_branch,
+            filter_mode=filter_mode,
+            priority=priority,
+            doc_key=doc_key,
+            offset=offset,
+            limit=limit,
+        )
+        return json.dumps(res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_query_rtm: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_get_release_readiness",
+    description="Compute the PM Release Readiness Gate score (0-100), P0..P3 UAT metrics, active waivers, dual sign-offs, trend delta, and GO/NO_GO verdict.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_get_release_readiness(
+    project_id: Optional[str] = None,
+    release_tag: Optional[str] = None,
+    branch: str = "main",
+    previous_release_tag: Optional[str] = None,
+) -> str:
+    """Compute Release Readiness Gate verdict and breakdown."""
+    try:
+        target_proj, _, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/pm/release-readiness",
+                params={
+                    "project_id": target_proj,
+                    "branch": target_branch,
+                    "release_tag": release_tag,
+                    "previous_release_tag": previous_release_tag,
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine import qc_uat as _qc_uat_mod  # noqa: F401
+        from ..graphify_engine.pm_release import compute_release_readiness
+
+        res = compute_release_readiness(
+            project_id=target_proj,
+            release_tag=release_tag,
+            branch=target_branch,
+            previous_release_tag=previous_release_tag,
+        )
+        return json.dumps(res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_get_release_readiness: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_get_uat_status",
+    description="Inspect UAT & regression cycle status, P0..P3 pass rates, blocked percentage, QC/Client sign-offs, and optional cycle executions.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_get_uat_status(
+    project_id: Optional[str] = None,
+    release_tag: Optional[str] = None,
+    branch: str = "main",
+    cycle_id: Optional[str] = None,
+) -> str:
+    """Return UAT metrics, cycles, and optional executions."""
+    try:
+        target_proj, _, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            cycles_res = await _pb_remote_v3_request(
+                "GET",
+                "/qa/uat/cycles",
+                params={
+                    "project_id": target_proj,
+                    "branch": target_branch,
+                    "release_tag": release_tag,
+                },
+            )
+            out: Dict[str, Any] = {
+                "status": "ok",
+                "project_id": target_proj,
+                "branch": target_branch,
+                "release_tag": release_tag,
+                "cycles": (cycles_res or {}).get("cycles", cycles_res),
+            }
+            if cycle_id:
+                exec_res = await _pb_remote_v3_request(
+                    "GET",
+                    f"/qa/uat/cycles/{cycle_id}/executions",
+                    params={"project_id": target_proj},
+                )
+                out["executions"] = (exec_res or {}).get("executions", exec_res)
+            return json.dumps(out, default=str, indent=2)
+
+        from ..graphify_engine.qc_uat import (
+            list_uat_cycles,
+            list_uat_executions,
+            uat_status_provider,
+        )
+
+        metrics = uat_status_provider.get_release_uat_metrics(
+            project_id=target_proj,
+            release_tag=release_tag,
+            branch=target_branch,
+        )
+        cycles = list_uat_cycles(
+            project_id=target_proj,
+            branch=target_branch,
+            release_tag=release_tag,
+        )
+        payload: Dict[str, Any] = {
+            "status": "ok",
+            **metrics,
+            "cycles": cycles,
+        }
+        if cycle_id:
+            payload["executions"] = list_uat_executions(
+                project_id=target_proj,
+                cycle_id=cycle_id,
+            )
+        return json.dumps(payload, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_get_uat_status: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_submit_feedback",
+    description="Submit AI feedback or domain correction into the M8 self-learning review queue with authenticated accountability attribution.",
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_submit_feedback(
+    user_correction_text: str,
+    project_id: Optional[str] = None,
+    feedback_type: str = "wrong_fact",
+    source_surface: str = "mcp_tool",
+    severity: str = "medium",
+    source_id: Optional[str] = None,
+    branch: str = "main",
+    doc_key: Optional[str] = None,
+    doc_version: Optional[str] = None,
+    unit_index: Optional[int] = None,
+    requirement_id: Optional[str] = None,
+    query_text: str = "",
+    ai_original_answer: str = "",
+    source_memory_ids: Optional[List[str]] = None,
+    rationale: str = "",
+    responsible_owner: Optional[str] = None,
+    visibility: str = "internal",
+) -> str:
+    """Record user feedback / AI correction in `pending_review` state."""
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=True, allow_portal=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        is_client = bool(auth_info.get("client_only"))
+        if is_pb_remote_mode():
+            body: Dict[str, Any] = {
+                "project_id": target_proj,
+                "source_id": eff_source or "__default__",
+                "branch": target_branch,
+                "source_surface": source_surface,
+                "feedback_type": feedback_type,
+                "severity": severity,
+                "user_correction_text": user_correction_text,
+                "query_text": query_text,
+                "ai_original_answer": ai_original_answer,
+                "rationale": rationale,
+                "visibility": "client_visible" if is_client else visibility,
+            }
+            if doc_key:
+                body["doc_key"] = doc_key
+            if doc_version:
+                body["doc_version"] = doc_version
+            if unit_index is not None:
+                body["unit_index"] = unit_index
+            if responsible_owner:
+                body["responsible_owner"] = responsible_owner
+            if not is_client:
+                if requirement_id:
+                    body["requirement_id"] = requirement_id
+                if source_memory_ids:
+                    body["source_memory_ids"] = source_memory_ids
+            res = await _pb_remote_v3_request("POST", "/learning/feedback", json_body=body)
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine import doc_governance as _doc_gov_mod  # noqa: F401
+        from ..graphify_engine.learning_engine import submit_feedback
+
+        submitter = (
+            auth_info.get("username")
+            or os.getenv("PB_USER_NAME")
+            or os.getenv("USER")
+            or "mcp"
+        )
+        res = submit_feedback(
+            project_id=target_proj,
+            source_surface=source_surface,
+            feedback_type=feedback_type,
+            user_correction_text=user_correction_text,
+            submitted_by_username=submitter,
+            submitted_by_persona=auth_info.get("primary_persona") or "developer",
+            submitted_by_role=auth_info.get("role") or "collaborator",
+            severity=severity,
+            source_id=eff_source or "__default__",
+            branch=target_branch,
+            doc_key=doc_key,
+            doc_version=doc_version,
+            unit_index=unit_index,
+            requirement_id=requirement_id,
+            query_text=query_text,
+            ai_original_answer=ai_original_answer,
+            source_memory_ids=source_memory_ids,
+            rationale=rationale,
+            responsible_owner=responsible_owner,
+            visibility=visibility,
+            is_client=is_client,
+        )
+        return json.dumps({"status": "ok", "feedback": res}, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_submit_feedback: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_query_learned_rules",
+    description="Query approved learned knowledge rules (M8) scoped to a project, optional query, document key, contributor, or responsible owner.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_query_learned_rules(
+    project_id: Optional[str] = None,
+    query: Optional[str] = None,
+    status: str = "active",
+    doc_key: Optional[str] = None,
+    contributed_by: Optional[str] = None,
+    responsible_owner: Optional[str] = None,
+    persona: Optional[str] = None,
+    limit: int = 50,
+) -> str:
+    """Query learned knowledge rules with strict visibility filtering."""
+    try:
+        target_proj, _, _ = _resolve_dms_mcp_target(
+            project_id, branch=None, default_branch=None
+        )
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/learning/rules",
+                params={
+                    "project_id": target_proj,
+                    "status": status,
+                    "doc_key": doc_key,
+                    "contributed_by": contributed_by,
+                    "responsible_owner": responsible_owner,
+                    "q": query,
+                    "limit": limit,
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.learning_engine import list_learned_rules
+
+        rules = list_learned_rules(
+            project_id=target_proj,
+            status=status,
+            doc_key=doc_key,
+            contributed_by=contributed_by,
+            responsible_owner=responsible_owner,
+            query=query,
+            client_only=bool(auth_info.get("client_only")),
+            limit=limit,
+        )
+        if persona:
+            p_low = persona.strip().lower()
+            rules = [
+                r
+                for r in rules
+                if not r.get("target_persona")
+                or str(r.get("target_persona")).strip().lower() in (p_low, "all", "*")
+            ]
+        return json.dumps(
+            {
+                "status": "ok",
+                "project_id": target_proj,
+                "count": len(rules),
+                "rules": rules,
+            },
+            default=str,
+            indent=2,
+        )
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_query_learned_rules: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_trace_feedback_attribution",
+    description="Trace M8 accountability and attribution ledger (who contributed, who approved, responsible owner, and supersede lineage chains).",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_trace_feedback_attribution(
+    project_id: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    req_code: Optional[str] = None,
+    rule_code: Optional[str] = None,
+    username: Optional[str] = None,
+) -> str:
+    """Query the M8 feedback/rule accountability & attribution matrix."""
+    try:
+        target_proj, _, _ = _resolve_dms_mcp_target(
+            project_id, branch=None, default_branch=None
+        )
+        auth_err, auth_info = _check_mcp_auth_context(target_proj, write=False)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/learning/attribution",
+                params={
+                    "project_id": target_proj,
+                    "doc_key": doc_key,
+                    "req_code": req_code,
+                    "rule_code": rule_code,
+                    "username": username,
+                    "format": "json",
+                },
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.learning_engine import query_attribution_matrix
+
+        rows = query_attribution_matrix(
+            project_id=target_proj,
+            doc_key=doc_key,
+            req_code=req_code,
+            rule_code=rule_code,
+            username=username,
+            client_only=bool(auth_info.get("client_only")),
+            format="json",
+        )
+        return json.dumps(
+            {
+                "status": "ok",
+                "project_id": target_proj,
+                "count": len(rows),
+                "attribution": rows,
+            },
+            default=str,
+            indent=2,
+        )
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_trace_feedback_attribution: {str(e)}"
+
+
+# ===========================================================================
+# M9: Document-Level ACL, Fast Discovery Triage & Working Sets MCP Tools
+# ===========================================================================
+
+
+@mcp_server.tool(
+    name="projectbrain_discover_documents",
+    description="Fast metadata and unit triage across authorized project documents (EN/VI/JA TF-IDF ranking) without leaking unauthorized documents.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_discover_documents(
+    query: str,
+    project_id: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    doc_role: Optional[str] = None,
+    folder_prefix: Optional[str] = None,
+    top_k: int = 20,
+) -> str:
+    """Rank ACL-authorized documents by metadata and unit relevance."""
+    try:
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            body: Dict[str, Any] = {
+                "project_id": target_proj,
+                "query": query,
+                "branch": target_branch,
+                "top_k": top_k,
+            }
+            if eff_source:
+                body["source_id"] = eff_source
+            if doc_role:
+                body["doc_role"] = doc_role
+            if folder_prefix:
+                body["folder_prefix"] = folder_prefix
+            res = await _pb_remote_v3_request("POST", "/dms/discover", json_body=body)
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.doc_scope_engine import discover_relevant_documents
+
+        actor_user, actor_role, actor_persona, approved_only = _resolve_mcp_scope_actor(auth_info)
+        res = discover_relevant_documents(
+            project_id=target_proj,
+            query=query,
+            username=actor_user,
+            role=actor_role,
+            persona=actor_persona,
+            branch=target_branch,
+            source_id=eff_source,
+            doc_role=doc_role,
+            folder_prefix=folder_prefix,
+            approved_only=approved_only,
+            top_k=top_k,
+        )
+        return json.dumps(
+            {
+                "status": "ok",
+                "project_id": target_proj,
+                "branch": target_branch,
+                "source_id": eff_source,
+                **res,
+            },
+            default=str,
+            indent=2,
+        )
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_discover_documents: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_list_working_sets",
+    description="List accessible document working sets for the current user (and optional shared sets) with live ACL-filtered effective_docs_count and revoked_count.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_list_working_sets(
+    project_id: Optional[str] = None,
+    include_shared: bool = True,
+) -> str:
+    """List scoped document working sets visible to the current actor."""
+    try:
+        target_proj, _, _ = _resolve_dms_mcp_target(
+            project_id, branch=None, default_branch=None
+        )
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal_approved_only=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/dms/working-sets",
+                params={"project_id": target_proj, "include_shared": include_shared},
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.doc_scope_engine import list_working_sets
+
+        actor_user, actor_role, actor_persona, approved_only = _resolve_mcp_scope_actor(auth_info)
+        sets = list_working_sets(
+            project_id=target_proj,
+            username=actor_user,
+            role=actor_role,
+            persona=actor_persona,
+            include_shared=include_shared,
+            approved_only=approved_only,
+        )
+        active_ws_id = next((s["id"] for s in sets if s.get("is_active")), None)
+        return json.dumps(
+            {
+                "status": "ok",
+                "project_id": target_proj,
+                "count": len(sets),
+                "active_working_set_id": active_ws_id,
+                "working_sets": sets,
+            },
+            default=str,
+            indent=2,
+        )
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_list_working_sets: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_manage_working_set",
+    description="Create, update, activate, deactivate, or delete a scoped document working set (ACL-validated).",
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_manage_working_set(
+    action: str,
+    project_id: Optional[str] = None,
+    name: Optional[str] = None,
+    working_set_id: Optional[str] = None,
+    doc_keys: Optional[List[str]] = None,
+    description: str = "",
+    activate: bool = True,
+    is_shared: bool = False,
+) -> str:
+    """Manage scoped document working sets (`create`, `update`, `activate`, `deactivate`, `delete`)."""
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        act = str(action or "").strip().lower()
+        if act not in {"create", "update", "activate", "deactivate", "delete"}:
+            return (
+                f"Error executing projectbrain_manage_working_set: Invalid action '{action}'. "
+                "Must be one of: create, update, activate, deactivate, delete."
+            )
+
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=None, default_branch="main"
+        )
+        target_branch = resolved_branch or "main"
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj,
+            write=True,
+            allow_portal=True,
+            allow_portal_approved_only=True,
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            if act == "create":
+                if not name or not str(name).strip():
+                    return "Error executing projectbrain_manage_working_set: 'name' is required for action='create'."
+                body: Dict[str, Any] = {
+                    "project_id": target_proj,
+                    "name": str(name).strip(),
+                    "description": description or "",
+                    "doc_keys": doc_keys or [],
+                    "branch": target_branch,
+                    "activate": activate,
+                    "is_shared": is_shared,
+                }
+                if eff_source:
+                    body["source_id"] = eff_source
+                res = await _pb_remote_v3_request("POST", "/dms/working-sets", json_body=body)
+                return json.dumps(res, default=str, indent=2)
+            if act == "update":
+                if not working_set_id or not str(working_set_id).strip():
+                    return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='update'."
+                upd_body: Dict[str, Any] = {"project_id": target_proj, "is_shared": is_shared}
+                if name is not None:
+                    upd_body["name"] = name
+                if description != "":
+                    upd_body["description"] = description
+                if doc_keys is not None:
+                    upd_body["doc_keys"] = doc_keys
+                res = await _pb_remote_v3_request(
+                    "PUT", f"/dms/working-sets/{working_set_id}", json_body=upd_body
+                )
+                return json.dumps(res, default=str, indent=2)
+            if act == "activate":
+                if not working_set_id or not str(working_set_id).strip():
+                    return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='activate'."
+                res = await _pb_remote_v3_request(
+                    "POST",
+                    f"/dms/working-sets/{working_set_id}/activate",
+                    json_body={"project_id": target_proj},
+                )
+                return json.dumps(res, default=str, indent=2)
+            if act == "deactivate":
+                ws_seg = str(working_set_id).strip() if working_set_id and str(working_set_id).strip() else "active"
+                res = await _pb_remote_v3_request(
+                    "POST",
+                    f"/dms/working-sets/{ws_seg}/deactivate",
+                    json_body={"project_id": target_proj},
+                )
+                return json.dumps(res, default=str, indent=2)
+            # delete
+            if not working_set_id or not str(working_set_id).strip():
+                return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='delete'."
+            res = await _pb_remote_v3_request(
+                "DELETE",
+                f"/dms/working-sets/{working_set_id}",
+                params={"project_id": target_proj},
+            )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.doc_scope_engine import (
+            activate_working_set,
+            create_working_set,
+            deactivate_working_set,
+            delete_working_set,
+            get_working_set,
+            update_working_set,
+        )
+
+        actor_user, actor_role, actor_persona, approved_only = _resolve_mcp_scope_actor(auth_info)
+
+        if act == "create":
+            if not name or not str(name).strip():
+                return "Error executing projectbrain_manage_working_set: 'name' is required for action='create'."
+            ws = create_working_set(
+                target_proj,
+                str(name),
+                owner_username=actor_user,
+                role=actor_role,
+                persona=actor_persona,
+                description=description or "",
+                doc_keys=doc_keys,
+                source_id=eff_source,
+                branch=target_branch,
+                activate=activate,
+                is_shared=is_shared,
+                approved_only=approved_only,
+            )
+            return json.dumps(
+                {"status": "ok", "action": "create", "project_id": target_proj, "working_set": ws},
+                default=str,
+                indent=2,
+            )
+
+        if act == "update":
+            if not working_set_id or not str(working_set_id).strip():
+                return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='update'."
+            ws = update_working_set(
+                target_proj,
+                str(working_set_id),
+                username=actor_user,
+                role=actor_role,
+                persona=actor_persona,
+                name=name,
+                description=description if description != "" else None,
+                doc_keys=doc_keys,
+                is_shared=is_shared,
+                approved_only=approved_only,
+            )
+            return json.dumps(
+                {"status": "ok", "action": "update", "project_id": target_proj, "working_set": ws},
+                default=str,
+                indent=2,
+            )
+
+        if act == "activate":
+            if not working_set_id or not str(working_set_id).strip():
+                return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='activate'."
+            ws = activate_working_set(
+                target_proj,
+                str(working_set_id),
+                username=actor_user,
+                role=actor_role,
+                persona=actor_persona,
+            )
+            return json.dumps(
+                {"status": "ok", "action": "activate", "project_id": target_proj, "working_set": ws},
+                default=str,
+                indent=2,
+            )
+
+        if act == "deactivate":
+            deact_user = actor_user
+            if working_set_id and str(working_set_id).strip():
+                ws_info = get_working_set(
+                    target_proj,
+                    str(working_set_id),
+                    username=actor_user,
+                    role=actor_role,
+                    persona=actor_persona,
+                    approved_only=approved_only,
+                )
+                ws_owner = str(ws_info.get("owner_username") or "")
+                if ws_owner and ws_owner != actor_user:
+                    if actor_role != "admin":
+                        return (
+                            f"Error executing projectbrain_manage_working_set: "
+                            f"Only owner '{ws_owner}' or admin may deactivate working set '{working_set_id}'."
+                        )
+                    deact_user = ws_owner
+            res = deactivate_working_set(target_proj, username=deact_user)
+            return json.dumps(
+                {"status": "ok", "action": "deactivate", **res},
+                default=str,
+                indent=2,
+            )
+
+        # delete
+        if not working_set_id or not str(working_set_id).strip():
+            return "Error executing projectbrain_manage_working_set: 'working_set_id' is required for action='delete'."
+        res = delete_working_set(
+            target_proj,
+            str(working_set_id),
+            username=actor_user,
+            role=actor_role,
+        )
+        return json.dumps(
+            {"status": "ok", "action": "delete", **res},
+            default=str,
+            indent=2,
+        )
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_manage_working_set: {str(e)}"
 
 
 # Dynamically register custom extensions
