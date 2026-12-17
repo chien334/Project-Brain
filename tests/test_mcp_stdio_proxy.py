@@ -99,6 +99,13 @@ def live_pb_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         timeout=5.0,
     )
     assert r_acc.status_code == 200, r_acc.text
+    r_prof = httpx.put(
+        f"{base_url}/auth/personas/proxy_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+        timeout=5.0,
+    )
+    assert r_prof.status_code == 200, r_prof.text
 
     try:
         yield base_url

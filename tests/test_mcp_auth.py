@@ -85,12 +85,21 @@ async def test_mcp_auth_middleware_verification():
         assert "projectbrain_query" in tools_data["tools"]
 
         # Setup test_reader again to make sure it's present
+        from projectbrain.server.routes import auth as auth_routes
+
+        auth_routes.init_auth_system()
         await ac.post("/auth/accounts", json={
             "username": "test_reader",
             "token": "pb_tok_test_reader",
             "role": "reader",
             "allowed_tools": "projectbrain_query"
         })
+        res_prof = await ac.put(
+            "/auth/personas/test_reader",
+            json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+            headers={"Authorization": "Bearer pb_tok_admin"},
+        )
+        assert res_prof.status_code == 200, res_prof.text
 
         # Case 1: No auth headers -> should return 403
         payload = {

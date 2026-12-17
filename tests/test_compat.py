@@ -156,10 +156,16 @@ def test_registry_compat_external_filters_openmemory(tmp_path):
         assert "my-external-server" in servers
 
 def test_sse_headers_and_cors():
+    from fastapi import Response
     from fastapi.testclient import TestClient
     from projectbrain.server.api import create_app
     
     app = create_app()
+
+    @app.get("/_test/sse-headers")
+    async def _test_sse_headers():
+        return Response(content=b"data: ping\n\n", headers={"content-type": "text/event-stream"})
+
     client = TestClient(app, base_url="http://localhost")
     
     # 1. Verify CORS exposes Mcp-Session-Id header on actual request
@@ -169,9 +175,9 @@ def test_sse_headers_and_cors():
     assert "access-control-expose-headers" in response.headers
     assert "mcp-session-id" in response.headers["access-control-expose-headers"].lower()
 
-    # 2. Verify SSE middleware injects X-Accel-Buffering and Cache-Control headers
-    # We request an endpoint containing "/mcp" in its path (returns 404 but applies middleware)
-    response_sse = client.get("/mcp/nonexistent-test-route")
+    # 2. Verify SSE middleware injects X-Accel-Buffering and Cache-Control headers on text/event-stream
+    response_sse = client.get("/_test/sse-headers")
+    assert response_sse.status_code == 200
     assert response_sse.headers.get("x-accel-buffering") == "no"
     assert response_sse.headers.get("cache-control") == "no-cache"
 

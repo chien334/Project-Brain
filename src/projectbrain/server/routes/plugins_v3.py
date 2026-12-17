@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,13 +17,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import auth
 from ...core.config import env
 from ...core.db import db
+from ...core.tenant_manager import is_multi_db_enabled
 from ...graphify_engine.models import GraphDelta, GraphEdge, GraphNode
 from ...graphify_engine.store import (
     GraphStore,
     _map_graph_backend_to_plugin_id,
     get_graph_store,
 )
+from ...graphify_engine.v31_contracts import get_audit_hook
+from ...plugins.base import PluginCategory, TrackerBridgePlugin
+from ...plugins.builtins.tracker_bridges import (
+    register_plugins as register_tracker_bridges,
+    sync_resolved_ticket_to_uat,
+)
 from ...plugins.registry import PluginRegistry, get_default_registry
+from ..security_guards import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger("server.routes.plugins_v3")
 
@@ -103,6 +112,14 @@ def _validate_safe_path(
 
 
 _SENSITIVE_KEY_TOKENS = (
+    "signing_key",
+    "webhook_key",
+    "webhook_secret",
+    "jira_key",
+    "linear_key",
+    "openproject_key",
+    "cookie",
+    "session",
     "secret",
     "password",
     "passwd",
@@ -114,6 +131,8 @@ _SENSITIVE_KEY_TOKENS = (
     "credential",
     "authorization",
 )
+_PAT_KEY_RE = re.compile(r"(?:^|[_-])pat(?:$|[_-])")
+_SECRET_PREFIX = "pbenc:v1:"
 
 
 def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
@@ -133,7 +152,39 @@ def _is_sensitive_config_key(key: str) -> bool:
         return False
     if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS):
         return True
+    if _PAT_KEY_RE.search(kl):
+        return True
     return kl in ("auth", "basic_auth", "bearer_auth", "http_auth")
+
+
+def _encrypt_secret_fields(obj: Any, *, parent_sensitive: bool = False) -> Any:
+    """Return a copy of plugin config with sensitive string values encrypted via `encrypt_secret`."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            is_sens = parent_sensitive or _is_sensitive_config_key(ks)
+            if is_sens and isinstance(v, str):
+                stripped = v.strip()
+                if stripped and not stripped.startswith(_SECRET_PREFIX):
+                    out[ks] = encrypt_secret(stripped)
+                else:
+                    out[ks] = v
+            elif isinstance(v, (dict, list, tuple)):
+                out[ks] = _encrypt_secret_fields(v, parent_sensitive=is_sens)
+            else:
+                out[ks] = v
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [
+            _encrypt_secret_fields(item, parent_sensitive=parent_sensitive)
+            for item in obj
+        ]
+    if parent_sensitive and isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped and not stripped.startswith(_SECRET_PREFIX):
+            return encrypt_secret(stripped)
+    return obj
 
 
 def _redact_dsn_value(val: str) -> str:
@@ -151,7 +202,7 @@ def _redact_dsn_value(val: str) -> str:
 
 
 def _redact_plugin_config(obj: Any, *, parent_sensitive: bool = False) -> Any:
-    """Return a non-mutating copy of plugin config with secrets and DSN credentials masked."""
+    """Return a non-mutating JSON-safe copy of plugin config with secrets and DSN credentials masked."""
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
@@ -164,6 +215,9 @@ def _redact_plugin_config(obj: Any, *, parent_sensitive: bool = False) -> Any:
                     out[ks] = _redact_plugin_config(v, parent_sensitive=True)
                 else:
                     out[ks] = "***"
+            elif not isinstance(v, (str, int, float, bool, type(None), dict, list, tuple)):
+                # Omit/mask non-JSON-serializable runtime handles (e.g., DB, sqlite3.Connection, httpx.MockTransport)
+                out[ks] = f"<{type(v).__name__}>"
             else:
                 out[ks] = _redact_plugin_config(v, parent_sensitive=False)
         return out
@@ -171,6 +225,8 @@ def _redact_plugin_config(obj: Any, *, parent_sensitive: bool = False) -> Any:
         return [_redact_plugin_config(item, parent_sensitive=parent_sensitive) for item in obj]
     if parent_sensitive:
         return None if obj is None else "***"
+    if not isinstance(obj, (str, int, float, bool, type(None))):
+        return f"<{type(obj).__name__}>"
     if isinstance(obj, str) and ("://" in obj or "password=" in obj.lower() or "secret=" in obj.lower()):
         return _redact_dsn_value(obj)
     return obj
@@ -295,16 +351,21 @@ def _has_explicit_db_override(
 def _get_registry_and_bind_db(project_id: Optional[str] = None) -> PluginRegistry:
     """Return active PluginRegistry and synchronize stateful built-in plugins to server DB."""
     reg = get_default_registry()
+    if not getattr(reg, "_pb_tracker_bridges_loaded", False):
+        register_tracker_bridges(reg)
+        setattr(reg, "_pb_tracker_bridges_loaded", True)
+
     db_url = getattr(env, "database_url", "") or ""
     is_pg = db_url.startswith(("postgresql://", "postgres://"))
+    multi_db = is_multi_db_enabled()
     db_path = None if is_pg else _get_db_path()
 
     if is_pg:
-        target_sig = ("pg", db_url)
+        target_sig: Tuple[Any, ...] = ("pg", db_url)
     elif db_path:
-        target_sig = ("sqlite", str(db_path))
+        target_sig = ("sqlite", str(db_path), multi_db)
     else:
-        target_sig = ("default", None)
+        target_sig = ("default", None, multi_db)
 
     for pid in (
         "cache.sqlite_pg",
@@ -322,7 +383,11 @@ def _get_registry_and_bind_db(project_id: Optional[str] = None) -> PluginRegistr
         if getattr(plugin, "_pb_auto_db_sig", None) == target_sig:
             continue
 
-        if is_pg and pid in ("cache.sqlite_pg", "artifacts.local_sqlite", "brain.rca"):
+        if pid == "brain.rca" and (is_pg or multi_db):
+            if db.conn is None:
+                db.connect()
+            plugin.on_load({"db": db})
+        elif is_pg and pid in ("cache.sqlite_pg", "artifacts.local_sqlite"):
             if db.conn is None:
                 db.connect()
             plugin.on_load({"db": db})
@@ -685,11 +750,15 @@ async def configure_plugin(plugin_id: str, req: PluginConfigRequest):
     """Update plugin configuration and optional priority globally or per-project."""
     _check_read_only()
     reg = _get_registry_and_bind_db(project_id=req.project_id)
-    if reg.get(plugin_id) is None:
+    plugin = reg.get(plugin_id)
+    if plugin is None:
         raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found")
+    cfg_to_store = req.config
+    if isinstance(plugin, TrackerBridgePlugin) or plugin_id.startswith("tracker."):
+        cfg_to_store = _encrypt_secret_fields(req.config)
     updated_cfg = reg.configure(
         plugin_id,
-        req.config,
+        cfg_to_store,
         project_id=req.project_id,
         priority=req.priority,
     )
@@ -1191,7 +1260,223 @@ async def v3_rca_triage(req: RCATriageRequest):
 
 
 # ---------------------------------------------------------------------------
-# 6. v3.0 Layer 0 Webhook Dispatch Endpoint (/v3/webhooks/{source})
+# 6. v3.1 Tracker Bridge Webhook & Push Endpoints (/v3/webhooks/tracker/*, /v3/trackers/*)
+# ---------------------------------------------------------------------------
+_TRACKER_PROVIDER_ALIASES: Dict[str, str] = {
+    "openproject": "tracker.openproject",
+    "jira": "tracker.jira",
+    "linear": "tracker.linear",
+    "github": "tracker.github_issues",
+    "github_issues": "tracker.github_issues",
+    "gitlab": "tracker.gitlab_issues",
+    "gitlab_issues": "tracker.gitlab_issues",
+}
+
+
+class TrackerPushRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = "default"
+    action: str = "create"  # create | update
+    external_ref: Optional[str] = None
+    uat_execution_id: Optional[str] = None
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+def _resolve_tracker_plugin(
+    reg: PluginRegistry, provider_or_id: str, project_id: Optional[str]
+) -> Any:
+    raw = str(provider_or_id or "").strip().lower()
+    if not raw:
+        raise HTTPException(status_code=404, detail="Tracker provider is required")
+    preferred_id = raw if raw.startswith("tracker.") else _TRACKER_PROVIDER_ALIASES.get(raw, f"tracker.{raw}")
+    try:
+        plugin = reg.resolve(
+            PluginCategory.TRACKER_BRIDGE.value,
+            preferred_id=preferred_id,
+            project_id=project_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    if plugin.metadata.plugin_id != preferred_id:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Tracker bridge plugin '{preferred_id}' is not enabled or registered",
+        )
+    return plugin
+
+
+def _extract_tracker_project_secret(
+    reg: PluginRegistry, plugin_id: str, project_id: str
+) -> Optional[str]:
+    """Read per-project webhook secret ONLY (no global cross-tenant secret fallback)."""
+    proj_entry = (
+        getattr(reg, "_project_overrides", {})
+        .get(project_id, {})
+        .get(plugin_id, {})
+    )
+    proj_cfg = proj_entry.get("config", {}) if isinstance(proj_entry, dict) else {}
+    if not isinstance(proj_cfg, dict):
+        return None
+    for key in ("webhook_secret", "signing_key", "webhook_key", "secret"):
+        val = _nonempty_secret(proj_cfg.get(key))
+        if val:
+            if val.startswith(_SECRET_PREFIX):
+                try:
+                    return decrypt_secret(val)
+                except Exception:
+                    return None
+            return val
+    return None
+
+
+@router.post("/v3/webhooks/tracker/{provider}")
+async def v3_tracker_webhook_ingest(provider: str, request: Request):
+    """Verify per-project HMAC-SHA256 + 300s skew/nonce webhook and sync resolved tickets to UAT."""
+    _check_read_only()
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object")
+
+    effective_project_id = (
+        str(
+            request.query_params.get("project_id")
+            or request.headers.get("X-Project-Id")
+            or request.headers.get("X-PB-Project-Id")
+            or payload.get("project_id")
+            or ""
+        ).strip()
+        or None
+    )
+    if not effective_project_id:
+        raise HTTPException(
+            status_code=400,
+            detail="project_id is required for tracker webhook verification",
+        )
+
+    reg = _get_registry_and_bind_db(project_id=effective_project_id)
+    tracker_plugin = _resolve_tracker_plugin(reg, provider, effective_project_id)
+    pid = tracker_plugin.metadata.plugin_id
+
+    proj_secret = _extract_tracker_project_secret(reg, pid, effective_project_id)
+    if proj_secret is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing project webhook secret",
+        )
+
+    headers_dict = {str(k): str(v) for k, v in request.headers.items()}
+    if _accepts_kwarg(tracker_plugin.verify_webhook, "require_replay"):
+        sig_ok = tracker_plugin.verify_webhook(
+            headers_dict,
+            raw_body,
+            secret=proj_secret,
+            require_replay=True,
+        )
+    else:
+        sig_ok = tracker_plugin.verify_webhook(
+            headers_dict,
+            raw_body,
+            secret=proj_secret,
+        )
+
+    if not sig_ok:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid, expired, or replayed webhook signature",
+        )
+
+    parsed = tracker_plugin.parse_webhook(headers_dict, payload)
+    uat_sync: Optional[Dict[str, Any]] = None
+    if parsed.get("is_resolved") and parsed.get("external_ticket_ref"):
+        uat_sync = sync_resolved_ticket_to_uat(
+            project_id=effective_project_id,
+            external_ticket_ref=str(parsed["external_ticket_ref"]),
+            fix_commit_sha=parsed.get("fix_commit_sha"),
+            provider=parsed.get("provider"),
+        )
+
+    return {
+        "status": "ok",
+        "plugin_id": pid,
+        "project_id": effective_project_id,
+        "event": parsed,
+        "uat_sync": uat_sync,
+    }
+
+
+@router.post("/v3/trackers/{tracker_id}/push")
+async def v3_tracker_push(tracker_id: str, req: TrackerPushRequest):
+    """Push a new or updated issue/work package through the configured TrackerBridgePlugin."""
+    _check_read_only()
+    reg = _get_registry_and_bind_db(project_id=req.project_id)
+    tracker_plugin = _resolve_tracker_plugin(reg, tracker_id, req.project_id)
+    pid = tracker_plugin.metadata.plugin_id
+    eff_cfg = reg.get_effective_config(pid, project_id=req.project_id)
+
+    action = (req.action or "create").strip().lower()
+    if action == "update":
+        if not req.external_ref:
+            raise HTTPException(
+                status_code=400,
+                detail="external_ref is required when action='update'",
+            )
+        if hasattr(tracker_plugin, "aupdate_issue"):
+            result = await tracker_plugin.aupdate_issue(
+                req.project_id, req.external_ref, req.payload, config=eff_cfg
+            )
+        else:
+            result = tracker_plugin.update_issue(req.project_id, req.external_ref, req.payload)
+    elif action == "create":
+        if hasattr(tracker_plugin, "acreate_issue"):
+            result = await tracker_plugin.acreate_issue(
+                req.project_id, req.payload, config=eff_cfg
+            )
+        else:
+            result = tracker_plugin.create_issue(req.project_id, req.payload)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported tracker push action '{action}'")
+
+    ext_ref = str(result.get("external_ref") or req.external_ref or "")
+    if req.uat_execution_id and ext_ref:
+        if db.conn is None:
+            db.connect()
+        db.execute(
+            "UPDATE uat_executions SET external_ticket_ref = ?, updated_at = ? "
+            "WHERE id = ? AND project_id = ?",
+            (ext_ref, int(time.time() * 1000), req.uat_execution_id, req.project_id),
+        )
+        db.commit()
+
+    try:
+        get_audit_hook().record_audit(
+            project_id=req.project_id,
+            entity_type="tracker",
+            entity_key=ext_ref or pid,
+            action=f"tracker_push_{action}",
+            actor_username="system",
+            actor_role="collaborator",
+            status="success",
+            summary=f"Pushed {action} to {pid} ({ext_ref})",
+            after_state={"plugin_id": pid, "external_ref": ext_ref},
+        )
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "plugin_id": pid,
+        "project_id": req.project_id,
+        "result": result,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. v3.0 Layer 0 Webhook Dispatch Endpoint (/v3/webhooks/{source})
 # ---------------------------------------------------------------------------
 @router.post("/v3/webhooks/{source}")
 async def v3_webhook_ingest(source: str, request: Request):

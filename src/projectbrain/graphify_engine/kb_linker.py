@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1530,6 +1531,7 @@ class UnifiedKBBuilder:
         ocr_device: str = "auto",
         ocr_engine: str = "auto",
         semantic_engine: str = "auto",
+        store: Optional[GraphStore] = None,
     ):
         self.workspace_path = Path(workspace_path).resolve()
         self.device = device
@@ -1543,7 +1545,7 @@ class UnifiedKBBuilder:
             ocr_engine=ocr_engine,
             semantic_engine=semantic_engine,
         )
-        self.store: Optional[GraphStore] = None
+        self.store: Optional[GraphStore] = store
         self.last_drift_items: List[CodeDocDrift] = []
         if registry is not None:
             self.registry = registry
@@ -2174,28 +2176,94 @@ class UnifiedKBBuilder:
             "manifest_path": str(manifest_path),
         }
 
+    def _resolve_default_store(self) -> GraphStore:
+        """Lazily initialize and cache the default GraphStore when none was injected."""
+        if self.store is None:
+            db_path = (
+                os.getenv("OM_DB_PATH")
+                or os.getenv("PB_DB_PATH")
+                or (
+                    str(self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db")
+                    if (self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db").exists()
+                    else None
+                )
+            )
+            self.store = get_graph_store(db_path=db_path)
+        return self.store
+
+    @staticmethod
+    def _normalize_graph_items(items: List[Any]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict):
+                out.append(item)
+            elif hasattr(item, "model_dump"):
+                out.append(item.model_dump())
+            elif hasattr(item, "dict"):
+                out.append(item.dict())
+        return out
+
+    @staticmethod
+    def _supports_source_id_kwarg(fn: Any) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if "source_id" in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
     def trace_code_and_docs(
         self,
         project_id: str,
         target: str,
         branch: str = "main",
+        source_id: Optional[str] = None,
+        store: Optional[GraphStore] = None,
+        graph_data: Optional[Dict[str, Any]] = None,
     ) -> KBTraceResult:
         """
         Given ANY symbol, file path, route, or doc heading, returns unified code+doc+test view.
         """
-        if self.store is None:
-            db_path = (
-                os.getenv("OM_DB_PATH")
-                or os.getenv("PB_DB_PATH")
-                or (str(self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db")
-                    if (self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db").exists()
-                    else None)
-            )
-            self.store = get_graph_store(db_path=db_path)
+        eff_source_id = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
+        store_scoped_by_source = False
 
-        subgraph = self.store.get_resolved_subgraph(project_id, branch, limit=100000)
-        nodes = subgraph.get("nodes", [])
-        edges = subgraph.get("edges", [])
+        if graph_data is not None:
+            subgraph = graph_data
+        else:
+            active_store = store if store is not None else self._resolve_default_store()
+            if eff_source_id is not None and self._supports_source_id_kwarg(active_store.get_resolved_subgraph):
+                subgraph = active_store.get_resolved_subgraph(
+                    project_id,
+                    branch,
+                    limit=100000,
+                    source_id=eff_source_id,
+                )
+                store_scoped_by_source = True
+            else:
+                subgraph = active_store.get_resolved_subgraph(project_id, branch, limit=100000)
+
+        nodes = self._normalize_graph_items(subgraph.get("nodes", []))
+        edges = self._normalize_graph_items(subgraph.get("edges", []))
+
+        if eff_source_id is not None:
+            filtered_nodes: List[Dict[str, Any]] = []
+            for n in nodes:
+                meta = n.get("metadata") or {}
+                raw_node_src = n.get("source_id") if n.get("source_id") is not None else meta.get("source_id")
+                node_src = str(raw_node_src).strip() if raw_node_src is not None else ""
+                if store_scoped_by_source:
+                    if not node_src or node_src == eff_source_id:
+                        filtered_nodes.append(n)
+                else:
+                    if eff_source_id == "__default__":
+                        if not node_src or node_src == "__default__":
+                            filtered_nodes.append(n)
+                    elif node_src == eff_source_id:
+                        filtered_nodes.append(n)
+            nodes = filtered_nodes
+
+        scoped_node_ids = {n.get("id") for n in nodes}
 
         target_clean = target.strip()
         target_lower = target_clean.lower()
@@ -2246,6 +2314,8 @@ class UnifiedKBBuilder:
             src = e.get("source")
             tgt = e.get("target")
             rel = e.get("relation")
+            if eff_source_id is not None and (src not in scoped_node_ids or tgt not in scoped_node_ids):
+                continue
 
             # Document links
             if src in matched_code_ids and rel in ("documented_in", "specified_by"):
@@ -2302,7 +2372,9 @@ class UnifiedKBBuilder:
 
         # Also pull from self.last_drift_items if matching
         for d in self.last_drift_items:
-            if d.symbol_id in matched_code_ids or d.doc_chunk_id in matched_doc_ids or target_clean in d.symbol_id:
+            matches_matched = d.symbol_id in matched_code_ids or d.doc_chunk_id in matched_doc_ids
+            matches_unscoped = eff_source_id is None and target_clean in d.symbol_id
+            if matches_matched or matches_unscoped:
                 if d not in drift_list:
                     drift_list.append(d)
 
@@ -2340,17 +2412,9 @@ class UnifiedKBBuilder:
         """
         Compute repository-wide documentation, test linkage, and drift analytics.
         """
-        if self.store is None:
-            db_path = (
-                os.getenv("OM_DB_PATH")
-                or os.getenv("PB_DB_PATH")
-                or (str(self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db")
-                    if (self.workspace_path / ".projectbrain" / "kb" / "projectbrain_kb.db").exists()
-                    else None)
-            )
-            self.store = get_graph_store(db_path=db_path)
+        active_store = self._resolve_default_store()
 
-        subgraph = self.store.get_resolved_subgraph(project_id, branch, limit=100000)
+        subgraph = active_store.get_resolved_subgraph(project_id, branch, limit=100000)
         nodes = subgraph.get("nodes", [])
         edges = subgraph.get("edges", [])
 

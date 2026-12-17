@@ -5,17 +5,30 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+import importlib
 import json
 import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from ..core.config import env
 from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit
+from .routes.auth import (
+    get_current_request_auth_context,
+    request_allowed_projects_ctx,
+    request_auth_method_ctx,
+    request_capabilities_ctx,
+    request_has_default_token_ctx,
+    request_persona_ctx,
+    request_role_ctx,
+    request_username_ctx,
+)
+from .security_guards import SlidingWindowRateLimiter
 
 logger = logging.getLogger("server")
 
@@ -56,6 +69,23 @@ _WRITE_TOOL_KEYWORDS = (
     "triage",
     "toggle",
     "bootstrap",
+    "rollback",
+    "approve",
+    "publish",
+    "transition",
+    "archive",
+    "deprecate",
+    "restore",
+    "signoff",
+    "baseline",
+    "freeze",
+    "comment",
+    "patch",
+    "waive",
+    "feedback",
+    "learn",
+    "revoke",
+    "manage_working_set",
 )
 
 _EXPLICIT_WRITE_TOOLS = {
@@ -70,6 +100,7 @@ _EXPLICIT_WRITE_TOOLS = {
     "img2md_extract_folder",
     "migration_batch_scan_logic",
     "migration_plan_execution_phases",
+    "projectbrain_manage_working_set",
 }
 
 _ADMIN_MCP_TOOLS = {
@@ -87,6 +118,7 @@ _READ_ONLY_POST_ROUTES = {
     "/v3/planner/test-dag",
     "/v3/oracle/context",
     "/master/hub/discover",
+    "/dms/discover",
 }
 
 _PROTECTED_REST_PREFIXES = (
@@ -99,24 +131,212 @@ _PROTECTED_REST_PREFIXES = (
     "/pm",
     "/plugins",
     "/v3",
+    "/dms",
+    "/ba",
+    "/qa",
+    "/portal",
+    "/learning",
+    "/notifications",
 )
+
+_PROJECT_SCOPED_PREFIXES = (
+    "/memory",
+    "/codegraph",
+    "/graphify",
+    "/kb",
+    "/sources",
+    "/dms",
+    "/ba",
+    "/qa",
+    "/portal",
+    "/learning",
+    "/notifications",
+    "/v3",
+)
+
+_CLIENT_ALLOWED_GET_EXACT = frozenset(
+    {
+        "/auth/me",
+        "/auth/sessions",
+        "/auth/personas",
+        "/notifications/feed",
+        "/sources/documents",
+        "/learning/rules",
+        "/learning/feedback",
+        "/dms/my-accessible-docs",
+        "/dms/working-sets",
+    }
+)
+
+_CLIENT_ALLOWED_GET_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/portal(?:/.*)?$"),
+    re.compile(r"^/sources/documents/[^/]+/versions$"),
+    re.compile(r"^/sources/documents/[^/]+/versions/[^/]+/content$"),
+    re.compile(r"^/sources/documents/[^/]+/versions/[^/]+/download$"),
+    re.compile(r"^/sources/documents/[^/]+/versions/[^/]+/comments$"),
+    re.compile(r"^/sources/documents/[^/]+/diff$"),
+    re.compile(r"^/dms/working-sets/[^/]+$"),
+)
+
+_CLIENT_ALLOWED_WRITE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/sources/documents/[^/]+/versions/[^/]+/comments$"),
+    re.compile(r"^/learning/feedback$"),
+    re.compile(r"^/portal/uat/cycles/[^/]+/client-signoff$"),
+)
+
+_CLIENT_ALLOWED_SCOPE_POST_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/dms/discover$"),
+    re.compile(r"^/dms/working-sets$"),
+    re.compile(r"^/dms/working-sets/deactivate$"),
+    re.compile(r"^/dms/working-sets/[^/]+/activate$"),
+    re.compile(r"^/dms/working-sets/[^/]+/deactivate$"),
+)
+
+_CLIENT_ALLOWED_SCOPE_MUTATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/dms/working-sets/[^/]+$"),
+)
+
+_CLIENT_SELF_SERVICE_POST_PATHS = frozenset(
+    {
+        "/auth/logout",
+        "/auth/change-password",
+        "/auth/me/active-persona",
+    }
+)
+
+_client_write_rate_limiter = SlidingWindowRateLimiter()
+
+_DEFAULT_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://unpkg.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
+    "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
+    "img-src 'self' data:; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'"
+)
+
+_V31_OPTIONAL_ROUTER_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("docs_governance", "", "docs-governance"),
+    ("doc_scope", "", "doc-scope"),
+    ("ba", "/ba", "ba"),
+    ("qa_uat", "/qa", "qa"),
+    ("learning", "/learning", "learning"),
+    ("portal", "/portal", "portal"),
+)
+
+
+def _is_client_allowed_get(normalized_path: str) -> bool:
+    if normalized_path in _CLIENT_ALLOWED_GET_EXACT:
+        return True
+    return any(p.match(normalized_path) for p in _CLIENT_ALLOWED_GET_PATTERNS)
+
+
+def _is_client_allowed_write(normalized_path: str) -> bool:
+    return any(p.match(normalized_path) for p in _CLIENT_ALLOWED_WRITE_PATTERNS)
+
+
+def _is_client_allowed_scope_post(normalized_path: str) -> bool:
+    return any(p.match(normalized_path) for p in _CLIENT_ALLOWED_SCOPE_POST_PATTERNS)
+
+
+def _is_client_allowed_scope_mutation(normalized_path: str) -> bool:
+    return any(p.match(normalized_path) for p in _CLIENT_ALLOWED_SCOPE_MUTATION_PATTERNS)
+
+
+def _resolve_cors_origins() -> List[str]:
+    raw = (
+        os.getenv("PB_CORS_ALLOW_ORIGINS")
+        or os.getenv("PB_CORS_ORIGINS")
+        or ""
+    ).strip()
+    if not raw:
+        return ["*"]
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    return origins or ["*"]
+
+
+def _include_optional_v31_routers(app: FastAPI) -> List[str]:
+    """Safely try-import and mount optional v3.1 routers without Wave 1/2/3 conflicts."""
+    mounted: List[str] = []
+    for mod_name, default_prefix, tag in _V31_OPTIONAL_ROUTER_SPECS:
+        fq_mod = f".routes.{mod_name}"
+        try:
+            mod = importlib.import_module(fq_mod, package=__package__ or "projectbrain.server")
+        except ModuleNotFoundError as exc:
+            if exc.name and (
+                exc.name == f"projectbrain.server.routes.{mod_name}"
+                or exc.name.endswith(f".{mod_name}")
+            ):
+                logger.debug(f"Optional v3.1 router '{mod_name}' not present yet; skipping mount.")
+                continue
+            logger.warning(f"Optional v3.1 router '{mod_name}' skipped due to missing dependency: {exc}")
+            continue
+        except ImportError as exc:
+            logger.debug(f"Optional v3.1 router '{mod_name}' skipped due to ImportError: {exc}")
+            continue
+
+        router_obj = getattr(mod, "router", None)
+        if router_obj is None:
+            logger.debug(f"Optional v3.1 module '{mod_name}' defines no 'router'; skipping.")
+            continue
+
+        router_prefix = (getattr(router_obj, "prefix", "") or "").strip()
+        if router_prefix or not default_prefix:
+            app.include_router(router_obj)
+        else:
+            route_paths = [
+                str(getattr(r, "path", "") or "")
+                for r in getattr(router_obj, "routes", [])
+            ]
+            has_prefixed_paths = any(
+                p == default_prefix
+                or p.startswith(default_prefix + "/")
+                or p.startswith("/sources/")
+                or p.startswith("/dms/")
+                or p.startswith("/notifications/")
+                for p in route_paths
+            )
+            if has_prefixed_paths:
+                app.include_router(router_obj)
+            else:
+                app.include_router(router_obj, prefix=default_prefix, tags=[tag])
+
+        extra_router = getattr(mod, "extra_router", None) or getattr(mod, "sources_router", None)
+        if extra_router is not None:
+            app.include_router(extra_router)
+
+        mounted.append(mod_name)
+    return mounted
 
 
 def _is_write_tool(tool_name: str, tool_obj: Optional[Dict[str, Any]] = None) -> bool:
     """Return True if a FastMCP tool performs mutations or disk writes."""
+    name_lower = (tool_name or "").lower().strip()
+    short_name = name_lower.split("-", 1)[1] if "-" in name_lower else name_lower
+    tail_name = name_lower.rsplit("-", 1)[-1] if "-" in name_lower else name_lower
+    explicit_write = bool(
+        name_lower in _EXPLICIT_WRITE_TOOLS
+        or short_name in _EXPLICIT_WRITE_TOOLS
+        or tail_name in _EXPLICIT_WRITE_TOOLS
+    )
+    if explicit_write:
+        return True
+
+    read_only_hint: Optional[bool] = None
     if isinstance(tool_obj, dict):
         annotations = tool_obj.get("annotations")
-        if isinstance(annotations, dict) and annotations.get("readOnlyHint") is False:
-            return True
-        if tool_obj.get("readOnlyHint") is False:
-            return True
+        if isinstance(annotations, dict) and annotations.get("readOnlyHint") is not None:
+            read_only_hint = bool(annotations.get("readOnlyHint"))
+        elif tool_obj.get("readOnlyHint") is not None:
+            read_only_hint = bool(tool_obj.get("readOnlyHint"))
     elif tool_obj is not None:
         annotations = getattr(tool_obj, "annotations", None)
         if annotations is not None:
-            if isinstance(annotations, dict) and annotations.get("readOnlyHint") is False:
-                return True
-            if getattr(annotations, "readOnlyHint", None) is False:
-                return True
+            if isinstance(annotations, dict) and annotations.get("readOnlyHint") is not None:
+                read_only_hint = bool(annotations.get("readOnlyHint"))
+            elif getattr(annotations, "readOnlyHint", None) is not None:
+                read_only_hint = bool(getattr(annotations, "readOnlyHint"))
     elif tool_name:
         try:
             from ..ai.mcp import mcp_server
@@ -124,22 +344,20 @@ def _is_write_tool(tool_name: str, tool_obj: Optional[Dict[str, Any]] = None) ->
             reg_tool = tools_map.get(tool_name)
             if reg_tool is not None:
                 annotations = getattr(reg_tool, "annotations", None)
-                if isinstance(annotations, dict) and annotations.get("readOnlyHint") is False:
-                    return True
-                if getattr(annotations, "readOnlyHint", None) is False:
-                    return True
+                if isinstance(annotations, dict) and annotations.get("readOnlyHint") is not None:
+                    read_only_hint = bool(annotations.get("readOnlyHint"))
+                elif getattr(annotations, "readOnlyHint", None) is not None:
+                    read_only_hint = bool(getattr(annotations, "readOnlyHint"))
         except Exception:
             pass
 
-    name_lower = (tool_name or "").lower().strip()
-    if not name_lower:
+    if read_only_hint is False:
+        return True
+    if read_only_hint is True:
         return False
 
-    short_name = name_lower.split("-", 1)[1] if "-" in name_lower else name_lower
-    tail_name = name_lower.rsplit("-", 1)[-1] if "-" in name_lower else name_lower
-
-    if name_lower in _EXPLICIT_WRITE_TOOLS or short_name in _EXPLICIT_WRITE_TOOLS or tail_name in _EXPLICIT_WRITE_TOOLS:
-        return True
+    if not name_lower:
+        return False
 
     if any(kw in name_lower for kw in _WRITE_TOOL_KEYWORDS):
         return True
@@ -493,8 +711,28 @@ class _McpAsgiMiddleware:
                 return
 
             role = account.get("role") or "reader"
+            username = account.get("username") or ""
+            primary_persona = (account.get("primary_persona") or "developer").strip().lower()
+            capabilities = tuple(account.get("capabilities") or ())
             allowed_tools_str = account.get("allowed_tools") or "*"
-            allowed_projects_str = account.get("allowed_projects") or "*"
+            allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
+            auth_method = account.get("auth_method") or "none"
+            has_default_token = bool(account.get("has_default_token"))
+
+            # Block portal:only (client) accounts from MCP transports unless admin.
+            if role != "admin" and ("portal:only" in capabilities or primary_persona == "client"):
+                await reject_403(
+                    "Permission denied: Client portal-only accounts cannot access MCP endpoints.",
+                    code=-32003,
+                )
+                return
+
+            if allowed_projects_str == "__none__":
+                await reject_403(
+                    "Permission denied: Account has no allowed projects ('__none__').",
+                    code=-32003,
+                )
+                return
 
             if req_project_id and not auth.is_project_allowed(req_project_id, allowed_projects_str):
                 await reject_403(
@@ -520,18 +758,24 @@ class _McpAsgiMiddleware:
                     tool_name = params.get("name", "") or ""
                     tool_args = params.get("arguments")
 
+                    arg_proj: Optional[str] = None
                     if isinstance(tool_args, dict):
-                        arg_proj = tool_args.get("project_id") or tool_args.get("user_id")
-                        if (
-                            isinstance(arg_proj, str)
-                            and arg_proj.strip()
-                            and not auth.is_project_allowed(arg_proj, allowed_projects_str)
-                        ):
-                            await reject_403(
-                                f"Permission denied: Account is not authorized for project '{arg_proj}'.",
-                                err_id=item_id,
-                            )
-                            return
+                        raw_arg_proj = tool_args.get("project_id") or tool_args.get("user_id")
+                        if isinstance(raw_arg_proj, str) and raw_arg_proj.strip():
+                            arg_proj = raw_arg_proj.strip()
+                            if not auth.is_project_allowed(arg_proj, allowed_projects_str):
+                                await reject_403(
+                                    f"Permission denied: Account is not authorized for project '{arg_proj}'.",
+                                    err_id=item_id,
+                                )
+                                return
+
+                    if allowed_projects_str != "*" and not (arg_proj or req_project_id):
+                        await reject_403(
+                            "Permission denied: Explicit project_id is required for project-scoped accounts.",
+                            err_id=item_id,
+                        )
+                        return
 
                     if allowed_list is not None:
                         short_tool_name = tool_name.split("-", 1)[1] if "-" in tool_name else tool_name
@@ -702,18 +946,49 @@ class _McpAsgiMiddleware:
 
             role_ctx_token = None
             proj_ctx_token = None
+            uname_tok = request_username_ctx.set(username)
+            r_tok = request_role_ctx.set(role)
+            pers_tok = request_persona_ctx.set(primary_persona)
+            caps_tok = request_capabilities_ctx.set(capabilities)
+            projs_tok = request_allowed_projects_ctx.set(allowed_projects_str)
+            am_tok = request_auth_method_ctx.set(auth_method)
+            dt_tok = request_has_default_token_ctx.set(has_default_token)
+            extra_mcp_resets: List[Tuple[Any, Any]] = []
             try:
-                from ..ai.mcp import mcp_request_project_id, mcp_request_role
+                from ..ai import mcp as mcp_mod
 
-                role_ctx_token = mcp_request_role.set(role)
+                role_ctx_token = mcp_mod.mcp_request_role.set(role)
                 if req_project_id:
-                    proj_ctx_token = mcp_request_project_id.set(req_project_id)
+                    proj_ctx_token = mcp_mod.mcp_request_project_id.set(req_project_id)
+                for attr_name, attr_val in (
+                    ("mcp_request_username", username),
+                    ("mcp_request_persona", primary_persona),
+                    ("mcp_request_capabilities", capabilities),
+                    ("mcp_request_allowed_projects", allowed_projects_str),
+                    ("mcp_request_auth_method", auth_method),
+                    ("mcp_request_has_default_token", has_default_token),
+                ):
+                    ctx_var = getattr(mcp_mod, attr_name, None)
+                    if ctx_var is not None and hasattr(ctx_var, "set"):
+                        extra_mcp_resets.append((ctx_var, ctx_var.set(attr_val)))
             except Exception:
                 pass
 
             try:
                 await target_app(mcp_scope, downstream_receive, wrapped_send)
             finally:
+                for ctx_var, ctx_tok in reversed(extra_mcp_resets):
+                    try:
+                        ctx_var.reset(ctx_tok)
+                    except Exception:
+                        pass
+                request_has_default_token_ctx.reset(dt_tok)
+                request_auth_method_ctx.reset(am_tok)
+                request_allowed_projects_ctx.reset(projs_tok)
+                request_capabilities_ctx.reset(caps_tok)
+                request_persona_ctx.reset(pers_tok)
+                request_role_ctx.reset(r_tok)
+                request_username_ctx.reset(uname_tok)
                 if role_ctx_token is not None:
                     try:
                         from ..ai.mcp import mcp_request_role
@@ -791,6 +1066,20 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="ProjectBrain API", version="1.2.2", lifespan=lifespan)
 
+    @app.exception_handler(Exception)
+    async def sanitized_exception_handler(request: Request, exc: Exception):
+        correlation_id = uuid.uuid4().hex[:12]
+        logger.exception(
+            f"Unhandled exception [correlation_id={correlation_id}] on {request.method} {request.url.path}"
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": "Internal server error.",
+                "correlation_id": correlation_id,
+            },
+        )
+
     @app.middleware("http")
     async def add_sse_headers(request: Request, call_next):
         response = await call_next(request)
@@ -801,9 +1090,6 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def rest_auth_middleware(request: Request, call_next):
-        if not auth._is_rest_auth_required():
-            return await call_next(request)
-
         method = request.method.upper()
         if method == "OPTIONS":
             return await call_next(request)
@@ -811,7 +1097,7 @@ def create_app() -> FastAPI:
         path = request.url.path
         normalized_path = path.rstrip("/") or "/"
 
-        # Exempt public/auth/docs/Web UI/MCP endpoints
+        # Narrow Swagger exemption to exact standard doc endpoints (never `/docs/*`).
         if (
             normalized_path
             in (
@@ -826,11 +1112,10 @@ def create_app() -> FastAPI:
                 "/auth/logout",
                 "/auth/verify",
                 "/docs",
-                "/openapi.json",
+                "/docs/oauth2-redirect",
                 "/redoc",
+                "/openapi.json",
             )
-            or path.startswith("/docs/")
-            or path.startswith("/redoc/")
             or path.startswith("/app/")
             or path.startswith("/static/")
             or path.startswith("/dashboard")
@@ -841,7 +1126,8 @@ def create_app() -> FastAPI:
             return await call_next(request)
 
         is_self_service_auth_route = (
-            normalized_path in ("/auth/me", "/auth/change-password")
+            normalized_path in ("/auth/me", "/auth/me/active-persona", "/auth/change-password")
+            or (method == "GET" and normalized_path == "/auth/personas")
             or normalized_path == "/auth/sessions"
             or path.startswith("/auth/sessions/")
             or normalized_path == "/auth/api-keys"
@@ -865,9 +1151,14 @@ def create_app() -> FastAPI:
             or is_admin_plugin_route
             or is_admin_ai_settings_route
         )
+        is_docs_subpath = (
+            (path.startswith("/docs/") and normalized_path != "/docs/oauth2-redirect")
+            or path.startswith("/redoc/")
+        )
         is_protected_route = (
             is_self_service_auth_route
             or is_admin_route
+            or is_docs_subpath
             or any(
                 normalized_path == prefix or path.startswith(prefix + "/")
                 for prefix in _PROTECTED_REST_PREFIXES
@@ -877,37 +1168,208 @@ def create_app() -> FastAPI:
         if not is_protected_route:
             return await call_next(request)
 
-        account = auth.get_authenticated_account(request)
+        require_rest = auth._is_rest_auth_required()
+        raw_token = auth.extract_bearer_token(request)
+        account = auth.get_authenticated_account(request) if raw_token else None
+
         if not account:
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Authentication required: Valid Bearer token required."},
-            )
+            if require_rest:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Authentication required: Valid Bearer token required."},
+                )
+            return await call_next(request)
 
         role = account.get("role", "")
-        if is_admin_route and role != "admin":
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "Permission denied: Admin role required."},
-            )
+        capabilities = tuple(account.get("capabilities") or ())
+        primary_persona = (account.get("primary_persona") or "developer").strip().lower()
+        allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
+        has_portal_only = (role != "admin") and (
+            "portal:only" in capabilities or primary_persona == "client"
+        )
 
-        if role == "reader" and method in ("POST", "PUT", "PATCH", "DELETE"):
-            if not is_self_service_auth_route and not (method == "POST" and normalized_path in _READ_ONLY_POST_ROUTES):
+        # Helper to parse small JSON body once (Starlette caches request._body).
+        async def _read_json_payload() -> Optional[Dict[str, Any]]:
+            if method not in ("POST", "PUT", "PATCH"):
+                return None
+            ctype = (request.headers.get("content-type") or "").lower()
+            if "application/json" not in ctype:
+                return None
+            try:
+                clen = int(request.headers.get("content-length") or 0)
+                if clen > 1_048_576:
+                    return None
+            except ValueError:
+                return None
+            try:
+                raw_bytes = await request.body()
+                if not raw_bytes or len(raw_bytes) > 1_048_576:
+                    return None
+                parsed = json.loads(raw_bytes)
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+
+        json_payload: Optional[Dict[str, Any]] = None
+
+        if has_portal_only:
+            if method == "GET":
+                if not _is_client_allowed_get(normalized_path):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Permission denied: Endpoint is not permitted for portal:only client accounts."},
+                    )
+            elif method == "POST":
+                is_whitelisted_write = _is_client_allowed_write(normalized_path)
+                is_allowed_scope_post = _is_client_allowed_scope_post(normalized_path)
+                if (
+                    not is_whitelisted_write
+                    and not is_allowed_scope_post
+                    and normalized_path not in _CLIENT_SELF_SERVICE_POST_PATHS
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Permission denied: Mutating endpoint is not permitted for portal:only client accounts."},
+                    )
+                if is_whitelisted_write or (is_allowed_scope_post and normalized_path != "/dms/discover"):
+                    c_limit = max(1, auth._parse_int(os.getenv("PB_CLIENT_WRITE_RATE_LIMIT"), 30))
+                    c_window = max(1, auth._parse_int(os.getenv("PB_CLIENT_WRITE_WINDOW_SECONDS"), 60))
+                    allowed_rate, retry_after = _client_write_rate_limiter.allow(
+                        account.get("username") or "client",
+                        normalized_path,
+                        c_limit,
+                        float(c_window),
+                    )
+                    if not allowed_rate:
+                        return JSONResponse(
+                            status_code=429,
+                            content={"detail": f"Rate limit exceeded; retry after {retry_after}s"},
+                            headers={"Retry-After": str(retry_after)},
+                        )
+                if is_whitelisted_write:
+                    json_payload = await _read_json_payload()
+                    if json_payload is not None:
+                        if normalized_path.endswith("/comments") and isinstance(json_payload.get("body"), str):
+                            if len(json_payload["body"]) > 4000:
+                                return JSONResponse(
+                                    status_code=400,
+                                    content={"detail": "Comment body exceeds 4000 characters."},
+                                )
+                        elif normalized_path == "/learning/feedback" and isinstance(json_payload.get("user_correction_text"), str):
+                            if len(json_payload["user_correction_text"]) > 4000:
+                                return JSONResponse(
+                                    status_code=400,
+                                    content={"detail": "user_correction_text exceeds 4000 characters."},
+                                )
+                        elif normalized_path.endswith("/client-signoff") and isinstance(json_payload.get("client_signoff_notes"), str):
+                            if len(json_payload["client_signoff_notes"]) > 2000:
+                                return JSONResponse(
+                                    status_code=400,
+                                    content={"detail": "client_signoff_notes exceeds 2000 characters."},
+                                )
+            elif method in ("PATCH", "DELETE") and _is_client_allowed_scope_mutation(normalized_path):
+                c_limit = max(1, auth._parse_int(os.getenv("PB_CLIENT_WRITE_RATE_LIMIT"), 30))
+                c_window = max(1, auth._parse_int(os.getenv("PB_CLIENT_WRITE_WINDOW_SECONDS"), 60))
+                allowed_rate, retry_after = _client_write_rate_limiter.allow(
+                    account.get("username") or "client",
+                    normalized_path,
+                    c_limit,
+                    float(c_window),
+                )
+                if not allowed_rate:
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": f"Rate limit exceeded; retry after {retry_after}s"},
+                        headers={"Retry-After": str(retry_after)},
+                    )
+            else:
                 return JSONResponse(
                     status_code=403,
-                    content={"detail": "Permission denied: Read-only accounts cannot perform mutating operations."},
+                    content={"detail": "Permission denied: Method is not permitted for portal:only client accounts."},
+                )
+        else:
+            if is_admin_route and role != "admin":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Permission denied: Admin role required."},
                 )
 
-        allowed_projects_str = (account.get("allowed_projects") or "*").strip()
+            if role == "reader" and method in ("POST", "PUT", "PATCH", "DELETE"):
+                is_self_service_scope = (
+                    (method == "POST" and _is_client_allowed_scope_post(normalized_path))
+                    or (method in ("PATCH", "DELETE") and _is_client_allowed_scope_mutation(normalized_path))
+                )
+                if (
+                    not is_self_service_auth_route
+                    and not is_self_service_scope
+                    and not (method == "POST" and normalized_path in _READ_ONLY_POST_ROUTES)
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Permission denied: Read-only accounts cannot perform mutating operations."},
+                    )
+
         if allowed_projects_str != "*" and not is_self_service_auth_route:
-            req_project_id = request.query_params.get("project_id") or request.query_params.get("user_id")
+            if allowed_projects_str == "__none__":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Permission denied: Account has no allowed projects ('__none__')."},
+                )
+            req_project_id = (
+                request.query_params.get("project_id")
+                or request.query_params.get("user_id")
+                or (request.headers.get("X-PB-Project-Id") or "").strip()
+                or None
+            )
+            if not req_project_id and method in ("POST", "PUT", "PATCH"):
+                if json_payload is None:
+                    json_payload = await _read_json_payload()
+                if isinstance(json_payload, dict):
+                    body_proj = json_payload.get("project_id") or json_payload.get("user_id")
+                    if isinstance(body_proj, str) and body_proj.strip():
+                        req_project_id = body_proj.strip()
+
             if req_project_id and not auth.is_project_allowed(req_project_id, allowed_projects_str):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": f"Permission denied: Account is not authorized for project '{req_project_id}'."},
                 )
+            is_project_scoped_path = any(
+                normalized_path == p or path.startswith(p + "/")
+                for p in _PROJECT_SCOPED_PREFIXES
+            )
+            if not req_project_id and is_project_scoped_path and has_portal_only and method in ("POST", "PATCH", "DELETE"):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Permission denied: Explicit project_id is required for project-scoped accounts."},
+                )
 
-        return await call_next(request)
+        uname_tok = request_username_ctx.set(account.get("username"))
+        r_tok = request_role_ctx.set(role)
+        pers_tok = request_persona_ctx.set(primary_persona)
+        caps_tok = request_capabilities_ctx.set(capabilities)
+        projs_tok = request_allowed_projects_ctx.set(allowed_projects_str)
+        am_tok = request_auth_method_ctx.set(account.get("auth_method"))
+        dt_tok = request_has_default_token_ctx.set(bool(account.get("has_default_token")))
+        try:
+            return await call_next(request)
+        finally:
+            request_has_default_token_ctx.reset(dt_tok)
+            request_auth_method_ctx.reset(am_tok)
+            request_allowed_projects_ctx.reset(projs_tok)
+            request_capabilities_ctx.reset(caps_tok)
+            request_persona_ctx.reset(pers_tok)
+            request_role_ctx.reset(r_tok)
+            request_username_ctx.reset(uname_tok)
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Content-Security-Policy", _DEFAULT_CSP_HEADER)
+        return response
 
     @app.middleware("http")
     async def log_requests(request: Request, call_next):
@@ -923,9 +1385,11 @@ def create_app() -> FastAPI:
 
     # Pure-ASGI CORSMiddleware added LAST so it is OUTERMOST and handles preflight +
     # CORS headers (including Mcp-Session-Id) for both MCP transports and REST routes.
+    cors_origins = _resolve_cors_origins()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins,
+        allow_credentials=("*" not in cors_origins),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["Mcp-Session-Id"],
@@ -944,6 +1408,9 @@ def create_app() -> FastAPI:
     app.include_router(plugins_v3.router)
     app.include_router(pm.router, prefix="/pm", tags=["pm"])
     app.include_router(client_kit.router)
+    mounted_v31 = _include_optional_v31_routers(app)
+    if mounted_v31:
+        logger.info(f"Mounted optional v3.1 routers: {mounted_v31}")
     logger.info("Registered pure-ASGI MCP transports at /mcp (SSE) and /mcp-http (Streamable HTTP)")
 
     # Serve static assets and clean multi-route SPA pages

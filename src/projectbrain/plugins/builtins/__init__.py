@@ -113,6 +113,30 @@ try:
 except Exception:  # pragma: no cover
     pass
 
+# 5. Tracker Bridge plugins (TASK-V31-13)
+try:
+    from .tracker_bridges import (
+        GitHubIssuesTrackerPlugin,
+        GitLabIssuesTrackerPlugin,
+        JiraTrackerPlugin,
+        LinearTrackerPlugin,
+        OpenProjectTrackerPlugin,
+    )
+
+    _BUILTIN_PLUGIN_CLASSES.extend(
+        [
+            OpenProjectTrackerPlugin,
+            JiraTrackerPlugin,
+            LinearTrackerPlugin,
+            GitHubIssuesTrackerPlugin,
+            GitLabIssuesTrackerPlugin,
+        ]
+    )
+except Exception:  # pragma: no cover
+    pass
+
+BUILTIN_PLUGIN_CLASSES = _BUILTIN_PLUGIN_CLASSES
+
 
 def get_all_builtin_plugins() -> List[BasePlugin]:
     """Instantiate and return all available built-in plugins."""

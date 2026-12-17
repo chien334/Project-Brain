@@ -733,6 +733,12 @@ async def test_fastmcp_topology_tool_and_rest_rbac(
         },
     )
     assert res_reader.status_code == 200, res_reader.text
+    res_reader_prof = client.put(
+        "/auth/personas/topo_reader",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+    )
+    assert res_reader_prof.status_code == 200, res_reader_prof.text
     res_collab = client.post(
         "/auth/accounts",
         json={

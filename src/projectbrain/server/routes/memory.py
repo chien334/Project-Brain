@@ -1,13 +1,22 @@
+import inspect
 import json
 import os
-from fastapi import APIRouter, HTTPException, Body
+from fastapi import APIRouter, HTTPException, Body, Request
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel
+from ...core.tenant_manager import (
+    _effective_root_branch,
+    is_multi_db_enabled,
+    parse_tenant_spec,
+    tenant_manager,
+)
+from ...graphify_engine import doc_governance, doc_scope_engine
 from ...main import Memory
 from ...memory.hsg import (
     invalidate_query_cache,
     resolve_cross_source_relations_summary,
 )
+from . import auth
 
 mem = Memory()
 
@@ -41,6 +50,10 @@ class SearchMemoryRequest(BaseModel):
     include_shared_docs: bool = True
     relation_depth: int = 1
     relation_types: Optional[List[str]] = None
+    working_set_id: Optional[str] = None
+    doc_keys: Optional[List[str]] = None
+    denied_doc_keys: Optional[List[str]] = None
+    use_active_working_set: bool = False
 
 
 class DeleteAllRequest(BaseModel):
@@ -68,12 +81,34 @@ async def add_memory(req: AddMemoryRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _has_active_doc_acl(project_id: str) -> bool:
+    policy = doc_governance.get_governance_policy(project_id)
+    if bool(policy.get("enforce_doc_acl")):
+        return True
+    eff_root = _effective_root_branch()
+    if is_multi_db_enabled() and not tenant_manager.has_branch(project_id, eff_root):
+        return False
+    return len(doc_scope_engine.list_document_access_rules(project_id, include_expired=False)) > 0
+
+
+def _filter_supported_kwargs(fn: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
+
+
 @router.post("/search")
-async def search_memory(req: SearchMemoryRequest):
+async def search_memory(req: SearchMemoryRequest, request: Request = None):
     try:
         import logging
         logger = logging.getLogger("server")
-        logger.info(f"User '{req.author or 'anonymous'}' searched: '{req.query}' on project '{req.user_id or 'all'}'")
+        account = auth.get_authenticated_account(request) if request is not None else None
+        actor_name = (account or {}).get("username") or req.author or "anonymous"
+        logger.info(f"User '{actor_name}' searched: '{req.query}' on project '{req.user_id or 'all'}'")
 
         filters = dict(req.filters or {})
         eff_source_id = (
@@ -87,6 +122,109 @@ async def search_memory(req: SearchMemoryRequest):
         eff_rel_depth = int(filters.pop("relation_depth", req.relation_depth))
         eff_rel_types = filters.pop("relation_types", req.relation_types)
 
+        raw_req_doc_keys = (
+            req.doc_keys if req.doc_keys is not None else filters.pop("doc_keys", None)
+        )
+        if isinstance(raw_req_doc_keys, str):
+            req_doc_keys: Optional[List[str]] = (
+                [raw_req_doc_keys.strip()] if raw_req_doc_keys.strip() else []
+            )
+        else:
+            req_doc_keys = raw_req_doc_keys
+
+        raw_req_denied = (
+            req.denied_doc_keys
+            if req.denied_doc_keys is not None
+            else filters.pop("denied_doc_keys", None)
+        )
+        if isinstance(raw_req_denied, str):
+            req_denied_doc_keys: Optional[List[str]] = (
+                [raw_req_denied.strip()] if raw_req_denied.strip() else []
+            )
+        else:
+            req_denied_doc_keys = raw_req_denied
+
+        eff_ws_id = (
+            req.working_set_id.strip()
+            if req.working_set_id and req.working_set_id.strip()
+            else None
+        )
+        fields_set = (
+            req.model_fields_set
+            if hasattr(req, "model_fields_set")
+            else getattr(req, "__fields_set__", set())
+        )
+        if "use_active_working_set" in fields_set:
+            eff_use_active_ws = bool(req.use_active_working_set)
+        else:
+            eff_use_active_ws = bool(req.use_active_working_set) or (account is not None)
+
+        raw_uid = (req.user_id or "").strip()
+        base_proj: Optional[str] = None
+        eff_branch = _effective_root_branch()
+        scope_source_id = eff_source_id
+        if raw_uid and raw_uid not in ("%", "*", "all"):
+            explicit_br = str(filters.get("branch") or "").strip() or None
+            base_proj, parsed_src, parsed_br = parse_tenant_spec(
+                raw_uid,
+                default_branch=explicit_br or eff_branch,
+                default_source=eff_source_id,
+            )
+            eff_branch = explicit_br or parsed_br or eff_branch
+            if eff_source_id is None and parsed_src is not None:
+                scope_source_id = parsed_src
+
+        active_scope: Optional[Dict[str, Any]] = None
+        eff_doc_keys: Optional[List[str]] = req_doc_keys
+        eff_denied_doc_keys: Optional[List[str]] = req_denied_doc_keys
+
+        should_scope = bool(base_proj) and (
+            eff_ws_id is not None
+            or req_doc_keys is not None
+            or eff_use_active_ws
+            or account is not None
+            or _has_active_doc_acl(base_proj)  # type: ignore[arg-type]
+        )
+        if should_scope and base_proj:
+            is_client = bool(
+                account
+                and str(account.get("role") or "").strip().lower() != "admin"
+                and (
+                    ("portal:only" in set(account.get("capabilities") or ()))
+                    or str(account.get("primary_persona") or "").strip().lower() == "client"
+                )
+            )
+            active_scope = doc_scope_engine.resolve_effective_doc_scope(
+                base_proj,
+                username=str((account or {}).get("username") or "anonymous").strip() or "anonymous",
+                role=str((account or {}).get("role") or "collaborator").strip().lower()
+                or "collaborator",
+                persona=str((account or {}).get("primary_persona") or "developer").strip().lower()
+                or "developer",
+                branch=eff_branch,
+                source_id=scope_source_id,
+                working_set_id=eff_ws_id,
+                doc_keys=req_doc_keys,
+                use_active_working_set=eff_use_active_ws,
+                approved_only=is_client,
+            )
+            eff_doc_keys = active_scope["allowed_doc_keys"]
+            merged_denied = sorted(
+                {str(k).strip() for k in (active_scope.get("denied_doc_keys") or []) if str(k).strip()}
+                | {str(k).strip() for k in (req_denied_doc_keys or []) if str(k).strip()}
+            )
+            if eff_doc_keys is not None and merged_denied:
+                denied_set = set(merged_denied)
+                eff_doc_keys = [k for k in eff_doc_keys if k not in denied_set]
+            eff_denied_doc_keys = merged_denied or None
+
+        scope_kwargs = _filter_supported_kwargs(
+            mem.search,
+            {
+                "doc_keys": eff_doc_keys,
+                "denied_doc_keys": eff_denied_doc_keys,
+            },
+        )
         results = await mem.search(
             req.query,
             user_id=req.user_id,
@@ -95,6 +233,7 @@ async def search_memory(req: SearchMemoryRequest):
             include_shared_docs=eff_include_shared,
             relation_depth=eff_rel_depth,
             relation_types=eff_rel_types,
+            **scope_kwargs,
             **filters,
         )
         cross_source_relations = resolve_cross_source_relations_summary(
@@ -108,7 +247,16 @@ async def search_memory(req: SearchMemoryRequest):
         return {
             "results": results,
             "cross_source_relations": cross_source_relations,
+            "active_scope": active_scope,
         }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

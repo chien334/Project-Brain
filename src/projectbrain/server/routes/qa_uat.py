@@ -1,0 +1,1442 @@
+"""M5 QC/UAT, Diff-to-Testcase & Unified RCA REST Routes (`/qa/*`) for Project-Brain v3.1.0."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from ...ai.runtime_settings import lookup_project_graph_matches
+from ...core.db import db
+from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, qc_uat
+from ..security_guards import (
+    sanitize_download_filename,
+    sanitize_project_slug,
+    sanitize_spreadsheet_cell,
+)
+from . import auth
+from .pm import _filter_graph_nodes_by_doc_scope
+
+logger = logging.getLogger("server.routes.qa_uat")
+
+router = APIRouter(prefix="/qa", tags=["qa"])
+
+
+# ---------------------------------------------------------------------------
+# Request Models
+# ---------------------------------------------------------------------------
+
+
+class CreateUATCycleRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    name: Optional[str] = None
+    title: Optional[str] = None
+    release_tag: Optional[str] = None
+    baseline_tag: Optional[str] = None
+    branch: str = "main"
+    cycle_type: str = "uat"
+    parent_cycle_id: Optional[str] = None
+    cycle_code: Optional[str] = None
+    source_id: str = "__default__"
+    doc_key: Optional[str] = None
+    doc_version: Optional[str] = None
+    status: str = "planned"
+    owner_username: Optional[str] = None
+
+
+class CloneUATCycleRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    name: Optional[str] = None
+    mode: str = "retest_failed_and_impacted"
+    new_release_tag: Optional[str] = None
+    impacted_requirement_ids: Optional[List[str]] = None
+
+
+class SignoffUATCycleRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    decision: str = "signed_off"
+    force_override: bool = False
+    notes: str = ""
+
+
+class CreateUATExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    priority: str = "P1"
+    severity: str = "medium"
+    requirement_id: Optional[str] = None
+    test_intent_id: Optional[str] = None
+    expected_result: str = ""
+    steps: Optional[List[Any]] = None
+    status: str = "pending"
+    actual_result: str = ""
+    notes: str = ""
+    evidence_artifact_ids: Optional[List[str]] = None
+    evidence_uri: Optional[str] = None
+    rca_incident_id: Optional[str] = None
+    external_ticket_ref: Optional[str] = None
+    fix_commit_sha: Optional[str] = None
+    executed_by: Optional[str] = None
+
+
+class UpdateUATExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    status: Optional[str] = None
+    actual_result: Optional[str] = None
+    evidence_uri: Optional[str] = None
+    evidence_artifact_ids: Optional[List[str]] = None
+    rca_incident_id: Optional[str] = None
+    external_ticket_ref: Optional[str] = None
+    fix_commit_sha: Optional[str] = None
+    executed_by: Optional[str] = None
+    notes: Optional[str] = None
+    priority: Optional[str] = None
+    severity: Optional[str] = None
+
+
+class SuggestTestcasesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    doc_key: Optional[str] = None
+    from_version: Optional[str] = None
+    to_version: Optional[str] = None
+    branch: str = "main"
+    source_id: Optional[str] = None
+    raw_diff: Optional[str] = None
+    diff_text: Optional[str] = None
+    diff_result: Optional[Dict[str, Any]] = None
+    changed_units: Optional[List[Dict[str, Any]]] = None
+    use_llm: bool = True
+    max_cases: int = 30
+
+
+class GenerateTestcasesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    doc_key: Optional[str] = None
+    doc_keys: Optional[List[str]] = None
+    doc_versions: Optional[Dict[str, str]] = None
+    from_version: Optional[str] = None
+    to_version: Optional[str] = None
+    branch: str = "main"
+    source_id: Optional[str] = None
+    prompt: str = ""
+    include_source_code: bool = True
+    working_set_id: Optional[str] = None
+    use_active_working_set: bool = True
+    use_llm: bool = True
+    max_cases: int = 25
+    target_cycle_id: Optional[str] = None
+    auto_add_to_cycle: bool = False
+
+
+class ExportTestcasesXlsxRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    title: str = "QC Testcases"
+    testcases: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class UpdateRCAIncidentRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    status: Optional[str] = None
+    severity: Optional[str] = None
+    external_ticket_ref: Optional[str] = None
+    uat_execution_id: Optional[str] = None
+    resolved_at: Optional[int] = None
+
+
+class PushRCATicketRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    tracker_id: Optional[str] = None
+    provider: Optional[str] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+    project_ref: Optional[str] = None
+    labels: Optional[List[str]] = None
+    uat_execution_id: Optional[str] = None
+    status: Optional[str] = "triaged"
+    payload: Optional[Dict[str, Any]] = None
+
+
+# ---------------------------------------------------------------------------
+# Security, Validation & Error Sanitization Helpers
+# ---------------------------------------------------------------------------
+
+
+def _check_read_only() -> None:
+    """Raise 403 Forbidden if server is running in Read-Only mode."""
+    if (
+        os.getenv("PB_READ_ONLY", "false").lower() in ("true", "1", "yes")
+        or os.getenv("OM_READ_ONLY", "false").lower() in ("true", "1", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operation not permitted: Server is running in Read-Only mode.",
+        )
+
+
+def _require_project_id(project_id: Optional[str]) -> str:
+    proj = str(project_id or "").strip()
+    if not proj:
+        raise HTTPException(status_code=400, detail="project_id is required")
+    return proj
+
+
+def _authorize_qa(
+    request: Request,
+    *,
+    min_role: str,
+    project_id: Optional[str],
+    capability: Optional[str] = None,
+    source_id: Optional[str] = None,
+    block_default_seed_token: bool = False,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    proj = _require_project_id(project_id)
+    eff_source = str(source_id).strip() or None if source_id is not None else None
+    account = auth._require_capability(
+        request,
+        min_role=min_role,
+        capability=capability,
+        project_id=proj,
+        source_id=eff_source,
+        block_default_seed_token=block_default_seed_token,
+    )
+    if account is not None:
+        role = (account.get("role") or "").strip().lower()
+        caps = set(account.get("capabilities") or [])
+        persona = (account.get("primary_persona") or "").strip().lower()
+        if role != "admin" and ("portal:only" in caps or persona == "client"):
+            detail = "Permission denied: Client portal-only accounts cannot access QA/UAT endpoints."
+            auth._record_capability_denial(
+                account,
+                request,
+                project_id=proj,
+                source_id=eff_source,
+                reason="portal_only_blocked",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+    return proj, account
+
+
+def _actor_meta(account: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not account:
+        return {
+            "actor_username": "system",
+            "actor_role": "collaborator",
+            "actor_persona": "qc",
+            "auth_method": "internal",
+            "has_default_token": False,
+        }
+    return {
+        "actor_username": str(account.get("username") or "system"),
+        "actor_role": str(account.get("role") or "collaborator"),
+        "actor_persona": str(account.get("primary_persona") or "qc"),
+        "auth_method": str(account.get("auth_method") or "internal"),
+        "has_default_token": bool(account.get("has_default_token")),
+    }
+
+
+def _sanitized_error_response(exc: Exception, context: str) -> JSONResponse:
+    correlation_id = uuid.uuid4().hex[:12]
+    logger.exception(
+        "Unhandled error in qa_uat route '%s' [correlation_id=%s]",
+        context,
+        correlation_id,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error.",
+            "correlation_id": correlation_id,
+        },
+    )
+
+
+def _handle_domain_error(exc: Exception, context: str) -> JSONResponse:
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, (qc_uat.ConflictError, doc_governance.ConflictError)):
+        raise HTTPException(status_code=409, detail=str(exc))
+    if isinstance(
+        exc,
+        (qc_uat.GovernancePermissionError, doc_governance.GovernancePermissionError, PermissionError),
+    ):
+        raise HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, (qc_uat.NotFoundError, doc_governance.NotFoundError, LookupError)):
+        msg = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        raise HTTPException(status_code=404, detail=msg)
+    if isinstance(exc, (qc_uat.ValidationError, doc_governance.ValidationError, ValueError)):
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _sanitized_error_response(exc, context)
+
+
+_PRIORITY_TO_SEVERITY: Dict[str, str] = {
+    "P0": "critical",
+    "P1": "high",
+    "P2": "medium",
+    "P3": "low",
+}
+
+
+def _merge_qa_doc_keys(
+    doc_key: Optional[str],
+    doc_keys: Optional[List[str]],
+    doc_versions: Optional[Dict[str, str]],
+) -> Optional[List[str]]:
+    merged: List[str] = []
+    seen: Set[str] = set()
+    candidates: List[Any] = []
+    if doc_key:
+        candidates.append(doc_key)
+    if doc_keys:
+        candidates.extend(doc_keys)
+    if isinstance(doc_versions, dict):
+        candidates.extend(doc_versions.keys())
+    for raw in candidates:
+        dk = str(raw or "").strip()
+        if dk and dk not in seen:
+            seen.add(dk)
+            merged.append(dk)
+    return merged or None
+
+
+def _resolve_latest_doc_version(
+    project_id: str,
+    doc_key: str,
+    *,
+    branch: str,
+    source_id: Optional[str],
+) -> Optional[str]:
+    try:
+        rows = doc_versioning.list_document_versions(
+            project_id=project_id,
+            doc_key=doc_key,
+            branch=branch,
+            source_id=source_id,
+            include_archived=False,
+        )
+        if not rows and source_id is not None:
+            rows = doc_versioning.list_document_versions(
+                project_id=project_id,
+                doc_key=doc_key,
+                branch=branch,
+                source_id=None,
+                include_archived=False,
+            )
+    except Exception:
+        return None
+    if not rows:
+        return None
+    for r in rows:
+        if str(r.get("status") or "").strip().lower() == "active":
+            ver = str(r.get("version") or "").strip()
+            if ver:
+                return ver
+    first_ver = str(rows[0].get("version") or "").strip()
+    return first_ver or None
+
+
+def _stringify_preconditions(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        clean = raw.strip()
+        return [clean] if clean else []
+    if isinstance(raw, list):
+        out: List[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                txt = str(item.get("description") or item.get("text") or item.get("type") or "").strip()
+                if txt:
+                    out.append(txt)
+            elif item is not None:
+                txt = str(item).strip()
+                if txt:
+                    out.append(txt)
+        return out
+    return [str(raw).strip()] if str(raw).strip() else []
+
+
+def _stringify_steps(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        clean = raw.strip()
+        return [clean] if clean else []
+    if isinstance(raw, list):
+        out: List[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                target = str(
+                    item.get("target_intent")
+                    or item.get("description")
+                    or item.get("step")
+                    or item.get("action")
+                    or ""
+                ).strip()
+                action = str(item.get("action") or "").strip()
+                if action and target and target.lower() != action.lower():
+                    out.append(f"[{action}] {target}")
+                elif target:
+                    out.append(target)
+            elif item is not None:
+                txt = str(item).strip()
+                if txt:
+                    out.append(txt)
+        return out
+    return [str(raw).strip()] if str(raw).strip() else []
+
+
+def _derive_expected_result(raw_tc: Dict[str, Any]) -> str:
+    explicit = str(raw_tc.get("expected_result") or "").strip()
+    if explicit:
+        return explicit
+    assertions = raw_tc.get("expected_oracle_assertions")
+    parts: List[str] = []
+    if isinstance(assertions, list):
+        for a in assertions:
+            if isinstance(a, dict):
+                atype = str(a.get("assertion_type") or "").strip()
+                val = a.get("expected_value")
+                if val is not None and str(val).strip():
+                    if atype == "api_status":
+                        parts.append(f"HTTP {val}")
+                    elif atype:
+                        parts.append(f"{atype}: {val}")
+                    else:
+                        parts.append(str(val))
+            elif a is not None and str(a).strip():
+                parts.append(str(a).strip())
+    if parts:
+        return "; ".join(parts)
+    # Fallback to assert step or description
+    steps = raw_tc.get("steps")
+    if isinstance(steps, list):
+        for st in reversed(steps):
+            if isinstance(st, dict) and str(st.get("action") or "").lower() == "assert":
+                txt = str(st.get("target_intent") or "").strip()
+                if txt:
+                    return txt
+    return str(raw_tc.get("description") or "Operation completes as specified").strip()
+
+
+def _derive_category(raw_tc: Dict[str, Any]) -> str:
+    explicit = str(raw_tc.get("category") or "").strip().lower()
+    if explicit:
+        return explicit
+    tags = [str(t).strip().lower() for t in (raw_tc.get("tags") or []) if str(t).strip()]
+    if "table_driven" in tags:
+        return "boundary_table"
+    if "boundary" in tags or "negative" in tags:
+        return "boundary_negative"
+    if "happy_path" in tags:
+        return "happy_path"
+    return "functional"
+
+
+def _normalize_generated_testcase(
+    raw_tc: Dict[str, Any],
+    *,
+    default_doc_key: Optional[str],
+    default_doc_version: Optional[str],
+    source_symbols: List[str],
+) -> Dict[str, Any]:
+    prio = str(raw_tc.get("priority") or "P1").strip().upper()
+    if prio not in qc_uat.VALID_EXECUTION_PRIORITIES:
+        prio = "P1"
+
+    raw_sev = str(raw_tc.get("severity") or "").strip().lower()
+    sev = raw_sev if raw_sev in qc_uat.VALID_SEVERITIES else _PRIORITY_TO_SEVERITY.get(prio, "medium")
+
+    tc_symbols: List[str] = []
+    seen_sym: Set[str] = set()
+    for s in list(raw_tc.get("source_symbols") or []) + list(source_symbols or []):
+        clean_s = str(s or "").strip()
+        if clean_s and clean_s not in seen_sym:
+            seen_sym.add(clean_s)
+            tc_symbols.append(clean_s)
+
+    doc_key = str(raw_tc.get("doc_key") or default_doc_key or "").strip() or None
+    doc_version = str(raw_tc.get("doc_version") or default_doc_version or "").strip() or None
+
+    normalized = dict(raw_tc)
+    normalized.update(
+        {
+            "title": str(raw_tc.get("title") or "Untitled Testcase").strip(),
+            "priority": prio,
+            "severity": sev,
+            "category": _derive_category(raw_tc),
+            "preconditions": _stringify_preconditions(raw_tc.get("preconditions")),
+            "steps": _stringify_steps(raw_tc.get("steps")),
+            "expected_result": _derive_expected_result(raw_tc),
+            "doc_key": doc_key,
+            "doc_version": doc_version,
+            "source_symbols": tc_symbols,
+        }
+    )
+    return normalized
+
+
+def _format_cell_lines(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        lines: List[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                txt = str(
+                    item.get("target_intent")
+                    or item.get("description")
+                    or item.get("step")
+                    or item.get("action")
+                    or ""
+                ).strip()
+                if txt:
+                    lines.append(txt)
+            elif item is not None:
+                txt = str(item)
+                if txt:
+                    lines.append(txt)
+        return "\n".join(lines)
+    return str(value)
+
+
+def _build_testcases_xlsx(title: str, testcases: List[Dict[str, Any]]) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Testcases"
+
+    headers = [
+        "#",
+        "Title",
+        "Priority",
+        "Severity",
+        "Category",
+        "Preconditions",
+        "Steps",
+        "Expected Result",
+        "Doc Ref",
+    ]
+    ws.append(headers)
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+
+    body_align = Alignment(horizontal="left", vertical="top", wrap_text=True)
+    for idx, tc in enumerate(testcases or [], start=1):
+        if not isinstance(tc, dict):
+            continue
+        doc_ref = str(tc.get("doc_ref") or "").strip()
+        if not doc_ref:
+            dk = str(tc.get("doc_key") or "").strip()
+            ver = str(tc.get("doc_version") or "").strip()
+            doc_ref = f"{dk}@{ver}" if (dk and ver) else dk
+
+        row_values = [
+            idx,
+            sanitize_spreadsheet_cell(str(tc.get("title") or "")),
+            sanitize_spreadsheet_cell(str(tc.get("priority") or "P1")),
+            sanitize_spreadsheet_cell(str(tc.get("severity") or "medium")),
+            sanitize_spreadsheet_cell(str(tc.get("category") or "functional")),
+            sanitize_spreadsheet_cell(_format_cell_lines(tc.get("preconditions"))),
+            sanitize_spreadsheet_cell(_format_cell_lines(tc.get("steps"))),
+            sanitize_spreadsheet_cell(str(tc.get("expected_result") or "")),
+            sanitize_spreadsheet_cell(doc_ref),
+        ]
+        ws.append(row_values)
+        row_num = ws.max_row
+        for col_idx in range(1, len(headers) + 1):
+            ws.cell(row=row_num, column=col_idx).alignment = body_align
+
+    ws.freeze_panes = "A2"
+    col_widths = {
+        "A": 6,
+        "B": 38,
+        "C": 10,
+        "D": 12,
+        "E": 18,
+        "F": 32,
+        "G": 46,
+        "H": 36,
+        "I": 24,
+    }
+    for col_letter, width in col_widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    wb.properties.title = sanitize_spreadsheet_cell(str(title or "QC Testcases"))
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# UAT Cycle Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/uat/cycles")
+async def get_uat_cycles(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    release_tag: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    branch: Optional[str] = Query(default=None),
+    cycle_type: Optional[str] = Query(default=None),
+):
+    """List UAT cycles for a project with optional filters."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        cycles = qc_uat.list_uat_cycles(
+            project_id=proj,
+            release_tag=release_tag,
+            status=status,
+            branch=branch,
+            cycle_type=cycle_type,
+        )
+        return {"project_id": proj, "cycles": cycles, "total": len(cycles)}
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_uat_cycles")
+
+
+@router.post("/uat/cycles")
+async def post_uat_cycle(req: CreateUATCycleRequest, request: Request):
+    """Create a new UAT/Regression/Smoke/Release-Gate cycle."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="uat:write",
+        project_id=req.project_id,
+        source_id=req.source_id,
+    )
+    actor = _actor_meta(account)
+    eff_name = (req.name if req.name is not None else req.title) or ""
+    try:
+        cycle = qc_uat.create_uat_cycle(
+            project_id=proj,
+            name=eff_name,
+            release_tag=req.release_tag,
+            branch=req.branch,
+            cycle_type=req.cycle_type,
+            baseline_tag=req.baseline_tag,
+            parent_cycle_id=req.parent_cycle_id,
+            actor_username=actor["actor_username"],
+            cycle_code=req.cycle_code,
+            source_id=req.source_id,
+            doc_key=req.doc_key,
+            doc_version=req.doc_version,
+            status=req.status,
+            owner_username=req.owner_username,
+            actor_role=actor["actor_role"],
+            actor_persona=actor["actor_persona"],
+            auth_method=actor["auth_method"],
+        )
+        return {**cycle, "cycle": cycle}
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_uat_cycle")
+
+
+@router.get("/uat/cycles/{cycle_id}")
+async def get_uat_cycle_detail(
+    cycle_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    include_executions: bool = Query(default=False),
+):
+    """Fetch a single UAT cycle scoped to `project_id`."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        cycle = qc_uat.get_uat_cycle(proj, cycle_id)
+        if cycle is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"UAT cycle '{cycle_id}' not found in project '{proj}'",
+            )
+        out = {**cycle, "cycle": cycle}
+        if include_executions:
+            execs = qc_uat.list_uat_executions(proj, cycle_id)
+            out["executions"] = execs
+        return out
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_uat_cycle_detail")
+
+
+@router.post("/uat/cycles/{cycle_id}/clone")
+async def post_clone_uat_cycle(
+    cycle_id: str,
+    req: CloneUATCycleRequest,
+    request: Request,
+):
+    """Clone an existing UAT cycle for regression/retest loops."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="uat:write",
+        project_id=req.project_id,
+    )
+    actor = _actor_meta(account)
+    try:
+        cloned = qc_uat.clone_uat_cycle(
+            project_id=proj,
+            source_cycle_id=cycle_id,
+            name=req.name or "",
+            mode=req.mode,
+            new_release_tag=req.new_release_tag,
+            impacted_requirement_ids=req.impacted_requirement_ids,
+            actor_username=actor["actor_username"],
+            actor_role=actor["actor_role"],
+            actor_persona=actor["actor_persona"],
+            auth_method=actor["auth_method"],
+        )
+        return {**cloned, "cycle": cloned}
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_clone_uat_cycle")
+
+
+@router.post("/uat/cycles/{cycle_id}/signoff")
+async def post_signoff_uat_cycle(
+    cycle_id: str,
+    req: SignoffUATCycleRequest,
+    request: Request,
+):
+    """Internal QC sign-off on a UAT cycle (enforces P0 gate & seed-token block)."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="uat:signoff",
+        project_id=req.project_id,
+        block_default_seed_token=True,
+    )
+    actor = _actor_meta(account)
+    try:
+        updated = qc_uat.signoff_uat_cycle(
+            project_id=proj,
+            cycle_id=cycle_id,
+            actor_username=actor["actor_username"],
+            decision=req.decision,
+            force_override=req.force_override,
+            notes=req.notes,
+            has_default_token=actor["has_default_token"],
+            actor_role=actor["actor_role"],
+            actor_persona=actor["actor_persona"],
+            auth_method=actor["auth_method"],
+        )
+        return {**updated, "cycle": updated}
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_signoff_uat_cycle")
+
+
+# ---------------------------------------------------------------------------
+# UAT Execution Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/uat/cycles/{cycle_id}/executions")
+async def get_uat_cycle_executions(
+    cycle_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    status: Optional[str] = Query(default=None),
+    priority: Optional[str] = Query(default=None),
+):
+    """List UAT executions within a cycle."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        cycle = qc_uat.get_uat_cycle(proj, cycle_id)
+        if cycle is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"UAT cycle '{cycle_id}' not found in project '{proj}'",
+            )
+        executions = qc_uat.list_uat_executions(
+            project_id=proj,
+            cycle_id=cycle_id,
+            status=status,
+            priority=priority,
+        )
+        return {
+            "project_id": proj,
+            "cycle_id": cycle_id,
+            "executions": executions,
+            "total": len(executions),
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_uat_cycle_executions")
+
+
+@router.post("/uat/cycles/{cycle_id}/executions")
+async def post_uat_cycle_execution(
+    cycle_id: str,
+    req: CreateUATExecutionRequest,
+    request: Request,
+):
+    """Add an execution case to a UAT cycle."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="uat:write",
+        project_id=req.project_id,
+    )
+    actor = _actor_meta(account)
+    eff_exec_by = req.executed_by
+    if eff_exec_by is None and account is not None and (req.status or "pending").lower() != "pending":
+        eff_exec_by = actor["actor_username"]
+    try:
+        created = qc_uat.add_uat_execution(
+            project_id=proj,
+            cycle_id=cycle_id,
+            title=req.title,
+            priority=req.priority,
+            severity=req.severity,
+            requirement_id=req.requirement_id,
+            test_intent_id=req.test_intent_id,
+            expected_result=req.expected_result,
+            steps=req.steps,
+            status=req.status,
+            actual_result=req.actual_result,
+            notes=req.notes,
+            evidence_artifact_ids=req.evidence_artifact_ids,
+            evidence_uri=req.evidence_uri,
+            rca_incident_id=req.rca_incident_id,
+            external_ticket_ref=req.external_ticket_ref,
+            fix_commit_sha=req.fix_commit_sha,
+            executed_by=eff_exec_by,
+        )
+        return {**created, "execution": created}
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_uat_cycle_execution")
+
+
+@router.patch("/uat/executions/{exec_id}")
+async def patch_uat_execution(
+    exec_id: str,
+    req: UpdateUATExecutionRequest,
+    request: Request,
+):
+    """Update a UAT execution enforcing mandatory `project_id` isolation."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="uat:write",
+        project_id=req.project_id,
+    )
+    actor = _actor_meta(account)
+    eff_exec_by = req.executed_by
+    if (
+        eff_exec_by is None
+        and account is not None
+        and req.status is not None
+        and req.status.strip().lower() in ("pass", "fail", "blocked", "skipped")
+    ):
+        eff_exec_by = actor["actor_username"]
+    try:
+        updated = qc_uat.update_uat_execution(
+            project_id=proj,
+            execution_id=exec_id,
+            status=req.status,
+            actual_result=req.actual_result,
+            evidence_uri=req.evidence_uri,
+            rca_incident_id=req.rca_incident_id,
+            external_ticket_ref=req.external_ticket_ref,
+            fix_commit_sha=req.fix_commit_sha,
+            executed_by=eff_exec_by,
+            evidence_artifact_ids=req.evidence_artifact_ids,
+            notes=req.notes,
+            priority=req.priority,
+            severity=req.severity,
+        )
+        return {**updated, "execution": updated}
+    except Exception as exc:
+        return _handle_domain_error(exc, "patch_uat_execution")
+
+
+# ---------------------------------------------------------------------------
+# Diff-to-Testcase Suggestion Endpoint
+# ---------------------------------------------------------------------------
+
+
+@router.post("/suggest-testcases-from-diff")
+async def post_suggest_testcases_from_diff(
+    req: SuggestTestcasesRequest,
+    request: Request,
+):
+    """Generate CanonicalTestIntent drafts from versioned doc diff or raw diff text."""
+    proj, _ = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="qa:run",
+        project_id=req.project_id,
+        source_id=req.source_id,
+    )
+    eff_diff_text = req.raw_diff if req.raw_diff is not None else req.diff_text
+    if isinstance(eff_diff_text, str) and not eff_diff_text.strip():
+        eff_diff_text = None
+
+    # When explicit raw_diff/diff_text is supplied without changed_units/diff_result,
+    # pass from_version/to_version as None unless raw diff is absent so raw diff parses directly.
+    use_from_ver = req.from_version
+    use_to_ver = req.to_version
+    if eff_diff_text and not req.changed_units and req.diff_result is None:
+        use_from_ver = None
+        use_to_ver = None
+
+    try:
+        result = await qc_uat.suggest_testcases_from_diff(
+            project_id=proj,
+            doc_key=req.doc_key,
+            from_version=use_from_ver,
+            to_version=use_to_ver,
+            branch=req.branch or "main",
+            source_id=req.source_id,
+            diff_result=req.diff_result,
+            changed_units=req.changed_units,
+            diff_text=eff_diff_text,
+            use_llm=req.use_llm,
+            max_cases=max(1, min(int(req.max_cases or 30), 100)),
+        )
+        return {
+            "project_id": proj,
+            "doc_key": req.doc_key,
+            "branch": req.branch or "main",
+            "source_id": req.source_id,
+            **result,
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_suggest_testcases_from_diff")
+
+
+@router.post("/generate-testcases")
+async def post_generate_testcases(
+    req: GenerateTestcasesRequest,
+    request: Request,
+):
+    """Unified QC Testcase Generator supporting Diff mode, Doc Version + Source Code + Prompt mode, M9 ACL, and optional UAT cycle insertion."""
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="qa:run",
+        project_id=req.project_id,
+        source_id=req.source_id,
+    )
+    if req.auto_add_to_cycle and req.target_cycle_id:
+        _check_read_only()
+
+    auth_account = account if account is not None else auth.get_authenticated_account(request)
+    username = str((auth_account or {}).get("username") or "anonymous").strip() or "anonymous"
+    role = str((auth_account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
+    persona = str((auth_account or {}).get("primary_persona") or "qc").strip().lower() or "qc"
+    eff_branch = (req.branch or "main").strip() or "main"
+    safe_max_cases = max(1, min(int(req.max_cases or 25), 100))
+    clean_prompt = str(req.prompt or "").strip()
+
+    try:
+        requested_doc_keys = _merge_qa_doc_keys(req.doc_key, req.doc_keys, req.doc_versions)
+        scope = doc_scope_engine.resolve_effective_doc_scope(
+            proj,
+            username=username,
+            role=role,
+            persona=persona,
+            branch=eff_branch,
+            source_id=req.source_id,
+            working_set_id=req.working_set_id,
+            doc_keys=requested_doc_keys,
+            use_active_working_set=req.use_active_working_set,
+            approved_only=False,
+        )
+
+        allowed_list = scope.get("allowed_doc_keys")
+        allowed_set: Optional[Set[str]] = (
+            {str(k).strip() for k in allowed_list if str(k).strip()}
+            if allowed_list is not None
+            else None
+        )
+        denied_set: Set[str] = {
+            str(k).strip() for k in (scope.get("denied_doc_keys") or []) if str(k).strip()
+        }
+
+        def _is_dk_allowed(dk: str) -> bool:
+            if dk in denied_set:
+                return False
+            if allowed_set is not None:
+                return dk in allowed_set
+            return True
+
+        is_diff_mode = bool(
+            (req.doc_key or "").strip()
+            and (req.from_version or "").strip()
+            and (req.to_version or "").strip()
+        )
+
+        used_documents: List[Dict[str, Any]] = []
+        source_symbol_labels: List[str] = []
+        mode = "diff" if is_diff_mode else "unified"
+        default_doc_key: Optional[str] = None
+        default_doc_version: Optional[str] = None
+
+        if is_diff_mode:
+            target_dk = str(req.doc_key).strip()
+            is_auth = _is_dk_allowed(target_dk) and doc_scope_engine.is_doc_authorized(
+                proj,
+                target_dk,
+                username=username,
+                role=role,
+                persona=persona,
+                branch=eff_branch,
+                source_id=req.source_id,
+                approved_only=False,
+            )
+            if not is_auth:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Permission denied: document '{target_dk}' is restricted by M9 document ACL.",
+                )
+            default_doc_key = target_dk
+            default_doc_version = str(req.to_version).strip()
+            used_documents.append(
+                {
+                    "doc_key": target_dk,
+                    "from_version": str(req.from_version).strip(),
+                    "to_version": str(req.to_version).strip(),
+                    "version": str(req.to_version).strip(),
+                }
+            )
+            raw_result = await qc_uat.suggest_testcases_from_diff(
+                project_id=proj,
+                doc_key=target_dk,
+                from_version=str(req.from_version).strip(),
+                to_version=str(req.to_version).strip(),
+                branch=eff_branch,
+                source_id=req.source_id,
+                use_llm=req.use_llm,
+                max_cases=safe_max_cases,
+            )
+        else:
+            selected_doc_keys: List[str] = []
+            if requested_doc_keys:
+                selected_doc_keys = [dk for dk in requested_doc_keys if _is_dk_allowed(dk)]
+                if not selected_doc_keys and scope.get("revoked_count", 0) > 0 and not clean_prompt:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Permission denied: all requested documents are restricted by M9 document ACL.",
+                    )
+            elif allowed_set is not None:
+                selected_doc_keys = sorted(allowed_set)[:10]
+            elif clean_prompt:
+                triage = doc_scope_engine.discover_relevant_documents(
+                    proj,
+                    query=clean_prompt,
+                    username=username,
+                    role=role,
+                    persona=persona,
+                    branch=eff_branch,
+                    source_id=req.source_id,
+                    approved_only=False,
+                    top_k=5,
+                )
+                for cand in triage.get("candidates") or []:
+                    dk = str(cand.get("doc_key") or "").strip()
+                    if dk and _is_dk_allowed(dk) and dk not in selected_doc_keys:
+                        selected_doc_keys.append(dk)
+
+            doc_sections: List[str] = []
+            pinned_map = req.doc_versions if isinstance(req.doc_versions, dict) else {}
+
+            for dk in selected_doc_keys:
+                eff_ver = str(pinned_map.get(dk) or "").strip() or _resolve_latest_doc_version(
+                    proj, dk, branch=eff_branch, source_id=req.source_id
+                )
+                if not eff_ver:
+                    continue
+                try:
+                    content_res = doc_versioning.get_document_content(
+                        project_id=proj,
+                        doc_key=dk,
+                        version=eff_ver,
+                        branch=eff_branch,
+                        source_id=req.source_id,
+                        format="markdown",
+                        unit_offset=0,
+                        unit_limit=25,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping document '%s'@'%s' in generate-testcases: %s",
+                        dk,
+                        eff_ver,
+                        exc,
+                    )
+                    continue
+
+                md = str(content_res.get("markdown_content") or "").strip()
+                title = str(content_res.get("title") or dk)
+                used_documents.append(
+                    {
+                        "doc_key": dk,
+                        "version": eff_ver,
+                        "title": title,
+                        "source_id": str(content_res.get("source_id") or req.source_id or "__default__"),
+                        "branch": str(content_res.get("branch") or eff_branch),
+                    }
+                )
+                if md:
+                    doc_sections.append(f"## {title} ({dk} @ {eff_ver})\n{md[:8000]}")
+
+            if len(used_documents) == 1:
+                default_doc_key = used_documents[0]["doc_key"]
+                default_doc_version = used_documents[0]["version"]
+            elif used_documents:
+                default_doc_key = used_documents[0]["doc_key"]
+                default_doc_version = used_documents[0]["version"]
+
+            if req.include_source_code:
+                sym_query = clean_prompt or " ".join(selected_doc_keys)
+                if sym_query.strip():
+                    raw_nodes = lookup_project_graph_matches(
+                        sym_query,
+                        f"{proj}:{eff_branch}",
+                        limit=12,
+                        source_id=req.source_id,
+                        include_shared_docs=True,
+                        relation_depth=1,
+                    )
+                    filtered_nodes = _filter_graph_nodes_by_doc_scope(
+                        list(raw_nodes or []),
+                        scope,
+                        project_id=proj,
+                        branch=eff_branch,
+                        source_id=req.source_id,
+                    )
+                    sym_lines: List[str] = []
+                    for node in filtered_nodes[:12]:
+                        label = str(node.get("label") or node.get("id") or "").strip()
+                        if not label:
+                            continue
+                        src_file = str(node.get("source_file") or "").strip()
+                        kind = str(node.get("kind") or "symbol").strip()
+                        sym_display = f"{label} ({src_file})" if src_file else label
+                        if sym_display not in source_symbol_labels:
+                            source_symbol_labels.append(sym_display)
+                        sym_lines.append(f"- Must verify `{label}` (`{kind}`) in `{src_file or 'codebase'}` handles valid and invalid inputs.")
+                    if sym_lines:
+                        doc_sections.append("## Source Code & Architecture Symbols\n" + "\n".join(sym_lines))
+
+            if clean_prompt:
+                doc_sections.append(f"## QC Focus & Prompt Requirements\n- {clean_prompt}")
+
+            combined_text = "\n\n".join(s for s in doc_sections if s.strip()).strip()
+            if combined_text:
+                raw_result = await qc_uat.suggest_testcases_from_diff(
+                    project_id=proj,
+                    doc_key=default_doc_key or (req.doc_key or "unified_spec"),
+                    diff_text=combined_text,
+                    use_llm=req.use_llm,
+                    max_cases=safe_max_cases,
+                )
+            else:
+                raw_result = {
+                    "testcases": [],
+                    "total": 0,
+                    "provider_used": "heuristic_local",
+                    "fallback_reason": "no_authorized_context",
+                }
+
+        raw_testcases = list(raw_result.get("testcases") or [])[:safe_max_cases]
+        normalized_testcases = [
+            _normalize_generated_testcase(
+                tc,
+                default_doc_key=default_doc_key,
+                default_doc_version=default_doc_version,
+                source_symbols=source_symbol_labels,
+            )
+            for tc in raw_testcases
+            if isinstance(tc, dict)
+        ]
+
+        added_executions: List[Dict[str, Any]] = []
+        if req.auto_add_to_cycle and req.target_cycle_id:
+            cycle_id = str(req.target_cycle_id).strip()
+            for tc in normalized_testcases:
+                linked_reqs = tc.get("linked_requirements")
+                req_id = (
+                    str(linked_reqs[0]).strip()
+                    if isinstance(linked_reqs, list) and linked_reqs
+                    else None
+                )
+                note_parts: List[str] = []
+                if tc.get("doc_key"):
+                    ref = (
+                        f"{tc['doc_key']}@{tc['doc_version']}"
+                        if tc.get("doc_version")
+                        else str(tc["doc_key"])
+                    )
+                    note_parts.append(f"Doc: {ref}")
+                if tc.get("category"):
+                    note_parts.append(f"Category: {tc['category']}")
+                created_exec = qc_uat.add_uat_execution(
+                    project_id=proj,
+                    cycle_id=cycle_id,
+                    title=tc["title"],
+                    priority=tc["priority"],
+                    severity=tc["severity"],
+                    requirement_id=req_id,
+                    test_intent_id=tc.get("intent_id"),
+                    expected_result=tc["expected_result"],
+                    steps=tc["steps"],
+                    status="pending",
+                    notes=" | ".join(note_parts),
+                )
+                added_executions.append(created_exec)
+
+        return {
+            "project_id": proj,
+            "branch": eff_branch,
+            "source_id": req.source_id,
+            "mode": mode,
+            "testcases": normalized_testcases,
+            "total": len(normalized_testcases),
+            "used_documents": used_documents,
+            "source_symbols": source_symbol_labels,
+            "active_scope": scope,
+            "provider_used": raw_result.get("provider_used", "heuristic_local"),
+            "fallback_reason": raw_result.get("fallback_reason", ""),
+            "target_cycle_id": req.target_cycle_id if req.auto_add_to_cycle else None,
+            "added_executions": added_executions,
+            "added_count": len(added_executions),
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_generate_testcases")
+
+
+@router.post("/export-testcases-xlsx")
+async def post_export_testcases_xlsx(
+    req: ExportTestcasesXlsxRequest,
+    request: Request,
+):
+    """Export generated QC testcases to a formula-neutralized Excel (.xlsx) workbook."""
+    proj, _ = _authorize_qa(
+        request,
+        min_role="reader",
+        capability="export:download",
+        project_id=req.project_id,
+    )
+    safe_proj = sanitize_project_slug(proj)
+    raw_title = str(req.title or "testcases").strip() or "testcases"
+    try:
+        safe_title_slug = sanitize_project_slug(raw_title)
+    except HTTPException:
+        safe_title_slug = "testcases"
+    safe_filename = sanitize_download_filename(f"{safe_title_slug}_{safe_proj}.xlsx")
+    if not safe_filename.lower().endswith(".xlsx"):
+        safe_filename = f"{safe_filename}.xlsx"
+
+    try:
+        xlsx_bytes = await asyncio.to_thread(
+            _build_testcases_xlsx,
+            raw_title,
+            list(req.testcases or []),
+        )
+        return StreamingResponse(
+            io.BytesIO(xlsx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_filename}"',
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+            },
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_export_testcases_xlsx")
+
+
+# ---------------------------------------------------------------------------
+# Unified RCA Triage Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/rca/incidents")
+async def get_rca_incidents(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    fault_domain: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    """List unified RCA incidents for a project from `v3_rca_incidents`."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        incidents = qc_uat.list_rca_incidents(
+            project_id=proj,
+            status=status,
+            severity=severity,
+            fault_domain=fault_domain,
+            limit=limit,
+        )
+        return {"project_id": proj, "incidents": incidents, "total": len(incidents)}
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_rca_incidents")
+
+
+@router.patch("/rca/incidents/{incident_id}")
+async def patch_rca_incident(
+    incident_id: str,
+    req: UpdateRCAIncidentRequest,
+    request: Request,
+):
+    """Update unified RCA incident status, severity, ticket ref, or UAT link."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="qa:rca",
+        project_id=req.project_id,
+    )
+    actor = _actor_meta(account)
+    try:
+        updated = qc_uat.update_rca_incident(
+            project_id=proj,
+            incident_id=incident_id,
+            status=req.status,
+            severity=req.severity,
+            external_ticket_ref=req.external_ticket_ref,
+            uat_execution_id=req.uat_execution_id,
+            resolved_at=req.resolved_at,
+            actor_username=actor["actor_username"],
+        )
+        return {**updated, "incident": updated}
+    except Exception as exc:
+        return _handle_domain_error(exc, "patch_rca_incident")
+
+
+@router.post("/rca/incidents/{incident_id}/push-ticket")
+async def post_push_rca_incident_ticket(
+    incident_id: str,
+    req: PushRCATicketRequest,
+    request: Request,
+):
+    """Push an RCA incident to a configured TrackerBridgePlugin and link ticket ref."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability="tracker:push",
+        project_id=req.project_id,
+    )
+    actor = _actor_meta(account)
+    tracker_choice = (req.tracker_id or req.provider or "").strip()
+    if not tracker_choice:
+        raise HTTPException(status_code=400, detail="tracker_id or provider is required")
+
+    try:
+        from .plugins_v3 import _get_registry_and_bind_db, _resolve_tracker_plugin
+
+        qc_uat._ensure_project_root_tables(proj, write=True)
+        inc_row = db.fetchone(
+            "SELECT * FROM v3_rca_incidents WHERE incident_id = ? AND project_id = ?",
+            (incident_id, proj),
+        )
+        if inc_row is None:
+            raise qc_uat.NotFoundError(
+                f"RCA incident '{incident_id}' not found in project '{proj}'"
+            )
+
+        reg = _get_registry_and_bind_db(project_id=proj)
+        tracker_plugin = _resolve_tracker_plugin(reg, tracker_choice, proj)
+        pid = tracker_plugin.metadata.plugin_id
+        eff_cfg = reg.get_effective_config(pid, project_id=proj)
+
+        inc = qc_uat._rca_row_to_dict(inc_row)
+        eff_uat_exec_id = req.uat_execution_id or inc.get("uat_execution_id")
+        issue_payload: Dict[str, Any] = dict(req.payload or {})
+        issue_payload.setdefault(
+            "title",
+            req.title
+            or f"[RCA {inc.get('fault_domain') or 'Defect'}] "
+            f"{str(inc.get('normalized_signature') or incident_id)[:72]}",
+        )
+        issue_payload.setdefault(
+            "description",
+            req.description or str(inc.get("normalized_signature") or incident_id),
+        )
+        issue_payload.setdefault("severity", inc.get("severity") or "medium")
+        issue_payload.setdefault("priority", inc.get("severity") or "medium")
+        issue_payload.setdefault("issue_type", "Bug")
+        issue_payload["incident_id"] = incident_id
+        if req.project_ref:
+            issue_payload.setdefault("project_ref", req.project_ref)
+        if req.labels is not None:
+            issue_payload.setdefault("labels", req.labels)
+
+        if hasattr(tracker_plugin, "acreate_issue"):
+            result = await tracker_plugin.acreate_issue(proj, issue_payload, config=eff_cfg)
+        else:
+            result = tracker_plugin.create_issue(proj, issue_payload)
+
+        ext_ref = str(result.get("external_ref") or f"{pid}:{incident_id}")
+        updated_inc = qc_uat.update_rca_incident(
+            project_id=proj,
+            incident_id=incident_id,
+            status=req.status or "triaged",
+            external_ticket_ref=ext_ref,
+            uat_execution_id=eff_uat_exec_id,
+            actor_username=actor["actor_username"],
+        )
+        if eff_uat_exec_id and ext_ref:
+            db.execute(
+                "UPDATE uat_executions SET external_ticket_ref = ?, updated_at = ? "
+                "WHERE id = ? AND project_id = ?",
+                (ext_ref, int(time.time() * 1000), eff_uat_exec_id, proj),
+            )
+            db.commit()
+
+        return {
+            "status": "ok",
+            "plugin_id": pid,
+            "project_id": proj,
+            "external_ref": ext_ref,
+            "tracker_result": result,
+            "incident": updated_inc,
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_push_rca_incident_ticket")

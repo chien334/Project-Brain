@@ -61,6 +61,8 @@ class Memory:
         include_shared_docs: bool = True,
         relation_depth: int = 1,
         relation_types: Optional[List[str]] = None,
+        doc_keys: Optional[List[str]] = None,
+        denied_doc_keys: Optional[List[str]] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         uid = user_id or self.default_user
@@ -77,6 +79,10 @@ class Memory:
                 "relation_types": relation_types,
                 "filters": kwargs,
             }
+            if doc_keys is not None:
+                payload["doc_keys"] = doc_keys
+            if denied_doc_keys is not None:
+                payload["denied_doc_keys"] = denied_doc_keys
             async with httpx.AsyncClient() as client:
                 resp = await client.post(
                     f"{self.url}/memory/search",
@@ -94,7 +100,13 @@ class Memory:
             filters.setdefault("relation_depth", relation_depth)
             if relation_types is not None and "relation_types" not in filters:
                 filters["relation_types"] = relation_types
-            return await hsg_query(query, limit, filters)
+            return await hsg_query(
+                query,
+                limit,
+                filters,
+                doc_keys=doc_keys,
+                denied_doc_keys=denied_doc_keys,
+            )
 
     async def get(self, memory_id: str):
         if self.mode == "remote":
@@ -1490,6 +1502,1150 @@ def run_client_install(
     return result
 
 
+def _cli_emit_output(
+    payload: Dict[str, Any],
+    *,
+    as_json: bool = False,
+    human_lines: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Print JSON or human-readable output for CLI subcommands and return `payload`."""
+    import json
+
+    if as_json or not human_lines:
+        print(json.dumps(payload, default=str, indent=2))
+    else:
+        for line in human_lines:
+            print(line)
+    return payload
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Execute an async coroutine safely whether or not an event loop is already running."""
+    import asyncio
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _cli_remote_request(
+    method: str,
+    server_url: str,
+    path: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+    timeout: float = 60.0,
+) -> Any:
+    import httpx
+
+    base = server_url.strip().rstrip("/")
+    tok = (
+        os.getenv("PB_AUTH_TOKEN")
+        or os.getenv("PB_TOKEN")
+        or os.getenv("PB_API_KEY")
+        or os.getenv("OM_API_KEY")
+        or ""
+    ).strip()
+    headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+    resp = httpx.request(
+        method.upper(),
+        f"{base}{path}",
+        params=clean_params or None,
+        json=json_body,
+        headers=headers,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def run_list_docs(
+    project_id: str,
+    *,
+    branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    status: str = "active",
+    include_shared: bool = True,
+    doc_role: Optional[str] = None,
+    tag: Optional[str] = None,
+    folder_path: Optional[str] = None,
+    language: Optional[str] = None,
+    query: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            "/sources/documents",
+            params={
+                "project_id": project_id,
+                "branch": branch,
+                "source_id": source_id,
+                "status": status,
+                "include_shared": include_shared,
+                "doc_role": doc_role,
+                "tag": tag,
+                "folder_path": folder_path,
+                "language": language,
+                "q": query,
+            },
+        )
+    else:
+        from .graphify_engine.doc_versioning import list_documents
+
+        docs = list_documents(
+            project_id=project_id,
+            branch=branch,
+            status=status,
+            source_id=source_id,
+            include_shared=include_shared,
+            doc_role=doc_role,
+            tag=tag,
+            folder_path=folder_path,
+            language=language,
+            q_filter=query,
+        )
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "branch": branch,
+            "source_id": source_id,
+            "total": len(docs),
+            "documents": docs,
+        }
+    lines = [f"Documents ({res.get('total', len(res.get('documents') or []))}) for {project_id}:"]
+    for d in res.get("documents") or []:
+        lines.append(
+            f"  - {d.get('doc_key')}@{d.get('version')} [{d.get('status')}/{d.get('approval_status', 'auto_approved')}] "
+            f"source={d.get('source_id', '__default__')} branch={d.get('branch', 'main')} role={d.get('doc_role', 'general')}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_doc_versions(
+    project_id: str,
+    doc_key: str,
+    *,
+    branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    include_archived: bool = False,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            f"/sources/documents/{doc_key}/versions",
+            params={
+                "project_id": project_id,
+                "branch": branch,
+                "source_id": source_id,
+                "include_archived": include_archived,
+            },
+        )
+    else:
+        from .graphify_engine.doc_versioning import list_document_versions
+
+        versions = list_document_versions(
+            project_id=project_id,
+            doc_key=doc_key,
+            branch=branch,
+            source_id=source_id,
+            include_archived=include_archived,
+        )
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "doc_key": doc_key,
+            "source_id": source_id,
+            "branch": branch,
+            "versions": versions,
+        }
+    lines = [f"Versions for {doc_key} ({len(res.get('versions') or [])}):"]
+    for v in res.get("versions") or []:
+        lines.append(
+            f"  - {v.get('version')} [{v.get('status')}/{v.get('approval_status', 'auto_approved')}] "
+            f"source={v.get('source_id', '__default__')} branch={v.get('branch', 'main')} author={v.get('author', 'system')}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_doc_diff(
+    project_id: str,
+    doc_key: str,
+    from_version: str,
+    to_version: str,
+    *,
+    branch: str = "main",
+    from_branch: Optional[str] = None,
+    to_branch: Optional[str] = None,
+    source_id: Optional[str] = None,
+    from_source_id: Optional[str] = None,
+    to_source_id: Optional[str] = None,
+    include_content: bool = False,
+    include_line_diff: bool = False,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            f"/sources/documents/{doc_key}/diff",
+            params={
+                "project_id": project_id,
+                "from_version": from_version,
+                "to_version": to_version,
+                "branch": branch,
+                "from_branch": from_branch,
+                "to_branch": to_branch,
+                "source_id": source_id,
+                "from_source_id": from_source_id,
+                "to_source_id": to_source_id,
+                "include_content": include_content,
+                "include_line_diff": include_line_diff,
+            },
+        )
+    else:
+        from .graphify_engine.doc_versioning import diff_document_versions
+
+        res = diff_document_versions(
+            project_id=project_id,
+            doc_key=doc_key,
+            from_version=from_version,
+            to_version=to_version,
+            branch=branch,
+            from_branch=from_branch,
+            to_branch=to_branch,
+            source_id=source_id,
+            from_source_id=from_source_id,
+            to_source_id=to_source_id,
+            include_content=include_content,
+            include_line_diff=include_line_diff,
+        )
+    s = res.get("summary") or {}
+    lines = [
+        f"Diff {doc_key}: {from_version} -> {to_version} "
+        f"(modified={s.get('modified', 0)}, added={s.get('added', 0)}, removed={s.get('removed', 0)}, unchanged={s.get('unchanged', 0)})"
+    ]
+    for item in res.get("modified") or []:
+        lines.append(f"  ~ {item.get('to_title') or item.get('from_title') or item.get('to_unit_index')}")
+        if include_line_diff and item.get("unified_diff"):
+            lines.append(str(item["unified_diff"]))
+    for item in res.get("added") or []:
+        lines.append(f"  + {item.get('unit_title') or item.get('unit_index')}")
+    for item in res.get("removed") or []:
+        lines.append(f"  - {item.get('unit_title') or item.get('unit_index')}")
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_doc_rollback(
+    project_id: str,
+    doc_key: str,
+    target_version: str,
+    *,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    new_version: Optional[str] = None,
+    reason: str = "",
+    author: Optional[str] = None,
+    activate: bool = True,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    import asyncio
+
+    if server_url:
+        res = _cli_remote_request(
+            "POST",
+            server_url,
+            f"/sources/documents/{doc_key}/rollback",
+            json_body={
+                "project_id": project_id,
+                "branch": branch,
+                "source_id": source_id,
+                "target_version": target_version,
+                "new_version": new_version,
+                "reason": reason,
+                "activate": activate,
+            },
+        )
+    else:
+        from .graphify_engine import doc_governance as _doc_gov_mod  # noqa: F401
+        from .graphify_engine.doc_versioning import rollback_document_version
+
+        res = _run_coro_sync(
+            rollback_document_version(
+                project_id=project_id,
+                doc_key=doc_key,
+                target_version=target_version,
+                branch=branch,
+                source_id=source_id,
+                activate=activate,
+                new_version=new_version,
+                actor_username=author or os.getenv("USER", "cli"),
+                reason=reason,
+            )
+        )
+    lines = [
+        f"Rolled back {doc_key} from {target_version} -> {res.get('new_version') or res.get('doc_version')} "
+        f"(status={res.get('status')}, ocr_calls={res.get('ocr_calls', 0)}, reused_vectors={res.get('reused_vectors', 0)})"
+    ]
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_doc_export(
+    project_id: str,
+    doc_key: str,
+    version: str,
+    *,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    fmt: str = "md",
+    output_path: Optional[str] = None,
+    include_cover: bool = True,
+    author: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    from pathlib import Path
+
+    if server_url:
+        import httpx
+
+        base = server_url.strip().rstrip("/")
+        tok = (
+            os.getenv("PB_AUTH_TOKEN")
+            or os.getenv("PB_TOKEN")
+            or os.getenv("PB_API_KEY")
+            or os.getenv("OM_API_KEY")
+            or ""
+        ).strip()
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+        params = {
+            "project_id": project_id,
+            "branch": branch,
+            "format": fmt,
+            "include_cover": include_cover,
+        }
+        if source_id:
+            params["source_id"] = source_id
+        resp = httpx.get(
+            f"{base}/sources/documents/{doc_key}/versions/{version}/download",
+            params=params,
+            headers=headers,
+            timeout=60.0,
+        )
+        resp.raise_for_status()
+        content_bytes = resp.content
+        filename = f"{doc_key}_{version}.{fmt if fmt != 'original' else 'bin'}"
+        media_type = resp.headers.get("content-type", "application/octet-stream")
+        audit_id = None
+    else:
+        from .graphify_engine.doc_versioning import export_document_version
+
+        exp = export_document_version(
+            project_id=project_id,
+            doc_key=doc_key,
+            version=version,
+            fmt=fmt,
+            branch=branch,
+            source_id=source_id,
+            include_cover=include_cover,
+            actor_username=author or os.getenv("USER", "cli"),
+        )
+        content_bytes = exp["content_bytes"]
+        filename = exp["filename"]
+        media_type = exp["media_type"]
+        audit_id = exp.get("audit_id")
+
+    if output_path:
+        out_p = Path(output_path)
+        if out_p.is_dir():
+            out_p = out_p / filename
+    else:
+        out_p = Path.cwd() / filename
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(content_bytes)
+
+    res = {
+        "status": "ok",
+        "project_id": project_id,
+        "doc_key": doc_key,
+        "version": version,
+        "format": fmt,
+        "filename": filename,
+        "output_path": str(out_p),
+        "bytes": len(content_bytes),
+        "media_type": media_type,
+        "audit_id": audit_id,
+    }
+    lines = [f"Exported {doc_key}@{version} ({fmt}, {len(content_bytes)} bytes) -> {out_p}"]
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_sync_docs(
+    project_id: str,
+    dir_path: str,
+    *,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    scope: str = "source",
+    doc_role: str = "general",
+    folder_path: str = "/",
+    author: Optional[str] = None,
+    initial_status: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    import asyncio
+    from pathlib import Path
+    from .server.security_guards import ALLOWED_UPLOAD_EXTENSIONS
+
+    target = Path(dir_path).expanduser()
+    if not target.exists():
+        print(f"Error: Path '{dir_path}' does not exist.")
+        sys.exit(1)
+
+    allowed_exts = set(ALLOWED_UPLOAD_EXTENSIONS) | {".zip"}
+    files_payload: List[Tuple[str, bytes]] = []
+    if target.is_file():
+        files_payload.append((target.name, target.read_bytes()))
+    else:
+        for p in sorted(target.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(target).parts
+            if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+                continue
+            if p.suffix.lower() not in allowed_exts:
+                continue
+            files_payload.append((p.name, p.read_bytes()))
+
+    if server_url:
+        import httpx
+
+        base = server_url.strip().rstrip("/")
+        tok = (
+            os.getenv("PB_AUTH_TOKEN")
+            or os.getenv("PB_TOKEN")
+            or os.getenv("PB_API_KEY")
+            or os.getenv("OM_API_KEY")
+            or ""
+        ).strip()
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+        multipart_files = [("files", (name, data)) for name, data in files_payload]
+        form_data: Dict[str, Any] = {
+            "project_id": project_id,
+            "branch": branch,
+            "scope": scope,
+            "doc_role": doc_role,
+            "folder_path": folder_path,
+        }
+        if source_id:
+            form_data["source_id"] = source_id
+        if initial_status:
+            form_data["initial_status"] = initial_status
+        resp = httpx.post(
+            f"{base}/sources/upload-batch",
+            data=form_data,
+            files=multipart_files,
+            headers=headers,
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        res = resp.json()
+    else:
+        from .graphify_engine.doc_versioning import upload_batch_documents
+
+        res = _run_coro_sync(
+            upload_batch_documents(
+                files=files_payload,
+                project_id=project_id,
+                branch=branch,
+                source_id=source_id,
+                scope=scope,
+                doc_role=doc_role,
+                folder_path=folder_path,
+                initial_status=initial_status,
+                actor_username=author or os.getenv("USER", "cli"),
+            )
+        )
+    lines = [
+        f"Synced docs from '{dir_path}' -> uploaded={len(res.get('uploaded') or [])}, "
+        f"skipped={len(res.get('skipped_unchanged') or [])}, errors={len(res.get('errors') or [])}"
+    ]
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_release_readiness(
+    project_id: str,
+    *,
+    branch: str = "main",
+    release_tag: Optional[str] = None,
+    previous_release_tag: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            "/pm/release-readiness",
+            params={
+                "project_id": project_id,
+                "branch": branch,
+                "release_tag": release_tag,
+                "previous_release_tag": previous_release_tag,
+            },
+        )
+    else:
+        from .graphify_engine import qc_uat as _qc_uat_mod  # noqa: F401
+        from .graphify_engine.pm_release import compute_release_readiness
+
+        res = compute_release_readiness(
+            project_id=project_id,
+            release_tag=release_tag,
+            branch=branch,
+            previous_release_tag=previous_release_tag,
+        )
+    lines = [
+        f"Release Readiness [{project_id} branch={branch} tag={release_tag or '-'}]: "
+        f"verdict={res.get('verdict')} score={res.get('score')} blockers={res.get('blocker_count', 0)}"
+    ]
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_feedback_list(
+    project_id: str,
+    *,
+    status: Optional[str] = None,
+    submitted_by: Optional[str] = None,
+    responsible_owner: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    feedback_type: Optional[str] = None,
+    limit: int = 100,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            "/learning/feedback",
+            params={
+                "project_id": project_id,
+                "status": status,
+                "submitted_by": submitted_by,
+                "responsible_owner": responsible_owner,
+                "doc_key": doc_key,
+                "feedback_type": feedback_type,
+                "limit": limit,
+            },
+        )
+    else:
+        from .graphify_engine.learning_engine import list_feedback
+
+        items = list_feedback(
+            project_id=project_id,
+            status=status,
+            submitted_by=submitted_by,
+            responsible_owner=responsible_owner,
+            doc_key=doc_key,
+            feedback_type=feedback_type,
+            limit=limit,
+        )
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "count": len(items),
+            "feedback": items,
+        }
+    fb_list = res.get("feedback") or res.get("items") or []
+    lines = [f"Feedback items ({len(fb_list)}) for {project_id}:"]
+    for item in fb_list:
+        lines.append(
+            f"  - {item.get('id')} [{item.get('status')}/{item.get('feedback_type')}] "
+            f"by=@{item.get('submitted_by_username')} owner={item.get('responsible_owner') or '-'}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_learning_rules(
+    project_id: str,
+    *,
+    status: Optional[str] = "active",
+    doc_key: Optional[str] = None,
+    contributed_by: Optional[str] = None,
+    responsible_owner: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 100,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            "/learning/rules",
+            params={
+                "project_id": project_id,
+                "status": status,
+                "doc_key": doc_key,
+                "contributed_by": contributed_by,
+                "responsible_owner": responsible_owner,
+                "q": query,
+                "limit": limit,
+            },
+        )
+    else:
+        from .graphify_engine.learning_engine import list_learned_rules
+
+        rules = list_learned_rules(
+            project_id=project_id,
+            status=status,
+            doc_key=doc_key,
+            contributed_by=contributed_by,
+            responsible_owner=responsible_owner,
+            query=query,
+            limit=limit,
+        )
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "count": len(rules),
+            "rules": rules,
+        }
+    rules_list = res.get("rules") or []
+    lines = [f"Learned Rules ({len(rules_list)}) for {project_id}:"]
+    for r in rules_list:
+        lines.append(
+            f"  - {r.get('rule_code')} [{r.get('status')}/{r.get('visibility')}] "
+            f"contrib=@{r.get('contributed_by_username')} approved=@{r.get('approved_by_username')} "
+            f"owner={r.get('responsible_owner') or '-'}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_learning_attribution(
+    project_id: str,
+    *,
+    doc_key: Optional[str] = None,
+    req_code: Optional[str] = None,
+    rule_code: Optional[str] = None,
+    username: Optional[str] = None,
+    fmt: str = "json",
+    output_path: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    import json
+    from pathlib import Path
+
+    fmt_norm = (fmt or "json").strip().lower()
+    if server_url:
+        if fmt_norm in ("csv", "xlsx") and output_path:
+            import httpx
+
+            base = server_url.strip().rstrip("/")
+            tok = (
+                os.getenv("PB_AUTH_TOKEN")
+                or os.getenv("PB_TOKEN")
+                or os.getenv("PB_API_KEY")
+                or os.getenv("OM_API_KEY")
+                or ""
+            ).strip()
+            headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+            resp = httpx.get(
+                f"{base}/learning/attribution",
+                params={
+                    "project_id": project_id,
+                    "doc_key": doc_key,
+                    "req_code": req_code,
+                    "rule_code": rule_code,
+                    "username": username,
+                    "format": fmt_norm,
+                },
+                headers=headers,
+                timeout=60.0,
+            )
+            resp.raise_for_status()
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(resp.content)
+            res = {"status": "ok", "project_id": project_id, "format": fmt_norm, "output_path": str(out_p), "bytes": len(resp.content)}
+            return _cli_emit_output(res, as_json=as_json, human_lines=[f"Saved attribution {fmt_norm} -> {out_p}"])
+
+        res = _cli_remote_request(
+            "GET",
+            server_url,
+            "/learning/attribution",
+            params={
+                "project_id": project_id,
+                "doc_key": doc_key,
+                "req_code": req_code,
+                "rule_code": rule_code,
+                "username": username,
+                "format": "json",
+            },
+        )
+    else:
+        from .graphify_engine.learning_engine import query_attribution_matrix
+
+        data = query_attribution_matrix(
+            project_id=project_id,
+            doc_key=doc_key,
+            req_code=req_code,
+            rule_code=rule_code,
+            username=username,
+            format=fmt_norm,
+        )
+        if fmt_norm in ("csv", "xlsx"):
+            raw_bytes = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            if output_path:
+                out_p = Path(output_path)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(raw_bytes)
+                res = {
+                    "status": "ok",
+                    "project_id": project_id,
+                    "format": fmt_norm,
+                    "output_path": str(out_p),
+                    "bytes": len(raw_bytes),
+                }
+                return _cli_emit_output(res, as_json=as_json, human_lines=[f"Saved attribution {fmt_norm} -> {out_p}"])
+            if fmt_norm == "csv" and not as_json:
+                print(data, end="" if str(data).endswith("\n") else "\n")
+                return {"status": "ok", "project_id": project_id, "format": "csv", "csv": data}
+            res = {"status": "ok", "project_id": project_id, "format": fmt_norm, "bytes": len(raw_bytes), **({"csv": data} if isinstance(data, str) else {})}
+            return _cli_emit_output(res, as_json=as_json)
+
+        rows = list(data or [])
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "count": len(rows),
+            "attribution": rows,
+        }
+
+    attr_rows = res.get("attribution") or res.get("rows") or []
+    lines = [f"Learning Attribution ({len(attr_rows)}) for {project_id}:"]
+    for row in attr_rows:
+        lines.append(
+            f"  - {row.get('rule_code')} [{row.get('status')}] "
+            f"contributed=@{row.get('contributed_by_username')} approved=@{row.get('approved_by_username')} "
+            f"owner={row.get('responsible_owner') or '-'} doc={row.get('target_doc_key') or '-'}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def _resolve_cli_actor(username: Optional[str]) -> str:
+    return (
+        str(
+            username
+            or os.getenv("PB_USER_NAME")
+            or os.getenv("OM_USER_NAME")
+            or os.getenv("USER")
+            or "cli"
+        ).strip()
+        or "cli"
+    )
+
+
+def run_doc_discover(
+    project_id: str,
+    *,
+    query: str = "",
+    top_k: int = 10,
+    doc_role: Optional[str] = None,
+    folder_prefix: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    username: Optional[str] = None,
+    role: str = "collaborator",
+    persona: str = "developer",
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    if server_url:
+        payload: Dict[str, Any] = {
+            "project_id": project_id,
+            "query": query,
+            "branch": branch,
+            "top_k": top_k,
+        }
+        if source_id:
+            payload["source_id"] = source_id
+        if doc_role:
+            payload["doc_role"] = doc_role
+        if folder_prefix:
+            payload["folder_prefix"] = folder_prefix
+        res = _cli_remote_request("POST", server_url, "/dms/discover", json_body=payload)
+    else:
+        from .graphify_engine.doc_scope_engine import discover_relevant_documents
+
+        eff_user = _resolve_cli_actor(username)
+        data = discover_relevant_documents(
+            project_id=project_id,
+            query=query,
+            username=eff_user,
+            role=role,
+            persona=persona,
+            branch=branch,
+            source_id=source_id,
+            doc_role=doc_role,
+            folder_prefix=folder_prefix,
+            top_k=top_k,
+        )
+        res = {
+            "status": "ok",
+            "project_id": project_id,
+            "branch": branch,
+            "source_id": source_id,
+            **data,
+        }
+    candidates = res.get("candidates") or []
+    lines = [
+        f"Discovered {res.get('matched_docs_count', len(candidates))} document(s) "
+        f"(authorized {res.get('authorized_docs_count', 0)}/{res.get('total_project_docs', 0)}) "
+        f"for {project_id}:"
+    ]
+    for c in candidates:
+        lines.append(
+            f"  - {c.get('doc_key')}@{c.get('version')} score={c.get('relevance_score')} "
+            f"role={c.get('doc_role')} folder={c.get('folder_path')} | {c.get('title')}"
+        )
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_working_sets(
+    project_id: str,
+    *,
+    action: str = "list",
+    name: Optional[str] = None,
+    working_set_id: Optional[str] = None,
+    doc_keys: Optional[List[str]] = None,
+    description: str = "",
+    activate: bool = True,
+    is_shared: bool = False,
+    include_shared: bool = True,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    username: Optional[str] = None,
+    role: str = "collaborator",
+    persona: str = "developer",
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    act = (action or "list").strip().lower()
+    if act not in ("list", "create", "update", "activate", "deactivate", "delete"):
+        raise ValueError(
+            f"Invalid working-sets action '{action}'. Must be one of: list, create, update, activate, deactivate, delete"
+        )
+    eff_user = _resolve_cli_actor(username)
+
+    if server_url:
+        if act == "list":
+            res = _cli_remote_request(
+                "GET",
+                server_url,
+                "/dms/working-sets",
+                params={"project_id": project_id, "include_shared": include_shared},
+            )
+        elif act == "create":
+            res = _cli_remote_request(
+                "POST",
+                server_url,
+                "/dms/working-sets",
+                json_body={
+                    "project_id": project_id,
+                    "name": name,
+                    "description": description,
+                    "doc_keys": doc_keys or [],
+                    "branch": branch,
+                    "source_id": source_id,
+                    "activate": activate,
+                    "is_shared": is_shared,
+                },
+            )
+        elif act == "update":
+            res = _cli_remote_request(
+                "PUT",
+                server_url,
+                f"/dms/working-sets/{working_set_id}",
+                json_body={
+                    "project_id": project_id,
+                    "name": name,
+                    "description": description if description != "" else None,
+                    "doc_keys": doc_keys,
+                    "is_shared": is_shared,
+                },
+            )
+        elif act == "activate":
+            res = _cli_remote_request(
+                "POST",
+                server_url,
+                f"/dms/working-sets/{working_set_id}/activate",
+                json_body={"project_id": project_id},
+            )
+        elif act == "deactivate":
+            ws_seg = str(working_set_id).strip() if working_set_id else "active"
+            res = _cli_remote_request(
+                "POST",
+                server_url,
+                f"/dms/working-sets/{ws_seg}/deactivate",
+                json_body={"project_id": project_id},
+            )
+        else:
+            res = _cli_remote_request(
+                "DELETE",
+                server_url,
+                f"/dms/working-sets/{working_set_id}",
+                params={"project_id": project_id},
+            )
+        lines = [f"Working sets ({act}) for {project_id}: status={res.get('status', 'ok')}"]
+        return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+    from .graphify_engine.doc_scope_engine import (
+        activate_working_set,
+        create_working_set,
+        deactivate_working_set,
+        delete_working_set,
+        get_working_set,
+        list_working_sets,
+        update_working_set,
+    )
+
+    if act == "list":
+        sets = list_working_sets(
+            project_id=project_id,
+            username=eff_user,
+            role=role,
+            persona=persona,
+            include_shared=include_shared,
+        )
+        active_ws_id = next((s["id"] for s in sets if s.get("is_active")), None)
+        res = {
+            "status": "ok",
+            "action": "list",
+            "project_id": project_id,
+            "count": len(sets),
+            "active_working_set_id": active_ws_id,
+            "working_sets": sets,
+        }
+        lines = [f"Working Sets ({len(sets)}) for {project_id} (user={eff_user}):"]
+        for ws in sets:
+            lines.append(
+                f"  - {ws.get('id')} '{ws.get('name')}' active={ws.get('is_active')} "
+                f"shared={ws.get('is_shared')} docs={ws.get('effective_docs_count')}/{ws.get('selected_docs_count')} "
+                f"revoked={ws.get('revoked_count', 0)}"
+            )
+    elif act == "create":
+        ws = create_working_set(
+            project_id,
+            str(name or ""),
+            owner_username=eff_user,
+            role=role,
+            persona=persona,
+            description=description,
+            doc_keys=doc_keys,
+            source_id=source_id,
+            branch=branch,
+            activate=activate,
+            is_shared=is_shared,
+        )
+        res = {"status": "ok", "action": "create", "project_id": project_id, "working_set": ws}
+        lines = [
+            f"Created working set {ws.get('id')} '{ws.get('name')}' "
+            f"(active={ws.get('is_active')}, docs={ws.get('effective_docs_count')})"
+        ]
+    elif act == "update":
+        ws = update_working_set(
+            project_id,
+            str(working_set_id or ""),
+            username=eff_user,
+            role=role,
+            persona=persona,
+            name=name,
+            description=description if description != "" else None,
+            doc_keys=doc_keys,
+            is_shared=is_shared,
+        )
+        res = {"status": "ok", "action": "update", "project_id": project_id, "working_set": ws}
+        lines = [f"Updated working set {ws.get('id')} '{ws.get('name')}'"]
+    elif act == "activate":
+        ws = activate_working_set(
+            project_id,
+            str(working_set_id or ""),
+            username=eff_user,
+            role=role,
+            persona=persona,
+        )
+        res = {"status": "ok", "action": "activate", "project_id": project_id, "working_set": ws}
+        lines = [f"Activated working set {ws.get('id')} '{ws.get('name')}'"]
+    elif act == "deactivate":
+        deact_user = eff_user
+        if working_set_id and str(working_set_id).strip():
+            ws_info = get_working_set(
+                project_id,
+                str(working_set_id).strip(),
+                username=eff_user,
+                role=role,
+                persona=persona,
+            )
+            ws_owner = str(ws_info.get("owner_username") or "")
+            if ws_owner and ws_owner != eff_user and role.strip().lower() == "admin":
+                deact_user = ws_owner
+        deact = deactivate_working_set(project_id, username=deact_user)
+        res = {"status": "ok", "action": "deactivate", **deact}
+        lines = [
+            f"Deactivated {deact.get('deactivated_count', 0)} working set(s) for {deact_user}"
+        ]
+    else:
+        deleted = delete_working_set(
+            project_id,
+            str(working_set_id or ""),
+            username=eff_user,
+            role=role,
+        )
+        res = {"status": "ok", "action": "delete", **deleted}
+        lines = [f"Deleted working set {deleted.get('id')} from {project_id}"]
+
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
+def run_doc_acl(
+    project_id: str,
+    *,
+    action: str = "list",
+    subject_type: Optional[str] = None,
+    subject_value: Optional[str] = None,
+    target_type: Optional[str] = None,
+    target_value: Optional[str] = None,
+    effect: str = "allow",
+    access_level: str = "read",
+    rule_id: Optional[str] = None,
+    notes: str = "",
+    actor_username: Optional[str] = None,
+    server_url: Optional[str] = None,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    act = (action or "list").strip().lower()
+    if act not in ("list", "grant", "revoke"):
+        raise ValueError(f"Invalid doc-acl action '{action}'. Must be one of: list, grant, revoke")
+    eff_actor = _resolve_cli_actor(actor_username)
+
+    if server_url:
+        if act == "list":
+            res = _cli_remote_request(
+                "GET",
+                server_url,
+                "/dms/acl",
+                params={
+                    "project_id": project_id,
+                    "subject_type": subject_type,
+                    "subject_value": subject_value,
+                    "target_type": target_type,
+                    "target_value": target_value,
+                },
+            )
+        elif act == "grant":
+            res = _cli_remote_request(
+                "POST",
+                server_url,
+                "/dms/acl",
+                json_body={
+                    "project_id": project_id,
+                    "subject_type": subject_type,
+                    "subject_value": subject_value if subject_value is not None else ("*" if subject_type == "all" else ""),
+                    "target_type": target_type,
+                    "target_value": target_value,
+                    "effect": effect,
+                    "access_level": access_level,
+                    "notes": notes,
+                },
+            )
+        else:
+            res = _cli_remote_request(
+                "DELETE",
+                server_url,
+                f"/dms/acl/{rule_id}",
+                params={"project_id": project_id},
+            )
+        lines = [f"Document ACL ({act}) for {project_id}: status={res.get('status', 'ok')}"]
+        return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+    from .graphify_engine.doc_scope_engine import (
+        grant_document_access,
+        list_document_access_rules,
+        revoke_document_access,
+    )
+
+    if act == "list":
+        rules = list_document_access_rules(
+            project_id,
+            subject_type=subject_type,
+            subject_value=subject_value,
+            target_type=target_type,
+            target_value=target_value,
+        )
+        res = {
+            "status": "ok",
+            "action": "list",
+            "project_id": project_id,
+            "count": len(rules),
+            "rules": rules,
+        }
+        lines = [f"Document ACL Rules ({len(rules)}) for {project_id}:"]
+        for r in rules:
+            lines.append(
+                f"  - {r.get('id')} [{r.get('effect')}/{r.get('access_level')}] "
+                f"{r.get('subject_type')}={r.get('subject_value')} -> {r.get('target_type')}={r.get('target_value')}"
+            )
+    elif act == "grant":
+        eff_subj_val = (
+            subject_value
+            if subject_value is not None
+            else ("*" if str(subject_type or "").strip().lower() == "all" else "")
+        )
+        rule = grant_document_access(
+            project_id,
+            subject_type=str(subject_type or ""),
+            subject_value=str(eff_subj_val),
+            target_type=str(target_type or ""),
+            target_value=str(target_value or ""),
+            effect=effect,
+            access_level=access_level,
+            granted_by_username=eff_actor,
+            notes=notes,
+        )
+        res = {"status": "ok", "action": "grant", "project_id": project_id, "rule": rule}
+        lines = [
+            f"Granted ACL rule {rule.get('id')}: {rule.get('effect')} "
+            f"{rule.get('subject_type')}={rule.get('subject_value')} -> "
+            f"{rule.get('target_type')}={rule.get('target_value')}"
+        ]
+    else:
+        revoked = revoke_document_access(
+            project_id,
+            str(rule_id or ""),
+            actor_username=eff_actor,
+        )
+        res = {"status": "ok", "action": "revoke", **revoked}
+        lines = [f"Revoked ACL rule {revoked.get('id')} from {project_id}"]
+
+    return _cli_emit_output(res, as_json=as_json, human_lines=lines)
+
+
 _CLI_VALUE_FLAGS = frozenset({
     "--branch",
     "--base-branch",
@@ -1536,6 +2692,52 @@ _CLI_VALUE_FLAGS = frozenset({
     "--source-id",
     "--ide",
     "--local-kit",
+    "--status",
+    "--doc-role",
+    "--tag",
+    "--folder",
+    "--language",
+    "--q",
+    "-q",
+    "--from-version",
+    "--to-version",
+    "--from-branch",
+    "--to-branch",
+    "--from-source-id",
+    "--to-source-id",
+    "--target-version",
+    "--new-version",
+    "--reason",
+    "--version",
+    "--scope",
+    "--release-tag",
+    "--previous-release-tag",
+    "--submitted-by",
+    "--owner",
+    "--feedback-type",
+    "--limit",
+    "--contributed-by",
+    "--req-code",
+    "--rule-code",
+    "--username",
+    "--query",
+    "--top-k",
+    "--user",
+    "--role",
+    "--persona",
+    "--action",
+    "--name",
+    "--id",
+    "--working-set-id",
+    "--doc-keys",
+    "--description",
+    "--subject-type",
+    "--subject",
+    "--target-type",
+    "--effect",
+    "--access-level",
+    "--rule-id",
+    "--notes",
 })
 
 
@@ -1923,6 +3125,328 @@ def cli_main() -> None:
             bootstrap=bootstrap,
             local_kit=str(local_kit) if isinstance(local_kit, str) else None,
         )
+    elif len(sys.argv) > 1 and sys.argv[1] == "list-docs":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        if not project_id or isinstance(project_id, bool):
+            print("Usage: python -m projectbrain.main list-docs <project_id> [--branch B] [--source-id S] [--status active|all|draft|approved|deprecated|archived] [--doc-role R] [--tag T] [--folder P] [--language L] [-q QUERY] [--no-shared] [--json] [--url URL]")
+            sys.exit(1)
+        run_list_docs(
+            project_id=str(project_id),
+            branch=_get_flag("--branch", None),
+            source_id=_get_flag("--source-id", None),
+            status=str(_get_flag("--status", "active")),
+            include_shared="--no-shared" not in sys.argv,
+            doc_role=_get_flag("--doc-role", None),
+            tag=_get_flag("--tag", None),
+            folder_path=_get_flag("--folder", None),
+            language=_get_flag("--language", None),
+            query=_get_flag("--q", None) or _get_flag("-q", None),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-versions":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        proj_flag = _get_flag("--project-id", None)
+        project_id = proj_flag if isinstance(proj_flag, str) and proj_flag else (pos_args[0] if len(pos_args) > 0 else None)
+        p_off = 0 if (isinstance(proj_flag, str) and proj_flag) else 1
+        doc_key = _get_flag("--doc-key", None) or (pos_args[p_off] if len(pos_args) > p_off else None)
+        if not project_id or not doc_key or isinstance(project_id, bool) or isinstance(doc_key, bool):
+            print("Usage: python -m projectbrain.main doc-versions <project_id> <doc_key> [--branch B] [--source-id S] [--include-archived] [--json] [--url URL]")
+            sys.exit(1)
+        run_doc_versions(
+            project_id=str(project_id),
+            doc_key=str(doc_key),
+            branch=_get_flag("--branch", None),
+            source_id=_get_flag("--source-id", None),
+            include_archived="--include-archived" in sys.argv,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-diff":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        proj_flag = _get_flag("--project-id", None)
+        project_id = proj_flag if isinstance(proj_flag, str) and proj_flag else (pos_args[0] if len(pos_args) > 0 else None)
+        idx = 0 if (isinstance(proj_flag, str) and proj_flag) else 1
+        dk_flag = _get_flag("--doc-key", None)
+        doc_key = dk_flag if isinstance(dk_flag, str) and dk_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not (isinstance(dk_flag, str) and dk_flag):
+            idx += 1
+        fv_flag = _get_flag("--from-version", None)
+        from_version = fv_flag if isinstance(fv_flag, str) and fv_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not (isinstance(fv_flag, str) and fv_flag):
+            idx += 1
+        tv_flag = _get_flag("--to-version", None)
+        to_version = tv_flag if isinstance(tv_flag, str) and tv_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not all(isinstance(x, str) and x for x in (project_id, doc_key, from_version, to_version)):
+            print("Usage: python -m projectbrain.main doc-diff <project_id> <doc_key> <from_version> <to_version> [--branch main] [--from-branch B1] [--to-branch B2] [--source-id S] [--from-source-id S1] [--to-source-id S2] [--include-content] [--line-diff] [--json] [--url URL]")
+            sys.exit(1)
+        run_doc_diff(
+            project_id=str(project_id),
+            doc_key=str(doc_key),
+            from_version=str(from_version),
+            to_version=str(to_version),
+            branch=str(_get_flag("--branch", "main")),
+            from_branch=_get_flag("--from-branch", None),
+            to_branch=_get_flag("--to-branch", None),
+            source_id=_get_flag("--source-id", None),
+            from_source_id=_get_flag("--from-source-id", None),
+            to_source_id=_get_flag("--to-source-id", None),
+            include_content="--include-content" in sys.argv,
+            include_line_diff="--line-diff" in sys.argv,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-rollback":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        proj_flag = _get_flag("--project-id", None)
+        project_id = proj_flag if isinstance(proj_flag, str) and proj_flag else (pos_args[0] if len(pos_args) > 0 else None)
+        idx = 0 if (isinstance(proj_flag, str) and proj_flag) else 1
+        dk_flag = _get_flag("--doc-key", None)
+        doc_key = dk_flag if isinstance(dk_flag, str) and dk_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not (isinstance(dk_flag, str) and dk_flag):
+            idx += 1
+        tv_flag = _get_flag("--target-version", None)
+        target_version = tv_flag if isinstance(tv_flag, str) and tv_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not all(isinstance(x, str) and x for x in (project_id, doc_key, target_version)):
+            print("Usage: python -m projectbrain.main doc-rollback <project_id> <doc_key> <target_version> [--branch main] [--source-id S] [--new-version V] [--reason TEXT] [--author A] [--draft] [--json] [--url URL]")
+            sys.exit(1)
+        run_doc_rollback(
+            project_id=str(project_id),
+            doc_key=str(doc_key),
+            target_version=str(target_version),
+            branch=str(_get_flag("--branch", "main")),
+            source_id=_get_flag("--source-id", None),
+            new_version=_get_flag("--new-version", None),
+            reason=str(_get_flag("--reason", "") or ""),
+            author=_get_flag("--author", None),
+            activate="--draft" not in sys.argv,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-export":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        proj_flag = _get_flag("--project-id", None)
+        project_id = proj_flag if isinstance(proj_flag, str) and proj_flag else (pos_args[0] if len(pos_args) > 0 else None)
+        idx = 0 if (isinstance(proj_flag, str) and proj_flag) else 1
+        dk_flag = _get_flag("--doc-key", None)
+        doc_key = dk_flag if isinstance(dk_flag, str) and dk_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not (isinstance(dk_flag, str) and dk_flag):
+            idx += 1
+        v_flag = _get_flag("--doc-version", None) or _get_flag("--version", None)
+        version = v_flag if isinstance(v_flag, str) and v_flag else (pos_args[idx] if len(pos_args) > idx else None)
+        if not all(isinstance(x, str) and x for x in (project_id, doc_key, version)):
+            print("Usage: python -m projectbrain.main doc-export <project_id> <doc_key> <version> [--branch main] [--source-id S] [--format md|docx|pdf|original] [--output PATH] [--no-cover] [--author A] [--json] [--url URL]")
+            sys.exit(1)
+        run_doc_export(
+            project_id=str(project_id),
+            doc_key=str(doc_key),
+            version=str(version),
+            branch=str(_get_flag("--branch", "main")),
+            source_id=_get_flag("--source-id", None),
+            fmt=str(_get_flag("--format", "md")),
+            output_path=_get_flag("--output", None),
+            include_cover="--no-cover" not in sys.argv,
+            author=_get_flag("--author", None),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "sync-docs":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        proj_flag = _get_flag("--project-id", None)
+        project_id = proj_flag if isinstance(proj_flag, str) and proj_flag else (pos_args[0] if len(pos_args) > 0 else None)
+        idx = 0 if (isinstance(proj_flag, str) and proj_flag) else 1
+        dir_path = _get_flag("--path", None) or (pos_args[idx] if len(pos_args) > idx else None)
+        if not all(isinstance(x, str) and x for x in (project_id, dir_path)):
+            print("Usage: python -m projectbrain.main sync-docs <project_id> <dir_path> [--branch main] [--source-id S] [--scope source|project_shared] [--doc-role general] [--folder /] [--author A] [--draft] [--json] [--url URL]")
+            sys.exit(1)
+        run_sync_docs(
+            project_id=str(project_id),
+            dir_path=str(dir_path),
+            branch=str(_get_flag("--branch", "main")),
+            source_id=_get_flag("--source-id", None),
+            scope=str(_get_flag("--scope", "source")),
+            doc_role=str(_get_flag("--doc-role", "general")),
+            folder_path=str(_get_flag("--folder", "/")),
+            author=_get_flag("--author", None),
+            initial_status="draft" if "--draft" in sys.argv else None,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "release-readiness":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        if not project_id or isinstance(project_id, bool):
+            print("Usage: python -m projectbrain.main release-readiness <project_id> [--branch main] [--release-tag T] [--previous-release-tag T0] [--json] [--url URL]")
+            sys.exit(1)
+        run_release_readiness(
+            project_id=str(project_id),
+            branch=str(_get_flag("--branch", "main")),
+            release_tag=_get_flag("--release-tag", None),
+            previous_release_tag=_get_flag("--previous-release-tag", None),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "feedback-list":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        if not project_id or isinstance(project_id, bool):
+            print("Usage: python -m projectbrain.main feedback-list <project_id> [--status S] [--submitted-by U] [--owner O] [--doc-key K] [--feedback-type T] [--limit N] [--json] [--url URL]")
+            sys.exit(1)
+        limit_val = _get_int_flag("--limit")
+        run_feedback_list(
+            project_id=str(project_id),
+            status=_get_flag("--status", None),
+            submitted_by=_get_flag("--submitted-by", None),
+            responsible_owner=_get_flag("--owner", None),
+            doc_key=_get_flag("--doc-key", None),
+            feedback_type=_get_flag("--feedback-type", None),
+            limit=limit_val if limit_val is not None else 100,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "learning-rules":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        if not project_id or isinstance(project_id, bool):
+            print("Usage: python -m projectbrain.main learning-rules <project_id> [--status active|all|needs_revalidation|revoked|superseded] [--doc-key K] [--contributed-by U] [--owner O] [-q QUERY] [--limit N] [--json] [--url URL]")
+            sys.exit(1)
+        limit_val = _get_int_flag("--limit")
+        run_learning_rules(
+            project_id=str(project_id),
+            status=_get_flag("--status", "active"),
+            doc_key=_get_flag("--doc-key", None),
+            contributed_by=_get_flag("--contributed-by", None),
+            responsible_owner=_get_flag("--owner", None),
+            query=_get_flag("--q", None) or _get_flag("-q", None),
+            limit=limit_val if limit_val is not None else 100,
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "learning-attribution":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        if not project_id or isinstance(project_id, bool):
+            print("Usage: python -m projectbrain.main learning-attribution <project_id> [--doc-key K] [--req-code R] [--rule-code LR] [--username U] [--format json|csv|xlsx] [--output PATH] [--json] [--url URL]")
+            sys.exit(1)
+        run_learning_attribution(
+            project_id=str(project_id),
+            doc_key=_get_flag("--doc-key", None),
+            req_code=_get_flag("--req-code", None),
+            rule_code=_get_flag("--rule-code", None),
+            username=_get_flag("--username", None),
+            fmt=str(_get_flag("--format", "json")),
+            output_path=_get_flag("--output", None),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-discover":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        query_val = (
+            _get_flag("--query", None)
+            or _get_flag("--q", None)
+            or _get_flag("-q", None)
+            or (pos_args[1] if len(pos_args) > 1 else "")
+        )
+        if not project_id or isinstance(project_id, bool) or isinstance(query_val, bool):
+            print("Usage: python -m projectbrain.main doc-discover <project_id> --query <q> [--top-k 10] [--doc-role R] [--folder P] [--branch main] [--source-id S] [--user U] [--json] [--url URL]")
+            sys.exit(1)
+        top_k_val = _get_int_flag("--top-k")
+        run_doc_discover(
+            project_id=str(project_id),
+            query=str(query_val or ""),
+            top_k=top_k_val if top_k_val is not None else 10,
+            doc_role=_get_flag("--doc-role", None),
+            folder_prefix=_get_flag("--folder", None),
+            branch=str(_get_flag("--branch", "main")),
+            source_id=_get_flag("--source-id", None),
+            username=_get_flag("--user", None) or _get_flag("--username", None),
+            role=str(_get_flag("--role", "collaborator")),
+            persona=str(_get_flag("--persona", "developer")),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "working-sets":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        act_val = str(_get_flag("--action", "list")).strip().lower()
+        name_val = _get_flag("--name", None)
+        ws_id_val = _get_flag("--id", None) or _get_flag("--working-set-id", None)
+        if (
+            not project_id
+            or isinstance(project_id, bool)
+            or act_val not in ("list", "create", "update", "activate", "deactivate", "delete")
+            or (act_val == "create" and (not name_val or isinstance(name_val, bool)))
+            or (act_val in ("update", "activate", "delete") and (not ws_id_val or isinstance(ws_id_val, bool)))
+        ):
+            print("Usage: python -m projectbrain.main working-sets <project_id> [--action list|create|update|activate|deactivate|delete] [--name N] [--id ID] [--doc-keys a,b,c] [--description TEXT] [--shared] [--no-activate] [--no-shared] [--user U] [--json] [--url URL]")
+            sys.exit(1)
+        raw_doc_keys = _get_flag("--doc-keys", None)
+        parsed_doc_keys: Optional[List[str]] = None
+        if isinstance(raw_doc_keys, str):
+            parsed_doc_keys = [k.strip() for k in raw_doc_keys.split(",") if k.strip()]
+        run_working_sets(
+            project_id=str(project_id),
+            action=act_val,
+            name=str(name_val) if isinstance(name_val, str) else None,
+            working_set_id=str(ws_id_val) if isinstance(ws_id_val, str) else None,
+            doc_keys=parsed_doc_keys,
+            description=str(_get_flag("--description", "") or ""),
+            activate="--no-activate" not in sys.argv,
+            is_shared="--shared" in sys.argv,
+            include_shared="--no-shared" not in sys.argv,
+            branch=str(_get_flag("--branch", "main")),
+            source_id=_get_flag("--source-id", None),
+            username=_get_flag("--user", None) or _get_flag("--username", None),
+            role=str(_get_flag("--role", "collaborator")),
+            persona=str(_get_flag("--persona", "developer")),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
+    elif len(sys.argv) > 1 and sys.argv[1] == "doc-acl":
+        pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
+        project_id = _get_flag("--project-id", None) or (pos_args[0] if pos_args else None)
+        act_val = str(_get_flag("--action", "list")).strip().lower()
+        subj_type = _get_flag("--subject-type", None)
+        subj_val = _get_flag("--subject", None)
+        tgt_type = _get_flag("--target-type", None)
+        tgt_val = _get_flag("--target", None)
+        rule_id_val = _get_flag("--rule-id", None) or _get_flag("--id", None)
+        invalid_grant = act_val == "grant" and (
+            not isinstance(subj_type, str)
+            or not subj_type.strip()
+            or not isinstance(tgt_type, str)
+            or not tgt_type.strip()
+            or not isinstance(tgt_val, str)
+            or not tgt_val.strip()
+            or (subj_type.strip().lower() != "all" and (not isinstance(subj_val, str) or not subj_val.strip()))
+        )
+        invalid_revoke = act_val == "revoke" and (not isinstance(rule_id_val, str) or not rule_id_val.strip())
+        if (
+            not project_id
+            or isinstance(project_id, bool)
+            or act_val not in ("list", "grant", "revoke")
+            or invalid_grant
+            or invalid_revoke
+        ):
+            print("Usage: python -m projectbrain.main doc-acl <project_id> [--action list|grant|revoke] [--subject-type username|persona|role|all] [--subject S] [--target-type doc_key|folder_prefix|doc_role|source_id] [--target T] [--effect allow|deny] [--access-level read|comment|write|approve] [--rule-id ID] [--user U] [--json] [--url URL]")
+            sys.exit(1)
+        run_doc_acl(
+            project_id=str(project_id),
+            action=act_val,
+            subject_type=str(subj_type) if isinstance(subj_type, str) else None,
+            subject_value=str(subj_val) if isinstance(subj_val, str) else None,
+            target_type=str(tgt_type) if isinstance(tgt_type, str) else None,
+            target_value=str(tgt_val) if isinstance(tgt_val, str) else None,
+            effect=str(_get_flag("--effect", "allow")),
+            access_level=str(_get_flag("--access-level", "read")),
+            rule_id=str(rule_id_val) if isinstance(rule_id_val, str) else None,
+            notes=str(_get_flag("--notes", "") or ""),
+            actor_username=_get_flag("--user", None) or _get_flag("--username", None),
+            server_url=_get_flag("--url", None),
+            as_json="--json" in sys.argv,
+        )
     else:
         print("ProjectBrain Python SDK / Server")
         print("Usage:")
@@ -1947,6 +3471,19 @@ def cli_main() -> None:
         print("  python -m projectbrain.main v3-oracle <project_id> [--intent-id I] [--version-tag V] [--uart-log L] [--db-path DB]")
         print("  python -m projectbrain.main v3-rca <project_id> <log_text_or_file> [--run-id R] [--db-path DB]")
         print("  python -m projectbrain.main client-install [--target-dir .] [--server-url URL] [--token TOK] [--project-id P] [--source-id S] [--ide all|claude|cursor|antigravity|codex] [--local-kit DIR] [--bootstrap]")
+        print("  python -m projectbrain.main list-docs <project_id> [--branch B] [--source-id S] [--status active|all] [--doc-role R] [--json]")
+        print("  python -m projectbrain.main doc-versions <project_id> <doc_key> [--branch B] [--source-id S] [--include-archived] [--json]")
+        print("  python -m projectbrain.main doc-diff <project_id> <doc_key> <from_version> <to_version> [--branch main] [--source-id S] [--include-content] [--line-diff] [--json]")
+        print("  python -m projectbrain.main doc-rollback <project_id> <doc_key> <target_version> [--branch main] [--source-id S] [--reason TEXT] [--draft] [--json]")
+        print("  python -m projectbrain.main doc-export <project_id> <doc_key> <version> [--branch main] [--source-id S] [--format md|docx|pdf|original] [--output PATH] [--json]")
+        print("  python -m projectbrain.main sync-docs <project_id> <dir_path> [--branch main] [--source-id S] [--scope source|project_shared] [--json]")
+        print("  python -m projectbrain.main release-readiness <project_id> [--branch main] [--release-tag T] [--previous-release-tag T0] [--json]")
+        print("  python -m projectbrain.main feedback-list <project_id> [--status S] [--doc-key K] [--owner O] [--json]")
+        print("  python -m projectbrain.main learning-rules <project_id> [--status active|all] [--doc-key K] [-q QUERY] [--json]")
+        print("  python -m projectbrain.main learning-attribution <project_id> [--doc-key K] [--req-code R] [--rule-code LR] [--format json|csv|xlsx] [--output PATH] [--json]")
+        print("  python -m projectbrain.main doc-discover <project_id> --query <q> [--top-k 10] [--doc-role R] [--folder P] [--user U] [--json]")
+        print("  python -m projectbrain.main working-sets <project_id> [--action list|create|activate|deactivate|delete] [--name N] [--id ID] [--doc-keys a,b,c] [--user U] [--json]")
+        print("  python -m projectbrain.main doc-acl <project_id> [--action list|grant|revoke] [--subject-type username|persona|role|all] [--subject S] [--target-type doc_key|folder_prefix|doc_role|source_id] [--target T] [--effect allow|deny] [--rule-id ID] [--json]")
 
 
 if __name__ == "__main__":

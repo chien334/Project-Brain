@@ -637,6 +637,7 @@ async def test_reader_rbac_blocks_new_write_mcp_tools_allows_reads(
         assert blocked not in filtered
 
     # HTTP MCP middleware enforcement
+    auth_routes.init_auth_system()
     app = create_app()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -651,6 +652,12 @@ async def test_reader_rbac_blocks_new_write_mcp_tools_allows_reads(
             },
         )
         assert res_acc.status_code == 200, res_acc.text
+        res_prof = await ac.put(
+            "/auth/personas/wave3b_reader",
+            json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+            headers={"Authorization": "Bearer pb_tok_admin"},
+        )
+        assert res_prof.status_code == 200, res_prof.text
         headers = {"Authorization": "Bearer pb_tok_wave3b_reader"}
 
         for idx, blocked_tool in enumerate(

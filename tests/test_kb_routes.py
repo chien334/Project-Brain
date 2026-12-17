@@ -329,6 +329,9 @@ def test_kb_routes_read_only_mode(app_client, isolated_workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_fastmcp_reader_role_kb_authorization(isolated_workspace):
     """Verify FastMCP reader role blocks build & generate tools while permitting trace & coverage."""
+    from projectbrain.server.routes import auth as auth_routes
+
+    auth_routes.init_auth_system()
     app = create_app()
     client = TestClient(app)
 
@@ -343,6 +346,12 @@ async def test_fastmcp_reader_role_kb_authorization(isolated_workspace):
         },
     )
     assert res_acc.status_code == 200
+    res_prof = client.put(
+        "/auth/personas/kb_reader_agent",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+    )
+    assert res_prof.status_code == 200, res_prof.text
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
         auth_headers = {"Authorization": "Bearer pb_tok_kb_reader_secret"}

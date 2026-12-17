@@ -525,8 +525,8 @@ def test_multi_format_infra_sql_openapi_and_plugin(
 
     reg = PluginRegistry()
     reg.discover_builtins()
-    # Built-in discovery remains 26 so existing plugin count contracts stay unchanged
-    assert len(reg.list_plugins()) == 26
+    # Built-in discovery includes all 31 built-in plugins
+    assert len(reg.list_plugins()) == 31
     reg.register(plugin)
     resolved = reg.resolve_all("knowledge_linker")
     assert any(p.metadata.plugin_id == "linker.cross_source" for p in resolved)

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ...core.config import env
@@ -12,7 +13,9 @@ from ...core.tenant_manager import (
     sanitize_branch_schema_for_project,
     tenant_manager,
 )
+from ...graphify_engine import doc_governance
 from ...graphify_engine.store import get_graph_store
+from . import auth
 
 router = APIRouter(prefix="/master", tags=["master"])
 
@@ -186,8 +189,12 @@ async def get_master_topology(project_id: Optional[str] = Query(default=None)):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+def _is_env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @router.post("/projects")
-async def create_master_project(req: CreateMasterProjectRequest):
+async def create_master_project(req: CreateMasterProjectRequest, request: Request = None):
     _check_read_only()
     clean_proj = _normalize_project_id(req.project_id)
     root_br = (req.root_branch or "").strip() or _effective_root_branch()
@@ -218,6 +225,32 @@ async def create_master_project(req: CreateMasterProjectRequest):
                 store.ensure_root_schema()
         finally:
             store.close()
+
+        # Q1 Conditional Governance Auto-Seed (preserves unauthenticated baseline tests)
+        account = auth.get_authenticated_account(request) if request is not None else None
+        if account is not None:
+            is_authenticated = True
+            auth_method = str(account.get("auth_method") or "internal")
+            actor_username = str(account.get("username") or "system")
+        else:
+            ctx = auth.get_current_request_auth_context() or {}
+            ctx_user = str(ctx.get("username") or "").strip()
+            is_authenticated = bool(ctx_user)
+            auth_method = str(ctx.get("auth_method") or "internal")
+            actor_username = ctx_user or "system"
+
+        if (
+            _is_env_flag("PB_REQUIRE_REST_AUTH")
+            or _is_env_flag("PB_REQUIRE_DOC_APPROVAL")
+            or is_authenticated
+            or auth_method == "session"
+        ):
+            doc_governance.auto_seed_governance_policy_if_needed(
+                clean_proj,
+                auth_method=auth_method,
+                is_authenticated=is_authenticated,
+                actor_username=actor_username,
+            )
 
         return {
             "status": "ok",

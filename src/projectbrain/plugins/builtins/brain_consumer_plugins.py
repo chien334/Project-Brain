@@ -25,6 +25,12 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 from pydantic import Field
 
 try:
+    from projectbrain.graphify_engine.v31_contracts import get_learned_rules_provider
+except ImportError:  # pragma: no cover - defensive fallback
+    def get_learned_rules_provider(*, fallback_noop: bool = False):  # type: ignore[misc]
+        return None
+
+try:
     from projectbrain.plugins.base import (
         BasePlugin,
         BasePluginModel,
@@ -1593,6 +1599,66 @@ class OracleKnowledgeJudgePlugin(BrainConsumerPlugin):
                 "INCONCLUSIVE: Insufficient telemetry signals or unverifiable state transitions."
             )
 
+        remediation_hints: List[str] = []
+        for vr in violated_rules:
+            hint = str(vr.get("remediation_hint") or "").strip()
+            if hint and hint not in remediation_hints:
+                remediation_hints.append(hint)
+
+        # 8. Post-verdict M8 LearnedRulesProvider enrichment (advisory hints only;
+        #    NEVER overrides deterministic ErrorCodeRule/HardFault/HTTP5xx verdicts)
+        applied_learned_rules: List[Dict[str, Any]] = []
+        learned_provider = get_learned_rules_provider()
+        if learned_provider is not None:
+            try:
+                query_parts = (
+                    [str(v.get("code") or "") for v in violated_rules]
+                    + [str(v.get("detail") or "") for v in violated_rules[:3]]
+                    + [str(u.get("description") or "") for u in unmet_criteria[:2]]
+                    + [str(test_intent_id or ""), str(screen_id or "")]
+                    + symbols
+                )
+                hint_query = " ".join(p for p in query_parts if p).strip() or "oracle evaluation"
+                matched_rules = await learned_provider.retrieve_matching_rules(
+                    project_id=project_id,
+                    query=hint_query,
+                    persona="qc",
+                    top_k=5,
+                )
+                for lr in matched_rules or []:
+                    if not isinstance(lr, dict):
+                        continue
+                    correction = str(
+                        lr.get("verified_correction") or lr.get("correction") or ""
+                    ).strip()
+                    if correction and correction not in remediation_hints:
+                        remediation_hints.append(correction)
+                    applied_learned_rules.append(
+                        {
+                            "rule_id": lr.get("id") or lr.get("rule_id"),
+                            "rule_code": lr.get("rule_code"),
+                            "verified_correction": correction,
+                            "contributed_by": lr.get("contributed_by_username") or lr.get("contributed_by"),
+                            "persona": lr.get("contributed_by_persona") or lr.get("persona"),
+                            "approved_by": lr.get("approved_by_username") or lr.get("approved_by"),
+                            "responsible_owner": lr.get("responsible_owner"),
+                            "approved_at": lr.get("approved_at"),
+                        }
+                    )
+                if applied_learned_rules:
+                    hint_texts = [
+                        f"[{r.get('rule_code') or r.get('rule_id') or 'M8'}] {r.get('verified_correction')}"
+                        for r in applied_learned_rules
+                        if r.get("verified_correction")
+                    ]
+                    if hint_texts:
+                        explanation = (
+                            f"{explanation} | Learned remediation hints (advisory only): "
+                            + "; ".join(hint_texts[:3])
+                        )
+            except Exception:
+                pass
+
         return {
             "status": "ok",
             "project_id": project_id,
@@ -1606,6 +1672,8 @@ class OracleKnowledgeJudgePlugin(BrainConsumerPlugin):
             "expected_transitions": transitions_summary,
             "confidence": round(confidence, 4),
             "explanation": explanation,
+            "remediation_hints": remediation_hints,
+            "applied_learned_rules": applied_learned_rules,
         }
 
     async def _gather_knowledge(
@@ -1874,6 +1942,10 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             metadata_json TEXT DEFAULT '{}',
             first_seen_at BIGINT NOT NULL,
             last_seen_at BIGINT NOT NULL,
+            severity TEXT DEFAULT 'medium',
+            status TEXT DEFAULT 'open',
+            resolved_at BIGINT,
+            uat_execution_id TEXT,
             UNIQUE(project_id, signature_hash)
         )
         """.strip(),
@@ -1881,6 +1953,18 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
         CREATE INDEX IF NOT EXISTS idx_v3_rca_project_hash
         ON v3_rca_incidents(project_id, signature_hash)
         """.strip(),
+    )
+
+    _UNIFIED_COLUMNS: Tuple[Tuple[str, str], ...] = (
+        ("severity", "TEXT DEFAULT 'medium'"),
+        ("status", "TEXT DEFAULT 'open'"),
+        ("resolved_at", "BIGINT"),
+        ("uat_execution_id", "TEXT"),
+    )
+
+    _UNIFIED_INDEX_SQL: str = (
+        "CREATE INDEX IF NOT EXISTS idx_v3_rca_proj_status "
+        "ON v3_rca_incidents(project_id, status, severity)"
     )
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
@@ -1933,11 +2017,32 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
         return conn
 
     def ensure_tables(self) -> None:
-        """Idempotently create v3_rca_incidents table and index."""
+        """Idempotently create unified `v3_rca_incidents` table, v3.1 columns, and indexes."""
         external_db = self.config.get("db")
         if external_db is not None:
             for stmt in self._DDL_STATEMENTS:
                 external_db.execute(stmt)
+            is_pg = bool(getattr(external_db, "is_postgres", False))
+            if is_pg:
+                for col_name, col_def in self._UNIFIED_COLUMNS:
+                    external_db.execute(
+                        f"ALTER TABLE IF EXISTS v3_rca_incidents ADD COLUMN IF NOT EXISTS {col_name} {col_def}"
+                    )
+            else:
+                master_conn = getattr(external_db, "conn", None)
+                if master_conn is not None:
+                    self._ensure_sqlite_unified_columns(master_conn)
+                try:
+                    from projectbrain.core.tenant_manager import tenant_manager
+
+                    for t_conn in list(getattr(tenant_manager, "_sqlite_conns", {}).values()):
+                        self._ensure_sqlite_unified_columns(t_conn)
+                except Exception:
+                    pass
+            try:
+                external_db.execute(self._UNIFIED_INDEX_SQL)
+            except Exception:
+                pass
             if hasattr(external_db, "commit"):
                 external_db.commit()
             self._tables_ensured = True
@@ -1946,8 +2051,27 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
         conn = self._get_sqlite_conn()
         for stmt in self._DDL_STATEMENTS:
             conn.execute(stmt)
+        self._ensure_sqlite_unified_columns(conn)
+        conn.execute(self._UNIFIED_INDEX_SQL)
         conn.commit()
         self._tables_ensured = True
+
+    @classmethod
+    def _ensure_sqlite_unified_columns(cls, conn: sqlite3.Connection) -> None:
+        try:
+            cols = {
+                row[1] if not isinstance(row, sqlite3.Row) else row["name"]
+                for row in conn.execute("PRAGMA table_info(v3_rca_incidents)").fetchall()
+            }
+        except Exception:
+            return
+        if not cols:
+            return
+        for col_name, col_def in cls._UNIFIED_COLUMNS:
+            if col_name not in cols:
+                conn.execute(
+                    f"ALTER TABLE v3_rca_incidents ADD COLUMN {col_name} {col_def}"
+                )
 
     @staticmethod
     def normalize_signature(stacktrace_or_log: str) -> str:
@@ -2195,6 +2319,9 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             self_heal_hint=self_heal_hint,
             metadata=metadata,
             now_ms=now_ms,
+            severity=request.get("severity"),
+            status=request.get("status"),
+            uat_execution_id=request.get("uat_execution_id"),
         )
 
         cache_feedback = await self._apply_cache_feedback(
@@ -2223,6 +2350,10 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             "ticket_refs": ticket_refs,
             "self_heal_hint": self_heal_hint,
             "cache_feedback": cache_feedback,
+            "severity": row.get("severity") or "medium",
+            "incident_status": row.get("status") or "open",
+            "resolved_at": row.get("resolved_at"),
+            "uat_execution_id": row.get("uat_execution_id"),
         }
 
     def _upsert_incident(
@@ -2237,7 +2368,15 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
         self_heal_hint: str,
         metadata: Dict[str, Any],
         now_ms: int,
+        severity: Optional[str] = None,
+        status: Optional[str] = None,
+        uat_execution_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        req_sev = str(severity).strip().lower() if severity else ""
+        eff_sev = req_sev or "medium"
+        eff_status = str(status).strip().lower() if status else "open"
+        resolved_at = now_ms if eff_status in ("resolved", "closed") else None
+
         select_sql = (
             "SELECT * FROM v3_rca_incidents WHERE project_id = ? AND signature_hash = ?"
         )
@@ -2246,8 +2385,9 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             incident_id, project_id, signature_hash, fault_domain,
             normalized_signature, ticket_refs_json, occurrence_count,
             last_run_id, self_heal_hint, metadata_json,
-            first_seen_at, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            first_seen_at, last_seen_at,
+            severity, status, resolved_at, uat_execution_id
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (project_id, signature_hash) DO UPDATE SET
             fault_domain = excluded.fault_domain,
             normalized_signature = excluded.normalized_signature,
@@ -2256,7 +2396,9 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             last_run_id = excluded.last_run_id,
             self_heal_hint = excluded.self_heal_hint,
             metadata_json = excluded.metadata_json,
-            last_seen_at = excluded.last_seen_at
+            last_seen_at = excluded.last_seen_at,
+            severity = COALESCE(NULLIF(?, ''), v3_rca_incidents.severity, 'medium'),
+            uat_execution_id = COALESCE(excluded.uat_execution_id, v3_rca_incidents.uat_execution_id)
         """.strip()
 
         external_db = self.config.get("db")
@@ -2281,6 +2423,11 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
                     json.dumps(metadata),
                     now_ms,
                     now_ms,
+                    eff_sev,
+                    eff_status,
+                    resolved_at,
+                    uat_execution_id,
+                    req_sev,
                 ),
             )
             if hasattr(external_db, "commit"):
@@ -2309,6 +2456,11 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
                 json.dumps(metadata),
                 now_ms,
                 now_ms,
+                eff_sev,
+                eff_status,
+                resolved_at,
+                uat_execution_id,
+                req_sev,
             ),
         )
         conn.commit()

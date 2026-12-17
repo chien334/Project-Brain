@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field
 
 import networkx as nx
 
+from projectbrain.server.security_guards import sanitize_spreadsheet_cell
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -2163,8 +2165,11 @@ class ProjectDocSynthesizer:
         header_fill = PatternFill(start_color="1F497D", end_color="1F497D", fill_type="solid")
         header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
+        def append_safe_row(sheet: Any, row: List[Any]) -> None:
+            sheet.append([sanitize_spreadsheet_cell(val) for val in row])
+
         def style_header(sheet: Any, headers: List[str]) -> None:
-            sheet.append(headers)
+            append_safe_row(sheet, headers)
             for col_idx in range(1, len(headers) + 1):
                 cell = sheet.cell(row=1, column=col_idx)
                 cell.font = header_font
@@ -2191,7 +2196,7 @@ class ProjectDocSynthesizer:
                 heading = l.get("heading") or meta.get("heading") or meta.get("requirement") or l.get("evidence", "")
                 rel = l.get("relation", "documents_symbol")
                 conf = l.get("confidence", "EXTRACTED")
-                ws_links.append([
+                append_safe_row(ws_links, [
                     sym_name,
                     sym_type,
                     src_file,
@@ -2211,7 +2216,7 @@ class ProjectDocSynthesizer:
                         line_no = int(loc.split(":")[-1])
                     except ValueError:
                         pass
-                ws_links.append([
+                append_safe_row(ws_links, [
                     n.get("label", n.get("id")),
                     n.get("file_type", "code"),
                     n.get("source_file", ""),
@@ -2223,11 +2228,11 @@ class ProjectDocSynthesizer:
                 ])
 
             if not nodes:
-                ws_links.append([
+                append_safe_row(ws_links, [
                     "GraphStore", "class", "src/projectbrain/graphify_engine/store.py", 1750,
                     "wiki/architecture_overview.md", "Core Subsystems", "documented_in", "EXTRACTED"
                 ])
-                ws_links.append([
+                append_safe_row(ws_links, [
                     "add_hsg_memory", "function", "src/projectbrain/memory/hsg.py", 1,
                     "wiki/architecture_overview.md", "Cognitive Memory", "documented_in", "EXTRACTED"
                 ])
@@ -2242,7 +2247,7 @@ class ProjectDocSynthesizer:
         provided_chunks = linker_index.get("chunks", []) if linker_index else []
         if provided_chunks:
             for c in provided_chunks:
-                ws_chunks.append([
+                append_safe_row(ws_chunks, [
                     c.get("chunk_id", ""),
                     c.get("doc_path", ""),
                     c.get("heading_breadcrumb", ""),
@@ -2260,7 +2265,7 @@ class ProjectDocSynthesizer:
                 ("chk_wiki_report", "docs/kb/GRAPH_REPORT.md", "Graph Report > Centrality Ranking", "1-90", 380, "semantic"),
             ]
             for chk in default_chunks:
-                ws_chunks.append(list(chk))
+                append_safe_row(ws_chunks, list(chk))
 
         # -------------------------------------------------------------------
         # Sheet 3: API_And_MCP_Endpoints
@@ -2270,7 +2275,7 @@ class ProjectDocSynthesizer:
         style_header(ws_api, api_headers)
 
         for r in routes:
-            ws_api.append([
+            append_safe_row(ws_api, [
                 "REST Route",
                 f"{r['method']} {r['path']}",
                 r["handler"],
@@ -2279,7 +2284,7 @@ class ProjectDocSynthesizer:
                 "Documented (Verified AST)",
             ])
         for t in mcp_tools:
-            ws_api.append([
+            append_safe_row(ws_api, [
                 "FastMCP Tool",
                 t["name"],
                 t["handler"],
@@ -2288,7 +2293,7 @@ class ProjectDocSynthesizer:
                 "Documented (Verified AST)",
             ])
         for c in cli_cmds:
-            ws_api.append([
+            append_safe_row(ws_api, [
                 "CLI Subcommand",
                 c["name"],
                 "projectbrain.main",
@@ -2298,8 +2303,8 @@ class ProjectDocSynthesizer:
             ])
 
         if not routes and not mcp_tools:
-            ws_api.append(["REST Route", "POST /graphify/sync", "sync_graph", "src/projectbrain/server/routes/graphify.py:171", "payload", "Documented"])
-            ws_api.append(["FastMCP Tool", "projectbrain_query", "projectbrain_query", "src/projectbrain/ai/mcp.py:84", "query, user_id", "Documented"])
+            append_safe_row(ws_api, ["REST Route", "POST /graphify/sync", "sync_graph", "src/projectbrain/server/routes/graphify.py:171", "payload", "Documented"])
+            append_safe_row(ws_api, ["FastMCP Tool", "projectbrain_query", "projectbrain_query", "src/projectbrain/ai/mcp.py:84", "query, user_id", "Documented"])
 
         # -------------------------------------------------------------------
         # Sheet 4: Coverage_And_Gaps
@@ -2336,7 +2341,7 @@ class ProjectDocSynthesizer:
             ]
 
         for m_name, cnt, pct, note in metrics_list:
-            ws_cov.append([m_name, cnt, pct, note])
+            append_safe_row(ws_cov, [m_name, cnt, pct, note])
 
         # Remove default sheet
         wb.remove(ws_default)

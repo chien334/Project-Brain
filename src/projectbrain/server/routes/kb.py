@@ -9,18 +9,34 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from ...graphify_engine.doc_synthesizer import ProjectDocSynthesizer
 from ...graphify_engine.kb_linker import UnifiedKBBuilder
 from ...graphify_engine.store import GraphStore, get_graph_store
+from ...graphify_engine.v31_contracts import get_audit_hook
+from ..security_guards import (
+    resolve_project_jailed_path,
+    sanitize_download_filename,
+    sanitize_project_slug,
+)
+from . import auth
 
 logger = logging.getLogger("server.routes.kb")
 
 router = APIRouter(prefix="/kb", tags=["kb"])
+
+_ALLOWED_EXPORT_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pptx", ".md"})
+_EXPORT_MEDIA_TYPES: Dict[str, str] = {
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".md": "text/markdown; charset=utf-8",
+}
 
 
 def _get_store() -> GraphStore:
@@ -100,6 +116,77 @@ def _validate_safe_path(
         )
 
 
+def _is_portal_only(account: Optional[Dict[str, Any]]) -> bool:
+    if not account:
+        return False
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    caps = set(account.get("capabilities") or ())
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    return ("portal:only" in caps) or (persona == "client")
+
+
+def _authorize_kb(
+    request: Optional[Request],
+    *,
+    min_role: str = "reader",
+    capability: Optional[str] = None,
+    project_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    account = auth._require_capability(
+        request,
+        min_role=min_role,
+        capability=capability,
+        project_id=project_id,
+    )
+    if _is_portal_only(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Client portal-only accounts cannot access internal KB exports.",
+        )
+    return account
+
+
+def _resolve_kb_exports_dir(workspace_root: Path, project_id: str) -> Tuple[str, Path]:
+    """Resolve `docs/kb/<sanitized_project_id>/exports` strictly inside the project jail."""
+    slug = sanitize_project_slug(project_id)
+    kb_base = workspace_root / "docs" / "kb"
+    exports_dir = resolve_project_jailed_path(
+        kb_base,
+        project_id,
+        "exports",
+        allow_subdirs=False,
+    )
+    return slug, exports_dir
+
+
+def _resolve_kb_export_file(workspace_root: Path, project_id: str, filename: str) -> Path:
+    """Resolve a strict basename inside `docs/kb/<sanitized_project_id>/exports`."""
+    if not isinstance(filename, str) or not filename.strip():
+        raise HTTPException(status_code=400, detail="filename is required")
+    clean_name = filename.strip()
+    if clean_name.startswith("."):
+        raise HTTPException(status_code=400, detail="Dotfiles are not permitted in KB exports")
+
+    slug, _ = _resolve_kb_exports_dir(workspace_root, project_id)
+    kb_project_root = workspace_root / "docs" / "kb" / slug
+    target = resolve_project_jailed_path(
+        kb_project_root,
+        "exports",
+        clean_name,
+        allow_subdirs=False,
+    )
+    if target.suffix.lower() not in _ALLOWED_EXPORT_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported KB export extension '{target.suffix or '(none)'}'",
+        )
+    if not target.exists() or not target.is_file() or target.is_symlink():
+        raise HTTPException(status_code=404, detail=f"Export file '{clean_name}' not found")
+    return target
+
+
 class KBBuildRequest(BaseModel):
     project_id: str = "project-brain"
     branch: str = "main"
@@ -118,7 +205,7 @@ class KBExportRequest(BaseModel):
     project_id: str = "project-brain"
     branch: str = "main"
     workspace_path: str = "."
-    output_dir: str = "docs/kb"
+    output_dir: Optional[str] = None
     formats: List[str] = Field(default_factory=lambda: ["wiki", "docx", "xlsx", "pptx"])
 
 
@@ -206,11 +293,26 @@ async def get_kb_coverage(
 
 
 @router.post("/export")
-async def export_kb_artifacts(req: KBExportRequest):
+async def export_kb_artifacts(req: KBExportRequest, request: Request = None):
     """Generate on-demand Markdown Wiki and multimodal Office suite artifacts from current GraphStore."""
     _check_read_only()
+    _authorize_kb(request, min_role="collaborator", project_id=req.project_id)
     resolved_workspace = _validate_safe_path(req.workspace_path, "workspace_path")
-    resolved_output = _validate_safe_path(req.output_dir, "output_dir")
+
+    if req.output_dir is not None and str(req.output_dir).strip() != "":
+        resolved_output = _validate_safe_path(req.output_dir, "output_dir")
+        wiki_dir = resolved_output / "wiki" if "wiki" not in resolved_output.parts else resolved_output
+        exports_dir = resolved_output / "exports" if "exports" not in resolved_output.parts else resolved_output
+    else:
+        slug, exports_dir = _resolve_kb_exports_dir(resolved_workspace, req.project_id)
+        kb_base = resolved_workspace / "docs" / "kb"
+        wiki_dir = resolve_project_jailed_path(
+            kb_base,
+            req.project_id,
+            "wiki",
+            allow_subdirs=False,
+        )
+        resolved_output = (kb_base / slug).resolve()
 
     store = _get_store()
     try:
@@ -220,9 +322,6 @@ async def export_kb_artifacts(req: KBExportRequest):
 
     synthesizer = ProjectDocSynthesizer(workspace_path=resolved_workspace)
     resolved_output.mkdir(parents=True, exist_ok=True)
-
-    wiki_dir = resolved_output / "wiki" if "wiki" not in resolved_output.parts else resolved_output
-    exports_dir = resolved_output / "exports" if "exports" not in resolved_output.parts else resolved_output
 
     artifacts: List[Dict[str, Any]] = []
     target_formats = [f.lower().strip() for f in req.formats] if req.formats else ["wiki", "docx", "xlsx", "pptx"]
@@ -284,6 +383,93 @@ async def export_kb_artifacts(req: KBExportRequest):
         "project_id": req.project_id,
         "branch": req.branch,
         "output_dir": str(resolved_output),
+        "exports_dir": str(exports_dir),
         "formats": target_formats,
         "artifacts": artifacts,
     }
+
+
+@router.get("/exports/list")
+async def list_kb_exports(
+    project_id: str = Query(..., description="Project identifier"),
+    workspace_path: str = Query(default="."),
+    request: Request = None,
+):
+    """List downloadable KB export artifacts strictly inside `docs/kb/<sanitized_project_id>/exports`."""
+    _authorize_kb(request, min_role="reader", project_id=project_id)
+    resolved_workspace = _validate_safe_path(workspace_path, "workspace_path")
+    slug, exports_dir = _resolve_kb_exports_dir(resolved_workspace, project_id)
+
+    files: List[Dict[str, Any]] = []
+    if exports_dir.exists() and exports_dir.is_dir():
+        for entry in sorted(exports_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.name.startswith("."):
+                continue
+            ext = entry.suffix.lower()
+            if ext not in _ALLOWED_EXPORT_EXTENSIONS:
+                continue
+            stat_res = entry.stat()
+            files.append(
+                {
+                    "filename": entry.name,
+                    "extension": ext,
+                    "size_bytes": int(stat_res.st_size),
+                    "modified_at": int(stat_res.st_mtime * 1000),
+                }
+            )
+
+    return {
+        "project_id": project_id,
+        "sanitized_project_id": slug,
+        "exports_dir": f"docs/kb/{slug}/exports",
+        "files": files,
+        "exports": files,
+        "total": len(files),
+    }
+
+
+@router.get("/exports/download")
+async def download_kb_export(
+    project_id: str = Query(..., description="Project identifier"),
+    filename: str = Query(..., description="Strict basename inside project exports directory"),
+    workspace_path: str = Query(default="."),
+    request: Request = None,
+):
+    """Download a project-jailed KB export artifact with safe Content-Disposition and CSP sandbox headers."""
+    account = _authorize_kb(request, min_role="reader", project_id=project_id)
+    resolved_workspace = _validate_safe_path(workspace_path, "workspace_path")
+    target = _resolve_kb_export_file(resolved_workspace, project_id, filename)
+
+    ext = target.suffix.lower()
+    media_type = _EXPORT_MEDIA_TYPES.get(ext, "application/octet-stream")
+    safe_name = sanitize_download_filename(target.name)
+
+    try:
+        hook = get_audit_hook()
+        if hook is not None:
+            hook.record_audit(
+                project_id=project_id,
+                entity_type="export",
+                entity_key=safe_name,
+                action="download_kb_export",
+                actor_username=(account or {}).get("username") or "system",
+                actor_role=(account or {}).get("role") or "system",
+                actor_persona=(account or {}).get("primary_persona") or "pm",
+                auth_method=(account or {}).get("auth_method") or "internal",
+                summary=f"Downloaded KB export '{safe_name}'",
+            )
+    except Exception:
+        pass
+
+    return Response(
+        content=target.read_bytes(),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Cache-Control": "no-store",
+        },
+    )

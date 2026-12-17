@@ -7,11 +7,11 @@
     <script>
         try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("pb-color-scheme") ?? "light dark"; } catch (_) {}
     </script>
-    <title>ProjectBrain v3.0 — Engineering Workbench</title>
+    <title>ProjectBrain v3.1 — AI Workspace &amp; Document Hub</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=3.1.1">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
 </head>
@@ -28,16 +28,16 @@
                     </span>
                     <div class="brand-copy">
                         <span class="brand-name">ProjectBrain</span>
-                        <span class="brand-version">v3.0 Workbench</span>
+                        <span class="brand-version">v3.1 Workbench</span>
                     </div>
                 </div>
                 <p class="login-aside-lead">
-                    Precision cognitive storage, unified code-to-doc knowledge graphs, and deterministic v3.0 verification telemetry.
+                    Precision cognitive storage, unified code-to-doc knowledge graphs, and deterministic v3.1 verification telemetry.
                 </p>
                 <dl class="login-spec-list">
                     <div class="login-spec-row">
                         <dt>Microkernel</dt>
-                        <dd class="mono-num">26 Plugins</dd>
+                        <dd class="mono-num">31 Plugins</dd>
                     </div>
                     <div class="login-spec-row">
                         <dt>Storage Engine</dt>
@@ -240,6 +240,10 @@
                 <i class="fa-solid fa-moon theme-icon-dark" aria-hidden="true"></i>
             </button>
 
+            <div id="docScopePickerSlot" class="doc-scope-slot"></div>
+            <div id="personaSwitcherSlot" class="persona-switcher-slot" hidden></div>
+            <div id="notificationBellSlot" class="notification-bell-slot" hidden></div>
+
             <div class="user-profile-widget" id="userProfileWidget">
                 <span class="avatar-initials" id="userAvatarInitials" aria-hidden="true">PB</span>
                 <div class="widget-details">
@@ -267,87 +271,141 @@
                 </span>
                 <div class="sidebar-brand-text">
                     <span class="sidebar-brand-name">ProjectBrain</span>
-                    <span class="sidebar-brand-tag">v3.0 Studio</span>
+                    <span class="sidebar-brand-tag">v3.1 Studio</span>
                 </div>
             </a>
 
             <nav class="nav-menu" aria-label="Workbench domains">
-                <div class="nav-domain-group">
-                    <span class="nav-domain-label">Workspace</span>
+                <div class="nav-domain-group" data-domain-slug="workspace">
+                    <span class="nav-domain-label">Workspace &amp; Copilot</span>
+                    <a href="/app/copilot" class="menu-link" id="btnTabCopilot" data-tab="copilotTab" data-route="/app/copilot" data-domain="Workspace" data-route-link>
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                        <span class="nav-label">Workspace Copilot</span>
+                    </a>
+                    <a href="/app/docs" class="menu-link" id="btnTabDocHub" data-tab="docHubTab" data-route="/app/docs" data-domain="Workspace" data-route-link>
+                        <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
+                        <span class="nav-label">Document Hub</span>
+                    </a>
                     <a href="/app/overview" class="menu-link active" aria-current="page" id="btnTabDashboard" data-tab="dashboardTab" data-route="/app/overview" data-domain="Workspace" data-route-link>
                         <i class="fa-solid fa-gauge-high" aria-hidden="true"></i>
                         <span class="nav-label">Overview</span>
                     </a>
-                    <a href="/app/workspace/projects" class="menu-link" id="btnTabProjectRegistry" data-tab="projectRegistryTab" data-route="/app/workspace/projects" data-domain="Workspace" data-route-link>
-                        <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
-                        <span class="nav-label">Projects &amp; Databases</span>
-                    </a>
-                    <a href="/app/workspace/sources" class="menu-link" data-tab="sourcesHubTab" id="btnTabSources" data-route="/app/workspace/sources" data-domain="Workspace" data-route-link>
-                        <i class="fa-solid fa-sitemap" aria-hidden="true"></i>
-                        <span class="nav-label">Sources &amp; Relations</span>
-                    </a>
-                    <a href="/app/workspace/memories" class="menu-link" id="btnTabMemories" data-tab="memoriesTab" data-route="/app/workspace/memories" data-domain="Workspace" data-route-link>
+                    <a href="/app/workspace/memories" class="menu-link" id="btnTabMemories" data-tab="memoriesTab" data-route="/app/workspace/memories" data-domain="Workspace" data-redundant-hidden="true" hidden data-route-link>
                         <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
                         <span class="nav-label">Memories &amp; Docs</span>
                     </a>
-                    <a href="/app/workspace/search" class="menu-link" id="btnTabSearch" data-tab="searchTab" data-route="/app/workspace/search" data-domain="Workspace" data-route-link>
+                    <a href="/app/workspace/search" class="menu-link" id="btnTabSearch" data-tab="searchTab" data-route="/app/workspace/search" data-domain="Workspace" data-redundant-hidden="true" hidden data-route-link>
                         <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
                         <span class="nav-label">Semantic Search</span>
                     </a>
                 </div>
 
-                <div class="nav-domain-group">
-                    <span class="nav-domain-label">Code &amp; Knowledge</span>
-                    <a href="/app/graph/explorer" class="menu-link" id="btnTabCodeGraph" data-tab="codeGraphTab" data-route="/app/graph/explorer" data-domain="Code &amp; Knowledge" data-route-link>
-                        <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
-                        <span class="nav-label">Graph Explorer</span>
+                <div class="nav-domain-group" data-domain-slug="delivery">
+                    <span class="nav-domain-label">PM &amp; Delivery</span>
+                    <a href="/app/pm/release-hub" class="menu-link" id="btnTabPmReleaseHub" data-tab="pmReleaseHubTab" data-route="/app/pm/release-hub" data-domain="Delivery &amp; AI Learning" data-route-link>
+                        <i class="fa-solid fa-rocket" aria-hidden="true"></i>
+                        <span class="nav-label">PM Release Hub</span>
                     </a>
-                    <a href="/app/graph/diff" class="menu-link" id="btnTabCompare" data-tab="compareTab" data-route="/app/graph/diff" data-domain="Code &amp; Knowledge" data-route-link>
-                        <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
-                        <span class="nav-label">Branch Diff</span>
-                    </a>
-                    <a href="/app/kb" class="menu-link" id="btnTabKb" data-tab="kbTab" data-route="/app/kb" data-domain="Code &amp; Knowledge" data-route-link>
-                        <i class="fa-solid fa-book-atlas" aria-hidden="true"></i>
-                        <span class="nav-label">Unified KB &amp; Trace</span>
-                    </a>
-                    <a href="/app/copilot" class="menu-link" id="btnTabCopilot" data-tab="copilotTab" data-route="/app/copilot" data-domain="Code &amp; Knowledge" data-route-link>
-                        <i class="fa-solid fa-file-pen" aria-hidden="true"></i>
-                        <span class="nav-label">PM Copilot</span>
+                    <a href="/app/learning" class="menu-link" id="btnTabLearningHub" data-tab="learningHubTab" data-route="/app/learning" data-domain="Delivery &amp; AI Learning" data-route-link>
+                        <i class="fa-solid fa-brain" aria-hidden="true"></i>
+                        <span class="nav-label">AI Learning Hub</span>
                     </a>
                 </div>
 
-                <div class="nav-domain-group">
-                    <span class="nav-domain-label">Platform &amp; QA</span>
-                    <a href="/app/platform/plugins" class="menu-link" id="btnTabPlugins" data-tab="pluginsTab" data-route="/app/platform/plugins" data-domain="Platform &amp; QA" data-route-link>
-                        <i class="fa-solid fa-cubes" aria-hidden="true"></i>
-                        <span class="nav-label">Plugins &amp; Hardware</span>
-                        <span class="nav-badge mono-num">26</span>
+                <div class="nav-domain-group" data-domain-slug="ba">
+                    <span class="nav-domain-label">BA &amp; Specs</span>
+                    <a href="/app/ba/workspace" class="menu-link" id="btnTabBaWorkspace" data-tab="baWorkspaceTab" data-route="/app/ba/workspace" data-domain="BA &amp; Specs" data-route-link>
+                        <i class="fa-solid fa-list-check" aria-hidden="true"></i>
+                        <span class="nav-label">BA Workspace</span>
                     </a>
-                    <a href="/app/platform/qa" class="menu-link" id="btnTabV3" data-tab="v3TestingTab" data-route="/app/platform/qa" data-domain="Platform &amp; QA" data-route-link>
+                    <a href="/app/ba/rtm" class="menu-link" id="btnTabBaRtm" data-tab="baRtmTab" data-route="/app/ba/rtm" data-domain="BA &amp; Specs" data-route-link>
+                        <i class="fa-solid fa-table-cells" aria-hidden="true"></i>
+                        <span class="nav-label">RTM Matrix</span>
+                    </a>
+                    <a href="/app/ba/spec-studio" class="menu-link" id="btnTabBaSpecStudio" data-tab="baSpecStudioTab" data-route="/app/ba/spec-studio" data-domain="BA &amp; Specs" data-route-link>
+                        <i class="fa-solid fa-compass-drafting" aria-hidden="true"></i>
+                        <span class="nav-label">Spec Studio</span>
+                    </a>
+                </div>
+
+                <div class="nav-domain-group" data-domain-slug="qa">
+                    <span class="nav-domain-label">QC &amp; UAT</span>
+                    <a href="/app/qa/uat" class="menu-link" id="btnTabQcUat" data-tab="qcUatTab" data-route="/app/qa/uat" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
+                        <span class="nav-label">UAT Cycles</span>
+                    </a>
+                    <a href="/app/qa/workbench" class="menu-link" id="btnTabQcWorkbench" data-tab="qcWorkbenchTab" data-route="/app/qa/workbench" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-flask-vial" aria-hidden="true"></i>
+                        <span class="nav-label">QC Workbench</span>
+                    </a>
+                    <a href="/app/qa/rca" class="menu-link" id="btnTabQcRca" data-tab="qcRcaTab" data-route="/app/qa/rca" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-bug-slash" aria-hidden="true"></i>
+                        <span class="nav-label">RCA Triage</span>
+                    </a>
+                    <a href="/app/platform/qa" class="menu-link" id="btnTabV3" data-tab="v3TestingTab" data-route="/app/platform/qa" data-domain="Platform &amp; QA" data-redundant-hidden="true" hidden data-route-link>
                         <i class="fa-solid fa-vial-circle-check" aria-hidden="true"></i>
                         <span class="nav-label">v3.0 QA Layer 1</span>
                     </a>
-                    <a href="/app/platform/mcp" class="menu-link" id="btnTabMcp" data-tab="mcpTab" data-route="/app/platform/mcp" data-domain="Platform &amp; QA" data-route-link>
-                        <i class="fa-solid fa-network-wired" aria-hidden="true"></i>
-                        <span class="nav-label">MCP Clients</span>
+                </div>
+
+                <div class="nav-domain-group" data-domain-slug="portal">
+                    <span class="nav-domain-label">Client Portal</span>
+                    <a href="/app/portal" class="menu-link" id="btnTabClientPortal" data-tab="clientPortalTab" data-route="/app/portal" data-domain="Client Portal" data-portal-allowed="true" data-route-link>
+                        <i class="fa-solid fa-building-user" aria-hidden="true"></i>
+                        <span class="nav-label">Client Portal</span>
                     </a>
                 </div>
 
-                <div class="nav-domain-group">
-                    <span class="nav-domain-label">Settings &amp; IAM</span>
-                    <a href="/app/settings/ai" class="menu-link" id="btnTabAiSettings" data-tab="aiSettingsTab" data-route="/app/settings/ai" data-domain="Settings &amp; IAM" data-route-link>
-                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
-                        <span class="nav-label">AI &amp; LLM Settings</span>
-                    </a>
-                    <a href="/app/settings/profile" class="menu-link" id="btnTabProfile" data-tab="profileTab" data-route="/app/settings/profile" data-domain="Settings &amp; IAM" data-route-link>
-                        <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
-                        <span class="nav-label">My Profile &amp; Keys</span>
-                    </a>
-                    <a href="/app/settings/iam" class="menu-link" id="btnTabAuth" data-tab="authAdminTab" data-route="/app/settings/iam" data-domain="Settings &amp; IAM" data-route-link>
-                        <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
-                        <span class="nav-label">Identity &amp; RBAC</span>
-                    </a>
-                </div>
+                <details class="nav-advanced-details" id="navAdvancedGroup">
+                    <summary class="nav-advanced-summary">
+                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        <span class="nav-label">Engineering &amp; Admin</span>
+                        <i class="fa-solid fa-chevron-right nav-advanced-chevron" aria-hidden="true"></i>
+                    </summary>
+                    <div class="nav-advanced-body">
+                        <a href="/app/workspace/sources" class="menu-link" data-tab="sourcesHubTab" id="btnTabSources" data-route="/app/workspace/sources" data-domain="Workspace" data-route-link>
+                            <i class="fa-solid fa-sitemap" aria-hidden="true"></i>
+                            <span class="nav-label">Sources &amp; Relations</span>
+                        </a>
+                        <a href="/app/graph/explorer" class="menu-link" id="btnTabCodeGraph" data-tab="codeGraphTab" data-route="/app/graph/explorer" data-domain="Code &amp; Knowledge" data-route-link>
+                            <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
+                            <span class="nav-label">Graph Explorer</span>
+                        </a>
+                        <a href="/app/graph/diff" class="menu-link" id="btnTabCompare" data-tab="compareTab" data-route="/app/graph/diff" data-domain="Code &amp; Knowledge" data-route-link>
+                            <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
+                            <span class="nav-label">Branch Diff</span>
+                        </a>
+                        <a href="/app/kb" class="menu-link" id="btnTabKb" data-tab="kbTab" data-route="/app/kb" data-domain="Code &amp; Knowledge" data-route-link>
+                            <i class="fa-solid fa-book-atlas" aria-hidden="true"></i>
+                            <span class="nav-label">Unified KB &amp; Trace</span>
+                        </a>
+                        <a href="/app/workspace/projects" class="menu-link" id="btnTabProjectRegistry" data-tab="projectRegistryTab" data-route="/app/workspace/projects" data-domain="Workspace" data-route-link>
+                            <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
+                            <span class="nav-label">Projects &amp; Databases</span>
+                        </a>
+                        <a href="/app/platform/plugins" class="menu-link" id="btnTabPlugins" data-tab="pluginsTab" data-route="/app/platform/plugins" data-domain="Platform &amp; QA" data-route-link>
+                            <i class="fa-solid fa-cubes" aria-hidden="true"></i>
+                            <span class="nav-label">Plugins &amp; Hardware</span>
+                            <span class="nav-badge mono-num">31</span>
+                        </a>
+                        <a href="/app/platform/mcp" class="menu-link" id="btnTabMcp" data-tab="mcpTab" data-route="/app/platform/mcp" data-domain="Platform &amp; QA" data-route-link>
+                            <i class="fa-solid fa-network-wired" aria-hidden="true"></i>
+                            <span class="nav-label">MCP Clients</span>
+                        </a>
+                        <a href="/app/settings/ai" class="menu-link" id="btnTabAiSettings" data-tab="aiSettingsTab" data-route="/app/settings/ai" data-domain="Settings &amp; IAM" data-route-link>
+                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                            <span class="nav-label">AI &amp; LLM Settings</span>
+                        </a>
+                        <a href="/app/settings/profile" class="menu-link" id="btnTabProfile" data-tab="profileTab" data-route="/app/settings/profile" data-domain="Settings &amp; IAM" data-route-link>
+                            <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
+                            <span class="nav-label">My Profile &amp; Keys</span>
+                        </a>
+                        <a href="/app/settings/iam" class="menu-link" id="btnTabAuth" data-tab="authAdminTab" data-route="/app/settings/iam" data-domain="Settings &amp; IAM" data-route-link>
+                            <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
+                            <span class="nav-label">Identity &amp; RBAC</span>
+                        </a>
+                    </div>
+                </details>
             </nav>
         </aside>
 
@@ -390,7 +448,7 @@
                     </div>
                     <div class="kpi-card">
                         <span class="kpi-label">Active Plugins</span>
-                        <span class="kpi-value mono-num" id="statActivePlugins">26</span>
+                        <span class="kpi-value mono-num" id="statActivePlugins">31</span>
                         <span class="kpi-meta">Microkernel capabilities</span>
                     </div>
                     <div class="kpi-card">
@@ -663,60 +721,9 @@
                 </div>
             </div>
 
-            <!-- Tab 3: PM Copilot -->
-            <div class="tab-content" id="copilotTab">
-                <div class="card-header-action">
-                    <div>
-                        <h2>Product Manager Documentation Copilot</h2>
-                        <p class="description-text">Compile meeting notes, features, architectural preferences, and project memories into structured PM documentation.</p>
-                    </div>
-                    <div class="copilot-provider-bar">
-                        <span id="copilotActiveAiBadge" class="status-tag info">Engine: Auto</span>
-                        <a href="/app/settings/ai" id="btnOpenAiSettingsCopilot" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> AI Settings
-                        </a>
-                    </div>
-                </div>
-
-                <div class="copilot-form card">
-                    <div class="form-group">
-                        <label for="docType">Document Type</label>
-                        <select id="docType">
-                            <option value="status_report">Project Status Update</option>
-                            <option value="prd">Product Requirement Document (PRD)</option>
-                            <option value="user_story">User Stories &amp; Acceptance Criteria</option>
-                            <option value="roadmap">Product Development Roadmap</option>
-                        </select>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="copilotPrompt">Prompt / Guidance</label>
-                        <textarea id="copilotPrompt" placeholder="Provide context or instructions, e.g. 'Summarize all features completed this week and identify any blocking risks based on project memory'"></textarea>
-                    </div>
-
-                    <div>
-                        <button type="button" id="btnGenerateDoc" class="btn btn-primary">
-                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Generate Document
-                        </button>
-                    </div>
-                </div>
-
-                <div id="copilotResults" class="copilot-results-container">
-                    <div class="doc-viewer card">
-                        <div class="doc-header">
-                            <h3><i class="fa-solid fa-file-lines" aria-hidden="true"></i> Generated Document</h3>
-                            <button type="button" id="btnCopyDoc" class="btn btn-secondary btn-sm">
-                                <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy Markdown
-                            </button>
-                        </div>
-                        <div class="doc-body markdown-body" id="generatedDocContent"></div>
-                    </div>
-
-                    <div class="sources-list card">
-                        <h3><i class="fa-solid fa-link" aria-hidden="true"></i> Utilized Source Memories</h3>
-                        <div id="docSourcesFeed"></div>
-                    </div>
-                </div>
+            <!-- Tab 3: Workspace Copilot -->
+            <div class="tab-content" id="copilotTab" data-module="./modules/pm_copilot.js">
+                <div id="pmCopilotRoot"></div>
             </div>
 
             <!-- Tab 4: MCP Integration -->
@@ -2090,6 +2097,107 @@
                     </section>
                 </div>
             </div>
+
+            <!-- v3.1 Modular Stakeholder & DMS Mount Containers -->
+            <section id="docHubTab" class="tab-content" data-module="./modules/doc_hub.js" aria-label="Document Hub">
+                <div class="view-header">
+                    <div>
+                        <h2>Document Hub</h2>
+                        <p class="description-text">Enterprise document versioning, governance approval queues, side-by-side diffs, and release baselines.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Document Hub module...</div></div>
+            </section>
+
+            <section id="baWorkspaceTab" class="tab-content" data-module="./modules/ba_workspace.js" aria-label="BA Workspace">
+                <div class="view-header">
+                    <div>
+                        <h2>BA Workspace &amp; Requirements Registry</h2>
+                        <p class="description-text">Requirements lifecycle, Gherkin acceptance criteria, version re-anchoring, and impact preview.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">BA Workspace module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="baRtmTab" class="tab-content" data-module="./modules/ba_rtm.js" aria-label="Requirements Traceability Matrix">
+                <div class="view-header">
+                    <div>
+                        <h2>Requirements Traceability Matrix (RTM)</h2>
+                        <p class="description-text">End-to-end coverage across specifications, code symbols, contracts, tests, and UAT executions.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">RTM Matrix module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="baSpecStudioTab" class="tab-content" data-module="./modules/spec_studio.js" aria-label="BA Spec Studio">
+                <div class="view-header">
+                    <div>
+                        <h2>BA Spec Studio</h2>
+                        <p class="description-text">Template-driven BRD, SRS, PRD, API Contract, and Change Request authoring with versioned publishing.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">BA Spec Studio module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="qcWorkbenchTab" class="tab-content" data-module="./modules/qc_workbench.js" aria-label="QC Workbench">
+                <div class="view-header">
+                    <div>
+                        <h2>QC / QA Workbench</h2>
+                        <p class="description-text">ETL test importer, flow graph explorer, deterministic AI Test Oracle, and spec-diff test suggestions.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">QC Workbench module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="qcUatTab" class="tab-content" data-module="./modules/qc_uat.js" aria-label="UAT &amp; Regression Cycles">
+                <div class="view-header">
+                    <div>
+                        <h2>UAT &amp; Regression Cycles</h2>
+                        <p class="description-text">UAT execution tracking, regression cloning, closed-loop retest sync, and dual QC/Client sign-off.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">UAT Cycles module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="qcRcaTab" class="tab-content" data-module="./modules/qc_rca.js" aria-label="RCA Defect Triage">
+                <div class="view-header">
+                    <div>
+                        <h2>RCA Defect Triage Board</h2>
+                        <p class="description-text">Unified root-cause incident triage with external issue tracker bridge synchronization.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">RCA Triage module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="learningHubTab" class="tab-content" data-module="./modules/learning_hub.js" aria-label="AI Feedback &amp; Learning Hub">
+                <div class="view-header">
+                    <div>
+                        <h2>AI Feedback &amp; Self-Learning Hub</h2>
+                        <p class="description-text">Governed correction review queue, active learned knowledge rules, and full attribution ledger.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">AI Learning Hub module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="pmReleaseHubTab" class="tab-content" data-module="./modules/pm_release_hub.js" aria-label="PM Release Hub">
+                <div class="view-header">
+                    <div>
+                        <h2>PM Release Hub</h2>
+                        <p class="description-text">Segmented P0-P3 release readiness gate, governed waivers, automated release notes, and risk radar.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">PM Release Hub module mounts here when enabled.</div></div>
+            </section>
+
+            <section id="clientPortalTab" class="tab-content" data-module="./modules/client_portal.js" aria-label="Client &amp; Executive Portal">
+                <div class="view-header">
+                    <div>
+                        <h2>Client &amp; Executive Portal</h2>
+                        <p class="description-text">Approved deliverables, client release summaries, downloadable release packs, and UAT sign-off.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Client Portal module mounts here when enabled.</div></div>
+            </section>
         </section>
     </main>
 
@@ -2432,6 +2540,7 @@
     <div id="toastRegion" role="region" aria-label="Notifications" class="toast-region"></div>
     <div id="srAnnouncer" aria-live="polite" class="visually-hidden"></div>
 
-    <script src="/static/app.js"></script>
+    <script type="module" src="/static/vendor/dompurify.min.js"></script>
+    <script type="module" src="/static/app.js"></script>
 </body>
 </html>

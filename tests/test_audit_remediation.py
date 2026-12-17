@@ -528,6 +528,14 @@ def test_rest_auth_rbac_matrix(monkeypatch: pytest.MonkeyPatch):
         == 200
     )
     assert (
+        client.put(
+            "/auth/personas/audit_reader",
+            json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+            headers=admin_headers,
+        ).status_code
+        == 200
+    )
+    assert (
         client.post(
             "/auth/accounts",
             json={
@@ -588,6 +596,9 @@ def test_is_write_tool_classification_and_mcp_reader_403():
     assert _is_write_tool("projectbrain_query") is False
     assert _is_write_tool("docx_extract_text") is False
 
+    from projectbrain.server.routes import auth as auth_routes
+
+    auth_routes.init_auth_system()
     app = create_app()
     client = TestClient(app)
     res_acc = client.post(
@@ -600,6 +611,12 @@ def test_is_write_tool_classification_and_mcp_reader_403():
         },
     )
     assert res_acc.status_code == 200
+    res_prof = client.put(
+        "/auth/personas/mcp_reader_docx",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+    )
+    assert res_prof.status_code == 200, res_prof.text
 
     res_mcp = client.post(
         "/mcp/messages/?session_id=s1",

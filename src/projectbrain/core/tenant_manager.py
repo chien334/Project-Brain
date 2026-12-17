@@ -23,7 +23,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -47,6 +47,43 @@ _SOURCE_METADATA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("source_id", "TEXT DEFAULT '__default__'"),
     ("scope", "TEXT DEFAULT 'source'"),
     ("doc_role", "TEXT DEFAULT 'general'"),
+)
+
+_DOC_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("title", "TEXT"),
+    ("author", "TEXT DEFAULT 'system'"),
+    ("created_by_username", "TEXT DEFAULT 'system'"),
+    ("change_summary", "TEXT DEFAULT ''"),
+    ("tags_json", "TEXT DEFAULT '[]'"),
+    ("folder_path", "TEXT DEFAULT '/'"),
+    ("owner", "TEXT"),
+    ("approval_status", "TEXT DEFAULT 'auto_approved'"),
+    ("approved_by", "TEXT"),
+    ("approved_at", "BIGINT"),
+    ("rollback_from_version", "TEXT"),
+    ("content_mime", "TEXT DEFAULT 'text/markdown'"),
+    ("raw_blob_path", "TEXT"),
+    ("language", "TEXT DEFAULT 'en'"),
+    ("translation_source_ref", "TEXT"),
+    ("supersedes_doc_keys_json", "TEXT DEFAULT '[]'"),
+    ("archived_at", "BIGINT"),
+    ("updated_at", "BIGINT DEFAULT 0"),
+)
+
+_SHARED_BINDING_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("resolution_mode", "TEXT DEFAULT 'latest_active'"),
+    ("baseline_tag", "TEXT"),
+)
+
+_RCA_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("severity", "TEXT DEFAULT 'medium'"),
+    ("status", "TEXT DEFAULT 'open'"),
+    ("resolved_at", "BIGINT"),
+    ("uat_execution_id", "TEXT"),
+)
+
+_GOVERNANCE_POLICY_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("enforce_doc_acl", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _current_tenant: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
@@ -494,10 +531,29 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
         source_id TEXT DEFAULT '__default__',
         scope TEXT DEFAULT 'source',
         doc_role TEXT DEFAULT 'general',
-        UNIQUE(project_id, branch, doc_key, version)
+        title TEXT,
+        author TEXT DEFAULT 'system',
+        created_by_username TEXT DEFAULT 'system',
+        change_summary TEXT DEFAULT '',
+        tags_json TEXT DEFAULT '[]',
+        folder_path TEXT DEFAULT '/',
+        owner TEXT,
+        approval_status TEXT DEFAULT 'auto_approved',
+        approved_by TEXT,
+        approved_at BIGINT,
+        rollback_from_version TEXT,
+        content_mime TEXT DEFAULT 'text/markdown',
+        raw_blob_path TEXT,
+        language TEXT DEFAULT 'en',
+        translation_source_ref TEXT,
+        supersedes_doc_keys_json TEXT DEFAULT '[]',
+        archived_at BIGINT,
+        updated_at BIGINT DEFAULT 0,
+        UNIQUE(project_id, source_id, branch, doc_key, version)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_doc_versions_lookup ON document_versions(project_id, branch, doc_key, status)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_versions_scope_status ON document_versions(project_id, source_id, branch, status, approval_status, doc_key)",
     """
     CREATE TABLE IF NOT EXISTS document_units (
         id TEXT PRIMARY KEY,
@@ -517,6 +573,7 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_doc_units_lookup ON document_units(project_id, doc_key, unit_sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_units_version ON document_units(project_id, source_id, branch, doc_key, version, unit_index)",
     """
     CREATE TABLE IF NOT EXISTS project_nodes (
         project_id TEXT NOT NULL,
@@ -648,6 +705,9 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_plugin_project_configs_proj ON plugin_project_configs(project_id)",
+)
+
+_V2_PROJECT_ROOT_STATEMENTS: Tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS v3_rca_incidents (
         incident_id TEXT PRIMARY KEY,
@@ -662,10 +722,416 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
         metadata_json TEXT DEFAULT '{}',
         first_seen_at BIGINT NOT NULL,
         last_seen_at BIGINT NOT NULL,
+        severity TEXT DEFAULT 'medium',
+        status TEXT DEFAULT 'open',
+        resolved_at BIGINT,
+        uat_execution_id TEXT,
         UNIQUE(project_id, signature_hash)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_v3_rca_project_hash ON v3_rca_incidents(project_id, signature_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_v3_rca_proj_status ON v3_rca_incidents(project_id, status, severity)",
+    """
+    CREATE TABLE IF NOT EXISTS document_reviews (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        doc_key TEXT NOT NULL,
+        version TEXT NOT NULL,
+        reviewer_username TEXT NOT NULL,
+        reviewer_persona TEXT DEFAULT 'tech_lead',
+        decision TEXT NOT NULL DEFAULT 'pending',
+        comment TEXT DEFAULT '',
+        created_at BIGINT NOT NULL,
+        decided_at BIGINT,
+        UNIQUE(project_id, source_id, branch, doc_key, version, reviewer_username)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_doc_reviews_lookup ON document_reviews(project_id, doc_key, version, decision)",
+    """
+    CREATE TABLE IF NOT EXISTS document_comments (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        doc_key TEXT NOT NULL,
+        version TEXT NOT NULL,
+        unit_index INTEGER,
+        parent_comment_id TEXT,
+        author_username TEXT NOT NULL,
+        author_persona TEXT DEFAULT 'developer',
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        body TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolved_by TEXT,
+        resolved_at BIGINT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_doc_comments_doc_scope ON document_comments(project_id, source_id, branch, doc_key, version, visibility, status)",
+    """
+    CREATE TABLE IF NOT EXISTS document_baselines (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        release_tag TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        client_summary TEXT DEFAULT '',
+        branch TEXT NOT NULL DEFAULT 'main',
+        status TEXT NOT NULL DEFAULT 'draft',
+        readiness_score DOUBLE PRECISION,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        frozen_by TEXT,
+        frozen_at BIGINT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, release_tag)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_doc_baselines_proj ON document_baselines(project_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS document_baseline_items (
+        id TEXT PRIMARY KEY,
+        baseline_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        doc_key TEXT NOT NULL,
+        version TEXT NOT NULL,
+        doc_role TEXT DEFAULT 'general',
+        file_sha256 TEXT,
+        approval_status TEXT DEFAULT 'approved',
+        pinned_at BIGINT NOT NULL,
+        UNIQUE(baseline_id, source_id, branch, doc_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_baseline_items_doc_lookup ON document_baseline_items(project_id, source_id, branch, doc_key, version)",
+    """
+    CREATE TABLE IF NOT EXISTS governance_audit_logs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        entity_type TEXT NOT NULL DEFAULT 'document',
+        entity_key TEXT NOT NULL,
+        version TEXT,
+        action TEXT NOT NULL,
+        actor_username TEXT NOT NULL DEFAULT 'system',
+        actor_role TEXT NOT NULL DEFAULT 'system',
+        actor_persona TEXT DEFAULT 'developer',
+        auth_method TEXT DEFAULT 'internal',
+        credential_id TEXT,
+        ip_address TEXT,
+        user_agent TEXT,
+        status TEXT NOT NULL DEFAULT 'success',
+        summary TEXT DEFAULT '',
+        before_state_json TEXT DEFAULT '{}',
+        after_state_json TEXT DEFAULT '{}',
+        prev_hash TEXT NOT NULL DEFAULT '',
+        entry_hash TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_gov_audit_doc ON governance_audit_logs(project_id, entity_type, entity_key, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS requirements (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        req_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        gherkin_ac TEXT DEFAULT '',
+        req_type TEXT NOT NULL DEFAULT 'functional',
+        priority TEXT NOT NULL DEFAULT 'P1',
+        status TEXT NOT NULL DEFAULT 'draft',
+        source_id TEXT NOT NULL DEFAULT '__shared__',
+        doc_key TEXT,
+        doc_version TEXT,
+        unit_index INTEGER,
+        unit_sha256 TEXT,
+        parent_req_id TEXT,
+        superseded_by TEXT,
+        owner TEXT,
+        tags_json TEXT DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, branch, req_code)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_requirements_proj_status ON requirements(project_id, branch, status, priority)",
+    "CREATE INDEX IF NOT EXISTS idx_requirements_doc_anchor ON requirements(project_id, doc_key, doc_version, unit_index)",
+    """
+    CREATE TABLE IF NOT EXISTS requirement_revisions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        requirement_id TEXT NOT NULL,
+        revision_no INTEGER NOT NULL,
+        doc_key TEXT,
+        doc_version TEXT,
+        unit_index INTEGER,
+        unit_sha256 TEXT,
+        title TEXT NOT NULL,
+        gherkin_ac TEXT DEFAULT '',
+        change_reason TEXT DEFAULT '',
+        changed_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        UNIQUE(project_id, requirement_id, revision_no)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS requirement_links (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        requirement_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_source_id TEXT NOT NULL DEFAULT '__default__',
+        target_branch TEXT NOT NULL DEFAULT 'main',
+        target_ref TEXT NOT NULL,
+        target_label TEXT DEFAULT '',
+        link_origin TEXT NOT NULL DEFAULT 'manual',
+        verification_status TEXT NOT NULL DEFAULT 'unverified',
+        confidence DOUBLE PRECISION DEFAULT 1.0,
+        metadata_json TEXT DEFAULT '{}',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, requirement_id, target_type, target_source_id, target_branch, target_ref)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_req_links_req ON requirement_links(project_id, requirement_id, target_type)",
+    """
+    CREATE TABLE IF NOT EXISTS uat_cycles (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        cycle_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cycle_type TEXT NOT NULL DEFAULT 'uat',
+        parent_cycle_id TEXT,
+        release_tag TEXT,
+        branch TEXT NOT NULL DEFAULT 'main',
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        doc_key TEXT,
+        doc_version TEXT,
+        status TEXT NOT NULL DEFAULT 'planned',
+        owner_username TEXT NOT NULL DEFAULT 'system',
+        signoff_by TEXT,
+        signoff_notes TEXT DEFAULT '',
+        signoff_at BIGINT,
+        client_signoff_by TEXT,
+        client_signoff_at BIGINT,
+        client_signoff_status TEXT,
+        client_signoff_notes TEXT DEFAULT '',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, cycle_code)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_uat_cycles_proj ON uat_cycles(project_id, release_tag, status)",
+    """
+    CREATE TABLE IF NOT EXISTS uat_executions (
+        id TEXT PRIMARY KEY,
+        cycle_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        requirement_id TEXT,
+        test_intent_id TEXT,
+        title TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'P1',
+        steps_json TEXT DEFAULT '[]',
+        expected_result TEXT DEFAULT '',
+        actual_result TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        severity TEXT DEFAULT 'medium',
+        retest_count INTEGER NOT NULL DEFAULT 0,
+        fix_commit_sha TEXT,
+        executed_by TEXT,
+        executed_at BIGINT,
+        evidence_artifact_ids_json TEXT DEFAULT '[]',
+        rca_incident_id TEXT,
+        external_ticket_ref TEXT,
+        notes TEXT DEFAULT '',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_uat_exec_cycle_rca ON uat_executions(project_id, cycle_id, status, rca_incident_id)",
+    "CREATE INDEX IF NOT EXISTS idx_uat_exec_req ON uat_executions(project_id, requirement_id)",
+    """
+    CREATE TABLE IF NOT EXISTS release_waivers (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        release_tag TEXT NOT NULL,
+        blocker_type TEXT NOT NULL,
+        blocker_ref TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'high',
+        reason TEXT NOT NULL,
+        mitigation_plan TEXT DEFAULT '',
+        approved_by TEXT NOT NULL,
+        co_approved_by TEXT,
+        expires_at BIGINT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_release_waivers_tag ON release_waivers(project_id, release_tag, status)",
+    """
+    CREATE TABLE IF NOT EXISTS ai_feedback_records (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        source_surface TEXT NOT NULL,
+        feedback_type TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'medium',
+        doc_key TEXT,
+        doc_version TEXT,
+        unit_index INTEGER,
+        requirement_id TEXT,
+        comment_id TEXT,
+        query_text TEXT DEFAULT '',
+        ai_original_answer TEXT DEFAULT '',
+        ai_provider_used TEXT DEFAULT '',
+        ai_model_used TEXT DEFAULT '',
+        source_memory_ids_json TEXT DEFAULT '[]',
+        user_correction_text TEXT NOT NULL,
+        rationale TEXT DEFAULT '',
+        submitted_by_username TEXT NOT NULL,
+        submitted_by_persona TEXT NOT NULL DEFAULT 'developer',
+        submitted_by_role TEXT NOT NULL DEFAULT 'collaborator',
+        responsible_owner TEXT,
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        status TEXT NOT NULL DEFAULT 'pending_review',
+        reviewed_by_username TEXT,
+        reviewed_at BIGINT,
+        review_notes TEXT DEFAULT '',
+        learned_rule_id TEXT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_feedback_proj_status ON ai_feedback_records(project_id, status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_feedback_submitter ON ai_feedback_records(project_id, submitted_by_username)",
+    "CREATE INDEX IF NOT EXISTS idx_feedback_doc_anchor ON ai_feedback_records(project_id, doc_key, doc_version)",
+    """
+    CREATE TABLE IF NOT EXISTS learned_knowledge_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__shared__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        feedback_id TEXT NOT NULL,
+        rule_code TEXT NOT NULL,
+        scope_type TEXT NOT NULL DEFAULT 'project',
+        target_doc_key TEXT,
+        target_doc_version TEXT,
+        target_unit_sha256 TEXT,
+        target_persona TEXT,
+        trigger_pattern TEXT NOT NULL,
+        wrong_pattern_summary TEXT DEFAULT '',
+        verified_correction TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        contributed_by_username TEXT NOT NULL,
+        contributed_by_persona TEXT NOT NULL DEFAULT 'developer',
+        responsible_owner TEXT,
+        approved_by_username TEXT NOT NULL,
+        approved_at BIGINT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        superseded_by_rule_id TEXT,
+        hsg_memory_id TEXT,
+        times_applied INTEGER NOT NULL DEFAULT 0,
+        positive_confirmations INTEGER NOT NULL DEFAULT 0,
+        re_reported_errors INTEGER NOT NULL DEFAULT 0,
+        last_applied_at BIGINT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, rule_code)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_active ON learned_knowledge_rules(project_id, status, source_id, visibility)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_doc ON learned_knowledge_rules(project_id, target_doc_key)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_contributor ON learned_knowledge_rules(project_id, contributed_by_username)",
+    """
+    CREATE TABLE IF NOT EXISTS learned_rule_applications (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        source_surface TEXT NOT NULL,
+        query_hash TEXT NOT NULL,
+        actor_username TEXT,
+        outcome TEXT NOT NULL DEFAULT 'applied',
+        created_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rule_apps_rule ON learned_rule_applications(project_id, rule_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS learned_rule_votes (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        actor_username TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        notes TEXT DEFAULT '',
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, rule_id, actor_username)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rule_votes_rule ON learned_rule_votes(project_id, rule_id, outcome)",
+    """
+    CREATE TABLE IF NOT EXISTS document_access_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        subject_type TEXT NOT NULL,
+        subject_value TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_value TEXT NOT NULL,
+        effect TEXT NOT NULL DEFAULT 'allow',
+        access_level TEXT NOT NULL DEFAULT 'read',
+        granted_by_username TEXT NOT NULL DEFAULT 'system',
+        notes TEXT DEFAULT '',
+        expires_at BIGINT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, subject_type, subject_value, target_type, target_value, effect)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_doc_acl_proj_subj ON document_access_rules(project_id, subject_type, subject_value, effect)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_acl_proj_target ON document_access_rules(project_id, target_type, target_value)",
+    """
+    CREATE TABLE IF NOT EXISTS document_working_sets (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        owner_username TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        source_id TEXT,
+        branch TEXT NOT NULL DEFAULT 'main',
+        is_active INTEGER NOT NULL DEFAULT 0,
+        is_shared INTEGER NOT NULL DEFAULT 0,
+        max_docs_limit INTEGER NOT NULL DEFAULT 50,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, owner_username, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_working_sets_owner ON document_working_sets(project_id, owner_username, is_active)",
+    """
+    CREATE TABLE IF NOT EXISTS document_working_set_items (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        working_set_id TEXT NOT NULL,
+        doc_key TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        pinned_version TEXT,
+        relevance_score DOUBLE PRECISION DEFAULT 0.0,
+        added_reason TEXT DEFAULT '',
+        added_at BIGINT NOT NULL,
+        UNIQUE(working_set_id, source_id, doc_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ws_items_set ON document_working_set_items(project_id, working_set_id)",
 )
 
 _ROOT_ONLY_STATEMENTS: Tuple[str, ...] = (
@@ -733,6 +1199,7 @@ _ROOT_ONLY_STATEMENTS: Tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_cross_src_artifacts_lookup ON cross_source_contract_artifacts(project_id, contract_kind, normalized_key)",
     "CREATE INDEX IF NOT EXISTS idx_cross_src_artifacts_src ON cross_source_contract_artifacts(project_id, source_id, branch)",
+    *_V2_PROJECT_ROOT_STATEMENTS,
 )
 
 _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
@@ -851,6 +1318,8 @@ _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
         status TEXT DEFAULT 'active',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL,
+        resolution_mode TEXT DEFAULT 'latest_active',
+        baseline_tag TEXT,
         UNIQUE(project_id, doc_key, target_source_id)
     )
     """,
@@ -1060,6 +1529,7 @@ class ProjectDatabaseManager:
                 return
             for stmt in _MASTER_CATALOG_STATEMENTS:
                 self._master_execute(stmt.strip())
+            self._ensure_doc_v2_columns_on_conn(conn, is_pg=is_pg)
             self._master_catalog_ensured_conn_id = conn_id
 
     def _resolve_sqlite_projects_root(self, master_url: str) -> Optional[Path]:
@@ -1130,29 +1600,369 @@ class ProjectDatabaseManager:
         else:
             self._ensure_source_columns_sqlite(conn, tables=tables)
 
+    @staticmethod
+    def _sqlite_table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {
+            (r["name"] if hasattr(r, "keys") else r[1])
+            for r in rows
+        }
+
+    def _rebuild_sqlite_document_versions_unique(self, conn: sqlite3.Connection) -> None:
+        """Rebuild SQLite `document_versions` table if legacy 4-col UNIQUE lacks `source_id`."""
+        idx_rows = conn.execute("PRAGMA index_list(document_versions)").fetchall()
+        has_5col_unique = False
+        has_4col_legacy_unique = False
+        for ir in idx_rows:
+            is_unique = ir["unique"] if hasattr(ir, "keys") else ir[2]
+            if not is_unique:
+                continue
+            idx_name = ir["name"] if hasattr(ir, "keys") else ir[1]
+            info_rows = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            ordered_cols = tuple(
+                (r["name"] if hasattr(r, "keys") else r[2])
+                for r in sorted(
+                    info_rows,
+                    key=lambda x: x["seqno"] if hasattr(x, "keys") else x[0],
+                )
+            )
+            if ordered_cols == ("project_id", "source_id", "branch", "doc_key", "version"):
+                has_5col_unique = True
+            elif ordered_cols == ("project_id", "branch", "doc_key", "version"):
+                has_4col_legacy_unique = True
+
+        if has_5col_unique or not has_4col_legacy_unique:
+            return
+
+        existing_cols = self._sqlite_table_columns(conn, "document_versions")
+        target_cols = (
+            "id",
+            "project_id",
+            "branch",
+            "doc_key",
+            "version",
+            "parent_version",
+            "base_branch",
+            "filename",
+            "file_sha256",
+            "total_units",
+            "reused_units",
+            "new_units",
+            "deleted_units",
+            "status",
+            "created_at",
+            "source_id",
+            "scope",
+            "doc_role",
+            *(c for c, _ in _DOC_V2_COLUMNS),
+        )
+        copy_cols = [c for c in target_cols if c in existing_cols]
+        select_exprs = [
+            "COALESCE(NULLIF(source_id, ''), '__default__')" if c == "source_id" else c
+            for c in copy_cols
+        ]
+
+        started_tx = False
+        if not getattr(conn, "in_transaction", False):
+            conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            conn.execute("DROP TABLE IF EXISTS document_versions__v2_rebuild")
+            conn.execute(
+                """
+                CREATE TABLE document_versions__v2_rebuild (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    doc_key TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    parent_version TEXT,
+                    base_branch TEXT,
+                    filename TEXT NOT NULL,
+                    file_sha256 TEXT NOT NULL,
+                    total_units INTEGER DEFAULT 0,
+                    reused_units INTEGER DEFAULT 0,
+                    new_units INTEGER DEFAULT 0,
+                    deleted_units INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'active',
+                    created_at BIGINT NOT NULL,
+                    source_id TEXT DEFAULT '__default__',
+                    scope TEXT DEFAULT 'source',
+                    doc_role TEXT DEFAULT 'general',
+                    title TEXT,
+                    author TEXT DEFAULT 'system',
+                    created_by_username TEXT DEFAULT 'system',
+                    change_summary TEXT DEFAULT '',
+                    tags_json TEXT DEFAULT '[]',
+                    folder_path TEXT DEFAULT '/',
+                    owner TEXT,
+                    approval_status TEXT DEFAULT 'auto_approved',
+                    approved_by TEXT,
+                    approved_at BIGINT,
+                    rollback_from_version TEXT,
+                    content_mime TEXT DEFAULT 'text/markdown',
+                    raw_blob_path TEXT,
+                    language TEXT DEFAULT 'en',
+                    translation_source_ref TEXT,
+                    supersedes_doc_keys_json TEXT DEFAULT '[]',
+                    archived_at BIGINT,
+                    updated_at BIGINT DEFAULT 0,
+                    UNIQUE(project_id, source_id, branch, doc_key, version)
+                )
+                """
+            )
+            conn.execute(
+                f"INSERT INTO document_versions__v2_rebuild ({', '.join(copy_cols)}) "
+                f"SELECT {', '.join(select_exprs)} FROM document_versions"
+            )
+            conn.execute("DROP TABLE document_versions")
+            conn.execute(
+                "ALTER TABLE document_versions__v2_rebuild RENAME TO document_versions"
+            )
+            if started_tx:
+                conn.execute("COMMIT")
+        except Exception:
+            if started_tx and getattr(conn, "in_transaction", False):
+                conn.execute("ROLLBACK")
+            raise
+
+    def _ensure_doc_v2_columns_sqlite(self, conn: sqlite3.Connection) -> None:
+        # 1. document_versions: source cols + 18 v2 cols + 5-col UNIQUE upgrade + indexes
+        try:
+            dv_cols = self._sqlite_table_columns(conn, "document_versions")
+            if dv_cols:
+                for col_name, col_def in (*_SOURCE_METADATA_COLUMNS, *_DOC_V2_COLUMNS):
+                    if col_name not in dv_cols:
+                        conn.execute(
+                            f"ALTER TABLE document_versions ADD COLUMN {col_name} {col_def}"
+                        )
+                        dv_cols.add(col_name)
+                self._rebuild_sqlite_document_versions_unique(conn)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_doc_versions_lookup "
+                    "ON document_versions(project_id, branch, doc_key, status)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_doc_versions_scope_status "
+                    "ON document_versions(project_id, source_id, branch, status, approval_status, doc_key)"
+                )
+        except Exception as exc:
+            logger.debug("SQLite doc v2 upgrader skipped for document_versions: %s", exc)
+
+        # 2. document_units: source cols + composite version index
+        try:
+            du_cols = self._sqlite_table_columns(conn, "document_units")
+            if du_cols:
+                for col_name, col_def in _SOURCE_METADATA_COLUMNS:
+                    if col_name not in du_cols:
+                        conn.execute(
+                            f"ALTER TABLE document_units ADD COLUMN {col_name} {col_def}"
+                        )
+                        du_cols.add(col_name)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_doc_units_version "
+                    "ON document_units(project_id, source_id, branch, doc_key, version, unit_index)"
+                )
+        except Exception as exc:
+            logger.debug("SQLite doc v2 upgrader skipped for document_units: %s", exc)
+
+        # 3. master_shared_doc_bindings: resolution_mode & baseline_tag
+        try:
+            sb_cols = self._sqlite_table_columns(conn, "master_shared_doc_bindings")
+            if sb_cols:
+                for col_name, col_def in _SHARED_BINDING_V2_COLUMNS:
+                    if col_name not in sb_cols:
+                        conn.execute(
+                            f"ALTER TABLE master_shared_doc_bindings ADD COLUMN {col_name} {col_def}"
+                        )
+        except Exception as exc:
+            logger.debug(
+                "SQLite doc v2 upgrader skipped for master_shared_doc_bindings: %s", exc
+            )
+
+        # 4. v3_rca_incidents: severity, status, resolved_at, uat_execution_id
+        try:
+            rca_cols = self._sqlite_table_columns(conn, "v3_rca_incidents")
+            if rca_cols:
+                for col_name, col_def in _RCA_V2_COLUMNS:
+                    if col_name not in rca_cols:
+                        conn.execute(
+                            f"ALTER TABLE v3_rca_incidents ADD COLUMN {col_name} {col_def}"
+                        )
+        except Exception as exc:
+            logger.debug("SQLite doc v2 upgrader skipped for v3_rca_incidents: %s", exc)
+
+        # 5. project_governance_policies: enforce_doc_acl (M9)
+        try:
+            pgp_cols = self._sqlite_table_columns(conn, "project_governance_policies")
+            if pgp_cols:
+                for col_name, col_def in _GOVERNANCE_POLICY_V2_COLUMNS:
+                    if col_name not in pgp_cols:
+                        conn.execute(
+                            f"ALTER TABLE project_governance_policies ADD COLUMN {col_name} {col_def}"
+                        )
+        except Exception as exc:
+            logger.debug(
+                "SQLite doc v2 upgrader skipped for project_governance_policies: %s", exc
+            )
+
+    def _ensure_doc_v2_columns_pg(self, cur: Any) -> None:
+        for col_name, col_def in (*_SOURCE_METADATA_COLUMNS, *_DOC_V2_COLUMNS):
+            cur.execute(
+                f"ALTER TABLE IF EXISTS document_versions ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+        cur.execute(
+            "ALTER TABLE IF EXISTS document_versions "
+            "DROP CONSTRAINT IF EXISTS document_versions_project_id_branch_doc_key_version_key;"
+        )
+        try:
+            cur.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_doc_versions_proj_src_br_key_ver "
+                "ON document_versions(project_id, source_id, branch, doc_key, version);"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_doc_versions_scope_status "
+                "ON document_versions(project_id, source_id, branch, status, approval_status, doc_key);"
+            )
+        except Exception as exc:
+            logger.debug("PG document_versions index upgrader skipped: %s", exc)
+
+        for col_name, col_def in _SOURCE_METADATA_COLUMNS:
+            cur.execute(
+                f"ALTER TABLE IF EXISTS document_units ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+        try:
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_doc_units_version "
+                "ON document_units(project_id, source_id, branch, doc_key, version, unit_index);"
+            )
+        except Exception as exc:
+            logger.debug("PG document_units index upgrader skipped: %s", exc)
+
+        for col_name, col_def in _SHARED_BINDING_V2_COLUMNS:
+            cur.execute(
+                f"ALTER TABLE IF EXISTS master_shared_doc_bindings ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+        for col_name, col_def in _RCA_V2_COLUMNS:
+            cur.execute(
+                f"ALTER TABLE IF EXISTS v3_rca_incidents ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+        for col_name, col_def in _GOVERNANCE_POLICY_V2_COLUMNS:
+            cur.execute(
+                f"ALTER TABLE IF EXISTS project_governance_policies ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+
+    def _ensure_doc_v2_columns_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently add DMS v2 columns, upgrade UNIQUE constraint, and add v2 indexes."""
+        if is_pg:
+            with conn.cursor() as cur:
+                self._ensure_doc_v2_columns_pg(cur)
+        else:
+            self._ensure_doc_v2_columns_sqlite(conn)
+
+    @staticmethod
+    def _split_ddl_tables_and_indexes(
+        statements: Tuple[str, ...],
+    ) -> Tuple[List[str], List[str]]:
+        table_stmts: List[str] = []
+        index_stmts: List[str] = []
+        for raw in statements:
+            stmt = raw.strip()
+            if stmt.upper().startswith("CREATE INDEX") or stmt.upper().startswith(
+                "CREATE UNIQUE INDEX"
+            ):
+                index_stmts.append(stmt)
+            else:
+                table_stmts.append(stmt)
+        return table_stmts, index_stmts
+
+    def _ensure_v2_project_root_tables_sqlite(self, conn: sqlite3.Connection) -> None:
+        table_stmts, index_stmts = self._split_ddl_tables_and_indexes(
+            _V2_PROJECT_ROOT_STATEMENTS
+        )
+        for stmt in table_stmts:
+            conn.execute(stmt)
+        try:
+            rca_cols = self._sqlite_table_columns(conn, "v3_rca_incidents")
+            if rca_cols:
+                for col_name, col_def in _RCA_V2_COLUMNS:
+                    if col_name not in rca_cols:
+                        conn.execute(
+                            f"ALTER TABLE v3_rca_incidents ADD COLUMN {col_name} {col_def}"
+                        )
+        except Exception as exc:
+            logger.debug("SQLite root v2 RCA column upgrader skipped: %s", exc)
+        for stmt in index_stmts:
+            conn.execute(stmt)
+
+    def _ensure_v2_project_root_tables_pg(self, cur: Any) -> None:
+        table_stmts, index_stmts = self._split_ddl_tables_and_indexes(
+            _V2_PROJECT_ROOT_STATEMENTS
+        )
+        for stmt in table_stmts:
+            cur.execute(_adapt_ddl_for_postgres(stmt))
+        for col_name, col_def in _RCA_V2_COLUMNS:
+            cur.execute(
+                f"ALTER TABLE IF EXISTS v3_rca_incidents ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+            )
+        for stmt in index_stmts:
+            cur.execute(_adapt_ddl_for_postgres(stmt))
+
+    def _ensure_v2_project_root_tables_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently create all v3.1 project-root tables (incl. M9 ACL/working-sets) + unified v3_rca_incidents."""
+        if is_pg:
+            with conn.cursor() as cur:
+                self._ensure_v2_project_root_tables_pg(cur)
+        else:
+            self._ensure_v2_project_root_tables_sqlite(conn)
+
     def _init_tenant_tables_sqlite(
         self, conn: sqlite3.Connection, include_root: bool
     ) -> None:
-        for stmt in _TENANT_COMMON_STATEMENTS:
-            conn.execute(stmt.strip())
+        common_tables, common_indexes = self._split_ddl_tables_and_indexes(
+            _TENANT_COMMON_STATEMENTS
+        )
+        for stmt in common_tables:
+            conn.execute(stmt)
         self._ensure_source_columns_sqlite(
             conn, tables=("memories", "document_versions", "document_units")
         )
+        self._ensure_doc_v2_columns_sqlite(conn)
+        for stmt in common_indexes:
+            conn.execute(stmt)
         if include_root:
-            for stmt in _ROOT_ONLY_STATEMENTS:
-                conn.execute(stmt.strip())
+            root_tables, root_indexes = self._split_ddl_tables_and_indexes(
+                _ROOT_ONLY_STATEMENTS
+            )
+            for stmt in root_tables:
+                conn.execute(stmt)
             self._ensure_source_columns_sqlite(conn, tables=("memory_branch_links",))
+            self._ensure_v2_project_root_tables_sqlite(conn)
+            for stmt in root_indexes:
+                conn.execute(stmt)
 
     def _init_tenant_tables_pg(self, cur: Any, include_root: bool) -> None:
-        for stmt in _TENANT_COMMON_STATEMENTS:
-            cur.execute(_adapt_ddl_for_postgres(stmt.strip()))
+        common_tables, common_indexes = self._split_ddl_tables_and_indexes(
+            _TENANT_COMMON_STATEMENTS
+        )
+        for stmt in common_tables:
+            cur.execute(_adapt_ddl_for_postgres(stmt))
         self._ensure_source_columns_pg(
             cur, tables=("memories", "document_versions", "document_units")
         )
+        self._ensure_doc_v2_columns_pg(cur)
+        for stmt in common_indexes:
+            cur.execute(_adapt_ddl_for_postgres(stmt))
         if include_root:
-            for stmt in _ROOT_ONLY_STATEMENTS:
-                cur.execute(_adapt_ddl_for_postgres(stmt.strip()))
+            root_tables, root_indexes = self._split_ddl_tables_and_indexes(
+                _ROOT_ONLY_STATEMENTS
+            )
+            for stmt in root_tables:
+                cur.execute(_adapt_ddl_for_postgres(stmt))
             self._ensure_source_columns_pg(cur, tables=("memory_branch_links",))
+            self._ensure_v2_project_root_tables_pg(cur)
+            for stmt in root_indexes:
+                cur.execute(_adapt_ddl_for_postgres(stmt))
 
     @staticmethod
     def _is_pg_conn_alive(conn: Any) -> bool:
@@ -1182,18 +1992,29 @@ class ProjectDatabaseManager:
             CREATE OR REPLACE VIEW {s}.v_resolved_document_versions AS
             SELECT id, project_id, branch, doc_key, version, parent_version, base_branch,
                    filename, file_sha256, total_units, reused_units, new_units, deleted_units,
-                   status, created_at, 'branch' AS resolved_tier
+                   status, created_at, 'branch' AS resolved_tier,
+                   source_id, scope, doc_role, title, author, created_by_username,
+                   change_summary, tags_json, folder_path, owner, approval_status,
+                   approved_by, approved_at, rollback_from_version, content_mime,
+                   raw_blob_path, language, translation_source_ref,
+                   supersedes_doc_keys_json, archived_at, updated_at
             FROM {s}.document_versions
             WHERE status = 'active'
             UNION ALL
             SELECT r.id, r.project_id, r.branch, r.doc_key, r.version, r.parent_version, r.base_branch,
                    r.filename, r.file_sha256, r.total_units, r.reused_units, r.new_units, r.deleted_units,
-                   r.status, r.created_at, 'root' AS resolved_tier
+                   r.status, r.created_at, 'root' AS resolved_tier,
+                   r.source_id, r.scope, r.doc_role, r.title, r.author, r.created_by_username,
+                   r.change_summary, r.tags_json, r.folder_path, r.owner, r.approval_status,
+                   r.approved_by, r.approved_at, r.rollback_from_version, r.content_mime,
+                   r.raw_blob_path, r.language, r.translation_source_ref,
+                   r.supersedes_doc_keys_json, r.archived_at, r.updated_at
             FROM pb_root.document_versions r
             WHERE r.status = 'active'
               AND NOT EXISTS (
                   SELECT 1 FROM {s}.document_versions b
                   WHERE b.project_id = r.project_id
+                    AND b.source_id = r.source_id
                     AND b.doc_key = r.doc_key
                     AND b.status = 'active'
               )
@@ -1210,10 +2031,12 @@ class ProjectDatabaseManager:
             CREATE OR REPLACE VIEW {s}.v_resolved_document_units AS
             SELECT u.id, u.project_id, u.branch, u.doc_key, u.version, u.unit_index, u.unit_type,
                    u.unit_title, u.unit_sha256, u.markdown_text, u.memory_ids_json,
-                   'branch' AS resolved_tier
+                   'branch' AS resolved_tier,
+                   u.source_id, u.scope, u.doc_role
             FROM {s}.document_units u
             INNER JOIN {s}.document_versions dv
               ON dv.project_id = u.project_id
+             AND dv.source_id = u.source_id
              AND dv.branch = u.branch
              AND dv.doc_key = u.doc_key
              AND dv.version = u.version
@@ -1221,10 +2044,12 @@ class ProjectDatabaseManager:
             UNION ALL
             SELECT u.id, u.project_id, u.branch, u.doc_key, u.version, u.unit_index, u.unit_type,
                    u.unit_title, u.unit_sha256, u.markdown_text, u.memory_ids_json,
-                   'root' AS resolved_tier
+                   'root' AS resolved_tier,
+                   u.source_id, u.scope, u.doc_role
             FROM pb_root.document_units u
             INNER JOIN pb_root.document_versions r
               ON r.project_id = u.project_id
+             AND r.source_id = u.source_id
              AND r.branch = u.branch
              AND r.doc_key = u.doc_key
              AND r.version = u.version
@@ -1232,6 +2057,7 @@ class ProjectDatabaseManager:
               AND NOT EXISTS (
                   SELECT 1 FROM {s}.document_versions b
                   WHERE b.project_id = r.project_id
+                    AND b.source_id = r.source_id
                     AND b.doc_key = r.doc_key
                     AND b.status = 'active'
               )
@@ -1799,6 +2625,35 @@ class ProjectDatabaseManager:
                 if r.get("project_id") and r.get("branch_name")
             ]
 
+    def list_all_registered_root_branches(self) -> List[Tuple[str, str]]:
+        """Return only canonical root `(project_id, root_branch)` pairs (skipping pb_br_* / pb_src_*)."""
+        with self._lock:
+            self._get_master_context()
+            out: List[Tuple[str, str]] = []
+            seen_projs: Set[str] = set()
+            if self._master_table_exists("master_branches"):
+                rows = self._master_fetchall(
+                    "SELECT project_id, branch_name FROM master_branches "
+                    "WHERE is_root = 1 ORDER BY project_id ASC, created_at ASC"
+                )
+                for r in rows:
+                    pid = str(r.get("project_id") or "")
+                    br = str(r.get("branch_name") or "")
+                    if pid and br and pid not in seen_projs:
+                        seen_projs.add(pid)
+                        out.append((pid, br))
+            if self._master_table_exists("master_projects"):
+                prows = self._master_fetchall(
+                    "SELECT project_id, root_branch FROM master_projects ORDER BY project_id ASC"
+                )
+                for r in prows:
+                    pid = str(r.get("project_id") or "")
+                    br = str(r.get("root_branch") or _effective_root_branch())
+                    if pid and pid not in seen_projs:
+                        seen_projs.add(pid)
+                        out.append((pid, br))
+            return out
+
     def list_all_registered_branch_targets(self) -> List[Tuple[str, Optional[str], str]]:
         """Return all registered `(project_id, source_id_or_none, branch_name)` targets across root & sub-sources."""
         with self._lock:
@@ -2094,6 +2949,8 @@ class ProjectDatabaseManager:
                 "master_project_sources",
                 "master_source_upgrades",
                 "master_shared_doc_bindings",
+                "project_governance_policies",
+                "document_templates",
             ):
                 if self._master_table_exists(tbl):
                     self._master_execute(
@@ -2982,6 +3839,8 @@ class ProjectDatabaseManager:
         pinned_version: Optional[str] = None,
         binding_role: str = "reference",
         priority: float = 1.0,
+        resolution_mode: Optional[str] = None,
+        baseline_tag: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Bind a project-shared document to `'*'` or a specific sub-source (with optional pinned version)."""
         with self._lock:
@@ -2992,6 +3851,10 @@ class ProjectDatabaseManager:
             target_src = (target_source_id or "*").strip() or "*"
             role = (binding_role or "reference").strip() or "reference"
             prio = float(priority if priority is not None else 1.0)
+            eff_res_mode = (resolution_mode or "").strip() or "latest_active"
+            eff_baseline = (
+                str(baseline_tag).strip() or None if baseline_tag is not None else None
+            )
             _, _, is_pg, _ = self._get_master_context()
             self.ensure_master_catalog()
             now_ms = int(time.time() * 1000)
@@ -3003,14 +3866,17 @@ class ProjectDatabaseManager:
                 """
                 INSERT INTO master_shared_doc_bindings (
                     id, project_id, doc_key, target_source_id, pinned_version,
-                    binding_role, priority, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    binding_role, priority, status, created_at, updated_at,
+                    resolution_mode, baseline_tag
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (project_id, doc_key, target_source_id) DO UPDATE SET
                     pinned_version = excluded.pinned_version,
                     binding_role = excluded.binding_role,
                     priority = excluded.priority,
                     status = 'active',
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    resolution_mode = excluded.resolution_mode,
+                    baseline_tag = excluded.baseline_tag
                 """.replace("excluded.", "EXCLUDED." if is_pg else "excluded."),
                 (
                     bind_id,
@@ -3023,6 +3889,8 @@ class ProjectDatabaseManager:
                     "active",
                     now_ms,
                     now_ms,
+                    eff_res_mode,
+                    eff_baseline,
                 ),
             )
             row = self._master_fetchone(
@@ -3041,6 +3909,8 @@ class ProjectDatabaseManager:
                 "status": "active",
                 "created_at": now_ms,
                 "updated_at": now_ms,
+                "resolution_mode": eff_res_mode,
+                "baseline_tag": eff_baseline,
             }
 
     def list_shared_doc_bindings(
@@ -3606,6 +4476,127 @@ class ProjectDatabaseManager:
 
         return shared_doc_cnt, relation_cnt
 
+    def analyze_cross_source_impact(
+        self,
+        project_id: str,
+        target: str,
+        source_id: Optional[str] = None,
+        branch: str = "main",
+        relation_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """Compute cross-source blast radius for `target` across `cross_source_relations` and shared doc bindings."""
+        base_proj, parsed_src, parsed_br = parse_tenant_spec(
+            project_id, default_branch=branch or "main", default_source=source_id
+        )
+        eff_source = (
+            str(source_id).strip()
+            if isinstance(source_id, str) and source_id.strip()
+            else (parsed_src if parsed_src != "__default__" else None)
+        )
+        if eff_source == "__default__":
+            eff_source = None
+        eff_branch = branch if branch != "main" else parsed_br
+        max_depth = max(0, int(relation_depth))
+
+        all_rels = self.list_cross_source_relations(base_proj, branch=eff_branch)
+        all_bindings = self.list_shared_doc_bindings(base_proj)
+        active_rels = [r for r in all_rels if r.get("status") != "rejected"]
+        t_low = (target or "").strip().lower()
+
+        def _rel_matches_target(rel: Dict[str, Any]) -> bool:
+            if not t_low:
+                return True
+            haystack = " ".join(
+                str(rel.get(k) or "")
+                for k in (
+                    "contract_key",
+                    "src_node_id",
+                    "dst_node_id",
+                    "src_file_path",
+                    "dst_doc_key",
+                    "relation_type",
+                    "contract_metadata_json",
+                )
+            ).lower()
+            return t_low in haystack
+
+        direct_relations: List[Dict[str, Any]] = []
+        seed_sources: Set[str] = set()
+        if eff_source:
+            seed_sources.add(eff_source)
+
+        for rel in active_rels:
+            src_s = str(rel.get("src_source_id") or "")
+            dst_s = str(rel.get("dst_source_id") or "")
+            if _rel_matches_target(rel):
+                if eff_source is None or eff_source in (src_s, dst_s):
+                    direct_relations.append(rel)
+                    if src_s:
+                        seed_sources.add(src_s)
+                    if dst_s:
+                        seed_sources.add(dst_s)
+
+        visited_sources: Set[str] = set(seed_sources)
+        propagated_relations: List[Dict[str, Any]] = []
+        seen_rel_ids: Set[str] = set()
+        queue = deque([(s, 0) for s in sorted(seed_sources)])
+
+        while queue:
+            curr_src, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
+            for rel in active_rels:
+                src_s = str(rel.get("src_source_id") or "")
+                dst_s = str(rel.get("dst_source_id") or "")
+                if curr_src not in (src_s, dst_s):
+                    continue
+                if (
+                    depth == 0
+                    and direct_relations
+                    and rel not in direct_relations
+                    and eff_source is None
+                ):
+                    continue
+                rid = (
+                    rel.get("id")
+                    or f"{src_s}->{dst_s}:{rel.get('relation_type')}:{rel.get('contract_key')}"
+                )
+                if rid not in seen_rel_ids:
+                    seen_rel_ids.add(rid)
+                    propagated_relations.append({**rel, "hop": depth + 1})
+                other_s = dst_s if curr_src == src_s else src_s
+                if other_s and other_s not in visited_sources:
+                    visited_sources.add(other_s)
+                    queue.append((other_s, depth + 1))
+
+        drifted_relations = [
+            r
+            for r in (propagated_relations or direct_relations)
+            if r.get("status") == "drifted"
+        ]
+        matching_bindings = [
+            b
+            for b in all_bindings
+            if (
+                b.get("target_source_id") in (visited_sources | {"*"})
+                or (t_low and t_low in str(b.get("doc_key") or "").lower())
+            )
+        ]
+
+        return {
+            "status": "ok",
+            "project_id": base_proj,
+            "target": target,
+            "source_id": eff_source,
+            "branch": eff_branch,
+            "relation_depth": max_depth,
+            "affected_sources": sorted(visited_sources),
+            "direct_relations": direct_relations,
+            "propagated_relations": propagated_relations,
+            "drifted_relations": drifted_relations,
+            "shared_doc_bindings": matching_bindings,
+        }
+
     def get_master_topology(self) -> Dict[str, Any]:
         """Return Master DB -> Project DBs -> Branch & Source Schemas topology with live row counts."""
         with self._lock:
@@ -3754,3 +4745,30 @@ class ProjectDatabaseManager:
 
 
 tenant_manager = ProjectDatabaseManager()
+
+
+def _ensure_doc_v2_columns_on_conn(conn: Any, is_pg: bool) -> None:
+    """Module-level wrapper for idempotent DMS v2 column & UNIQUE constraint upgrades."""
+    tenant_manager._ensure_doc_v2_columns_on_conn(conn, is_pg)
+
+
+def _ensure_v2_project_root_tables_on_conn(conn: Any, is_pg: bool) -> None:
+    """Module-level wrapper for idempotent v3.1 project-root table upgrades."""
+    tenant_manager._ensure_v2_project_root_tables_on_conn(conn, is_pg)
+
+
+def analyze_cross_source_impact(
+    project_id: str,
+    target: str,
+    source_id: Optional[str] = None,
+    branch: str = "main",
+    relation_depth: int = 2,
+) -> Dict[str, Any]:
+    """Module-level wrapper delegating to `tenant_manager.analyze_cross_source_impact`."""
+    return tenant_manager.analyze_cross_source_impact(
+        project_id=project_id,
+        target=target,
+        source_id=source_id,
+        branch=branch,
+        relation_depth=relation_depth,
+    )

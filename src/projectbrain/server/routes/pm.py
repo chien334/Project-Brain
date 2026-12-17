@@ -1,5 +1,9 @@
+import inspect
 import logging
-from typing import Any, Dict, List, Optional
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -14,35 +18,161 @@ from ...ai.runtime_settings import (
     test_ai_provider,
     update_ai_settings,
 )
+from ...core.db import db
+from ...core.tenant_manager import parse_tenant_spec
+from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, pm_release
+from ...graphify_engine.v31_contracts import get_learned_rules_provider
 from ...main import Memory
 from ...memory.hsg import resolve_cross_source_relations_summary
+from ..security_guards import validate_doc_key
 from . import auth
 
 router = APIRouter(tags=["pm"])
 mem = Memory()
 logger = logging.getLogger("server")
 
+SUPPORTED_PM_DOC_TYPES: Tuple[str, ...] = (
+    "status_report",
+    "prd",
+    "srs",
+    "brd",
+    "user_story",
+    "gherkin_ac",
+    "gap_analysis",
+    "api_contract",
+    "change_request",
+    "adr",
+    "test_plan",
+    "uat_checklist",
+    "release_notes",
+    "roadmap",
+)
+
+_CORE_LOCAL_RAG_DOC_TYPES = frozenset({"status_report", "prd", "user_story", "roadmap"})
+
+_DOC_ROLE_BY_TEMPLATE: Dict[str, str] = {
+    "status_report": "status_report",
+    "prd": "prd",
+    "srs": "srs",
+    "brd": "brd",
+    "user_story": "spec",
+    "gherkin_ac": "spec",
+    "gap_analysis": "spec",
+    "api_contract": "api_contract",
+    "change_request": "spec",
+    "adr": "adr",
+    "test_plan": "test_plan",
+    "uat_checklist": "test_plan",
+    "release_notes": "release_notes",
+    "roadmap": "roadmap",
+}
+
+_EXTENDED_DOC_TITLES: Dict[str, str] = {
+    "srs": "Software Requirements Specification (SRS)",
+    "brd": "Business Requirements Document (BRD)",
+    "gherkin_ac": "Gherkin Acceptance Criteria (BDD)",
+    "gap_analysis": "Current vs Target Gap Analysis",
+    "api_contract": "API & Event Contract Specification",
+    "change_request": "Change Request (CR) & Impact Summary",
+    "adr": "Architecture Decision Record (ADR)",
+    "test_plan": "QA / QC Test Plan",
+    "uat_checklist": "UAT Verification & Sign-Off Checklist",
+    "release_notes": "Release Notes & Changelog",
+}
+
 
 class PMSearchRequest(BaseModel):
     query: str
     user_id: Optional[str] = None
+    project_id: Optional[str] = None
+    branch: str = "main"
     limit: Optional[int] = 10
     author: Optional[str] = None
     source_id: Optional[str] = None
+    persona: Optional[str] = None
+    visibility_filter: Optional[str] = None
     include_shared_docs: bool = True
     relation_depth: int = 1
     relation_types: Optional[List[str]] = None
+    working_set_id: Optional[str] = None
+    doc_keys: Optional[List[str]] = None
+    use_active_working_set: bool = True
+    doc_versions: Optional[Dict[str, str]] = None
+    include_source_code: bool = True
 
 
 class PMDocRequest(BaseModel):
     prompt: str
-    doc_type: str = "status_report"  # status_report, prd, user_story, roadmap
+    doc_type: Optional[str] = None
+    template_key: Optional[str] = None
     user_id: Optional[str] = None
+    project_id: Optional[str] = None
+    branch: str = "main"
     author: Optional[str] = None
     source_id: Optional[str] = None
+    persona: Optional[str] = None
+    visibility_filter: Optional[str] = None
     include_shared_docs: bool = True
     relation_depth: int = 1
     relation_types: Optional[List[str]] = None
+    working_set_id: Optional[str] = None
+    doc_keys: Optional[List[str]] = None
+    use_active_working_set: bool = True
+    doc_versions: Optional[Dict[str, str]] = None
+    include_source_code: bool = True
+    save_as_doc: bool = False
+    doc_key: Optional[str] = None
+    title: Optional[str] = None
+    folder_path: str = "/"
+    scope: str = "project_shared"
+    doc_role: Optional[str] = None
+    language: str = "en"
+    change_summary: str = ""
+
+
+class CopilotUnifiedSearchRequest(BaseModel):
+    project_id: Optional[str] = None
+    user_id: Optional[str] = None
+    query: str = ""
+    branch: str = "main"
+    source_id: Optional[str] = None
+    doc_role: Optional[str] = None
+    folder_prefix: Optional[str] = None
+    top_k: int = 12
+    include_source_code: bool = True
+    use_active_working_set: bool = True
+    working_set_id: Optional[str] = None
+
+
+class ReleaseWaiveRequest(BaseModel):
+    project_id: str
+    release_tag: str
+    blocker_type: str
+    blocker_ref: str
+    severity: str = "high"
+    reason: str
+    mitigation_plan: str = ""
+    expires_at: Optional[int] = None
+    second_approver_username: Optional[str] = None
+    co_approved_by: Optional[str] = None
+    second_approver_role: Optional[str] = None
+    requested_by: Optional[str] = None
+    approver_role: Optional[str] = None
+
+
+class ReleaseWaiverRevokeRequest(BaseModel):
+    project_id: str
+    reason: str = ""
+
+
+class ReleaseNotesGenerateRequest(BaseModel):
+    project_id: str
+    from_ref: str
+    to_ref: str
+    branch: str = "main"
+    release_tag: Optional[str] = None
+    save_as_doc: bool = False
+    doc_key: Optional[str] = None
 
 
 class AISettingsUpdateRequest(BaseModel):
@@ -82,6 +212,44 @@ def _dump_request_dict(model_obj: Optional[BaseModel]) -> Dict[str, Any]:
     return model_obj.dict(exclude_unset=True)
 
 
+def _is_portal_only(account: Optional[Dict[str, Any]]) -> bool:
+    if not account:
+        return False
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    caps = set(account.get("capabilities") or ())
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    return ("portal:only" in caps) or (persona == "client")
+
+
+def _authorize_pm(
+    request: Optional[Request],
+    *,
+    min_role: str = "reader",
+    capability: Optional[str] = None,
+    project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    block_default_seed_token: bool = False,
+    require_auth: bool = False,
+) -> Optional[Dict[str, Any]]:
+    account = auth._require_capability(
+        request,
+        min_role=min_role,
+        capability=capability,
+        project_id=project_id,
+        source_id=source_id,
+        block_default_seed_token=block_default_seed_token,
+        require_auth=require_auth,
+    )
+    if _is_portal_only(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Client portal-only accounts cannot access internal PM endpoints.",
+        )
+    return account
+
+
 def _enforce_admin_if_authenticated(request: Optional[Request]) -> Optional[Dict[str, Any]]:
     account = auth.get_authenticated_account(request)
     if account and account.get("role") != "admin":
@@ -94,10 +262,565 @@ def _enforce_admin_if_authenticated(request: Optional[Request]) -> Optional[Dict
     return account
 
 
+def _resolve_project_and_branch(
+    project_id: Optional[str],
+    user_id: Optional[str],
+    branch: Optional[str] = "main",
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Return `(mem_user_id, base_project_id, effective_branch)` preserving backward compatibility."""
+    raw = (project_id or user_id or "").strip()
+    req_branch = (branch or "main").strip() or "main"
+    if not raw:
+        return None, None, req_branch
+
+    base_proj, _, parsed_branch = parse_tenant_spec(raw, default_branch=req_branch)
+    eff_branch = req_branch if (":" not in raw or (branch and branch != "main")) else parsed_branch
+    if ":" in raw and raw == user_id and not project_id:
+        mem_user_id = raw
+    else:
+        mem_user_id = f"{base_proj}:{eff_branch}" if eff_branch else base_proj
+    return mem_user_id, base_proj, eff_branch
+
+
+def _filter_supported_kwargs(fn: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
+
+
+_DOC_NODE_KINDS = frozenset({"document", "shared_doc", "doc_section", "markdown"})
+_DOC_FILE_EXTS = (".md", ".markdown", ".pdf", ".docx", ".txt", ".xlsx", ".pptx", ".rst")
+
+
+def _resolve_pm_include_sources(
+    base_proj: Optional[str],
+    *,
+    source_id: Optional[str],
+    include_shared_docs: bool,
+    mem_user_id: Optional[str],
+) -> Optional[List[str]]:
+    if source_id is not None or not base_proj or "%" in (mem_user_id or ""):
+        return None
+    sources: List[str] = ["__default__"]
+    try:
+        from ...core.tenant_manager import tenant_manager
+
+        for s_meta in tenant_manager.list_project_sources(base_proj):
+            sid = str(s_meta.get("source_id") or "").strip()
+            if sid and sid not in ("__default__", "__shared__") and sid not in sources:
+                sources.append(sid)
+    except Exception:
+        pass
+    if include_shared_docs and "__shared__" not in sources:
+        sources.append("__shared__")
+    return sources
+
+
+def _resolve_pm_doc_scope(
+    base_proj: Optional[str],
+    *,
+    account: Optional[Dict[str, Any]],
+    branch: str,
+    source_id: Optional[str],
+    working_set_id: Optional[str],
+    doc_keys: Optional[List[str]],
+    use_active_working_set: bool,
+) -> Dict[str, Any]:
+    is_client = _is_portal_only(account)
+    if base_proj:
+        return doc_scope_engine.resolve_effective_doc_scope(
+            base_proj,
+            username=str((account or {}).get("username") or "anonymous").strip() or "anonymous",
+            role=str((account or {}).get("role") or "collaborator").strip().lower()
+            or "collaborator",
+            persona=str((account or {}).get("primary_persona") or "developer").strip().lower()
+            or "developer",
+            branch=branch,
+            source_id=source_id,
+            working_set_id=working_set_id,
+            doc_keys=doc_keys,
+            use_active_working_set=use_active_working_set,
+            approved_only=is_client,
+        )
+    explicit_keys = (
+        list(dict.fromkeys(str(k).strip() for k in doc_keys if str(k).strip()))
+        if doc_keys
+        else None
+    )
+    return {
+        "is_scoped": bool(explicit_keys),
+        "restricted_by_acl": False,
+        "allowed_doc_keys": explicit_keys,
+        "denied_doc_keys": [],
+        "working_set_id": None,
+        "working_set_name": None,
+        "total_project_docs": 0,
+        "authorized_docs_count": 0,
+        "selected_docs_count": len(explicit_keys or []),
+        "effective_docs_count": len(explicit_keys or []),
+        "revoked_count": 0,
+        "revoked_or_unauthorized_doc_keys": [],
+        "acl_mode": "legacy_open",
+    }
+
+
+def _merge_requested_doc_keys(
+    doc_keys: Optional[List[str]],
+    doc_versions: Optional[Dict[str, str]],
+) -> Optional[List[str]]:
+    merged: List[str] = []
+    seen: Set[str] = set()
+    for raw in (doc_keys or []):
+        dk = str(raw or "").strip()
+        if dk and dk not in seen:
+            seen.add(dk)
+            merged.append(dk)
+    if isinstance(doc_versions, dict):
+        for raw in doc_versions.keys():
+            dk = str(raw or "").strip()
+            if dk and dk not in seen:
+                seen.add(dk)
+                merged.append(dk)
+    return merged or None
+
+
+def _load_pinned_doc_memories(
+    project_id: Optional[str],
+    *,
+    doc_versions: Optional[Dict[str, str]],
+    allowed_doc_keys: Optional[List[str]],
+    denied_doc_keys: Optional[List[str]],
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    approved_only: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Load pinned document versions as RAG memory items while strictly enforcing M9 ACL."""
+    if not project_id or not isinstance(doc_versions, dict) or not doc_versions:
+        return [], []
+
+    denied_set: Set[str] = {
+        str(k).strip() for k in (denied_doc_keys or []) if str(k).strip()
+    }
+    allowed_set: Optional[Set[str]] = (
+        {str(k).strip() for k in allowed_doc_keys if str(k).strip()}
+        if allowed_doc_keys is not None
+        else None
+    )
+
+    pinned_mems: List[Dict[str, Any]] = []
+    pinned_meta: List[Dict[str, Any]] = []
+
+    for raw_dk, raw_ver in doc_versions.items():
+        dk = str(raw_dk or "").strip()
+        ver = str(raw_ver or "").strip()
+        if not dk or not ver:
+            continue
+        if dk in denied_set:
+            continue
+        if allowed_set is not None and dk not in allowed_set:
+            continue
+
+        try:
+            doc_data = doc_versioning.get_document_content(
+                project_id=project_id,
+                doc_key=dk,
+                version=ver,
+                branch=branch,
+                source_id=source_id,
+                format="markdown",
+                unit_offset=0,
+                unit_limit=25,
+                approved_only=approved_only,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Skipping pinned doc '%s' version '%s' on project '%s': %s",
+                dk,
+                ver,
+                project_id,
+                exc,
+            )
+            continue
+
+        md = str(doc_data.get("markdown_content") or "").strip()
+        if not md:
+            md = str(doc_data.get("change_summary") or doc_data.get("title") or "").strip()
+        if not md:
+            continue
+
+        eff_src = str(doc_data.get("source_id") or source_id or "__default__")
+        eff_br = str(doc_data.get("branch") or branch or "main")
+        title = str(doc_data.get("title") or dk)
+        filename = str(doc_data.get("filename") or f"{dk}.md")
+
+        pinned_mems.append(
+            {
+                "id": f"pinned::{dk}::{ver}",
+                "content": f"[Pinned Document: {title} ({dk} @ {ver})]\n{md}"[:12000],
+                "score": 0.99,
+                "primary_sector": "semantic",
+                "source_id": eff_src,
+                "metadata": {
+                    "doc_key": dk,
+                    "version": ver,
+                    "source_id": eff_src,
+                    "branch": eff_br,
+                    "pinned": True,
+                    "filename": filename,
+                    "title": title,
+                },
+            }
+        )
+        pinned_meta.append(
+            {
+                "doc_key": dk,
+                "version": ver,
+                "title": title,
+                "filename": filename,
+                "source_id": eff_src,
+                "branch": eff_br,
+                "total_units": int(doc_data.get("total_units") or 0),
+                "content_length": len(md),
+            }
+        )
+
+    return pinned_mems, pinned_meta
+
+
+def _prepend_pinned_memories(
+    pinned_mems: List[Dict[str, Any]],
+    mems: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not pinned_mems:
+        return list(mems or [])
+
+    pinned_versions: Dict[str, str] = {}
+    seen_ids: Set[str] = set()
+    combined: List[Dict[str, Any]] = []
+
+    for item in pinned_mems:
+        mid = str(item.get("id") or "")
+        if mid:
+            seen_ids.add(mid)
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        dk = str(meta.get("doc_key") or "").strip()
+        ver = str(meta.get("version") or "").strip()
+        if dk and ver:
+            pinned_versions[dk] = ver
+        combined.append(item)
+
+    for item in (mems or []):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "")
+        if mid and mid in seen_ids:
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        dk = str(meta.get("doc_key") or item.get("doc_key") or "").strip()
+        if dk and dk in pinned_versions:
+            ver = str(meta.get("version") or item.get("version") or "").strip()
+            if ver and ver != pinned_versions[dk]:
+                continue
+        if mid:
+            seen_ids.add(mid)
+        combined.append(item)
+
+    return combined
+
+
+def _slugify_doc_token(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(raw or "").lower()).strip("_")
+
+
+def _filter_graph_nodes_by_doc_scope(
+    graph_nodes: List[Dict[str, Any]],
+    scope: Dict[str, Any],
+    *,
+    project_id: Optional[str],
+    branch: str,
+    source_id: Optional[str],
+) -> List[Dict[str, Any]]:
+    allowed_keys = scope.get("allowed_doc_keys")
+    denied_set: Set[str] = {
+        str(k).strip() for k in (scope.get("denied_doc_keys") or []) if str(k).strip()
+    }
+    allowed_set: Optional[Set[str]] = (
+        {str(k).strip() for k in allowed_keys if str(k).strip()}
+        if allowed_keys is not None
+        else None
+    )
+    if allowed_set is None and not denied_set:
+        return graph_nodes
+    if not graph_nodes:
+        return []
+
+    filename_to_keys: Dict[str, Set[str]] = {}
+    slug_to_keys: Dict[str, Set[str]] = {}
+    if project_id:
+        try:
+            cand_docs = doc_scope_engine._load_candidate_documents(
+                project_id,
+                branch=branch,
+                source_id=source_id,
+                approved_only=False,
+            )
+            for doc in cand_docs:
+                dk = str(doc.get("doc_key") or "").strip()
+                if not dk:
+                    continue
+                fname = str(doc.get("filename") or "").strip()
+                if fname:
+                    norm_fn = fname.replace("\\", "/").lower()
+                    filename_to_keys.setdefault(norm_fn, set()).add(dk)
+                    filename_to_keys.setdefault(Path(norm_fn).name, set()).add(dk)
+                    fn_slug = _slugify_doc_token(Path(fname).stem)
+                    if fn_slug:
+                        slug_to_keys.setdefault(f"doc_{fn_slug}", set()).add(dk)
+                dk_slug = _slugify_doc_token(dk)
+                if dk_slug:
+                    slug_to_keys.setdefault(f"doc_{dk_slug}", set()).add(dk)
+        except Exception:
+            pass
+
+    sorted_slug_prefixes = sorted(slug_to_keys.keys(), key=len, reverse=True)
+
+    def _is_key_allowed(dk: str) -> bool:
+        if dk in denied_set:
+            return False
+        if allowed_set is not None:
+            return dk in allowed_set
+        return True
+
+    filtered: List[Dict[str, Any]] = []
+    for node in graph_nodes:
+        if not isinstance(node, dict):
+            continue
+        meta = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+        nid = str(node.get("id") or "").strip()
+        kind = str(node.get("kind") or meta.get("kind") or "").strip().lower()
+        src_file = str(node.get("source_file") or "").replace("\\", "/").strip()
+        src_file_low = src_file.lower()
+
+        explicit_dk = str(node.get("doc_key") or meta.get("doc_key") or "").strip()
+        if not explicit_dk and nid.startswith("shared_doc::"):
+            parts = nid.split("::")
+            if len(parts) >= 2 and parts[1].strip():
+                explicit_dk = parts[1].strip()
+
+        if explicit_dk:
+            if _is_key_allowed(explicit_dk):
+                filtered.append(node)
+            continue
+
+        matched_dks: Set[str] = set()
+        if src_file_low:
+            matched_dks.update(filename_to_keys.get(src_file_low, set()))
+            matched_dks.update(filename_to_keys.get(Path(src_file_low).name, set()))
+        if not matched_dks and nid.startswith("doc_"):
+            for pref in sorted_slug_prefixes:
+                if nid == pref or nid.startswith(pref + "_"):
+                    matched_dks.update(slug_to_keys[pref])
+                    break
+
+        if matched_dks:
+            if any(_is_key_allowed(dk) for dk in matched_dks):
+                filtered.append(node)
+            continue
+
+        is_doc_node = (
+            kind in _DOC_NODE_KINDS
+            or nid.startswith(("doc_", "shared_doc::"))
+            or src_file_low.endswith(_DOC_FILE_EXTS)
+        )
+        if is_doc_node:
+            if allowed_set is not None:
+                continue
+            stem_dk = Path(src_file).stem.strip() if src_file else ""
+            if stem_dk and stem_dk in denied_set:
+                continue
+            filtered.append(node)
+            continue
+
+        filtered.append(node)
+
+    return filtered
+
+
+def _format_rule_attribution(rule: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "rule_id": rule.get("id"),
+        "rule_code": rule.get("rule_code"),
+        "visibility": rule.get("visibility", "internal"),
+        "contributed_by": rule.get("contributed_by_username"),
+        "persona": rule.get("contributed_by_persona"),
+        "approved_by": rule.get("approved_by_username"),
+        "responsible_owner": rule.get("responsible_owner"),
+        "approved_at": rule.get("approved_at"),
+        "verified_correction": rule.get("verified_correction"),
+    }
+
+
+async def _retrieve_applied_learned_rules(
+    *,
+    project_id: Optional[str],
+    query: str,
+    source_id: Optional[str],
+    doc_key: Optional[str],
+    persona: Optional[str],
+    visibility_filter: Optional[str],
+    source_surface: str,
+    actor_username: Optional[str],
+) -> List[Dict[str, Any]]:
+    if not project_id:
+        return []
+    try:
+        provider = get_learned_rules_provider(fallback_noop=True)
+        if provider is None:
+            return []
+        rules = await provider.retrieve_matching_rules(
+            project_id=project_id,
+            query=query,
+            source_id=source_id,
+            doc_key=doc_key,
+            persona=persona,
+            visibility_filter=visibility_filter,
+            top_k=5,
+            source_surface=source_surface,
+            actor_username=actor_username,
+        )
+        return [_format_rule_attribution(r) for r in (rules or [])]
+    except Exception:
+        return []
+
+
+def _load_document_template(
+    template_key: str, project_id: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    try:
+        templates = doc_governance.list_templates(project_id=project_id)
+        for tpl in templates:
+            if str(tpl.get("template_key") or "").strip().lower() == template_key:
+                return tpl
+    except Exception:
+        pass
+    return None
+
+
+def _render_extended_local_pm_doc(
+    prompt: str,
+    template_key: str,
+    template_row: Optional[Dict[str, Any]],
+    memories: List[Dict[str, Any]],
+    graph_nodes: List[Dict[str, Any]],
+    cross_source_relations: List[Dict[str, Any]],
+    applied_rules: List[Dict[str, Any]],
+) -> str:
+    """Render structured Markdown for extended v3.1 PM/BA/QC/Arch template keys in Local RAG mode."""
+    title = (
+        str(template_row.get("title") or "").strip()
+        if template_row
+        else ""
+    ) or _EXTENDED_DOC_TITLES.get(template_key, template_key.replace("_", " ").title())
+    desc = str((template_row or {}).get("description") or "").strip()
+    raw_tpl = str((template_row or {}).get("markdown_template") or "").strip()
+
+    lines: List[str] = [f"# {title}", f"**Scope / Request:** {prompt}", f"**Template:** `{template_key}`"]
+    if desc:
+        lines.append(f"**Summary:** {desc}")
+    lines.append("")
+
+    mem_bullets = [
+        f"- [{m.get('primary_sector', 'semantic')}] {' '.join(str(m.get('content') or '').split())[:220]}"
+        for m in memories[:8]
+        if m.get("content")
+    ]
+    sym_bullets = [
+        f"- `{n.get('label')}` (`{n.get('kind', 'symbol')}`) in `{n.get('source_file') or 'n/a'}`"
+        for n in graph_nodes[:8]
+    ]
+
+    if raw_tpl:
+        # Preserve template headings while filling {{var}} placeholders cleanly.
+        rendered_tpl = re.sub(
+            r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}",
+            lambda m: prompt if m.group(1) in ("feature_name", "system_name", "initiative_name", "title", "topic", "project_name", "story_title", "feature_title", "service_name") else f"[{m.group(1).replace('_', ' ')}]",
+            raw_tpl,
+        )
+        # Drop duplicate top H1 if template already begins with '# '
+        tpl_lines = rendered_tpl.splitlines()
+        if tpl_lines and tpl_lines[0].startswith("# "):
+            tpl_lines = tpl_lines[1:]
+        lines.extend(tpl_lines)
+        lines.append("")
+
+    lines.append("## Grounded Project Context")
+    lines.extend(mem_bullets or [f"- No pre-existing project memories matched `{prompt}`; generated structured scaffold."])
+    if sym_bullets:
+        lines.extend(["", "## Referenced Code & Knowledge Graph Symbols", *sym_bullets])
+    if cross_source_relations:
+        lines.extend(["", "## Cross-Source Dependencies & Contracts"])
+        for rel in cross_source_relations[:8]:
+            f_src = rel.get("from_source") or rel.get("src_source_id") or "?"
+            t_src = rel.get("to_source") or rel.get("dst_source_id") or "?"
+            r_type = rel.get("relation_type") or "relates_to"
+            ck = rel.get("contract_key") or ""
+            lines.append(f"- `{f_src}` --[{r_type} {ck}]--> `{t_src}`")
+    if applied_rules:
+        lines.extend(["", "## Applied Verified Knowledge Rules (M8)"])
+        for rule in applied_rules:
+            lines.append(
+                f"- `[{rule.get('rule_code')}]` {rule.get('verified_correction') or ''}"
+            )
+    return "\n".join(lines).strip() + "\n"
+
+
+def _resolve_second_approver_role(username: Optional[str]) -> Optional[str]:
+    if not username:
+        return None
+    try:
+        if db.conn is None:
+            db.connect()
+        row = db.fetchone(
+            "SELECT username, role, status FROM mcp_accounts WHERE username = ?",
+            (username,),
+        )
+        if not row:
+            return None
+        if str(row.get("status") or "active").lower() == "suspended":
+            raise HTTPException(status_code=403, detail=f"Second approver '{username}' is suspended.")
+        base_role = str(row.get("role") or "reader").strip().lower()
+        if base_role == "admin":
+            return "admin"
+        persona_info = auth._resolve_persona_for_account(username, base_role, base_role)
+        return str(persona_info.get("primary_persona") or base_role).strip().lower()
+    except HTTPException:
+        raise
+    except Exception:
+        return None
+
+
+def _raise_pm_release_http_error(exc: Exception) -> None:
+    if isinstance(exc, pm_release.GovernancePermissionError):
+        raise HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, pm_release.ValidationError):
+        raise HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, pm_release.NotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, pm_release.ConflictError):
+        raise HTTPException(status_code=409, detail=str(exc))
+    raise exc
+
+
 @router.get("/ai-settings")
 async def get_ai_settings_endpoint(
+    request: Request = None,
     probe_ollama: bool = Query(default=True),
 ):
+    _authorize_pm(request, min_role="reader")
     return await get_public_ai_settings_async(probe_ollama=probe_ollama)
 
 
@@ -139,33 +862,102 @@ async def test_ai_settings_endpoint(
 
 
 @router.post("/search")
-async def pm_search(req: PMSearchRequest):
+async def pm_search(req: PMSearchRequest, request: Request = None):
+    mem_user_id, base_proj, eff_branch = _resolve_project_and_branch(
+        req.project_id, req.user_id, req.branch
+    )
+    account = _authorize_pm(
+        request,
+        min_role="reader",
+        project_id=base_proj,
+        source_id=req.source_id,
+    )
+    auth_account = account if account is not None else auth.get_authenticated_account(request)
+    eff_persona = (req.persona or (account or {}).get("primary_persona") or "pm").strip().lower()
+    eff_visibility = (
+        req.visibility_filter
+        if req.visibility_filter is not None
+        else ("client_visible" if _is_portal_only(account) else None)
+    )
+    actor_username = (account or {}).get("username") or req.author or "anonymous"
+
     try:
         logger.info(
-            f"User '{req.author or 'anonymous'}' triggered PM RAG search: "
-            f"'{req.query}' on project '{req.user_id or 'all'}'"
+            f"User '{actor_username}' triggered PM RAG search: "
+            f"'{req.query}' on project '{mem_user_id or 'all'}'"
+        )
+        eff_requested_doc_keys = _merge_requested_doc_keys(req.doc_keys, req.doc_versions)
+        scope = _resolve_pm_doc_scope(
+            base_proj,
+            account=auth_account,
+            branch=eff_branch,
+            source_id=req.source_id,
+            working_set_id=req.working_set_id,
+            doc_keys=eff_requested_doc_keys,
+            use_active_working_set=req.use_active_working_set,
         )
 
-        # 1. Search cognitive memories + Graphify code/doc symbols across source & related sources
+        pinned_mems, pinned_docs_meta = _load_pinned_doc_memories(
+            base_proj,
+            doc_versions=req.doc_versions,
+            allowed_doc_keys=scope["allowed_doc_keys"],
+            denied_doc_keys=scope["denied_doc_keys"],
+            branch=eff_branch,
+            source_id=req.source_id,
+            approved_only=_is_portal_only(auth_account),
+        )
+
+        inc_sources = _resolve_pm_include_sources(
+            base_proj,
+            source_id=req.source_id,
+            include_shared_docs=req.include_shared_docs,
+            mem_user_id=mem_user_id,
+        )
+        search_extra_kwargs = _filter_supported_kwargs(
+            mem.search,
+            {
+                "doc_keys": scope["allowed_doc_keys"],
+                "denied_doc_keys": scope["denied_doc_keys"],
+                "visibility_filter": eff_visibility,
+                "persona": eff_persona,
+                **(
+                    {"include_sources": inc_sources}
+                    if inc_sources is not None
+                    else {}
+                ),
+            },
+        )
         mems = await mem.search(
             req.query,
-            user_id=req.user_id,
+            user_id=mem_user_id,
             limit=req.limit or 10,
             source_id=req.source_id,
             include_shared_docs=req.include_shared_docs,
             relation_depth=req.relation_depth,
             relation_types=req.relation_types,
+            **search_extra_kwargs,
         )
-        graph_nodes = lookup_project_graph_matches(
-            req.query,
-            req.user_id,
-            source_id=req.source_id,
-            include_shared_docs=req.include_shared_docs,
-            relation_depth=req.relation_depth,
-            relation_types=req.relation_types,
-        )
+        mems = _prepend_pinned_memories(pinned_mems, list(mems or []))
+        if req.include_source_code:
+            graph_nodes = lookup_project_graph_matches(
+                req.query,
+                mem_user_id,
+                source_id=req.source_id,
+                include_shared_docs=req.include_shared_docs,
+                relation_depth=req.relation_depth,
+                relation_types=req.relation_types,
+            )
+            graph_nodes = _filter_graph_nodes_by_doc_scope(
+                list(graph_nodes or []),
+                scope,
+                project_id=base_proj,
+                branch=eff_branch,
+                source_id=req.source_id,
+            )
+        else:
+            graph_nodes = []
         cross_source_relations = resolve_cross_source_relations_summary(
-            req.user_id,
+            mem_user_id,
             source_id=req.source_id,
             relation_depth=req.relation_depth,
             relation_types=req.relation_types,
@@ -173,38 +965,80 @@ async def pm_search(req: PMSearchRequest):
         )
 
         if not mems and not graph_nodes:
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=base_proj,
+                query=req.query,
+                source_id=req.source_id,
+                doc_key=None,
+                persona=eff_persona,
+                visibility_filter=eff_visibility,
+                source_surface="pm_search",
+                actor_username=actor_username,
+            )
             return {
                 "results": "No relevant memories or graph symbols found to answer the question.",
                 "source_memories": [],
                 "graph_matches": [],
+                "pinned_documents": pinned_docs_meta,
                 "cross_source_relations": cross_source_relations,
+                "applied_learned_rules": applied_rules,
+                "active_scope": scope,
                 "provider_used": "none",
                 "model_used": "none",
                 "provider_label": "No Matches",
                 "fallback_reason": None,
             }
 
-        # 2. Synthesize via active AI provider or zero-key Local RAG
+        rag_kwargs = _filter_supported_kwargs(
+            run_rag_chat,
+            {
+                "source_id": req.source_id,
+                "include_shared_docs": req.include_shared_docs,
+                "relation_depth": req.relation_depth,
+                "relation_types": req.relation_types,
+                "cross_source_relations": cross_source_relations,
+                "project_id": base_proj,
+                "persona": eff_persona,
+                "visibility_filter": eff_visibility,
+            },
+        )
         rag_res = await run_rag_chat(
             req.query,
             mems,
             graph_nodes,
-            source_id=req.source_id,
-            include_shared_docs=req.include_shared_docs,
-            relation_depth=req.relation_depth,
-            relation_types=req.relation_types,
-            cross_source_relations=cross_source_relations,
+            **rag_kwargs,
         )
+        applied_rules = rag_res.get("applied_learned_rules")
+        if applied_rules is None:
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=base_proj,
+                query=req.query,
+                source_id=req.source_id,
+                doc_key=None,
+                persona=eff_persona,
+                visibility_filter=eff_visibility,
+                source_surface="pm_search",
+                actor_username=actor_username,
+            )
         return {
             "results": rag_res["answer"],
             "source_memories": mems,
             "graph_matches": graph_nodes,
+            "pinned_documents": pinned_docs_meta,
             "cross_source_relations": cross_source_relations,
+            "applied_learned_rules": applied_rules,
+            "active_scope": scope,
             "provider_used": rag_res["provider_used"],
             "model_used": rag_res["model_used"],
             "provider_label": rag_res["provider_label"],
             "fallback_reason": rag_res["fallback_reason"],
         }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
     except Exception as e:
@@ -212,63 +1046,569 @@ async def pm_search(req: PMSearchRequest):
 
 
 @router.post("/generate-doc")
-async def pm_generate_doc(req: PMDocRequest):
+async def pm_generate_doc(req: PMDocRequest, request: Request = None):
+    mem_user_id, base_proj, eff_branch = _resolve_project_and_branch(
+        req.project_id, req.user_id, req.branch
+    )
+    if req.save_as_doc:
+        account = _authorize_pm(
+            request,
+            min_role="collaborator",
+            capability="doc:write",
+            project_id=base_proj or "default",
+            source_id=req.source_id,
+        )
+    else:
+        account = _authorize_pm(
+            request,
+            min_role="reader",
+            project_id=base_proj,
+            source_id=req.source_id,
+        )
+    auth_account = account if account is not None else auth.get_authenticated_account(request)
+
+    eff_key = (req.template_key or req.doc_type or "status_report").strip().lower() or "status_report"
+    eff_persona = (req.persona or (account or {}).get("primary_persona") or "pm").strip().lower()
+    eff_visibility = (
+        req.visibility_filter
+        if req.visibility_filter is not None
+        else ("client_visible" if _is_portal_only(account) else None)
+    )
+    actor_username = (account or {}).get("username") or req.author or "system"
+    actor_role = (account or {}).get("role") or "system"
+    auth_method = (account or {}).get("auth_method") or ("internal" if account is None else "bearer")
+
     try:
         logger.info(
-            f"User '{req.author or 'anonymous'}' triggered PM document generation "
-            f"(Type: {req.doc_type}) for prompt: '{req.prompt}' on project '{req.user_id or 'all'}'"
+            f"User '{actor_username}' triggered PM document generation "
+            f"(Type: {eff_key}) for prompt: '{req.prompt}' on project '{mem_user_id or 'all'}'"
+        )
+        eff_requested_doc_keys = _merge_requested_doc_keys(req.doc_keys, req.doc_versions)
+        scope = _resolve_pm_doc_scope(
+            base_proj,
+            account=auth_account,
+            branch=eff_branch,
+            source_id=req.source_id,
+            working_set_id=req.working_set_id,
+            doc_keys=eff_requested_doc_keys,
+            use_active_working_set=req.use_active_working_set,
         )
 
-        # 1. Search memories & graph symbols related to the prompt
+        pinned_mems, pinned_docs_meta = _load_pinned_doc_memories(
+            base_proj,
+            doc_versions=req.doc_versions,
+            allowed_doc_keys=scope["allowed_doc_keys"],
+            denied_doc_keys=scope["denied_doc_keys"],
+            branch=eff_branch,
+            source_id=req.source_id,
+            approved_only=_is_portal_only(auth_account),
+        )
+
+        tpl_row = _load_document_template(eff_key, project_id=base_proj)
+        effective_doc_role = (
+            (req.doc_role or "").strip().lower()
+            or str((tpl_row or {}).get("doc_role") or "").strip().lower()
+            or _DOC_ROLE_BY_TEMPLATE.get(eff_key, "spec")
+        )
+
+        inc_sources = _resolve_pm_include_sources(
+            base_proj,
+            source_id=req.source_id,
+            include_shared_docs=req.include_shared_docs,
+            mem_user_id=mem_user_id,
+        )
+        search_extra_kwargs = _filter_supported_kwargs(
+            mem.search,
+            {
+                "doc_keys": scope["allowed_doc_keys"],
+                "denied_doc_keys": scope["denied_doc_keys"],
+                "visibility_filter": eff_visibility,
+                "persona": eff_persona,
+                **(
+                    {"include_sources": inc_sources}
+                    if inc_sources is not None
+                    else {}
+                ),
+            },
+        )
         mems = await mem.search(
             req.prompt,
-            user_id=req.user_id,
+            user_id=mem_user_id,
             limit=20,
             source_id=req.source_id,
             include_shared_docs=req.include_shared_docs,
             relation_depth=req.relation_depth,
             relation_types=req.relation_types,
+            **search_extra_kwargs,
         )
-        graph_nodes = lookup_project_graph_matches(
-            req.prompt,
-            req.user_id,
-            limit=10,
-            source_id=req.source_id,
-            include_shared_docs=req.include_shared_docs,
-            relation_depth=req.relation_depth,
-            relation_types=req.relation_types,
-        )
+        mems = _prepend_pinned_memories(pinned_mems, list(mems or []))
+        if req.include_source_code:
+            graph_nodes = lookup_project_graph_matches(
+                req.prompt,
+                mem_user_id,
+                limit=10,
+                source_id=req.source_id,
+                include_shared_docs=req.include_shared_docs,
+                relation_depth=req.relation_depth,
+                relation_types=req.relation_types,
+            )
+            graph_nodes = _filter_graph_nodes_by_doc_scope(
+                list(graph_nodes or []),
+                scope,
+                project_id=base_proj,
+                branch=eff_branch,
+                source_id=req.source_id,
+            )
+        else:
+            graph_nodes = []
         cross_source_relations = resolve_cross_source_relations_summary(
-            req.user_id,
+            mem_user_id,
             source_id=req.source_id,
             relation_depth=req.relation_depth,
             relation_types=req.relation_types,
             include_shared_docs=req.include_shared_docs,
         )
 
-        # 2. Generate document via active AI provider or zero-key Local RAG
+        doc_kwargs = _filter_supported_kwargs(
+            run_pm_doc_generation,
+            {
+                "source_id": req.source_id,
+                "include_shared_docs": req.include_shared_docs,
+                "relation_depth": req.relation_depth,
+                "relation_types": req.relation_types,
+                "cross_source_relations": cross_source_relations,
+                "project_id": base_proj,
+                "persona": eff_persona,
+                "visibility_filter": eff_visibility,
+                "template_markdown": (tpl_row or {}).get("markdown_template"),
+            },
+        )
         doc_res = await run_pm_doc_generation(
             req.prompt,
-            req.doc_type,
+            eff_key,
             mems,
             graph_nodes,
-            source_id=req.source_id,
-            include_shared_docs=req.include_shared_docs,
-            relation_depth=req.relation_depth,
-            relation_types=req.relation_types,
-            cross_source_relations=cross_source_relations,
+            **doc_kwargs,
         )
+
+        applied_rules = doc_res.get("applied_learned_rules")
+        if applied_rules is None:
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=base_proj,
+                query=req.prompt,
+                source_id=req.source_id,
+                doc_key=req.doc_key,
+                persona=eff_persona,
+                visibility_filter=eff_visibility,
+                source_surface="copilot",
+                actor_username=actor_username,
+            )
+
+        generated_document = doc_res["document"]
+        if (
+            doc_res.get("provider_used") == "local_rag"
+            and eff_key not in _CORE_LOCAL_RAG_DOC_TYPES
+        ):
+            generated_document = _render_extended_local_pm_doc(
+                req.prompt,
+                eff_key,
+                tpl_row,
+                list(mems or []),
+                list(graph_nodes or []),
+                list(cross_source_relations or []),
+                list(applied_rules or []),
+            )
+
+        saved_doc: Optional[Dict[str, Any]] = None
+        if req.save_as_doc:
+            save_proj = base_proj or "default"
+            if req.doc_key and req.doc_key.strip():
+                eff_doc_key = validate_doc_key(req.doc_key.strip())
+            else:
+                slug_base = re.sub(
+                    r"[^a-z0-9_-]+", "-", (req.title or eff_key).strip().lower()
+                ).strip("-_")
+                if not slug_base or not slug_base[0].isalnum():
+                    slug_base = eff_key
+                eff_doc_key = validate_doc_key(f"{slug_base[:64]}-{uuid.uuid4().hex[:6]}")
+
+            eff_title = (
+                (req.title or "").strip()
+                or (str(tpl_row.get("title") or "").strip() if tpl_row else "")
+                or _EXTENDED_DOC_TITLES.get(eff_key, eff_key.replace("_", " ").title())
+            )
+            saved_doc = await doc_versioning.ingest_document_versioned(
+                filename=f"{eff_doc_key}.md",
+                markdown_content=generated_document,
+                project_id=save_proj,
+                branch=eff_branch,
+                author=actor_username,
+                doc_key=eff_doc_key,
+                source_id=req.source_id,
+                scope=req.scope,
+                doc_role=effective_doc_role,
+                created_by_username=actor_username,
+                change_summary=req.change_summary or f"Generated via PM Copilot ({eff_key})",
+                title=eff_title,
+                folder_path=req.folder_path,
+                language=req.language,
+                auth_method=auth_method,
+                actor_role=actor_role,
+                actor_persona=eff_persona,
+            )
+
         return {
-            "document": doc_res["document"],
+            "document": generated_document,
+            "doc_type": eff_key,
+            "template_key": eff_key,
+            "doc_role": effective_doc_role,
+            "template_loaded": tpl_row is not None,
             "source_memories": mems,
             "graph_matches": graph_nodes,
+            "pinned_documents": pinned_docs_meta,
             "cross_source_relations": cross_source_relations,
+            "applied_learned_rules": applied_rules,
+            "active_scope": scope,
+            "saved_doc": saved_doc,
             "provider_used": doc_res["provider_used"],
             "model_used": doc_res["model_used"],
             "provider_label": doc_res["provider_label"],
             "fallback_reason": doc_res["fallback_reason"],
         }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except doc_versioning.ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=sanitize_secret(e))
+
+
+@router.post("/copilot/unified-search")
+async def pm_copilot_unified_search(
+    req: CopilotUnifiedSearchRequest,
+    request: Request = None,
+):
+    """Fast zero-LLM unified lookup across authorized documents (+ version history) and source graph symbols."""
+    mem_user_id, base_proj, eff_branch = _resolve_project_and_branch(
+        req.project_id, req.user_id, req.branch
+    )
+    account = _authorize_pm(
+        request,
+        min_role="reader",
+        project_id=base_proj,
+        source_id=req.source_id,
+    )
+    auth_account = account if account is not None else auth.get_authenticated_account(request)
+    is_client = _is_portal_only(auth_account)
+    username = str((auth_account or {}).get("username") or "anonymous").strip() or "anonymous"
+    role = str((auth_account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
+    persona = str((auth_account or {}).get("primary_persona") or "developer").strip().lower() or "developer"
+    clean_query = str(req.query or "").strip()
+    safe_top_k = max(1, min(int(req.top_k or 12), 100))
+
+    try:
+        scope = _resolve_pm_doc_scope(
+            base_proj,
+            account=auth_account,
+            branch=eff_branch,
+            source_id=req.source_id,
+            working_set_id=req.working_set_id,
+            doc_keys=None,
+            use_active_working_set=req.use_active_working_set,
+        )
+
+        enriched_docs: List[Dict[str, Any]] = []
+        total_authorized_docs = 0
+
+        if base_proj:
+            discovery = doc_scope_engine.discover_relevant_documents(
+                base_proj,
+                query=clean_query,
+                username=username,
+                role=role,
+                persona=persona,
+                branch=eff_branch,
+                source_id=req.source_id,
+                doc_role=req.doc_role,
+                folder_prefix=req.folder_prefix,
+                approved_only=is_client,
+                top_k=safe_top_k,
+            )
+            total_authorized_docs = int(discovery.get("authorized_docs_count") or 0)
+            candidates = list(discovery.get("candidates") or [])[:safe_top_k]
+
+            for doc in candidates:
+                dk = str(doc.get("doc_key") or "").strip()
+                doc_branch = str(doc.get("branch") or eff_branch)
+                doc_source = doc.get("source_id") or req.source_id
+                available_versions: List[str] = []
+                if dk:
+                    try:
+                        ver_rows = doc_versioning.list_document_versions(
+                            project_id=base_proj,
+                            doc_key=dk,
+                            branch=doc_branch,
+                            source_id=doc_source,
+                            include_archived=False,
+                            approved_only=is_client,
+                        )
+                        if not ver_rows and doc_source is not None:
+                            ver_rows = doc_versioning.list_document_versions(
+                                project_id=base_proj,
+                                doc_key=dk,
+                                branch=doc_branch,
+                                source_id=None,
+                                include_archived=False,
+                                approved_only=is_client,
+                            )
+                        for vr in ver_rows:
+                            v = str(vr.get("version") or "").strip()
+                            if v and v not in available_versions:
+                                available_versions.append(v)
+                            if len(available_versions) >= 10:
+                                break
+                    except Exception:
+                        available_versions = []
+                if not available_versions and doc.get("version"):
+                    available_versions = [str(doc["version"])]
+
+                enriched_docs.append({**doc, "available_versions": available_versions})
+
+        source_symbols: List[Dict[str, Any]] = []
+        if req.include_source_code and clean_query and mem_user_id:
+            raw_nodes = lookup_project_graph_matches(
+                clean_query,
+                mem_user_id,
+                limit=15,
+                source_id=req.source_id,
+                include_shared_docs=True,
+                relation_depth=1,
+            )
+            source_symbols = _filter_graph_nodes_by_doc_scope(
+                list(raw_nodes or []),
+                scope,
+                project_id=base_proj,
+                branch=eff_branch,
+                source_id=req.source_id,
+            )[:15]
+
+        return {
+            "project_id": base_proj,
+            "branch": eff_branch,
+            "source_id": req.source_id,
+            "query": clean_query,
+            "documents": enriched_docs,
+            "source_symbols": source_symbols,
+            "active_scope": scope,
+            "total_authorized_docs": total_authorized_docs,
+        }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=sanitize_secret(e))
+
+
+@router.get("/release-readiness")
+async def get_release_readiness_endpoint(
+    project_id: str = Query(...),
+    release_tag: Optional[str] = Query(default=None),
+    branch: str = Query(default="main"),
+    previous_release_tag: Optional[str] = Query(default=None),
+    request: Request = None,
+):
+    _authorize_pm(request, min_role="reader", project_id=project_id)
+    try:
+        return pm_release.compute_release_readiness(
+            project_id,
+            release_tag=release_tag,
+            branch=branch,
+            previous_release_tag=previous_release_tag,
+        )
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)
+
+
+@router.post("/release-readiness/waive")
+async def waive_release_blocker_endpoint(
+    req: ReleaseWaiveRequest,
+    request: Request = None,
+):
+    account = _authorize_pm(
+        request,
+        min_role="collaborator",
+        capability="release:gate",
+        project_id=req.project_id,
+        block_default_seed_token=True,
+    )
+    if account:
+        eff_requester = account["username"]
+        eff_role = (
+            "admin"
+            if str(account.get("role") or "").strip().lower() == "admin"
+            else str(account.get("primary_persona") or "pm").strip().lower()
+        )
+        eff_persona = str(account.get("primary_persona") or "pm").strip().lower()
+        eff_auth_method = str(account.get("auth_method") or "bearer")
+        has_default_token = bool(account.get("has_default_token", False))
+    else:
+        eff_requester = (req.requested_by or "pm").strip() or "pm"
+        eff_role = (req.approver_role or "pm").strip().lower() or "pm"
+        eff_persona = "pm"
+        eff_auth_method = "internal"
+        has_default_token = False
+
+    second_user = (req.second_approver_username or req.co_approved_by or "").strip() or None
+    second_role = (req.second_approver_role or "").strip().lower() or _resolve_second_approver_role(
+        second_user
+    )
+
+    try:
+        waiver = pm_release.create_release_waiver(
+            req.project_id,
+            req.release_tag,
+            req.blocker_type,
+            req.blocker_ref,
+            req.severity,
+            req.reason,
+            requested_by=eff_requester,
+            approver_role=eff_role,
+            second_approver_username=second_user,
+            second_approver_role=second_role,
+            expires_at=req.expires_at,
+            mitigation_plan=req.mitigation_plan,
+            has_default_token=has_default_token,
+            actor_persona=eff_persona,
+            auth_method=eff_auth_method,
+        )
+        return {"status": "success", "waiver": waiver, **waiver}
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)
+
+
+@router.get("/release-readiness/waivers")
+async def list_release_waivers_endpoint(
+    project_id: str = Query(...),
+    release_tag: Optional[str] = Query(default=None),
+    include_expired: bool = Query(default=True),
+    request: Request = None,
+):
+    _authorize_pm(request, min_role="reader", project_id=project_id)
+    try:
+        waivers = pm_release.list_release_waivers(
+            project_id,
+            release_tag=release_tag,
+            include_expired=include_expired,
+        )
+        return {
+            "project_id": project_id,
+            "release_tag": release_tag,
+            "waivers": waivers,
+            "total": len(waivers),
+        }
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)
+
+
+@router.post("/release-readiness/waivers/{waiver_id}/revoke")
+async def revoke_release_waiver_endpoint(
+    waiver_id: str,
+    req: ReleaseWaiverRevokeRequest,
+    request: Request = None,
+):
+    account = _authorize_pm(
+        request,
+        min_role="collaborator",
+        capability="release:waive",
+        project_id=req.project_id,
+        block_default_seed_token=True,
+    )
+    actor_username = (account or {}).get("username") or "system"
+    actor_role = (
+        "admin"
+        if str((account or {}).get("role") or "").strip().lower() == "admin"
+        else str((account or {}).get("primary_persona") or "pm").strip().lower()
+    )
+    has_default_token = bool((account or {}).get("has_default_token", False))
+    try:
+        revoked = pm_release.revoke_release_waiver(
+            req.project_id,
+            waiver_id,
+            actor_username=actor_username,
+            reason=req.reason,
+            actor_role=actor_role,
+            has_default_token=has_default_token,
+        )
+        return {"status": "success", "waiver": revoked, **revoked}
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)
+
+
+@router.post("/release-notes/generate")
+async def generate_release_notes_endpoint(
+    req: ReleaseNotesGenerateRequest,
+    request: Request = None,
+):
+    if req.save_as_doc:
+        account = _authorize_pm(
+            request,
+            min_role="collaborator",
+            capability="doc:write",
+            project_id=req.project_id,
+        )
+    else:
+        account = _authorize_pm(
+            request,
+            min_role="reader",
+            project_id=req.project_id,
+        )
+    actor_username = (account or {}).get("username") or "system"
+    auth_method = (account or {}).get("auth_method") or ("internal" if account is None else "bearer")
+    try:
+        res = await pm_release.generate_release_notes(
+            req.project_id,
+            req.from_ref,
+            req.to_ref,
+            branch=req.branch,
+            release_tag=req.release_tag,
+            save_as_doc=req.save_as_doc,
+            doc_key=req.doc_key,
+            actor_username=actor_username,
+            auth_method=auth_method,
+        )
+        return {"status": "success", **res}
+    except doc_versioning.ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)
+
+
+@router.get("/risk-radar")
+async def get_risk_radar_endpoint(
+    project_id: str = Query(...),
+    branch: str = Query(default="main"),
+    release_tag: Optional[str] = Query(default=None),
+    request: Request = None,
+):
+    _authorize_pm(request, min_role="reader", project_id=project_id)
+    try:
+        return pm_release.get_risk_and_drift_radar(
+            project_id,
+            branch=branch,
+            release_tag=release_tag,
+        )
+    except Exception as exc:
+        _raise_pm_release_http_error(exc)

@@ -135,6 +135,9 @@ def test_graphify_inline_local_delta_accepted_without_filesystem():
 @pytest.mark.asyncio
 async def test_fastmcp_reader_role_write_tools_blocked():
     """Verify that reader role accounts cannot call upload, push, or promote tools."""
+    from projectbrain.server.routes import auth as auth_routes
+
+    auth_routes.init_auth_system()
     client = TestClient(app)
     # Register test reader account
     res = client.post("/auth/accounts", json={
@@ -144,6 +147,12 @@ async def test_fastmcp_reader_role_write_tools_blocked():
         "allowed_tools": "*",
     })
     assert res.status_code == 200
+    res_prof = client.put(
+        "/auth/personas/sec_reader_user",
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+        headers={"Authorization": "Bearer pb_tok_admin"},
+    )
+    assert res_prof.status_code == 200, res_prof.text
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
         auth_headers = {"Authorization": "Bearer pb_tok_sec_reader_val"}

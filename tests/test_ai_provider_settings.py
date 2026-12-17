@@ -33,8 +33,10 @@ from projectbrain.ai.runtime_settings import (
 )
 from projectbrain.core.config import env
 from projectbrain.core.db import db
+from projectbrain.core.tenant_manager import tenant_manager
 from projectbrain.graphify_engine.models import GraphDelta, GraphNode
 from projectbrain.graphify_engine.store import get_graph_store
+from projectbrain.plugins import reset_default_registry
 from projectbrain.server.api import create_app
 from projectbrain.server.routes import auth as auth_routes
 
@@ -161,6 +163,8 @@ def isolated_ai_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(OllamaAdapter, "check_health_and_models", _offline_ollama_probe)
 
+    tenant_manager.reset()
+    reset_default_registry()
     db.conn = None
     db.is_postgres = False
     auth_routes._ensured_conn = None
@@ -171,6 +175,8 @@ def isolated_ai_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     try:
         yield temp_db_path
     finally:
+        tenant_manager.reset()
+        reset_default_registry()
         temp_conn = db.conn
         if temp_conn is not None and temp_conn is not orig_conn:
             try:
@@ -474,6 +480,12 @@ def test_ai_settings_rbac_enforcement_for_reader_collaborator_and_admin(
         json={"username": "reader_user", "token": "pb_tok_reader_test", "role": "reader"},
     )
     assert r_reader.status_code == 200
+    r_reader_prof = client.put(
+        "/auth/personas/reader_user",
+        headers=admin_headers,
+        json={"primary_persona": "developer", "allowed_personas": ["developer"]},
+    )
+    assert r_reader_prof.status_code == 200, r_reader_prof.text
 
     monkeypatch.setenv("PB_REQUIRE_REST_AUTH", "true")
     monkeypatch.setattr(env, "require_rest_auth", True)

@@ -28,6 +28,7 @@ class PluginCategory(str, Enum):
     BRAIN_CONSUMER = "brain_consumer"
     WEBHOOK = "webhook"
     SOURCE_CONNECTOR = "source_connector"
+    TRACKER_BRIDGE = "tracker_bridge"
 
 
 class BasePluginModel(BaseModel):
@@ -457,6 +458,39 @@ class WebhookPlugin(BasePlugin):
         pass
 
 
+class TrackerBridgePlugin(BasePlugin):
+    """Contract for bidirectional issue tracker bridges (OpenProject, Jira, Linear, GitHub, GitLab)."""
+
+    category: PluginCategory = PluginCategory.TRACKER_BRIDGE
+
+    @abstractmethod
+    def create_issue(
+        self, project_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Create an external issue/work package and return reference metadata."""
+
+    @abstractmethod
+    def update_issue(
+        self, project_id: str, external_ref: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Update an existing external issue/work package."""
+
+    @abstractmethod
+    def verify_webhook(
+        self,
+        headers: Dict[str, str],
+        raw_body: bytes,
+        secret: Optional[str] = None,
+    ) -> bool:
+        """Verify inbound webhook authenticity (HMAC-SHA256 / timestamp / nonce)."""
+
+    @abstractmethod
+    def parse_webhook(
+        self, headers: Dict[str, str], payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Return `{event_type, external_ticket_ref, status, is_resolved, fix_commit_sha}`."""
+
+
 __all__ = [
     "PluginCategory",
     "BasePluginModel",
@@ -481,4 +515,5 @@ __all__ = [
     "ArtifactStorePlugin",
     "BrainConsumerPlugin",
     "WebhookPlugin",
+    "TrackerBridgePlugin",
 ]
