@@ -8,7 +8,7 @@ import random
 import numpy as np
 import uuid
 from collections import OrderedDict, deque
-from typing import List, Dict, Any, Optional, Set, Tuple
+from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
 from ..core.db import q, db, transaction
 from ..core.config import env
@@ -555,6 +555,11 @@ async def add_hsg_memory(
     metadata: Any = None,
     user_id: Optional[str] = None,
     source_id: Optional[str] = None,
+    salience_override: Optional[float] = None,
+    skip_simhash_dedup: bool = False,
+    *,
+    salience: Optional[float] = None,
+    sector: Optional[str] = None,
 ) -> Dict[str, Any]:
     uid = user_id or "anonymous"
     eff_root = _effective_root_branch()
@@ -572,7 +577,14 @@ async def add_hsg_memory(
     else:
         proj, br = parsed_proj, parsed_br
 
-    meta_dict = metadata if isinstance(metadata, dict) else {}
+    if isinstance(metadata, dict):
+        meta_dict = dict(metadata)
+    else:
+        meta_dict = {}
+    if sector and str(sector).strip() in SECTOR_CONFIGS and "sector" not in meta_dict:
+        meta_dict["sector"] = str(sector).strip()
+    eff_metadata = meta_dict if (isinstance(metadata, dict) or sector) else metadata
+
     if source_id is not None and str(source_id).strip():
         raw_src = str(source_id).strip()
     elif parsed_src is not None:
@@ -595,25 +607,28 @@ async def add_hsg_memory(
 
     with tenant_context(proj, br, source_id=ctx_src):
         simhash = compute_simhash(content)
-        existing = db.fetchone("SELECT * FROM memories WHERE simhash=? AND user_id=? ORDER BY salience DESC LIMIT 1", (simhash, uid))
+        if not skip_simhash_dedup:
+            existing = db.fetchone("SELECT * FROM memories WHERE simhash=? AND user_id=? ORDER BY salience DESC LIMIT 1", (simhash, uid))
 
-        if existing and hamming_dist(simhash, existing["simhash"]) <= 3:
-            now = int(time.time()*1000)
-            boost = min(1.0, (existing["salience"] or 0) + 0.15)
-            db.execute("UPDATE memories SET last_seen_at=?, salience=?, updated_at=? WHERE id=?", (now, boost, now, existing["id"]))
-            db.commit()
-            tenant_manager.remember_memory_id(existing["id"], proj, br, source_id=ctx_src)
-            _maybe_record_overlay_tombstone(user_id, metadata)
-            invalidate_source_query_cache(proj, ctx_src)
-            return {
-                "id": existing["id"],
-                "primary_sector": existing["primary_sector"],
-                "sectors": [existing["primary_sector"]],
-                "deduplicated": True,
-                "source_id": existing.get("source_id") or mem_src_col,
-                "scope": existing.get("scope") or mem_scope_col,
-                "branch": br,
-            }
+            if existing and hamming_dist(simhash, existing["simhash"]) <= 3:
+                ex_meta = _parse_meta_dict(existing.get("meta"))
+                if not (ex_meta.get("is_learned_rule") or ex_meta.get("rule_id")):
+                    now = int(time.time()*1000)
+                    boost = min(1.0, (existing["salience"] or 0) + 0.15)
+                    db.execute("UPDATE memories SET last_seen_at=?, salience=?, updated_at=? WHERE id=?", (now, boost, now, existing["id"]))
+                    db.commit()
+                    tenant_manager.remember_memory_id(existing["id"], proj, br, source_id=ctx_src)
+                    _maybe_record_overlay_tombstone(user_id, eff_metadata)
+                    invalidate_source_query_cache(proj, ctx_src)
+                    return {
+                        "id": existing["id"],
+                        "primary_sector": existing["primary_sector"],
+                        "sectors": [existing["primary_sector"]],
+                        "deduplicated": True,
+                        "source_id": existing.get("source_id") or mem_src_col,
+                        "scope": existing.get("scope") or mem_scope_col,
+                        "branch": br,
+                    }
 
         mid = str(uuid.uuid4())
         now = int(time.time()*1000)
@@ -626,7 +641,7 @@ async def add_hsg_memory(
 
         chunks = chunk_text(content)
         use_chunks = len(chunks) > 1
-        cls = classify_content(content, metadata)
+        cls = classify_content(content, eff_metadata)
         all_secs = [cls["primary"]] + cls["additional"]
         try:
             max_seg_res = db.fetchone("SELECT coalesce(max(segment), 0) as max_seg FROM memories")
@@ -638,7 +653,11 @@ async def add_hsg_memory(
 
             stored = extract_essence(content, cls["primary"], env.summary_max_length)
             sec_cfg = SECTOR_CONFIGS[cls["primary"]]
-            init_sal = max(0.0, min(1.0, 0.4 + 0.1 * len(cls["additional"])))
+            eff_sal_override = salience_override if salience_override is not None else salience
+            if eff_sal_override is not None:
+                init_sal = max(0.0, min(1.0, float(eff_sal_override)))
+            else:
+                init_sal = max(0.0, min(1.0, 0.4 + 0.1 * len(cls["additional"])))
             q.ins_mem(
                 id=mid,
                 user_id=user_id or "anonymous",
@@ -647,7 +666,7 @@ async def add_hsg_memory(
                 simhash=simhash,
                 primary_sector=cls["primary"],
                 tags=tags,
-                meta=json.dumps(metadata or {}),
+                meta=json.dumps(eff_metadata or {}),
                 created_at=now,
                 updated_at=now,
                 last_seen_at=now,
@@ -1004,14 +1023,124 @@ async def expand_via_waypoints(ids: List[str], max_exp: int = 10):
             cnt += 1
     return exp
 
+def _memory_passes_learned_rule_quarantine(
+    mem: Dict[str, Any],
+    *,
+    visibility_filter: Optional[str] = None,
+    persona: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    target_branch: Optional[str] = None,
+) -> bool:
+    """Enforce M8 learned-rule quarantine on retrieved HSG memories."""
+    m_meta = _parse_meta_dict(mem.get("meta"))
+    is_rule = bool(m_meta.get("is_learned_rule") or m_meta.get("rule_id"))
+    if not is_rule:
+        return True
+
+    if str(m_meta.get("rule_status") or "").strip().lower() != "active":
+        return False
+
+    vis_filter = str(visibility_filter or "").strip().lower()
+    rule_vis = str(m_meta.get("visibility") or "internal").strip().lower()
+    if vis_filter == "client_visible" and rule_vis != "client_visible":
+        return False
+
+    target_persona = str(m_meta.get("target_persona") or "").strip().lower()
+    req_persona = str(persona or "").strip().lower()
+    if target_persona and req_persona and target_persona != req_persona:
+        return False
+
+    scope_type = str(m_meta.get("scope_type") or "project").strip().lower()
+    target_doc_key = str(m_meta.get("target_doc_key") or "").strip()
+    req_doc_key = str(doc_key or "").strip()
+    if scope_type == "doc_key" and target_doc_key and req_doc_key and target_doc_key != req_doc_key:
+        return False
+
+    rule_branch = str(m_meta.get("branch") or "").strip()
+    if target_branch and rule_branch and rule_branch != target_branch:
+        return False
+
+    return True
+
+
+def _normalize_doc_key_set(doc_keys: Optional[Sequence[str]]) -> Optional[Set[str]]:
+    """Normalize optional `doc_keys` / `denied_doc_keys` into a stripped set (preserving empty vs None)."""
+    if doc_keys is None:
+        return None
+    if isinstance(doc_keys, str):
+        cleaned = doc_keys.strip()
+        return {cleaned} if cleaned else set()
+    return {str(k).strip() for k in doc_keys if k is not None and str(k).strip()}
+
+
+def _memory_matches_doc_scope(
+    mem: Dict[str, Any],
+    *,
+    allowed_doc_keys: Optional[Set[str]] = None,
+    denied_doc_keys: Optional[Set[str]] = None,
+) -> bool:
+    """Enforce fail-closed M9 doc_keys allowlist and denied_doc_keys denylist."""
+    if allowed_doc_keys is not None and len(allowed_doc_keys) == 0:
+        return False
+
+    if allowed_doc_keys is None and not denied_doc_keys:
+        return True
+
+    m_meta = _parse_meta_dict(mem.get("meta"))
+    m_doc_key = str(m_meta.get("doc_key") or "").strip()
+    target_doc_key = str(m_meta.get("target_doc_key") or "").strip()
+
+    if denied_doc_keys:
+        if (m_doc_key and m_doc_key in denied_doc_keys) or (
+            target_doc_key and target_doc_key in denied_doc_keys
+        ):
+            return False
+
+    if allowed_doc_keys is not None:
+        is_rule = bool(m_meta.get("is_learned_rule") or m_meta.get("rule_id"))
+        if is_rule:
+            scope_type = str(m_meta.get("scope_type") or "project").strip().lower()
+            if scope_type != "doc_key":
+                return True
+            eff_rule_doc_key = target_doc_key or m_doc_key
+            return bool(eff_rule_doc_key and eff_rule_doc_key in allowed_doc_keys)
+        return bool(m_doc_key and m_doc_key in allowed_doc_keys)
+
+    return True
+
+
 def _memory_matches_source_target(
     mem: Dict[str, Any],
     query_proj: str,
     target_src: str,
     target_branch: str,
     eff_root: str,
+    *,
+    visibility_filter: Optional[str] = None,
+    persona: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    doc_keys: Optional[Sequence[str]] = None,
+    denied_doc_keys: Optional[Sequence[str]] = None,
 ) -> bool:
-    """Verify a memory row belongs to `(query_proj, target_src, target_branch)`."""
+    """Verify a memory row belongs to `(query_proj, target_src, target_branch)` and passes M8/M9 gates."""
+    allowed_doc_keys = _normalize_doc_key_set(doc_keys)
+    denied_doc_keys_set = _normalize_doc_key_set(denied_doc_keys)
+    if not _memory_matches_doc_scope(
+        mem,
+        allowed_doc_keys=allowed_doc_keys,
+        denied_doc_keys=denied_doc_keys_set,
+    ):
+        return False
+
+    if not _memory_passes_learned_rule_quarantine(
+        mem,
+        visibility_filter=visibility_filter,
+        persona=persona,
+        doc_key=doc_key,
+        target_branch=target_branch,
+    ):
+        return False
+
     m_uid = mem.get("user_id") or ""
     m_meta = _parse_meta_dict(mem.get("meta"))
     m_proj, m_src_uid, m_br_uid = parse_tenant_spec(m_uid, default_branch=eff_root)
@@ -1152,20 +1281,45 @@ async def _query_tenant_memory_bucket(
     eff_root: str,
     shared_bindings: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
     target_source_for_bindings: Optional[str] = None,
+    visibility_filter: Optional[str] = None,
+    persona: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    doc_keys: Optional[Sequence[str]] = None,
+    denied_doc_keys: Optional[Sequence[str]] = None,
 ) -> List[Tuple[Dict[str, Any], Tuple[str, str, Optional[str]]]]:
     """Query a single `(project_id, target_src, target_branch)` memory bucket safely."""
+    raw_doc_keys = doc_keys if doc_keys is not None else f_dict.get("doc_keys")
+    raw_denied_doc_keys = (
+        denied_doc_keys
+        if denied_doc_keys is not None
+        else f_dict.get("denied_doc_keys")
+    )
+    allowed_doc_keys = _normalize_doc_key_set(raw_doc_keys)
+    denied_doc_keys_set = _normalize_doc_key_set(raw_denied_doc_keys)
+    if allowed_doc_keys is not None and len(allowed_doc_keys) == 0:
+        return []
+    eff_doc_keys_seq: Optional[List[str]] = (
+        sorted(allowed_doc_keys) if allowed_doc_keys is not None else None
+    )
+    eff_denied_doc_keys_seq: Optional[List[str]] = (
+        sorted(denied_doc_keys_set) if denied_doc_keys_set else None
+    )
+
     ctx_src = _ctx_source_arg(target_src)
     if is_multi_db_enabled() and not tenant_manager.has_branch(
         query_proj, target_branch, source_id=ctx_src
     ):
         return []
 
+    has_doc_scope_filter = allowed_doc_keys is not None or bool(denied_doc_keys_set)
     if is_multi_db_enabled():
         vec_filter: Dict[str, Any] = {}
         vec_k = max(k * 5, 30) if target_src == "__shared__" else k * 3
     else:
         vec_filter = {"user_id": f"{query_proj}%"}
         vec_k = max(k * 6, 40)
+    if has_doc_scope_filter:
+        vec_k = max(vec_k, k * 20, 200)
 
     debug_flag = bool(f_dict.get("debug"))
     min_sal = f_dict.get("minSalience")
@@ -1204,7 +1358,16 @@ async def _query_tenant_memory_bucket(
             if min_sal and mem["salience"] < min_sal:
                 continue
             if not _memory_matches_source_target(
-                mem, query_proj, target_src, target_branch, eff_root
+                mem,
+                query_proj,
+                target_src,
+                target_branch,
+                eff_root,
+                visibility_filter=visibility_filter,
+                persona=persona,
+                doc_key=doc_key,
+                doc_keys=eff_doc_keys_seq,
+                denied_doc_keys=eff_denied_doc_keys_seq,
             ):
                 continue
             if target_src == "__shared__" and shared_bindings is not None:
@@ -1243,13 +1406,45 @@ async def _query_tenant_memory_bucket(
     return items_out
 
 
-async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict[str, Any]]:
+async def hsg_query(
+    qt: str,
+    k: int = 10,
+    f: Dict[str, Any] = None,
+    *,
+    visibility_filter: Optional[str] = None,
+    persona: Optional[str] = None,
+    doc_keys: Optional[Sequence[str]] = None,
+    denied_doc_keys: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
     from contextlib import nullcontext
 
     start_q = time.time()
     inc_q()
     try:
         f_dict = f or {}
+        raw_doc_keys = doc_keys if doc_keys is not None else f_dict.get("doc_keys")
+        raw_denied_doc_keys = (
+            denied_doc_keys
+            if denied_doc_keys is not None
+            else f_dict.get("denied_doc_keys")
+        )
+        allowed_doc_keys = _normalize_doc_key_set(raw_doc_keys)
+        denied_doc_keys_set = _normalize_doc_key_set(raw_denied_doc_keys)
+        if allowed_doc_keys is not None and len(allowed_doc_keys) == 0:
+            return []
+        eff_doc_keys_seq: Optional[List[str]] = (
+            sorted(allowed_doc_keys) if allowed_doc_keys is not None else None
+        )
+        eff_denied_doc_keys_seq: Optional[List[str]] = (
+            sorted(denied_doc_keys_set) if denied_doc_keys_set else None
+        )
+        eff_visibility_filter = (
+            visibility_filter
+            if visibility_filter is not None
+            else f_dict.get("visibility_filter")
+        )
+        eff_persona = persona if persona is not None else f_dict.get("persona")
+        eff_doc_key = f_dict.get("doc_key")
         inherit_base = bool(f_dict.get("inherit_base", True))
         raw_uid = f_dict.get("user_id")
         raw_explicit_src = f_dict.get("source_id")
@@ -1413,6 +1608,13 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
             if len(lineage_branches) > 1
             else []
         )
+        doc_scope_payload = {
+            "doc_keys": eff_doc_keys_seq,
+            "denied_doc_keys": eff_denied_doc_keys_seq or [],
+        }
+        doc_scope_digest = hashlib.sha256(
+            json.dumps(doc_scope_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
         cache_key = (
             f"{qt}:{k}:{json.dumps(f_dict, sort_keys=True, default=str)}:"
             f"{eff_src or ''}:{int(include_shared_docs)}:{relation_depth}:"
@@ -1420,7 +1622,9 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
             f"{json.dumps(sorted(include_sources or []))}:"
             f"{_SOURCE_CACHE_EPOCH}:"
             f"{json.dumps(lineage_branches)}:{json.dumps(tomb_sig)}:"
-            f"{active_tenant if raw_uid is None else ''}:{active_source or ''}"
+            f"{active_tenant if raw_uid is None else ''}:{active_source or ''}:"
+            f"{eff_visibility_filter or ''}:{eff_persona or ''}:{eff_doc_key or ''}:"
+            f"{doc_scope_digest}"
         )
         if cache_key in cache:
             entry = cache[cache_key]
@@ -1485,6 +1689,11 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                 additive_boost=0.0,
                 via_relation=None,
                 eff_root=eff_root,
+                visibility_filter=eff_visibility_filter,
+                persona=eff_persona,
+                doc_key=eff_doc_key,
+                doc_keys=eff_doc_keys_seq,
+                denied_doc_keys=eff_denied_doc_keys_seq,
             )
             candidate_items.extend(prim_hits)
         elif eff_src is None and query_proj and include_sources and not wildcard_branches and len(lineage_branches) <= 1:
@@ -1513,6 +1722,11 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                         eff_root=eff_root,
                         shared_bindings=shared_bindings_proj,
                         target_source_for_bindings=None,
+                        visibility_filter=eff_visibility_filter,
+                        persona=eff_persona,
+                        doc_key=eff_doc_key,
+                        doc_keys=eff_doc_keys_seq,
+                        denied_doc_keys=eff_denied_doc_keys_seq,
                     )
                     candidate_items.extend(sh_hits)
                 else:
@@ -1533,11 +1747,21 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                         additive_boost=0.0,
                         via_relation=None,
                         eff_root=eff_root,
+                        visibility_filter=eff_visibility_filter,
+                        persona=eff_persona,
+                        doc_key=eff_doc_key,
+                        doc_keys=eff_doc_keys_seq,
+                        denied_doc_keys=eff_denied_doc_keys_seq,
                     )
                     candidate_items.extend(inc_hits)
         else:
             # Legacy single-source / multi-level lineage / wildcard path
             eff_ctx_src = _ctx_source_arg(eff_src)
+            legacy_vec_k = (
+                max(k * 20, 200)
+                if (allowed_doc_keys is not None or bool(denied_doc_keys_set))
+                else k * 3
+            )
             sr = {}
             hit_branch: Dict[str, str] = {}
             hit_proj: Dict[str, str] = {}
@@ -1556,7 +1780,7 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                                 continue
                             with tenant_context(query_proj, cand_b, source_id=eff_ctx_src):
                                 vf = {} if is_multi_db_enabled() else {"user_id": f"{query_proj}%"}
-                                cand_res = await store.search(qv, s, k * 3, vf)
+                                cand_res = await store.search(qv, s, legacy_vec_k, vf)
                             for r in cand_res:
                                 rid = r["id"]
                                 sim_val = float(r.get("similarity") or 0.0)
@@ -1571,7 +1795,7 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                         for cand_uid in lineage_uids:
                             cand_b = uid_to_branch.get(cand_uid, single_branch or eff_root)
                             with tenant_context(query_proj, cand_b):
-                                cand_res = await store.search(qv, s, k * 3, {"user_id": cand_uid})
+                                cand_res = await store.search(qv, s, legacy_vec_k, {"user_id": cand_uid})
                             for r in cand_res:
                                 rid = r["id"]
                                 sim_val = float(r.get("similarity") or 0.0)
@@ -1592,7 +1816,7 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                                 if (eff_ctx_src is not None and is_multi_db_enabled())
                                 else {"user_id": raw_uid}
                             )
-                            cand_res = await store.search(qv, s, k * 3, vf)
+                            cand_res = await store.search(qv, s, legacy_vec_k, vf)
                         for r in cand_res:
                             rid = r["id"]
                             sim_val = float(r.get("similarity") or 0.0)
@@ -1606,7 +1830,7 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                     sr[s] = list(merged_wc.values())
                 elif query_proj and single_branch:
                     with tenant_context(query_proj, single_branch, source_id=eff_ctx_src):
-                        res = await store.search(qv, s, k * 3, {"user_id": raw_uid})
+                        res = await store.search(qv, s, legacy_vec_k, {"user_id": raw_uid})
                     for r in res:
                         rid = r["id"]
                         hit_proj.setdefault(rid, query_proj)
@@ -1615,7 +1839,7 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                     sr[s] = res
                 else:
                     with tenant_context(None):
-                        res = await store.search(qv, s, k * 3, {"user_id": raw_uid})
+                        res = await store.search(qv, s, legacy_vec_k, {"user_id": raw_uid})
                     sr[s] = res
 
             all_sims = []
@@ -1753,12 +1977,35 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                     continue
                 if f_dict.get("minSalience") and m["salience"] < f_dict["minSalience"]:
                     continue
+                if not _memory_passes_learned_rule_quarantine(
+                    m,
+                    visibility_filter=eff_visibility_filter,
+                    persona=eff_persona,
+                    doc_key=eff_doc_key,
+                    target_branch=hit_branch.get(mid) or single_branch,
+                ):
+                    continue
+                if not _memory_matches_doc_scope(
+                    m,
+                    allowed_doc_keys=allowed_doc_keys,
+                    denied_doc_keys=denied_doc_keys_set,
+                ):
+                    continue
                 if raw_uid:
                     if len(lineage_branches) > 1:
                         if eff_ctx_src is not None:
                             cand_b_mem = hit_branch.get(mid, "")
                             if cand_b_mem not in lineage_branches or not _memory_matches_source_target(
-                                m, query_proj or "default", eff_src or "__default__", cand_b_mem, eff_root
+                                m,
+                                query_proj or "default",
+                                eff_src or "__default__",
+                                cand_b_mem,
+                                eff_root,
+                                visibility_filter=eff_visibility_filter,
+                                persona=eff_persona,
+                                doc_key=eff_doc_key,
+                                doc_keys=eff_doc_keys_seq,
+                                denied_doc_keys=eff_denied_doc_keys_seq,
                             ):
                                 continue
                             d_src = lineage_branches.index(cand_b_mem)
@@ -1807,7 +2054,16 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                             if not (
                                 user_id_regex.match(m["user_id"] or "")
                                 or _memory_matches_source_target(
-                                    m, query_proj or "default", eff_src, cand_b_wc, eff_root
+                                    m,
+                                    query_proj or "default",
+                                    eff_src,
+                                    cand_b_wc,
+                                    eff_root,
+                                    visibility_filter=eff_visibility_filter,
+                                    persona=eff_persona,
+                                    doc_key=eff_doc_key,
+                                    doc_keys=eff_doc_keys_seq,
+                                    denied_doc_keys=eff_denied_doc_keys_seq,
                                 )
                             ):
                                 continue
@@ -1885,6 +2141,11 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                 eff_root=eff_root,
                 shared_bindings=shared_bindings,
                 target_source_for_bindings=eff_src,
+                visibility_filter=eff_visibility_filter,
+                persona=eff_persona,
+                doc_key=eff_doc_key,
+                doc_keys=eff_doc_keys_seq,
+                denied_doc_keys=eff_denied_doc_keys_seq,
             )
             candidate_items.extend(shared_hits)
 
@@ -1952,6 +2213,11 @@ async def hsg_query(qt: str, k: int = 10, f: Dict[str, Any] = None) -> List[Dict
                     additive_boost=contract_boost,
                     via_relation=via_rel,
                     eff_root=eff_root,
+                    visibility_filter=eff_visibility_filter,
+                    persona=eff_persona,
+                    doc_key=eff_doc_key,
+                    doc_keys=eff_doc_keys_seq,
+                    denied_doc_keys=eff_denied_doc_keys_seq,
                 )
                 candidate_items.extend(sib_hits)
 
