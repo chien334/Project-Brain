@@ -46,6 +46,7 @@ from ...core.tenant_manager import (
     tenant_manager,
 )
 from ..security_guards import (
+    ALLOWED_UPLOAD_EXTENSIONS,
     validate_doc_key,
     validate_doc_version,
     validate_upload_bytes,
@@ -296,6 +297,108 @@ def _max_pdf_pages() -> int:
         return 500
 
 
+def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
+def _should_sync_doc_graphify(sync_graphify: Optional[Any] = None) -> bool:
+    """Resolve whether uploaded/pushed documents should sync doc nodes into CodeGraph."""
+    if sync_graphify is not None:
+        return _parse_bool_flag(sync_graphify, True)
+    return _parse_bool_flag(os.getenv("PB_DOC_SYNC_GRAPHIFY"), True)
+
+
+def _sync_document_graph_if_enabled(
+    *,
+    is_draft: bool,
+    sync_graphify: Optional[Any],
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+    scope: str,
+    filename: str,
+    markdown_content: str,
+    doc_meta: Dict[str, Any],
+    actor_username: str,
+    base_branch: Optional[str],
+    graph_delta_dict: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, bool, int, int, Dict[str, Any]]:
+    """Sync document graph nodes/edges only when active and graphify sync is enabled.
+
+    Returns (doc_sync_enabled, graphify_synced, nodes_upserted, edges_upserted, sync_res).
+    """
+    doc_sync_enabled = _should_sync_doc_graphify(sync_graphify)
+    if is_draft or not doc_sync_enabled:
+        return doc_sync_enabled, False, 0, 0, {}
+
+    effective_project_for_graph = _effective_graph_project_id(
+        project_id, source_id, scope
+    )
+    try:
+        from ...graphify_engine.extractor import GraphifyExtractor
+        from ...graphify_engine.models import GraphDelta
+
+        if graph_delta_dict and isinstance(graph_delta_dict, dict):
+            delta = GraphDelta(
+                project_id=project_id,
+                branch=branch,
+                nodes=graph_delta_dict.get("nodes", []),
+                edges=graph_delta_dict.get("edges", []),
+                hyperedges=graph_delta_dict.get("hyperedges", []),
+                node_tombstones=graph_delta_dict.get("node_tombstones", []),
+                edge_tombstones=graph_delta_dict.get("edge_tombstones", []),
+                hyperedge_tombstones=graph_delta_dict.get("hyperedge_tombstones", []),
+                synced_files=graph_delta_dict.get("synced_files", []),
+            )
+        else:
+            extractor = GraphifyExtractor()
+            delta = extractor.extract_document_graph(
+                file_path=filename,
+                markdown_content=markdown_content,
+                project_id=project_id,
+                branch=branch,
+                metadata=doc_meta,
+            )
+
+        store = _get_store()
+        try:
+            sync_res = dict(
+                store.sync_branch_delta(
+                    project_id=effective_project_for_graph,
+                    branch_name=branch,
+                    delta=delta,
+                    partial=True,
+                    synced_files=[filename],
+                    author=actor_username,
+                    base_branch=base_branch,
+                )
+                or {}
+            )
+            if not sync_res.get("schema_name") and not sync_res.get("schema_used"):
+                sync_res["schema_name"] = (
+                    "root" if store.is_root_branch(branch) else f"branch_{branch}"
+                )
+        finally:
+            store.close()
+        nodes_upserted = sync_res.get("nodes_upserted", len(delta.nodes))
+        edges_upserted = sync_res.get("edges_upserted", len(delta.edges))
+        return doc_sync_enabled, True, nodes_upserted, edges_upserted, sync_res
+    except Exception as ge:
+        logger.warning(
+            f"Graphify extraction for uploaded file {filename} skipped or failed: {ge}"
+        )
+        return doc_sync_enabled, False, 0, 0, {}
+
+
 # =====================================================================
 # Request Models
 # =====================================================================
@@ -322,6 +425,7 @@ class PushDocumentRequest(BaseModel):
     language: str = "en"
     translation_source_ref: Optional[str] = None
     supersedes_doc_keys: Optional[List[str]] = None
+    sync_graphify: Optional[bool] = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -526,73 +630,48 @@ async def push_processed(req: PushDocumentRequest, request: Request = None):
         memories_created = ver_res["memories_created"]
         effective_markdown = ver_res.get("markdown_content") or markdown_content
         is_draft = str(ver_res.get("status") or "").lower() == "draft"
+        raw_sync_graphify = (
+            doc.get("sync_graphify")
+            if doc.get("sync_graphify") is not None
+            else req.sync_graphify
+        )
+        doc_meta = {
+            "author": actor["created_by_username"],
+            "sha256": sha256 or ver_res.get("file_sha256", ""),
+            "file_type": file_type,
+            "doc_key": ver_res["doc_key"],
+            "doc_version": ver_res["doc_version"],
+            "scope": eff_scope,
+            "doc_role": eff_doc_role,
+        }
+        if eff_source_id:
+            doc_meta["source_id"] = eff_source_id
 
-        nodes_upserted = 0
-        edges_upserted = 0
-        sync_res: Dict[str, Any] = {}
-        schema_used = ver_res.get("doc_schema")
-
-        # Q1 Draft Isolation: defer GraphStore sync while uploaded doc is in `draft` state
-        if not is_draft:
-            from ...graphify_engine.extractor import GraphifyExtractor
-            from ...graphify_engine.models import GraphDelta
-
-            effective_project_for_graph = _effective_graph_project_id(
-                project_id, eff_source_id, eff_scope
-            )
-            if req.graph_delta and isinstance(req.graph_delta, dict):
-                delta = GraphDelta(
-                    project_id=project_id,
-                    branch=branch,
-                    nodes=req.graph_delta.get("nodes", []),
-                    edges=req.graph_delta.get("edges", []),
-                    hyperedges=req.graph_delta.get("hyperedges", []),
-                    node_tombstones=req.graph_delta.get("node_tombstones", []),
-                    edge_tombstones=req.graph_delta.get("edge_tombstones", []),
-                    hyperedge_tombstones=req.graph_delta.get("hyperedge_tombstones", []),
-                    synced_files=req.graph_delta.get("synced_files", []),
-                )
-            else:
-                extractor = GraphifyExtractor()
-                doc_meta = {
-                    "author": actor["created_by_username"],
-                    "sha256": sha256 or ver_res.get("file_sha256", ""),
-                    "file_type": file_type,
-                    "doc_key": ver_res["doc_key"],
-                    "doc_version": ver_res["doc_version"],
-                    "scope": eff_scope,
-                    "doc_role": eff_doc_role,
-                }
-                if eff_source_id:
-                    doc_meta["source_id"] = eff_source_id
-                delta = extractor.extract_document_graph(
-                    file_path=filename,
-                    markdown_content=effective_markdown,
-                    project_id=project_id,
-                    branch=branch,
-                    metadata=doc_meta,
-                )
-
-            store = _get_store()
-            try:
-                sync_res = store.sync_branch_delta(
-                    project_id=effective_project_for_graph,
-                    branch_name=branch,
-                    delta=delta,
-                    partial=True,
-                    synced_files=[filename],
-                    author=actor["created_by_username"],
-                    base_branch=ver_res.get("base_branch") or base_branch,
-                )
-                schema_used = (
-                    sync_res.get("schema_name")
-                    or sync_res.get("schema_used")
-                    or ("root" if store.is_root_branch(branch) else f"branch_{branch}")
-                )
-            finally:
-                store.close()
-            nodes_upserted = sync_res.get("nodes_upserted", len(delta.nodes))
-            edges_upserted = sync_res.get("edges_upserted", len(delta.edges))
+        (
+            doc_sync_enabled,
+            graphify_synced,
+            nodes_upserted,
+            edges_upserted,
+            sync_res,
+        ) = _sync_document_graph_if_enabled(
+            is_draft=is_draft,
+            sync_graphify=raw_sync_graphify,
+            project_id=project_id,
+            branch=branch,
+            source_id=eff_source_id,
+            scope=eff_scope,
+            filename=filename,
+            markdown_content=effective_markdown,
+            doc_meta=doc_meta,
+            actor_username=actor["created_by_username"],
+            base_branch=ver_res.get("base_branch") or base_branch,
+            graph_delta_dict=req.graph_delta if isinstance(req.graph_delta, dict) else None,
+        )
+        schema_used = (
+            sync_res.get("schema_name")
+            or sync_res.get("schema_used")
+            or ver_res.get("doc_schema")
+        )
 
         return {
             "status": "success",
@@ -607,7 +686,8 @@ async def push_processed(req: PushDocumentRequest, request: Request = None):
             "schema_used": schema_used,
             "db_name": sync_res.get("db_name") or ver_res.get("db_name"),
             "doc_schema": ver_res.get("doc_schema"),
-            "graphify_synced": not is_draft,
+            "graphify_synced": graphify_synced,
+            "doc_rag_only": not doc_sync_enabled,
             "nodes_upserted": nodes_upserted,
             "edges_upserted": edges_upserted,
             "memories_created": memories_created,
@@ -654,6 +734,7 @@ async def upload_document(
     ocr_device: Optional[str] = Form(None),
     local_ai_model: Optional[str] = Form(None),
     local_ai_url: Optional[str] = Form(None),
+    sync_graphify: Optional[bool] = Form(default=None),
     request: Request = None,
 ):
     _check_read_only()
@@ -816,47 +897,26 @@ async def upload_document(
         if eff_source_id:
             meta["source_id"] = eff_source_id
 
-        # 2. Extract and sync document graph ONLY when document is active (Q1 draft isolation)
-        nodes_upserted = 0
-        edges_upserted = 0
-        graphify_synced = False
-        sync_res: Dict[str, Any] = {}
-        if not is_draft:
-            effective_project_for_graph = _effective_graph_project_id(
-                base_proj, eff_source_id, eff_scope
-            )
-            try:
-                from ...graphify_engine.extractor import GraphifyExtractor
-
-                extractor = GraphifyExtractor()
-                delta = extractor.extract_document_graph(
-                    file_path=filename,
-                    markdown_content=markdown_content,
-                    project_id=base_proj,
-                    branch=eff_branch,
-                    metadata=meta,
-                )
-                store = _get_store()
-                try:
-                    sync_res = store.sync_branch_delta(
-                        project_id=effective_project_for_graph,
-                        branch_name=eff_branch,
-                        delta=delta,
-                        partial=True,
-                        synced_files=[filename],
-                        author=actor["created_by_username"],
-                        base_branch=ver_res.get("base_branch") or base_branch,
-                    )
-                finally:
-                    store.close()
-                nodes_upserted = sync_res.get("nodes_upserted", len(delta.nodes))
-                edges_upserted = sync_res.get("edges_upserted", len(delta.edges))
-                graphify_synced = True
-            except Exception as ge:
-                graphify_synced = False
-                logger.warning(
-                    f"Graphify extraction for uploaded file {filename} skipped or failed: {ge}"
-                )
+        # 2. Extract and sync document graph ONLY when document is active AND graphify sync is enabled
+        (
+            doc_sync_enabled,
+            graphify_synced,
+            nodes_upserted,
+            edges_upserted,
+            sync_res,
+        ) = _sync_document_graph_if_enabled(
+            is_draft=is_draft,
+            sync_graphify=sync_graphify,
+            project_id=base_proj,
+            branch=eff_branch,
+            source_id=eff_source_id,
+            scope=eff_scope,
+            filename=filename,
+            markdown_content=markdown_content,
+            doc_meta=meta,
+            actor_username=actor["created_by_username"],
+            base_branch=ver_res.get("base_branch") or base_branch,
+        )
 
         memory_ids = ver_res.get("memory_ids") or []
         doc_schema = ver_res.get("doc_schema")
@@ -883,6 +943,7 @@ async def upload_document(
             "memory_id": memory_ids[0] if memory_ids else None,
             "tags": tag_list,
             "graphify_synced": graphify_synced,
+            "doc_rag_only": not doc_sync_enabled,
             "nodes_upserted": nodes_upserted,
             "edges_upserted": edges_upserted,
             "doc_key": ver_res["doc_key"],
@@ -910,6 +971,8 @@ async def upload_batch(
     doc_role: str = Form("general"),
     folder_path: str = Form("/"),
     initial_status: Optional[str] = Form(None),
+    relative_paths: Optional[str] = Form(None),
+    preserve_subfolders: bool = Form(True),
     request: Request = None,
 ):
     _check_read_only()
@@ -935,6 +998,17 @@ async def upload_batch(
 
     max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
     max_bytes = int(max_mb * 1024 * 1024)
+
+    parsed_rel_paths: Optional[List[Optional[str]]] = None
+    if relative_paths and relative_paths.strip():
+        try:
+            raw_list = json.loads(relative_paths)
+            if isinstance(raw_list, list):
+                parsed_rel_paths = [
+                    str(x) if x is not None else None for x in raw_list
+                ]
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid relative_paths JSON payload")
 
     try:
         from ...graphify_engine.doc_versioning import (
@@ -969,6 +1043,8 @@ async def upload_batch(
                 initial_status=initial_status,
                 actor_username=actor["created_by_username"],
                 auth_method=actor["auth_method"],
+                relative_paths=parsed_rel_paths,
+                preserve_subfolders=preserve_subfolders,
             )
         except ConflictError as ce:
             raise HTTPException(status_code=409, detail=str(ce))
@@ -988,6 +1064,328 @@ async def upload_batch(
         raise
     except Exception as e:
         return _sanitized_500_response(e, "Failed to process batch upload.")
+
+
+class FolderScanRequest(BaseModel):
+    folder_path: str
+    project_id: str = "default"
+    source_id: Optional[str] = None
+    recursive: bool = True
+    max_files: int = 500
+    include_unsupported: bool = True
+
+
+class FolderIngestRequest(BaseModel):
+    local_folder_path: str
+    selected_files: List[str]
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    scope: str = "source"
+    doc_role: str = "general"
+    folder_path: str = "/"
+    preserve_subfolders: bool = True
+    initial_status: Optional[str] = None
+
+
+_FOLDER_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".svn",
+        ".hg",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        "bin",
+        "obj",
+        ".projectbrain",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".next",
+        ".nuxt",
+        "target",
+        "coverage",
+    }
+)
+
+
+def _resolve_safe_existing_folder(raw_folder_path: str) -> Path:
+    """Resolve an existing local/workspace directory safely while blocking traversal, symlinks, and sensitive paths."""
+    from ...graphify_engine.hub_bootstrap import _check_forbidden_path
+
+    p_str = str(raw_folder_path or "").strip()
+    if not p_str or "\x00" in p_str:
+        raise HTTPException(status_code=400, detail="folder_path is required")
+    norm_slashes = p_str.replace("\\", "/")
+    raw_path = Path(p_str)
+    if ".." in raw_path.parts or ".." in norm_slashes.split("/"):
+        raise HTTPException(status_code=400, detail="Path traversal ('..') is not allowed in folder_path")
+
+    cwd = Path.cwd().resolve()
+    try:
+        cand = raw_path.expanduser() if raw_path.is_absolute() else (cwd / raw_path)
+        if cand.is_symlink():
+            raise HTTPException(status_code=400, detail="Symlink folder_path is not permitted")
+        resolved = cand.resolve()
+        _check_forbidden_path(p_str, resolved)
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(status_code=404, detail=f"Folder does not exist: {p_str}")
+    return resolved
+
+
+def _resolve_selected_folder_file(root_dir: Path, rel_path: str) -> Path:
+    """Resolve a user-ticked relative path strictly inside `root_dir`, rejecting traversal and symlinks."""
+    rel_clean = str(rel_path or "").replace("\\", "/").strip()
+    if (
+        not rel_clean
+        or "\x00" in rel_clean
+        or rel_clean.startswith("/")
+        or (len(rel_clean) >= 2 and rel_clean[1] == ":")
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid relative file path: '{rel_path}'")
+
+    parts = [p for p in Path(rel_clean).parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise HTTPException(status_code=400, detail=f"Path traversal blocked for '{rel_path}'")
+
+    curr = root_dir
+    for part in parts:
+        curr = curr / part
+        if curr.is_symlink():
+            raise HTTPException(status_code=400, detail=f"Symlinks are not permitted: '{rel_path}'")
+
+    resolved = curr.resolve()
+    if not resolved.is_relative_to(root_dir):
+        raise HTTPException(status_code=400, detail=f"Path escapes selected folder: '{rel_path}'")
+    if not resolved.exists() or not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f"Selected file does not exist: '{rel_path}'")
+    return resolved
+
+
+def _scan_existing_folder(
+    root_dir: Path,
+    *,
+    recursive: bool,
+    max_files: int,
+    include_unsupported: bool,
+) -> Dict[str, Any]:
+    """Enumerate files under `root_dir` for selective checkbox RAG ingestion."""
+    max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
+    max_bytes = int(max_mb * 1024 * 1024)
+    cap = max(1, min(2000, int(max_files or 500)))
+
+    items: List[Dict[str, Any]] = []
+    ext_counts: Dict[str, int] = {}
+    total_scanned = 0
+    supported_count = 0
+    truncated = False
+
+    def _walk(curr_dir: Path) -> None:
+        nonlocal total_scanned, supported_count, truncated
+        if len(items) >= cap:
+            truncated = True
+            return
+        try:
+            entries = sorted(curr_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            if len(items) >= cap:
+                truncated = True
+                return
+            if entry.is_symlink():
+                continue
+            name = entry.name
+            if entry.is_dir():
+                if not recursive:
+                    continue
+                if name in _FOLDER_SKIP_DIRS or name.startswith("."):
+                    continue
+                if entry.resolve().is_relative_to(root_dir):
+                    _walk(entry)
+                continue
+            if not entry.is_file() or name.startswith("."):
+                continue
+            try:
+                resolved_file = entry.resolve()
+                if not resolved_file.is_relative_to(root_dir):
+                    continue
+                st = resolved_file.stat()
+            except OSError:
+                continue
+
+            total_scanned += 1
+            rel_posix = resolved_file.relative_to(root_dir).as_posix()
+            ext = resolved_file.suffix.lower()
+            is_supported = ext in ALLOWED_UPLOAD_EXTENSIONS
+            exceeds_limit = st.st_size > max_bytes
+            is_empty = st.st_size == 0
+
+            if is_supported:
+                supported_count += 1
+                ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            elif not include_unsupported:
+                continue
+
+            items.append(
+                {
+                    "relative_path": rel_posix,
+                    "filename": name,
+                    "sub_folder": resolved_file.parent.relative_to(root_dir).as_posix()
+                    if resolved_file.parent != root_dir
+                    else "/",
+                    "ext": ext or "(none)",
+                    "size_bytes": st.st_size,
+                    "supported": is_supported,
+                    "exceeds_limit": exceeds_limit,
+                    "is_empty": is_empty,
+                    "selected_default": bool(is_supported and not exceeds_limit and not is_empty),
+                }
+            )
+
+    _walk(root_dir)
+    items.sort(key=lambda it: (not it["supported"], it["relative_path"].lower()))
+    return {
+        "folder_path": str(root_dir),
+        "total_scanned": total_scanned,
+        "supported_count": supported_count,
+        "truncated": truncated,
+        "allowed_extensions": sorted(ALLOWED_UPLOAD_EXTENSIONS),
+        "max_upload_mb": max_mb,
+        "extension_counts": dict(sorted(ext_counts.items())),
+        "files": items,
+    }
+
+
+@router.post("/folder-scan")
+async def scan_local_folder(req: FolderScanRequest, request: Request = None):
+    """Scan an existing directory so users can tick-select files before RAG parsing & ingestion."""
+    base_proj, _, eff_source_id, _ = _parse_source_route_spec(
+        req.project_id,
+        source_id=req.source_id,
+    )
+    _require_capability(
+        request,
+        min_role="collaborator",
+        capability="doc:write",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    root_dir = _resolve_safe_existing_folder(req.folder_path)
+    scan_res = _scan_existing_folder(
+        root_dir,
+        recursive=req.recursive,
+        max_files=req.max_files,
+        include_unsupported=req.include_unsupported,
+    )
+    return {
+        "status": "ok",
+        "project_id": base_proj,
+        "source_id": eff_source_id,
+        **scan_res,
+    }
+
+
+@router.post("/ingest-folder")
+async def ingest_selected_folder_files(req: FolderIngestRequest, request: Request = None):
+    """Ingest user-ticked files from an existing local/workspace directory into Document Hub & Silent RAG."""
+    _check_read_only()
+    if not req.selected_files:
+        raise HTTPException(status_code=400, detail="selected_files must include at least one file.")
+
+    base_proj, eff_branch, eff_source_id, eff_scope = _parse_source_route_spec(
+        req.project_id,
+        branch=req.branch,
+        source_id=req.source_id,
+        scope=req.scope,
+    )
+    eff_doc_role = (req.doc_role or "general").strip() or "general"
+
+    account = _require_capability(
+        request,
+        min_role="collaborator",
+        capability="doc:write",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    actor = _extract_actor(account)
+
+    root_dir = _resolve_safe_existing_folder(req.local_folder_path)
+    max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
+    max_bytes = int(max_mb * 1024 * 1024)
+
+    file_tuples: List[Tuple[str, bytes]] = []
+    rel_paths: List[str] = []
+    seen_rel: set[str] = set()
+
+    for raw_rel in req.selected_files:
+        rel_norm = str(raw_rel or "").replace("\\", "/").strip().lstrip("/")
+        if not rel_norm or rel_norm in seen_rel:
+            continue
+        seen_rel.add(rel_norm)
+        resolved_file = _resolve_selected_folder_file(root_dir, rel_norm)
+        size_bytes = resolved_file.stat().st_size
+        if size_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload Too Large: '{rel_norm}' exceeds {max_mb}MB limit",
+            )
+        data = resolved_file.read_bytes()
+        file_tuples.append((resolved_file.name, data))
+        rel_paths.append(rel_norm)
+
+    if not file_tuples:
+        raise HTTPException(status_code=400, detail="No valid files were selected for ingestion.")
+
+    try:
+        from ...graphify_engine.doc_versioning import (
+            ConflictError,
+            QuotaExceededError,
+            upload_batch_documents,
+        )
+
+        res = await upload_batch_documents(
+            files=file_tuples,
+            project_id=base_proj,
+            branch=eff_branch,
+            source_id=eff_source_id,
+            scope=eff_scope,
+            doc_role=eff_doc_role,
+            folder_path=(req.folder_path or "/").strip() or "/",
+            initial_status=req.initial_status,
+            actor_username=actor["created_by_username"],
+            auth_method=actor["auth_method"],
+            relative_paths=rel_paths,
+            preserve_subfolders=req.preserve_subfolders,
+        )
+        return {
+            "project_id": base_proj,
+            "branch": eff_branch,
+            "source_id": eff_source_id,
+            "scope": eff_scope,
+            "local_folder_path": str(root_dir),
+            "selected_count": len(file_tuples),
+            **res,
+        }
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except QuotaExceededError as qe:
+        raise HTTPException(status_code=413, detail=str(qe))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as e:
+        return _sanitized_500_response(e, "Failed to ingest selected folder files.")
 
 
 # =====================================================================

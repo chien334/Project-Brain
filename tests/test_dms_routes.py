@@ -1211,3 +1211,110 @@ def test_sanitized_500_error_hides_internal_exception(monkeypatch: pytest.Monkey
     assert "correlation_id" in body
     assert "supersecret" not in r.text
     assert "SECRET_SQL_CONN_PASSWORD" not in r.text
+
+
+# =====================================================================
+# 10. Dual-Mode RAG Ingestion: Folder Scan & Selective Tick Ingestion
+# =====================================================================
+
+
+def test_folder_scan_selective_ingest_and_security_guards(tmp_path: Path):
+    app = create_app()
+    client = TestClient(app)
+    proj = "proj_folder_rag"
+
+    sample_dir = tmp_path / "emr_docs_src"
+    (sample_dir / "billing").mkdir(parents=True)
+    (sample_dir / "emr").mkdir(parents=True)
+    (sample_dir / ".git").mkdir(parents=True)
+    (sample_dir / "node_modules" / "pkg").mkdir(parents=True)
+
+    (sample_dir / "billing" / "README.md").write_text("# Billing\nCo-pay rule 80/20.\n", encoding="utf-8")
+    (sample_dir / "emr" / "README.md").write_text("# EMR\nOutpatient intake workflow.\n", encoding="utf-8")
+    (sample_dir / "emr" / "ignored_notes.txt").write_text("Skip this file when unticked.\n", encoding="utf-8")
+    (sample_dir / "script.exe").write_bytes(b"MZ_UNSUPPORTED")
+    (sample_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (sample_dir / "node_modules" / "pkg" / "readme.md").write_text("Ignore vendor.\n", encoding="utf-8")
+
+    # 1. Security guards: path traversal & /etc blocked with 400
+    assert client.post("/sources/folder-scan", json={"folder_path": "../escape"}).status_code == 400
+    assert client.post("/sources/folder-scan", json={"folder_path": "/etc"}).status_code == 400
+
+    # 2. Scan existing directory
+    r_scan = client.post(
+        "/sources/folder-scan",
+        json={"folder_path": str(sample_dir), "project_id": proj, "recursive": True, "include_unsupported": True},
+    )
+    assert r_scan.status_code == 200, r_scan.text
+    scan = r_scan.json()
+    rel_map = {f["relative_path"]: f for f in scan["files"]}
+    assert "billing/README.md" in rel_map
+    assert "emr/README.md" in rel_map
+    assert "emr/ignored_notes.txt" in rel_map
+    assert "script.exe" in rel_map
+    assert rel_map["script.exe"]["supported"] is False
+    assert rel_map["script.exe"]["selected_default"] is False
+    assert rel_map["billing/README.md"]["selected_default"] is True
+    assert not any(p.startswith(".git/") or p.startswith("node_modules/") for p in rel_map)
+
+    # 3. Selective tick ingestion: tick ONLY billing/README.md and emr/README.md (leave ignored_notes.txt unticked)
+    r_ing = client.post(
+        "/sources/ingest-folder",
+        json={
+            "local_folder_path": str(sample_dir),
+            "selected_files": ["billing/README.md", "emr/README.md"],
+            "project_id": proj,
+            "branch": "main",
+            "scope": "project_shared",
+            "folder_path": "/emr-rag",
+            "preserve_subfolders": True,
+        },
+    )
+    assert r_ing.status_code == 200, r_ing.text
+    ing = r_ing.json()
+    assert ing["selected_count"] == 2
+    assert len(ing["uploaded"]) == 2
+    assert ing["errors"] == []
+
+    # Verify nested READMEs did not collide and ignored_notes.txt was not ingested
+    docs = client.get("/sources/documents", params={"project_id": proj, "branch": "main"}).json()["documents"]
+    assert len(docs) == 2
+    assert {d["folder_path"] for d in docs} == {"/emr-rag/billing", "/emr-rag/emr"}
+    assert "ignored_notes" not in {d["doc_key"] for d in docs}
+
+    # 4. Re-running with same ticked files skips unchanged via SHA256
+    r_ing2 = client.post(
+        "/sources/ingest-folder",
+        json={
+            "local_folder_path": str(sample_dir),
+            "selected_files": ["billing/README.md", "emr/README.md"],
+            "project_id": proj,
+            "branch": "main",
+            "scope": "project_shared",
+            "folder_path": "/emr-rag",
+            "preserve_subfolders": True,
+        },
+    )
+    assert r_ing2.status_code == 200, r_ing2.text
+    assert len(r_ing2.json()["skipped_unchanged"]) == 2
+
+    # 5. Path escape in selected_files blocked with 400
+    r_esc = client.post(
+        "/sources/ingest-folder",
+        json={
+            "local_folder_path": str(sample_dir),
+            "selected_files": ["../../etc/passwd"],
+            "project_id": proj,
+        },
+    )
+    assert r_esc.status_code == 400
+
+    # 6. UI static wiring check for dual-mode RAG modal & checkboxes
+    repo_root = Path(__file__).resolve().parent.parent
+    dh_js = (repo_root / "src/projectbrain/server/static/modules/doc_hub.js").read_text(encoding="utf-8")
+    idx_html = (repo_root / "src/projectbrain/server/static/index.html").read_text(encoding="utf-8")
+    assert "/sources/folder-scan" in dh_js
+    assert "/sources/ingest-folder" in dh_js
+    assert "webkitdirectory" in dh_js
+    assert "dh-rag-file-cb" in dh_js
+    assert "btnScanKbFolderRag" in idx_html

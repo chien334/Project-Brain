@@ -24,7 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...graphify_engine import ba_rtm
+from ...graphify_engine import ba_rtm, doc_scope_engine
 from ...graphify_engine.doc_versioning import list_document_versions
 from ..security_guards import (
     sanitize_download_filename,
@@ -87,6 +87,37 @@ def _authorize_ba(
                 detail="Permission denied: Endpoint is not permitted for portal:only client accounts.",
             )
     return account
+
+
+def _enforce_ba_doc_acl(
+    *,
+    project_id: str,
+    doc_key: str,
+    account: Optional[Dict[str, Any]],
+    branch: str = "main",
+    source_id: Optional[str] = None,
+) -> None:
+    """Enforce M9 Document ACL (`doc_scope_engine.is_doc_authorized`) when authenticated."""
+    if account is None:
+        return
+    username = str(account.get("username") or "anonymous").strip() or "anonymous"
+    role = str(account.get("role") or "collaborator").strip().lower() or "collaborator"
+    persona = str(account.get("primary_persona") or "ba").strip().lower() or "ba"
+    eff_branch = (branch or "main").strip() or "main"
+    if not doc_scope_engine.is_doc_authorized(
+        project_id,
+        doc_key,
+        username=username,
+        role=role,
+        persona=persona,
+        branch=eff_branch,
+        source_id=source_id,
+        approved_only=False,
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Permission denied: document '{doc_key}' is restricted by M9 document ACL.",
+        )
 
 
 def _actor_kwargs(account: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -231,6 +262,9 @@ class ExtractFromDocRequest(BaseModel):
     doc_version: Optional[str] = None
     branch: str = "main"
     source_id: Optional[str] = None
+    extraction_mode: str = Field(default="auto")
+    max_units: int = Field(default=25, ge=1, le=100)
+    unit_offset: int = Field(default=0, ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -323,11 +357,25 @@ async def extract_ba_requirements_from_doc(req: ExtractFromDocRequest, request: 
         project_id=eff_proj,
         source_id=eff_source,
     )
+    _enforce_ba_doc_acl(
+        project_id=eff_proj,
+        doc_key=eff_doc_key,
+        account=account,
+        branch=req.branch,
+        source_id=eff_source,
+    )
 
     eff_version = (req.version or req.doc_version or "").strip()
     if not eff_version:
         raise HTTPException(status_code=400, detail="version is required")
     validate_doc_version(eff_version)
+
+    eff_extraction_mode = str(req.extraction_mode or "").strip().lower()
+    if eff_extraction_mode not in {"auto", "deterministic", "llm"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid extraction_mode; must be one of: auto, deterministic, llm.",
+        )
 
     actor_username = str((account or {}).get("username") or "system")
     try:
@@ -339,6 +387,9 @@ async def extract_ba_requirements_from_doc(req: ExtractFromDocRequest, request: 
             branch=req.branch,
             source_id=eff_source,
             actor_username=actor_username,
+            extraction_mode=eff_extraction_mode,
+            max_units=req.max_units,
+            unit_offset=req.unit_offset,
         )
     except Exception as exc:
         return _sanitized_error_response(exc, "extract_ba_requirements_from_doc")
@@ -626,10 +677,17 @@ async def get_document_version_impact(
     eff_proj = _normalize_project_id(project_id)
     eff_doc_key = validate_doc_key(doc_key)
     eff_source = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
-    _authorize_ba(
+    account = _authorize_ba(
         request,
         min_role="reader",
         project_id=eff_proj,
+        source_id=eff_source,
+    )
+    _enforce_ba_doc_acl(
+        project_id=eff_proj,
+        doc_key=eff_doc_key,
+        account=account,
+        branch=branch,
         source_id=eff_source,
     )
 

@@ -16,7 +16,15 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...ai.runtime_settings import lookup_project_graph_matches
+from ...ai.runtime_settings import (
+    _call_explicit_provider,
+    _pick_ollama_model,
+    _probe_ollama_async,
+    _select_auto_llm_candidate,
+    get_effective_ai_settings,
+    lookup_project_graph_matches,
+    sanitize_secret,
+)
 from ...core.db import db
 from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, qc_uat
 from ..security_guards import (
@@ -25,7 +33,7 @@ from ..security_guards import (
     sanitize_spreadsheet_cell,
 )
 from . import auth
-from .pm import _filter_graph_nodes_by_doc_scope
+from .pm import _filter_graph_nodes_by_doc_scope, _retrieve_applied_learned_rules
 
 logger = logging.getLogger("server.routes.qa_uat")
 
@@ -896,19 +904,97 @@ async def patch_uat_execution(
 # ---------------------------------------------------------------------------
 
 
+async def _resolve_qa_llm_caller():
+    """Return `(llm_caller, provider_label)` backed by runtime AI settings when an LLM is configured."""
+    eff = get_effective_ai_settings()
+    prov = str(eff.get("provider") or "auto").strip().lower() or "auto"
+    if prov == "local_rag":
+        return None, None
+    if prov == "auto":
+        try:
+            cand = await _select_auto_llm_candidate(eff)
+        except Exception:
+            return None, None
+        if cand is None:
+            return None, None
+        target_prov, target_eff = cand
+    else:
+        target_prov, target_eff = prov, dict(eff)
+        if target_prov == "gemini" and not target_eff.get("gemini_key"):
+            return None, None
+        if target_prov == "openai" and not target_eff.get("openai_key"):
+            return None, None
+        if target_prov == "minimax" and not target_eff.get("minimax_key"):
+            return None, None
+        if target_prov == "local_ai" and not target_eff.get("local_ai_base_url"):
+            return None, None
+        if target_prov == "ollama":
+            try:
+                reachable, models = await _probe_ollama_async(
+                    target_eff.get("ollama_url") or "",
+                    timeout=0.75,
+                )
+            except Exception:
+                return None, None
+            if not reachable:
+                return None, None
+            if models:
+                target_eff["ollama_model"] = _pick_ollama_model(
+                    target_eff.get("ollama_model") or "", models
+                )
+        elif target_prov not in {"gemini", "openai", "minimax", "local_ai", "ollama"}:
+            return None, None
+
+    model_name = (
+        target_eff.get("ollama_model")
+        if target_prov == "ollama"
+        else (
+            target_eff.get("local_ai_model") or "default"
+            if target_prov == "local_ai"
+            else target_eff.get(f"{target_prov}_model") or target_prov
+        )
+    )
+    provider_label = f"{target_prov}:{model_name}"
+    secrets_tuple = (
+        target_eff.get("gemini_key"),
+        target_eff.get("openai_key"),
+        target_eff.get("minimax_key"),
+        target_eff.get("local_ai_api_key"),
+    )
+
+    async def _caller(prompt: str) -> str:
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a senior QA/QC engineer. Always respond with strict valid JSON only.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+        try:
+            reply, _, _, _ = await _call_explicit_provider(target_prov, messages, target_eff)
+            return reply
+        except Exception as exc:
+            clean_err = sanitize_secret(exc, *secrets_tuple).strip() or type(exc).__name__
+            raise RuntimeError(clean_err[:400]) from exc
+
+    return _caller, provider_label
+
+
 @router.post("/suggest-testcases-from-diff")
 async def post_suggest_testcases_from_diff(
     req: SuggestTestcasesRequest,
     request: Request,
 ):
     """Generate CanonicalTestIntent drafts from versioned doc diff or raw diff text."""
-    proj, _ = _authorize_qa(
+    proj, account = _authorize_qa(
         request,
         min_role="collaborator",
         capability="qa:run",
         project_id=req.project_id,
         source_id=req.source_id,
     )
+    eff_branch = (req.branch or "main").strip() or "main"
+    target_doc_key = str(req.doc_key or "").strip()
     eff_diff_text = req.raw_diff if req.raw_diff is not None else req.diff_text
     if isinstance(eff_diff_text, str) and not eff_diff_text.strip():
         eff_diff_text = None
@@ -922,25 +1008,70 @@ async def post_suggest_testcases_from_diff(
         use_to_ver = None
 
     try:
+        if account is not None and target_doc_key:
+            username = str(account.get("username") or "anonymous").strip() or "anonymous"
+            role = str(account.get("role") or "collaborator").strip().lower() or "collaborator"
+            persona = str(account.get("primary_persona") or "qc").strip().lower() or "qc"
+            if not doc_scope_engine.is_doc_authorized(
+                proj,
+                target_doc_key,
+                username=username,
+                role=role,
+                persona=persona,
+                branch=eff_branch,
+                source_id=req.source_id,
+                approved_only=False,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Permission denied: document '{target_doc_key}' is restricted by M9 document ACL.",
+                )
+
+        username = str((account or {}).get("username") or "anonymous").strip() or "anonymous"
+        persona = str((account or {}).get("primary_persona") or "qc").strip().lower() or "qc"
+        rule_query = " ".join(
+            part for part in [target_doc_key, str(eff_diff_text or "")[:800]] if part
+        ).strip()
+        applied_rules = await _retrieve_applied_learned_rules(
+            project_id=proj,
+            query=rule_query or target_doc_key or "testcase",
+            source_id=req.source_id,
+            doc_key=target_doc_key or None,
+            persona="qc" if persona == "developer" else persona,
+            visibility_filter=None,
+            source_surface="diff_to_tests",
+            actor_username=username,
+        )
+
+        llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
         result = await qc_uat.suggest_testcases_from_diff(
             project_id=proj,
             doc_key=req.doc_key,
             from_version=use_from_ver,
             to_version=use_to_ver,
-            branch=req.branch or "main",
+            branch=eff_branch,
             source_id=req.source_id,
             diff_result=req.diff_result,
             changed_units=req.changed_units,
             diff_text=eff_diff_text,
             use_llm=req.use_llm,
             max_cases=max(1, min(int(req.max_cases or 30), 100)),
+            llm_caller=llm_caller,
+            llm_provider_label=llm_label,
+            learned_rules=applied_rules,
         )
+        raw_tcs = [dict(tc) for tc in (result.get("testcases") or []) if isinstance(tc, dict)]
+        validated_tcs, sanity_warnings = qc_uat.validate_generated_testcases(raw_tcs)
         return {
             "project_id": proj,
             "doc_key": req.doc_key,
             "branch": req.branch or "main",
             "source_id": req.source_id,
             **result,
+            "testcases": validated_tcs,
+            "total": len(validated_tcs),
+            "sanity_warnings": sanity_warnings,
+            "applied_learned_rules": applied_rules,
         }
     except Exception as exc:
         return _handle_domain_error(exc, "post_suggest_testcases_from_diff")
@@ -1041,6 +1172,7 @@ async def post_generate_testcases(
                     "version": str(req.to_version).strip(),
                 }
             )
+            llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
             raw_result = await qc_uat.suggest_testcases_from_diff(
                 project_id=proj,
                 doc_key=target_dk,
@@ -1050,6 +1182,8 @@ async def post_generate_testcases(
                 source_id=req.source_id,
                 use_llm=req.use_llm,
                 max_cases=safe_max_cases,
+                llm_caller=llm_caller,
+                llm_provider_label=llm_label,
             )
         else:
             selected_doc_keys: List[str] = []
@@ -1165,13 +1299,31 @@ async def post_generate_testcases(
                 doc_sections.append(f"## QC Focus & Prompt Requirements\n- {clean_prompt}")
 
             combined_text = "\n\n".join(s for s in doc_sections if s.strip()).strip()
+            applied_rules: List[Dict[str, Any]] = []
             if combined_text:
+                rule_query = " ".join(
+                    p for p in [clean_prompt, default_doc_key or "", combined_text[:600]] if p
+                ).strip()
+                applied_rules = await _retrieve_applied_learned_rules(
+                    project_id=proj,
+                    query=rule_query,
+                    source_id=req.source_id,
+                    doc_key=default_doc_key,
+                    persona="qc" if persona == "developer" else persona,
+                    visibility_filter=None,
+                    source_surface="diff_to_tests",
+                    actor_username=username,
+                )
+                llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
                 raw_result = await qc_uat.suggest_testcases_from_diff(
                     project_id=proj,
                     doc_key=default_doc_key or (req.doc_key or "unified_spec"),
                     diff_text=combined_text,
                     use_llm=req.use_llm,
                     max_cases=safe_max_cases,
+                    llm_caller=llm_caller,
+                    llm_provider_label=llm_label,
+                    learned_rules=applied_rules,
                 )
             else:
                 raw_result = {
@@ -1187,11 +1339,38 @@ async def post_generate_testcases(
                 tc,
                 default_doc_key=default_doc_key,
                 default_doc_version=default_doc_version,
-                source_symbols=source_symbol_labels,
+                source_symbols=[],
             )
             for tc in raw_testcases
             if isinstance(tc, dict)
         ]
+
+        if source_symbol_labels:
+            normalized_testcases = qc_uat.bind_symbols_per_testcase(
+                normalized_testcases,
+                source_symbol_labels,
+                max_per_case=4,
+            )
+            for tc in normalized_testcases:
+                if not tc.get("source_symbols") and tc.get("doc_key"):
+                    doc_ctx_tc = {
+                        "title": str(tc.get("doc_key") or "").replace("_", " ").replace("-", " "),
+                        "description": "",
+                        "steps": [],
+                        "expected_result": "",
+                        "linked_requirements": [],
+                    }
+                    doc_bound = qc_uat.bind_symbols_per_testcase(
+                        [doc_ctx_tc],
+                        source_symbol_labels,
+                        max_per_case=2,
+                    )
+                    if doc_bound and doc_bound[0].get("source_symbols"):
+                        tc["source_symbols"] = doc_bound[0]["source_symbols"]
+
+        normalized_testcases, sanity_warnings = qc_uat.validate_generated_testcases(
+            normalized_testcases
+        )
 
         added_executions: List[Dict[str, Any]] = []
         if req.auto_add_to_cycle and req.target_cycle_id:
@@ -1237,6 +1416,8 @@ async def post_generate_testcases(
             "total": len(normalized_testcases),
             "used_documents": used_documents,
             "source_symbols": source_symbol_labels,
+            "sanity_warnings": sanity_warnings,
+            "applied_learned_rules": applied_rules if not is_diff_mode else [],
             "active_scope": scope,
             "provider_used": raw_result.get("provider_used", "heuristic_local"),
             "fallback_reason": raw_result.get("fallback_reason", ""),

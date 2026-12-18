@@ -1,19 +1,28 @@
+import asyncio
 import inspect
+import json
 import logging
+import os
 import re
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ...ai.gemini import GeminiAdapter  # Kept for backward compatibility
 from ...ai.runtime_settings import (
+    _parse_bool,
+    _stitch_draft_continuation,
     get_public_ai_settings_async,
     lookup_project_graph_matches,
     run_pm_doc_generation,
+    run_pm_doc_generation_stream,
     run_rag_chat,
+    run_rag_chat_stream,
     sanitize_secret,
     test_ai_provider,
     update_ai_settings,
@@ -128,6 +137,7 @@ class PMDocRequest(BaseModel):
     doc_role: Optional[str] = None
     language: str = "en"
     change_summary: str = ""
+    continue_from_text: Optional[str] = None
 
 
 class CopilotUnifiedSearchRequest(BaseModel):
@@ -248,6 +258,18 @@ def _authorize_pm(
             detail="Permission denied: Client portal-only accounts cannot access internal PM endpoints.",
         )
     return account
+
+
+def _check_read_only() -> None:
+    """Raise 403 Forbidden if server is running in Read-Only mode."""
+    if (
+        os.getenv("PB_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+        or os.getenv("OM_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operation not permitted: Server is running in Read-Only mode.",
+        )
 
 
 def _enforce_admin_if_authenticated(request: Optional[Request]) -> Optional[Dict[str, Any]]:
@@ -861,8 +883,28 @@ async def test_ai_settings_endpoint(
     return await test_ai_provider(overrides=overrides or None)
 
 
-@router.post("/search")
-async def pm_search(req: PMSearchRequest, request: Request = None):
+_SSE_HEADERS: Dict[str, str] = {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+}
+
+
+def _format_sse_event(event_name: str, data: Dict[str, Any]) -> str:
+    """Format a structured Server-Sent Event frame."""
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _is_silent_rag_enabled() -> bool:
+    """Return whether Silent RAG mode is active via `PB_SILENT_RAG`."""
+    return _parse_bool(os.getenv("PB_SILENT_RAG"), False)
+
+
+async def _prepare_pm_search_context(
+    req: PMSearchRequest,
+    request: Optional[Request],
+) -> Dict[str, Any]:
+    """Enforce RBAC, M9 ACL, and retrieve memories/graph context before PM search or SSE stream."""
     mem_user_id, base_proj, eff_branch = _resolve_project_and_branch(
         req.project_id, req.user_id, req.branch
     )
@@ -963,75 +1005,17 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
             relation_types=req.relation_types,
             include_shared_docs=req.include_shared_docs,
         )
-
-        if not mems and not graph_nodes:
-            applied_rules = await _retrieve_applied_learned_rules(
-                project_id=base_proj,
-                query=req.query,
-                source_id=req.source_id,
-                doc_key=None,
-                persona=eff_persona,
-                visibility_filter=eff_visibility,
-                source_surface="pm_search",
-                actor_username=actor_username,
-            )
-            return {
-                "results": "No relevant memories or graph symbols found to answer the question.",
-                "source_memories": [],
-                "graph_matches": [],
-                "pinned_documents": pinned_docs_meta,
-                "cross_source_relations": cross_source_relations,
-                "applied_learned_rules": applied_rules,
-                "active_scope": scope,
-                "provider_used": "none",
-                "model_used": "none",
-                "provider_label": "No Matches",
-                "fallback_reason": None,
-            }
-
-        rag_kwargs = _filter_supported_kwargs(
-            run_rag_chat,
-            {
-                "source_id": req.source_id,
-                "include_shared_docs": req.include_shared_docs,
-                "relation_depth": req.relation_depth,
-                "relation_types": req.relation_types,
-                "cross_source_relations": cross_source_relations,
-                "project_id": base_proj,
-                "persona": eff_persona,
-                "visibility_filter": eff_visibility,
-            },
-        )
-        rag_res = await run_rag_chat(
-            req.query,
-            mems,
-            graph_nodes,
-            **rag_kwargs,
-        )
-        applied_rules = rag_res.get("applied_learned_rules")
-        if applied_rules is None:
-            applied_rules = await _retrieve_applied_learned_rules(
-                project_id=base_proj,
-                query=req.query,
-                source_id=req.source_id,
-                doc_key=None,
-                persona=eff_persona,
-                visibility_filter=eff_visibility,
-                source_surface="pm_search",
-                actor_username=actor_username,
-            )
         return {
-            "results": rag_res["answer"],
-            "source_memories": mems,
-            "graph_matches": graph_nodes,
-            "pinned_documents": pinned_docs_meta,
+            "base_proj": base_proj,
+            "eff_persona": eff_persona,
+            "eff_visibility": eff_visibility,
+            "actor_username": actor_username,
+            "scope": scope,
+            "pinned_docs_meta": pinned_docs_meta,
+            "mems": mems,
+            "graph_nodes": graph_nodes,
             "cross_source_relations": cross_source_relations,
-            "applied_learned_rules": applied_rules,
-            "active_scope": scope,
-            "provider_used": rag_res["provider_used"],
-            "model_used": rag_res["model_used"],
-            "provider_label": rag_res["provider_label"],
-            "fallback_reason": rag_res["fallback_reason"],
+            "silent_rag": _is_silent_rag_enabled(),
         }
     except doc_governance.GovernancePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1045,8 +1029,35 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
         raise HTTPException(status_code=500, detail=sanitize_secret(e))
 
 
-@router.post("/generate-doc")
-async def pm_generate_doc(req: PMDocRequest, request: Request = None):
+def _resolve_pm_save_doc_target(
+    req: PMDocRequest,
+    eff_key: str,
+    tpl_row: Optional[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """Validate/build `(doc_key, title)` when persisting a generated PM document."""
+    if req.doc_key and req.doc_key.strip():
+        eff_doc_key = validate_doc_key(req.doc_key.strip())
+    else:
+        slug_base = re.sub(
+            r"[^a-z0-9_-]+", "-", (req.title or eff_key).strip().lower()
+        ).strip("-_")
+        if not slug_base or not slug_base[0].isalnum():
+            slug_base = eff_key
+        eff_doc_key = validate_doc_key(f"{slug_base[:64]}-{uuid.uuid4().hex[:6]}")
+
+    eff_title = (
+        (req.title or "").strip()
+        or (str(tpl_row.get("title") or "").strip() if tpl_row else "")
+        or _EXTENDED_DOC_TITLES.get(eff_key, eff_key.replace("_", " ").title())
+    )
+    return eff_doc_key, eff_title
+
+
+async def _prepare_pm_doc_context(
+    req: PMDocRequest,
+    request: Optional[Request],
+) -> Dict[str, Any]:
+    """Enforce RBAC, M9 ACL, and retrieve template/memories/graph context before doc generation."""
     mem_user_id, base_proj, eff_branch = _resolve_project_and_branch(
         req.project_id, req.user_id, req.branch
     )
@@ -1058,6 +1069,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             project_id=base_proj or "default",
             source_id=req.source_id,
         )
+        _check_read_only()
     else:
         account = _authorize_pm(
             request,
@@ -1109,6 +1121,11 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             (req.doc_role or "").strip().lower()
             or str((tpl_row or {}).get("doc_role") or "").strip().lower()
             or _DOC_ROLE_BY_TEMPLATE.get(eff_key, "spec")
+        )
+        save_target: Optional[Tuple[str, str]] = (
+            _resolve_pm_save_doc_target(req, eff_key, tpl_row)
+            if req.save_as_doc
+            else None
         )
 
         inc_sources = _resolve_pm_include_sources(
@@ -1168,7 +1185,319 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             relation_types=req.relation_types,
             include_shared_docs=req.include_shared_docs,
         )
+        return {
+            "base_proj": base_proj,
+            "eff_branch": eff_branch,
+            "eff_key": eff_key,
+            "eff_persona": eff_persona,
+            "eff_visibility": eff_visibility,
+            "actor_username": actor_username,
+            "actor_role": actor_role,
+            "auth_method": auth_method,
+            "scope": scope,
+            "pinned_docs_meta": pinned_docs_meta,
+            "tpl_row": tpl_row,
+            "effective_doc_role": effective_doc_role,
+            "save_target": save_target,
+            "mems": mems,
+            "graph_nodes": graph_nodes,
+            "cross_source_relations": cross_source_relations,
+            "silent_rag": _is_silent_rag_enabled(),
+        }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=sanitize_secret(e))
 
+
+async def _save_generated_pm_doc(
+    req: PMDocRequest,
+    ctx: Dict[str, Any],
+    generated_document: str,
+    *,
+    initial_status: Optional[str] = None,
+    change_summary_override: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist generated PM document into Document Hub when `save_as_doc` is enabled."""
+    if not req.save_as_doc:
+        return None
+    save_proj = ctx["base_proj"] or "default"
+    eff_doc_key, eff_title = ctx["save_target"] or _resolve_pm_save_doc_target(
+        req, ctx["eff_key"], ctx["tpl_row"]
+    )
+    return await doc_versioning.ingest_document_versioned(
+        filename=f"{eff_doc_key}.md",
+        markdown_content=generated_document,
+        project_id=save_proj,
+        branch=ctx["eff_branch"],
+        author=ctx["actor_username"],
+        doc_key=eff_doc_key,
+        source_id=req.source_id,
+        scope=req.scope,
+        doc_role=ctx["effective_doc_role"],
+        initial_status=initial_status,
+        created_by_username=ctx["actor_username"],
+        change_summary=change_summary_override or req.change_summary or f"Generated via PM Copilot ({ctx['eff_key']})",
+        title=eff_title,
+        folder_path=req.folder_path,
+        language=req.language,
+        auth_method=ctx["auth_method"],
+        actor_role=ctx["actor_role"],
+        actor_persona=ctx["eff_persona"],
+    )
+
+
+@router.post("/search")
+async def pm_search(req: PMSearchRequest, request: Request = None):
+    ctx = await _prepare_pm_search_context(req, request)
+    base_proj = ctx["base_proj"]
+    eff_persona = ctx["eff_persona"]
+    eff_visibility = ctx["eff_visibility"]
+    actor_username = ctx["actor_username"]
+    scope = ctx["scope"]
+    pinned_docs_meta = ctx["pinned_docs_meta"]
+    mems = ctx["mems"]
+    graph_nodes = ctx["graph_nodes"]
+    cross_source_relations = ctx["cross_source_relations"]
+    silent_rag = ctx["silent_rag"]
+
+    try:
+        if not mems and not graph_nodes:
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=base_proj,
+                query=req.query,
+                source_id=req.source_id,
+                doc_key=None,
+                persona=eff_persona,
+                visibility_filter=eff_visibility,
+                source_surface="pm_search",
+                actor_username=actor_username,
+            )
+            return {
+                "results": "No relevant memories or graph symbols found to answer the question.",
+                "source_memories": [],
+                "graph_matches": [],
+                "pinned_documents": pinned_docs_meta,
+                "cross_source_relations": cross_source_relations,
+                "applied_learned_rules": applied_rules,
+                "active_scope": scope,
+                "provider_used": "none",
+                "model_used": "none",
+                "provider_label": "No Matches",
+                "fallback_reason": None,
+                "silent_rag": silent_rag,
+            }
+
+        rag_kwargs = _filter_supported_kwargs(
+            run_rag_chat,
+            {
+                "source_id": req.source_id,
+                "include_shared_docs": req.include_shared_docs,
+                "relation_depth": req.relation_depth,
+                "relation_types": req.relation_types,
+                "cross_source_relations": cross_source_relations,
+                "project_id": base_proj,
+                "persona": eff_persona,
+                "visibility_filter": eff_visibility,
+            },
+        )
+        rag_res = await run_rag_chat(
+            req.query,
+            mems,
+            graph_nodes,
+            **rag_kwargs,
+        )
+        applied_rules = rag_res.get("applied_learned_rules")
+        if applied_rules is None:
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=base_proj,
+                query=req.query,
+                source_id=req.source_id,
+                doc_key=None,
+                persona=eff_persona,
+                visibility_filter=eff_visibility,
+                source_surface="pm_search",
+                actor_username=actor_username,
+            )
+        return {
+            "results": rag_res["answer"],
+            "source_memories": mems,
+            "graph_matches": graph_nodes,
+            "pinned_documents": pinned_docs_meta,
+            "cross_source_relations": cross_source_relations,
+            "applied_learned_rules": applied_rules,
+            "active_scope": scope,
+            "provider_used": rag_res["provider_used"],
+            "model_used": rag_res["model_used"],
+            "provider_label": rag_res["provider_label"],
+            "fallback_reason": rag_res["fallback_reason"],
+            "silent_rag": silent_rag,
+        }
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except doc_governance.ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=sanitize_secret(e))
+
+
+@router.post("/search/stream")
+async def pm_search_stream(req: PMSearchRequest, request: Request = None):
+    """Stream PM RAG Q&A response over SSE (`meta` -> `delta` -> `done` / `error`) with disconnect cancellation."""
+    ctx = await _prepare_pm_search_context(req, request)
+    base_proj = ctx["base_proj"]
+    eff_persona = ctx["eff_persona"]
+    eff_visibility = ctx["eff_visibility"]
+    actor_username = ctx["actor_username"]
+    scope = ctx["scope"]
+    pinned_docs_meta = ctx["pinned_docs_meta"]
+    mems = ctx["mems"]
+    graph_nodes = ctx["graph_nodes"]
+    cross_source_relations = ctx["cross_source_relations"]
+    silent_rag = ctx["silent_rag"]
+
+    async def _event_generator() -> AsyncIterator[str]:
+        t0 = time.perf_counter()
+        try:
+            yield _format_sse_event(
+                "meta",
+                {
+                    "silent_rag": silent_rag,
+                    "graph_matches": graph_nodes,
+                    "pinned_documents": pinned_docs_meta,
+                    "cross_source_relations": cross_source_relations,
+                    "active_scope": scope,
+                    "source_memories": [] if silent_rag else mems,
+                },
+            )
+            if request is not None and await request.is_disconnected():
+                return
+
+            if not mems and not graph_nodes:
+                applied_rules = await _retrieve_applied_learned_rules(
+                    project_id=base_proj,
+                    query=req.query,
+                    source_id=req.source_id,
+                    doc_key=None,
+                    persona=eff_persona,
+                    visibility_filter=eff_visibility,
+                    source_surface="pm_search",
+                    actor_username=actor_username,
+                )
+                yield _format_sse_event(
+                    "done",
+                    {
+                        "results": "No relevant memories or graph symbols found to answer the question.",
+                        "provider_used": "none",
+                        "model_used": "none",
+                        "provider_label": "No Matches",
+                        "fallback_reason": None,
+                        "applied_learned_rules": applied_rules,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "silent_rag": silent_rag,
+                    },
+                )
+                return
+
+            stream_kwargs = _filter_supported_kwargs(
+                run_rag_chat_stream,
+                {
+                    "source_id": req.source_id,
+                    "include_shared_docs": req.include_shared_docs,
+                    "relation_depth": req.relation_depth,
+                    "relation_types": req.relation_types,
+                    "cross_source_relations": cross_source_relations,
+                    "project_id": base_proj,
+                    "persona": eff_persona,
+                    "visibility_filter": eff_visibility,
+                },
+            )
+            stream = run_rag_chat_stream(
+                req.query,
+                mems,
+                graph_nodes,
+                **stream_kwargs,
+            )
+            try:
+                async for ev in stream:
+                    if request is not None and await request.is_disconnected():
+                        break
+                    ev_type = str(ev.get("event") or "")
+                    if ev_type == "delta":
+                        text_chunk = str(ev.get("text") or "")
+                        if text_chunk:
+                            yield _format_sse_event("delta", {"text": text_chunk})
+                    elif ev_type == "done":
+                        applied_rules = ev.get("applied_learned_rules")
+                        if applied_rules is None:
+                            applied_rules = await _retrieve_applied_learned_rules(
+                                project_id=base_proj,
+                                query=req.query,
+                                source_id=req.source_id,
+                                doc_key=None,
+                                persona=eff_persona,
+                                visibility_filter=eff_visibility,
+                                source_surface="pm_search",
+                                actor_username=actor_username,
+                            )
+                        yield _format_sse_event(
+                            "done",
+                            {
+                                "results": str(ev.get("answer") or ""),
+                                "provider_used": ev.get("provider_used"),
+                                "model_used": ev.get("model_used"),
+                                "provider_label": ev.get("provider_label"),
+                                "fallback_reason": ev.get("fallback_reason"),
+                                "applied_learned_rules": applied_rules,
+                                "continuations_used": int(ev.get("continuations_used") or 0),
+                                "truncated": bool(ev.get("truncated", False)),
+                                "done_reason": str(ev.get("done_reason") or ""),
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "silent_rag": silent_rag,
+                            },
+                        )
+            finally:
+                aclose_fn = getattr(stream, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as exc:
+            err_msg = sanitize_secret(exc)
+            yield _format_sse_event("error", {"detail": err_msg, "error": err_msg})
+
+    return StreamingResponse(_event_generator(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@router.post("/generate-doc")
+async def pm_generate_doc(req: PMDocRequest, request: Request = None):
+    ctx = await _prepare_pm_doc_context(req, request)
+    base_proj = ctx["base_proj"]
+    eff_key = ctx["eff_key"]
+    eff_persona = ctx["eff_persona"]
+    eff_visibility = ctx["eff_visibility"]
+    actor_username = ctx["actor_username"]
+    scope = ctx["scope"]
+    pinned_docs_meta = ctx["pinned_docs_meta"]
+    tpl_row = ctx["tpl_row"]
+    effective_doc_role = ctx["effective_doc_role"]
+    mems = ctx["mems"]
+    graph_nodes = ctx["graph_nodes"]
+    cross_source_relations = ctx["cross_source_relations"]
+
+    try:
         doc_kwargs = _filter_supported_kwargs(
             run_pm_doc_generation,
             {
@@ -1181,6 +1510,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
                 "persona": eff_persona,
                 "visibility_filter": eff_visibility,
                 "template_markdown": (tpl_row or {}).get("markdown_template"),
+                "continue_from_text": req.continue_from_text,
             },
         )
         doc_res = await run_pm_doc_generation(
@@ -1219,43 +1549,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
                 list(applied_rules or []),
             )
 
-        saved_doc: Optional[Dict[str, Any]] = None
-        if req.save_as_doc:
-            save_proj = base_proj or "default"
-            if req.doc_key and req.doc_key.strip():
-                eff_doc_key = validate_doc_key(req.doc_key.strip())
-            else:
-                slug_base = re.sub(
-                    r"[^a-z0-9_-]+", "-", (req.title or eff_key).strip().lower()
-                ).strip("-_")
-                if not slug_base or not slug_base[0].isalnum():
-                    slug_base = eff_key
-                eff_doc_key = validate_doc_key(f"{slug_base[:64]}-{uuid.uuid4().hex[:6]}")
-
-            eff_title = (
-                (req.title or "").strip()
-                or (str(tpl_row.get("title") or "").strip() if tpl_row else "")
-                or _EXTENDED_DOC_TITLES.get(eff_key, eff_key.replace("_", " ").title())
-            )
-            saved_doc = await doc_versioning.ingest_document_versioned(
-                filename=f"{eff_doc_key}.md",
-                markdown_content=generated_document,
-                project_id=save_proj,
-                branch=eff_branch,
-                author=actor_username,
-                doc_key=eff_doc_key,
-                source_id=req.source_id,
-                scope=req.scope,
-                doc_role=effective_doc_role,
-                created_by_username=actor_username,
-                change_summary=req.change_summary or f"Generated via PM Copilot ({eff_key})",
-                title=eff_title,
-                folder_path=req.folder_path,
-                language=req.language,
-                auth_method=auth_method,
-                actor_role=actor_role,
-                actor_persona=eff_persona,
-            )
+        saved_doc = await _save_generated_pm_doc(req, ctx, generated_document)
 
         return {
             "document": generated_document,
@@ -1274,6 +1568,9 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             "model_used": doc_res["model_used"],
             "provider_label": doc_res["provider_label"],
             "fallback_reason": doc_res["fallback_reason"],
+            "continuations_used": int(doc_res.get("continuations_used") or 0),
+            "truncated": bool(doc_res.get("truncated", False)),
+            "done_reason": str(doc_res.get("done_reason") or ""),
         }
     except doc_governance.GovernancePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1289,6 +1586,183 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as e:
         raise HTTPException(status_code=500, detail=sanitize_secret(e))
+
+
+@router.post("/generate-doc/stream")
+async def pm_generate_doc_stream(req: PMDocRequest, request: Request = None):
+    """Stream PM Copilot document generation over SSE (`meta` -> `delta` -> `done` / `error`) with disconnect cancellation."""
+    ctx = await _prepare_pm_doc_context(req, request)
+    base_proj = ctx["base_proj"]
+    eff_key = ctx["eff_key"]
+    eff_persona = ctx["eff_persona"]
+    eff_visibility = ctx["eff_visibility"]
+    actor_username = ctx["actor_username"]
+    scope = ctx["scope"]
+    pinned_docs_meta = ctx["pinned_docs_meta"]
+    tpl_row = ctx["tpl_row"]
+    effective_doc_role = ctx["effective_doc_role"]
+    mems = ctx["mems"]
+    graph_nodes = ctx["graph_nodes"]
+    cross_source_relations = ctx["cross_source_relations"]
+    silent_rag = ctx["silent_rag"]
+
+    async def _event_generator() -> AsyncIterator[str]:
+        t0 = time.perf_counter()
+        streamed_chunks: List[str] = []
+        saved_final = False
+        draft_checkpoint_saved = False
+
+        async def _save_partial_draft_checkpoint(reason: str) -> Optional[Dict[str, Any]]:
+            nonlocal draft_checkpoint_saved
+            if not req.save_as_doc or saved_final or draft_checkpoint_saved:
+                return None
+            new_partial = "".join(streamed_chunks)
+            if not new_partial.strip():
+                return None
+            combined_partial = (
+                _stitch_draft_continuation(req.continue_from_text, new_partial)
+                if str(req.continue_from_text or "").strip()
+                else new_partial
+            )
+            if not combined_partial.strip():
+                return None
+            draft_checkpoint_saved = True
+            try:
+                return await _save_generated_pm_doc(
+                    req,
+                    ctx,
+                    combined_partial,
+                    initial_status="draft",
+                    change_summary_override=f"Partial draft checkpoint ({reason})",
+                )
+            except Exception as save_exc:
+                logger.warning("Failed to save partial PM doc draft checkpoint: %s", sanitize_secret(save_exc))
+                return None
+
+        try:
+            yield _format_sse_event(
+                "meta",
+                {
+                    "silent_rag": silent_rag,
+                    "doc_type": eff_key,
+                    "template_key": eff_key,
+                    "doc_role": effective_doc_role,
+                    "template_loaded": tpl_row is not None,
+                    "graph_matches": graph_nodes,
+                    "pinned_documents": pinned_docs_meta,
+                    "cross_source_relations": cross_source_relations,
+                    "active_scope": scope,
+                    "source_memories": [] if silent_rag else mems,
+                },
+            )
+            if request is not None and await request.is_disconnected():
+                return
+
+            stream_kwargs = _filter_supported_kwargs(
+                run_pm_doc_generation_stream,
+                {
+                    "source_id": req.source_id,
+                    "include_shared_docs": req.include_shared_docs,
+                    "relation_depth": req.relation_depth,
+                    "relation_types": req.relation_types,
+                    "cross_source_relations": cross_source_relations,
+                    "project_id": base_proj,
+                    "persona": eff_persona,
+                    "visibility_filter": eff_visibility,
+                    "doc_key": req.doc_key,
+                    "template_markdown": (tpl_row or {}).get("markdown_template"),
+                    "continue_from_text": req.continue_from_text,
+                },
+            )
+            stream = run_pm_doc_generation_stream(
+                req.prompt,
+                eff_key,
+                mems,
+                graph_nodes,
+                **stream_kwargs,
+            )
+            try:
+                async for ev in stream:
+                    if request is not None and await request.is_disconnected():
+                        await _save_partial_draft_checkpoint("client_disconnected")
+                        break
+                    ev_type = str(ev.get("event") or "")
+                    if ev_type == "delta":
+                        text_chunk = str(ev.get("text") or "")
+                        if text_chunk:
+                            streamed_chunks.append(text_chunk)
+                            yield _format_sse_event("delta", {"text": text_chunk})
+                    elif ev_type == "done":
+                        applied_rules = ev.get("applied_learned_rules")
+                        if applied_rules is None:
+                            applied_rules = await _retrieve_applied_learned_rules(
+                                project_id=base_proj,
+                                query=req.prompt,
+                                source_id=req.source_id,
+                                doc_key=req.doc_key,
+                                persona=eff_persona,
+                                visibility_filter=eff_visibility,
+                                source_surface="copilot",
+                                actor_username=actor_username,
+                            )
+                        generated_document = str(ev.get("document") or "")
+                        if (
+                            ev.get("provider_used") == "local_rag"
+                            and eff_key not in _CORE_LOCAL_RAG_DOC_TYPES
+                        ):
+                            generated_document = _render_extended_local_pm_doc(
+                                req.prompt,
+                                eff_key,
+                                tpl_row,
+                                list(mems or []),
+                                list(graph_nodes or []),
+                                list(cross_source_relations or []),
+                                list(applied_rules or []),
+                            )
+                        saved_doc = await _save_generated_pm_doc(req, ctx, generated_document)
+                        saved_final = True
+                        yield _format_sse_event(
+                            "done",
+                            {
+                                "document": generated_document,
+                                "results": generated_document,
+                                "doc_type": eff_key,
+                                "template_key": eff_key,
+                                "doc_role": effective_doc_role,
+                                "template_loaded": tpl_row is not None,
+                                "saved_doc": saved_doc,
+                                "provider_used": ev.get("provider_used"),
+                                "model_used": ev.get("model_used"),
+                                "provider_label": ev.get("provider_label"),
+                                "fallback_reason": ev.get("fallback_reason"),
+                                "applied_learned_rules": applied_rules,
+                                "continuations_used": int(ev.get("continuations_used") or 0),
+                                "truncated": bool(ev.get("truncated", False)),
+                                "done_reason": str(ev.get("done_reason") or ""),
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "silent_rag": silent_rag,
+                            },
+                        )
+            finally:
+                aclose_fn = getattr(stream, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
+        except (asyncio.CancelledError, GeneratorExit):
+            await _save_partial_draft_checkpoint("stream_aborted")
+            raise
+        except Exception as exc:
+            err_msg = sanitize_secret(exc)
+            checkpoint_doc = await _save_partial_draft_checkpoint("stream_error")
+            yield _format_sse_event(
+                "error",
+                {
+                    "detail": err_msg,
+                    "error": err_msg,
+                    "saved_draft_checkpoint": checkpoint_doc,
+                },
+            )
+
+    return StreamingResponse(_event_generator(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
 @router.post("/copilot/unified-search")
