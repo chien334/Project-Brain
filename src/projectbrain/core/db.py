@@ -12,6 +12,7 @@ from psycopg2.extras import RealDictCursor
 
 from .config import env
 from .tenant_manager import (
+    _adapt_ddl_for_postgres,
     _effective_root_branch,
     get_current_source,
     get_current_tenant,
@@ -414,7 +415,7 @@ class DB:
         if self.is_postgres:
             with c.cursor() as cur:
                 cur.execute(
-                    "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER)"
+                    "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at BIGINT)"
                 )
         else:
             c.execute(
@@ -478,12 +479,7 @@ class DB:
                     )
 
                 if self.is_postgres:
-                    sql = sql.replace("AUTOINCREMENT", "")
-                    sql = sql.replace(
-                        "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"
-                    )
-                    sql = sql.replace("BLOB", "BYTEA")
-                    sql = sql.replace("REAL", "DOUBLE PRECISION")
+                    sql = _adapt_ddl_for_postgres(sql)
                     with c.cursor() as cur:
                         try:
                             cur.execute(sql)

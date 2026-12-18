@@ -76,9 +76,10 @@ const state = {
     // Sub-tab 4: Diff-to-Testcase
     diff: {
         docs: [],
+        docVersions: [],
         docKey: '',
-        fromVersion: 'v1',
-        toVersion: 'v2',
+        fromVersion: '',
+        toVersion: '',
         sourceId: '',
         useLlm: true,
         maxCases: 20,
@@ -98,7 +99,7 @@ const state = {
         dagResult: null,
         cacheIntentId: '',
         cachePlatform: 'web',
-        cacheBuildVersion: '3.1.0',
+        cacheBuildVersion: 'v1.0.0',
         cacheIncludeInvalidated: false,
         cacheLoading: false,
         cacheError: '',
@@ -697,6 +698,7 @@ function mountVisFlowNetwork() {
 
 function renderOracleSubTab() {
     const o = state.oracle;
+    const docsList = state.diff.docs || [];
     const res = o.result;
     const verdict = String(res?.verdict || '').toUpperCase();
     const verdictCls = verdict === 'PASS' ? 'is-ok' : verdict === 'FAIL' ? 'is-danger' : 'is-warn';
@@ -713,7 +715,7 @@ function renderOracleSubTab() {
             <div class="qc-header-row">
                 <div>
                     <h3><i class="fa-solid fa-gavel" aria-hidden="true"></i> Deterministic AI Test Oracle Judge</h3>
-                    <p class="description-text">Evaluates telemetry &amp; logs against deterministic ErrorCodeRules, HardFault CFSR/HFSR, HTTP 5xx, power budget, and SRS criteria. M8 learned hints remain strictly post-verdict advisory.</p>
+                    <p class="description-text">Evaluates HTTP responses, application logs, and SRS criteria against deterministic rules. M8 learned hints remain strictly post-verdict advisory.</p>
                 </div>
                 <button type="button" class="btn btn-secondary btn-sm" id="qcOracleSampleBtn">Load Sample Telemetry</button>
             </div>
@@ -721,48 +723,21 @@ function renderOracleSubTab() {
             <div class="qc-grid-3">
                 <div class="form-group">
                     <label for="qcOracleDocKey">SRS Document Key (optional)</label>
-                    <input type="text" id="qcOracleDocKey" class="code-font" value="${esc(o.docKey)}" placeholder="e.g. payment_srs">
+                    <input type="text" id="qcOracleDocKey" list="qcOracleDocsDatalist" class="code-font" value="${esc(o.docKey)}" placeholder="Select or type doc_key...">
+                    <datalist id="qcOracleDocsDatalist">
+                        ${docsList.map(doc => `<option value="${esc(doc.doc_key)}">${esc(doc.title || doc.doc_key)} (${esc(doc.version || '')})</option>`).join('')}
+                    </datalist>
                 </div>
                 <div class="form-group">
                     <label for="qcOracleDocVersion">Doc Version / Tag</label>
                     <div style="display:flex;gap:0.4rem;">
-                        <input type="text" id="qcOracleDocVersion" class="code-font" value="${esc(o.docVersion)}" placeholder="v1">
+                        <input type="text" id="qcOracleDocVersion" class="code-font" value="${esc(o.docVersion)}" placeholder="e.g. v1.0.0">
                         <button type="button" class="btn btn-secondary btn-sm" id="qcOracleLoadSrsBtn">Pull SRS</button>
                     </div>
                 </div>
                 <div class="form-group">
-                    <label for="qcOracleVersionTag">Flow Version Tag</label>
-                    <input type="text" id="qcOracleVersionTag" class="code-font" value="${esc(o.versionTag)}" placeholder="e.g. v3.1.0">
-                </div>
-            </div>
-
-            <div class="qc-grid-3">
-                <div class="form-group">
                     <label for="qcOracleIntentId">Test Intent ID</label>
                     <input type="text" id="qcOracleIntentId" class="code-font" value="${esc(o.testIntentId)}" placeholder="e.g. TC-AUTH-001">
-                </div>
-                <div class="form-group">
-                    <label for="qcOracleScreenId">Screen / State ID</label>
-                    <input type="text" id="qcOracleScreenId" class="code-font" value="${esc(o.screenId)}" placeholder="e.g. STATE_READY">
-                </div>
-                <div class="form-group">
-                    <label for="qcOracleObservedState">Observed State</label>
-                    <input type="text" id="qcOracleObservedState" class="code-font" value="${esc(o.observedState)}" placeholder="e.g. STATE_READY">
-                </div>
-            </div>
-
-            <div class="qc-grid-3">
-                <div class="form-group">
-                    <label for="qcOracleCfsr">ARM HardFault CFSR (hex, optional)</label>
-                    <input type="text" id="qcOracleCfsr" class="code-font" value="${esc(o.hardfaultCfsr)}" placeholder="0x00000000">
-                </div>
-                <div class="form-group">
-                    <label for="qcOraclePowerPeak">Power Peak (mA)</label>
-                    <input type="number" step="0.1" id="qcOraclePowerPeak" value="${esc(o.powerMaPeak)}" placeholder="e.g. 142.5">
-                </div>
-                <div class="form-group">
-                    <label for="qcOraclePowerBudget">Power Budget (mA)</label>
-                    <input type="number" step="0.1" id="qcOraclePowerBudget" value="${esc(o.powerBudgetMa)}" placeholder="e.g. 200">
                 </div>
             </div>
 
@@ -772,10 +747,46 @@ function renderOracleSubTab() {
                     <textarea id="qcOracleSrsCriteria" rows="4" placeholder="Enter SRS criteria or click Pull SRS above...">${esc(o.srsCriteriaText)}</textarea>
                 </div>
                 <div class="form-group">
-                    <label for="qcOracleLogs">Telemetry / UART / App Log Window</label>
-                    <textarea id="qcOracleLogs" class="code-font" rows="4" placeholder="Paste UART lines, HTTP status logs, or assertion logs...">${esc(o.logsText)}</textarea>
+                    <label for="qcOracleLogs">Telemetry / App Log Window</label>
+                    <textarea id="qcOracleLogs" class="code-font" rows="4" placeholder="Paste HTTP status logs, stacktraces, or assertion logs...">${esc(o.logsText)}</textarea>
                 </div>
             </div>
+
+            <details class="pb-advanced-disclosure" style="border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:0.45rem 0.75rem;background:var(--bg-canvas);">
+                <summary style="cursor:pointer;font-size:0.82rem;font-weight:600;color:var(--text-muted);">
+                    Advanced State &amp; Hardware / Embedded Telemetry (CFSR, Power mA, Screen State)
+                </summary>
+                <div class="stack-form" style="margin-top:0.65rem;">
+                    <div class="qc-grid-3">
+                        <div class="form-group">
+                            <label for="qcOracleVersionTag">Flow Version Tag</label>
+                            <input type="text" id="qcOracleVersionTag" class="code-font" value="${esc(o.versionTag)}" placeholder="e.g. v1.0.0">
+                        </div>
+                        <div class="form-group">
+                            <label for="qcOracleScreenId">Screen / State ID</label>
+                            <input type="text" id="qcOracleScreenId" class="code-font" value="${esc(o.screenId)}" placeholder="e.g. STATE_READY">
+                        </div>
+                        <div class="form-group">
+                            <label for="qcOracleObservedState">Observed State</label>
+                            <input type="text" id="qcOracleObservedState" class="code-font" value="${esc(o.observedState)}" placeholder="e.g. STATE_READY">
+                        </div>
+                    </div>
+                    <div class="qc-grid-3">
+                        <div class="form-group">
+                            <label for="qcOracleCfsr">ARM HardFault CFSR (hex, optional)</label>
+                            <input type="text" id="qcOracleCfsr" class="code-font" value="${esc(o.hardfaultCfsr)}" placeholder="0x00000000">
+                        </div>
+                        <div class="form-group">
+                            <label for="qcOraclePowerPeak">Power Peak (mA)</label>
+                            <input type="number" step="0.1" id="qcOraclePowerPeak" value="${esc(o.powerMaPeak)}" placeholder="e.g. 142.5">
+                        </div>
+                        <div class="form-group">
+                            <label for="qcOraclePowerBudget">Power Budget (mA)</label>
+                            <input type="number" step="0.1" id="qcOraclePowerBudget" value="${esc(o.powerBudgetMa)}" placeholder="e.g. 200">
+                        </div>
+                    </div>
+                </div>
+            </details>
 
             <div class="qc-grid-2">
                 <div class="form-group">
@@ -904,38 +915,49 @@ function renderDiffToTestsSubTab() {
     const drafts = Array.isArray(res?.testcases) ? res.testcases : [];
     const providerUsed = res?.provider_used || '';
     const fallbackReason = res?.fallback_reason || '';
+    const vers = Array.isArray(d.docVersions) ? d.docVersions : [];
+    const singleVersionOnly = Boolean(d.docKey && vers.length === 1 && !d.diffText.trim());
 
     return `
         <div class="card stack-form">
             <div class="qc-header-row">
                 <div>
                     <h3><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Spec-Diff-to-Testcase Generator</h3>
-                    <p class="description-text">Generate Happy Path, Boundary, and Negative CanonicalTestIntents from versioned document diffs (LLM or zero-key EN/VI/JA deterministic heuristic).</p>
+                    <p class="description-text">Generate Happy Path, Boundary, and Negative CanonicalTestIntents from versioned document diffs or pasted spec snippets.</p>
                 </div>
             </div>
 
             <div class="qc-grid-3">
                 <div class="form-group">
                     <label for="qcDiffDocKey">Document Key</label>
-                    <input type="text" id="qcDiffDocKey" list="qcDiffDocsDatalist" class="code-font" value="${esc(d.docKey)}" placeholder="e.g. payment_srs">
+                    <input type="text" id="qcDiffDocKey" list="qcDiffDocsDatalist" class="code-font" value="${esc(d.docKey)}" placeholder="Select or type doc_key...">
                     <datalist id="qcDiffDocsDatalist">
                         ${d.docs.map(doc => `<option value="${esc(doc.doc_key)}">${esc(doc.title || doc.doc_key)} (${esc(doc.version || '')})</option>`).join('')}
                     </datalist>
                 </div>
                 <div class="form-group">
                     <label for="qcDiffFromVer">From Version</label>
-                    <input type="text" id="qcDiffFromVer" class="code-font" value="${esc(d.fromVersion)}" placeholder="v1">
+                    <input type="text" id="qcDiffFromVer" list="qcDiffVersionsDatalist" class="code-font" value="${esc(d.fromVersion)}" placeholder="Select or type version">
                 </div>
                 <div class="form-group">
                     <label for="qcDiffToVer">To Version</label>
-                    <input type="text" id="qcDiffToVer" class="code-font" value="${esc(d.toVersion)}" placeholder="v2">
+                    <input type="text" id="qcDiffToVer" list="qcDiffVersionsDatalist" class="code-font" value="${esc(d.toVersion)}" placeholder="Select or type version">
+                    <datalist id="qcDiffVersionsDatalist">
+                        ${vers.map(v => `<option value="${esc(v.version)}">${esc(v.version)} (${esc(v.status || '')})</option>`).join('')}
+                    </datalist>
                 </div>
             </div>
+
+            ${singleVersionOnly ? `
+                <div class="qc-banner is-info">
+                    <span>Document <code class="code-font">${esc(d.docKey)}</code> currently has only 1 stored version (<code class="code-font">${esc(vers[0]?.version || '')}</code>). Upload a second version in Document Hub to compare stored versions, or paste spec/diff text below to suggest testcases immediately.</span>
+                </div>
+            ` : ''}
 
             <div class="qc-grid-3">
                 <div class="form-group">
                     <label for="qcDiffSourceId">Source ID (optional)</label>
-                    <input type="text" id="qcDiffSourceId" class="code-font" value="${esc(d.sourceId)}" placeholder="__shared__ or __default__">
+                    <input type="text" id="qcDiffSourceId" class="code-font" value="${esc(d.sourceId)}" placeholder="Leave blank for project default">
                 </div>
                 <div class="form-group">
                     <label for="qcDiffMaxCases">Max Testcases</label>
@@ -943,7 +965,7 @@ function renderDiffToTestsSubTab() {
                 </div>
                 <div class="form-group" style="display:flex;align-items:flex-end;">
                     <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.84rem;padding-bottom:0.45rem;">
-                        <input type="checkbox" id="qcDiffUseLlm" ${d.useLlm ? 'checked' : ''}> Prefer LLM (falls back to heuristic when no key)
+                        <input type="checkbox" id="qcDiffUseLlm" ${d.useLlm ? 'checked' : ''}> Prefer LLM (falls back cleanly when offline)
                     </label>
                 </div>
             </div>
@@ -1043,12 +1065,12 @@ function renderDagCacheSubTab() {
                 <h3><i class="fa-solid fa-sitemap" aria-hidden="true"></i> Impact Test DAG Planner</h3>
                 <div class="form-group">
                     <label for="qcDagFiles">Changed File Paths (one per line)</label>
-                    <textarea id="qcDagFiles" class="code-font" rows="3" placeholder="src/projectbrain/server/routes/auth.py&#10;src/projectbrain/graphify_engine/qc_uat.py">${esc(dag.changedFilesText)}</textarea>
+                    <textarea id="qcDagFiles" class="code-font" rows="3" placeholder="e.g. Controllers/BillingController.cs&#10;Services/DischargeSummaryBLService.cs">${esc(dag.changedFilesText)}</textarea>
                 </div>
                 <div style="display:flex;gap:0.65rem;align-items:flex-end;flex-wrap:wrap;">
                     <div class="form-group" style="flex:1;">
                         <label for="qcDagVersionTag">Version Tag</label>
-                        <input type="text" id="qcDagVersionTag" class="code-font" value="${esc(dag.versionTag)}" placeholder="v3.1.0">
+                        <input type="text" id="qcDagVersionTag" class="code-font" value="${esc(dag.versionTag)}" placeholder="v1.0.0">
                     </div>
                     <button type="button" class="btn btn-primary" id="qcDagRunBtn" ${dag.dagLoading ? 'disabled' : ''}>
                         ${dag.dagLoading ? 'Planning...' : 'Compute Test DAG'}
@@ -1191,6 +1213,7 @@ async function handleEtlFileSelected(file) {
 
 async function loadFlowGraph() {
     const fl = state.flow;
+    if (fl.loading) return;
     fl.loading = true;
     fl.error = '';
     renderTab();
@@ -1299,6 +1322,34 @@ async function runOracleEvaluation() {
     }
 }
 
+async function loadDiffDocVersions(docKey) {
+    const dk = String(docKey || '').trim();
+    if (!dk) {
+        state.diff.docVersions = [];
+        return;
+    }
+    try {
+        const params = new URLSearchParams({
+            project_id: state.projectId,
+            branch: state.branch || 'main'
+        });
+        if (state.sourceId) params.set('source_id', state.sourceId);
+        const data = await PBWorkbench.apiJson(`/sources/documents/${encodeURIComponent(dk)}/versions?${params.toString()}`);
+        const versions = Array.isArray(data?.versions) ? data.versions : [];
+        state.diff.docVersions = versions;
+        if (versions.length >= 2) {
+            state.diff.toVersion = versions[0]?.version || '';
+            state.diff.fromVersion = versions[1]?.version || '';
+        } else if (versions.length === 1) {
+            const v = versions[0]?.version || '';
+            state.diff.fromVersion = v;
+            state.diff.toVersion = v;
+        }
+    } catch (_) {
+        state.diff.docVersions = [];
+    }
+}
+
 async function loadDiffDocsAndCycles() {
     try {
         const params = new URLSearchParams({ project_id: state.projectId, status: 'all' });
@@ -1311,6 +1362,9 @@ async function loadDiffDocsAndCycles() {
         if (!state.diff.docKey && state.diff.docs.length > 0) {
             state.diff.docKey = state.diff.docs[0].doc_key || '';
         }
+        if (state.diff.docKey) {
+            await loadDiffDocVersions(state.diff.docKey);
+        }
     } catch (_) {
         // Ignore non-fatal metadata load errors
     }
@@ -1318,8 +1372,14 @@ async function loadDiffDocsAndCycles() {
 
 async function runSuggestTestcasesFromDiff() {
     const d = state.diff;
+    if (d.loading) return;
     if (!d.docKey.trim() && !d.diffText.trim()) {
         d.error = 'Provide a Document Key (with From/To versions) or paste raw diff/spec text.';
+        renderTab();
+        return;
+    }
+    if (!d.diffText.trim() && d.docKey.trim() && d.fromVersion.trim() && d.toVersion.trim() && d.fromVersion.trim() === d.toVersion.trim()) {
+        d.error = `Select two different versions (or paste raw diff/spec text below) — "${d.fromVersion}" and "${d.toVersion}" are the same version.`;
         renderTab();
         return;
     }
@@ -1600,6 +1660,11 @@ function bindDynamicEvents() {
             });
         }
     } else if (state.activeSubTab === 'diff') {
+        hostContainer.querySelector('#qcDiffDocKey')?.addEventListener('change', async (e) => {
+            state.diff.docKey = e.target.value;
+            await loadDiffDocVersions(state.diff.docKey);
+            renderTab();
+        });
         hostContainer.querySelector('#qcDiffDocKey')?.addEventListener('input', (e) => { state.diff.docKey = e.target.value; });
         hostContainer.querySelector('#qcDiffFromVer')?.addEventListener('input', (e) => { state.diff.fromVersion = e.target.value; });
         hostContainer.querySelector('#qcDiffToVer')?.addEventListener('input', (e) => { state.diff.toVersion = e.target.value; });
@@ -1666,7 +1731,7 @@ function renderTab() {
             <div class="view-header qc-header-row">
                 <div>
                     <h2>QC / QA Workbench</h2>
-                    <p class="description-text">Visual v3.0 Layer 1 testing suite, Vis.js flow explorer, deterministic AI Test Oracle, and Spec-Diff testcase generator.</p>
+                    <p class="description-text">Visual v3.2 testing suite, Vis.js flow explorer, deterministic AI Test Oracle, and Spec-Diff testcase generator.</p>
                 </div>
                 <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
                     <span class="qc-pill"><i class="fa-solid fa-folder-open" aria-hidden="true"></i> ${esc(state.projectId)}</span>

@@ -461,7 +461,7 @@ export function initPersonaNav() {
 
     void (async () => {
         try {
-            const mod = await import('./doc_scope_picker.js');
+            const mod = await import('./doc_scope_picker.js?v=3.2.5');
             mod.initDocScopePicker();
         } catch {}
     })();

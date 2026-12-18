@@ -1083,9 +1083,22 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def add_sse_headers(request: Request, call_next):
         response = await call_next(request)
-        if response.headers.get("content-type") == "text/event-stream":
+        content_type = (response.headers.get("content-type") or "").lower()
+        if content_type.startswith("text/event-stream"):
             response.headers["X-Accel-Buffering"] = "no"
             response.headers["Cache-Control"] = "no-cache"
+        elif "cache-control" not in response.headers:
+            path = request.url.path
+            if (
+                path.startswith("/static/")
+                and (
+                    path.endswith(".js")
+                    or path.endswith(".css")
+                    or path.endswith(".html")
+                )
+            ) or content_type.startswith("text/html"):
+                # Require ETag/Last-Modified revalidation so UI upgrades never serve stale ES modules.
+                response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.middleware("http")

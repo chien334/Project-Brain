@@ -28,11 +28,10 @@ from ..utils.text import canonical_token_set, canonical_tokens_from_text, stable
 from ..utils.chunking import chunk_text
 from ..utils.keyword import keyword_filter_memories, compute_keyword_overlap
 from ..utils.vectors import buf_to_vec, vec_to_buf, cos_sim
-from .embed import embed_multi_sector, embed_for_sector, embed_multi_sector, calc_mean_vec
+from .embed import embed_multi_sector, embed_for_sector, calc_mean_vec
 from .decay import inc_q, dec_q, on_query_hit, calc_recency_score as calc_recency_score_decay, pick_tier
 from ..ops.dynamics import (
     calculateCrossSectorResonanceScore,
-    applyRetrievalTraceReinforcementToMemory,
     applyRetrievalTraceReinforcementToMemory,
     propagateAssociativeReinforcementToLinkedNodes
 )
@@ -74,9 +73,38 @@ SECTOR_RELATIONSHIPS = {
 }
 
 async def embed_query_for_all_sectors(query: str, sectors: List[str]) -> Dict[str, List[float]]:
-    res = {}
-    for s in sectors:
-        res[s] = await embed_for_sector(query, s)
+    res: Dict[str, List[float]] = {}
+    if sectors is None:
+        return res
+    if isinstance(sectors, str):
+        sectors_list = [sectors.strip()] if sectors.strip() else []
+    elif isinstance(sectors, (list, tuple, set)) or (
+        hasattr(sectors, "__iter__") and not isinstance(sectors, (bytes, bytearray, dict))
+    ):
+        sectors_list = [str(s) for s in sectors if s is not None and str(s).strip()]
+    else:
+        return res
+
+    if not sectors_list:
+        return res
+
+    for s in sectors_list:
+        if s not in SECTOR_CONFIGS:
+            raise Exception(f"Unknown sector: {s}")
+
+    query_norm = "" if query is None else (query if isinstance(query, str) else str(query))
+    provider = (getattr(env, "emb_kind", None) or "synthetic").strip().lower()
+    if provider != "synthetic":
+        vec = await embed_for_sector(query_norm, sectors_list[0])
+        for s in sectors_list:
+            res[s] = list(vec)
+        return res
+
+    seen: Dict[str, List[float]] = {}
+    for s in sectors_list:
+        if s not in seen:
+            seen[s] = await embed_for_sector(query_norm, s)
+        res[s] = list(seen[s])
     return res
 
 def has_temporal_markers(text: str) -> bool:

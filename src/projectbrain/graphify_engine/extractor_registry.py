@@ -21,6 +21,7 @@ Provides:
 
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import importlib.util
 import logging
@@ -32,7 +33,7 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from projectbrain.graphify_engine.legacy_encoding import read_text_with_encoding
 
@@ -78,6 +79,104 @@ _DIRECT_UTF8_ENCODINGS: Set[str] = {
 }
 
 _STAGING_DIR_PREFIX = "pb_utf8_"
+
+# Default vendored/third-party directories and minified/generated asset suffixes to exclude from AST indexing.
+_DEFAULT_VENDORED_DIR_PATTERNS: Tuple[str, ...] = (
+    "wwwroot/assets",
+    "wwwroot/themes",
+    "bower_components",
+    "node_modules",
+    "vendor",
+    "third_party",
+    "ckeditor",
+    "tinymce",
+    "font-awesome",
+)
+_DEFAULT_VENDORED_SUFFIXES: Tuple[str, ...] = (
+    ".min.js",
+    ".min.css",
+    ".bundle.js",
+    ".chunk.js",
+    ".map",
+)
+_TRUTHY_ENV_VALUES: FrozenSet[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _parse_extra_excludes_env() -> List[str]:
+    raw = os.environ.get("PB_GRAPHIFY_EXTRA_EXCLUDES", "")
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+
+
+def _matches_exclude_pattern(norm_path: str, parts: List[str], filename: str, pattern: str) -> bool:
+    pat = (pattern or "").replace("\\", "/").strip().lower().strip("/")
+    if not pat or not parts:
+        return False
+
+    if any(ch in pat for ch in ("*", "?", "[")):
+        if "/" not in pat:
+            return fnmatch.fnmatch(filename, pat) or any(fnmatch.fnmatch(seg, pat) for seg in parts)
+        if fnmatch.fnmatch(norm_path, pat) or fnmatch.fnmatch(norm_path, f"*/{pat}"):
+            return True
+        if pat.endswith("/**"):
+            prefix_parts = [p for p in pat[:-3].strip("/").split("/") if p]
+            if prefix_parts and len(parts) >= len(prefix_parts):
+                k = len(prefix_parts)
+                return any(parts[i : i + k] == prefix_parts for i in range(len(parts) - k + 1))
+        return False
+
+    if pat.startswith(".") and "/" not in pat:
+        return filename.endswith(pat) or pat in parts
+
+    pat_parts = [p for p in pat.split("/") if p]
+    if not pat_parts:
+        return False
+    k = len(pat_parts)
+    if k == 1:
+        return pat_parts[0] in parts
+    return any(parts[i : i + k] == pat_parts for i in range(len(parts) - k + 1))
+
+
+def _is_vendored_or_minified_path(
+    path: Union[str, Path],
+    extra_excludes: Optional[Union[str, Iterable[str]]] = None,
+) -> bool:
+    """Return True if ``path`` points to a vendored directory or minified/sourcemap asset.
+
+    Respects ``PB_GRAPHIFY_INCLUDE_VENDORED=true`` as an opt-out escape hatch and
+    ``PB_GRAPHIFY_EXTRA_EXCLUDES`` (comma-separated dir names, path prefixes, or globs).
+    """
+    if os.environ.get("PB_GRAPHIFY_INCLUDE_VENDORED", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return False
+
+    raw = str(path or "").replace("\\", "/").strip().lower()
+    if not raw:
+        return False
+
+    parts = [p for p in raw.split("/") if p and p != "."]
+    if not parts:
+        return False
+
+    filename = parts[-1]
+    if any(filename.endswith(sfx) for sfx in _DEFAULT_VENDORED_SUFFIXES):
+        return True
+
+    norm_path = "/".join(parts)
+    for dir_pat in _DEFAULT_VENDORED_DIR_PATTERNS:
+        if _matches_exclude_pattern(norm_path, parts, filename, dir_pat):
+            return True
+
+    if extra_excludes is None:
+        extra_tokens = _parse_extra_excludes_env()
+    elif isinstance(extra_excludes, str):
+        extra_tokens = [tok.strip() for tok in extra_excludes.split(",") if tok.strip()]
+    else:
+        extra_tokens = [str(tok).strip() for tok in extra_excludes if str(tok).strip()]
+
+    for pat in extra_tokens:
+        if _matches_exclude_pattern(norm_path, parts, filename, pat):
+            return True
+
+    return False
 
 # Extensions handled by C/C++ augmentation backend.
 _CPP_AUGMENT_EXTS: Set[str] = {".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".inl", ".tpp"}
@@ -692,13 +791,25 @@ class ExtractorRegistry:
 
         staged_entries: List[Tuple[int, Path, str, str, str, str, Path, bool]] = []
         path_to_entry: Dict[str, int] = {}
-        skipped_oversized: Dict[int, Any] = {}
+        skipped_deltas: Dict[int, Any] = {}
 
         try:
             with self._lock:
                 cpp_exts = set(self._cpp_extensions)
 
             for idx, file_path, rel_path in items:
+                filter_target = rel_path if rel_path else file_path
+                if _is_vendored_or_minified_path(filter_target):
+                    logger.debug("Skipping vendored/minified asset in batch AST extraction: %s", filter_target)
+                    skipped_deltas[idx] = GraphDelta(
+                        project_id=project_id,
+                        branch=branch,
+                        nodes=[],
+                        edges=[],
+                        hyperedges=[],
+                    )
+                    continue
+
                 ext = _normalize_ext(file_path.suffix)
                 try:
                     file_size = file_path.stat().st_size
@@ -711,7 +822,7 @@ class ExtractorRegistry:
                         file_size,
                         MAX_SOURCE_FILE_BYTES,
                     )
-                    skipped_oversized[idx] = GraphDelta(
+                    skipped_deltas[idx] = GraphDelta(
                         project_id=project_id,
                         branch=branch,
                         nodes=[],
@@ -737,17 +848,40 @@ class ExtractorRegistry:
                 del text
 
                 staged_entries.append((idx, file_path, rel_path, ext, kept_text, detected_encoding, staged_path, is_staged))
+                norm_rel = rel_path.replace("\\", "/")
+                if norm_rel.startswith("./"):
+                    norm_rel = norm_rel[2:]
                 path_to_entry[str(staged_path)] = idx
                 path_to_entry[str(staged_path.resolve())] = idx
                 path_to_entry[str(file_path)] = idx
                 path_to_entry[str(file_path.resolve())] = idx
+                if norm_rel:
+                    path_to_entry[norm_rel] = idx
 
             if not staged_entries:
-                return skipped_oversized
+                return skipped_deltas
+
+            batch_common_roots: List[Path] = []
+
+            def _record_common_root(paths_subset: List[Path]) -> None:
+                if not paths_subset:
+                    return
+                try:
+                    if len(paths_subset) == 1:
+                        croot = paths_subset[0].resolve().parent
+                    else:
+                        croot = Path(os.path.commonpath([str(p.resolve()) for p in paths_subset])).resolve()
+                        if croot.is_file():
+                            croot = croot.parent
+                    if croot not in batch_common_roots:
+                        batch_common_roots.append(croot)
+                except ValueError:
+                    pass
 
             def _invoke_extract(paths_subset: List[Path]) -> Dict[str, Any]:
                 if not paths_subset:
                     return {}
+                _record_common_root(paths_subset)
                 with _TREE_SITTER_LOCK:
                     return g_extract.extract(paths_subset) or {}
 
@@ -783,31 +917,53 @@ class ExtractorRegistry:
                             raw["nodes"].extend(sub_raw.get("nodes", []))
                             raw["edges"].extend(sub_raw.get("edges", []))
                         elif isinstance(sub_raw, dict) and sub_raw.get("error"):
-                            return dict(skipped_oversized)
+                            return dict(skipped_deltas)
                 else:
                     res = _invoke_extract(batch_paths)
                     if not isinstance(res, dict) or res.get("error"):
-                        return dict(skipped_oversized)
+                        return dict(skipped_deltas)
                     raw = res
             except Exception as err:
                 logger.debug("Batch graphify.extract failed (%s); caller will fall back per-file.", err)
-                return dict(skipped_oversized)
+                return dict(skipped_deltas)
 
             if not isinstance(raw, dict) or raw.get("error"):
-                return dict(skipped_oversized)
+                return dict(skipped_deltas)
 
             per_idx_raw_nodes: Dict[int, List[Dict[str, Any]]] = {e[0]: [] for e in staged_entries}
             per_idx_raw_edges: Dict[int, List[Dict[str, Any]]] = {e[0]: [] for e in staged_entries}
             node_id_to_idx: Dict[str, int] = {}
             unmatched_nodes: Dict[str, Dict[str, Any]] = {}
 
+            # Register relative paths under each batch common root (graphify >= 0.9 emits paths relative to commonpath)
+            for idx, file_path, _rel_path, _ext, _txt, _enc, staged_p, _is_staged in staged_entries:
+                for croot in batch_common_roots:
+                    for cand_p in (staged_p, file_path):
+                        try:
+                            rel_from_croot = str(cand_p.resolve().relative_to(croot)).replace("\\", "/")
+                            if rel_from_croot and rel_from_croot not in path_to_entry:
+                                path_to_entry[rel_from_croot] = idx
+                        except ValueError:
+                            pass
+
             def _resolve_idx(raw_src: Any) -> Optional[int]:
-                s = str(raw_src or "")
+                s = str(raw_src or "").strip()
                 if not s:
                     return None
-                hit = path_to_entry.get(s)
+                s_norm = s.replace("\\", "/")
+                if s_norm.startswith("./"):
+                    s_norm = s_norm[2:]
+                hit = path_to_entry.get(s) or path_to_entry.get(s_norm)
                 if hit is not None:
                     return hit
+                for croot in batch_common_roots:
+                    try:
+                        resolved = str((croot / s_norm).resolve())
+                        hit = path_to_entry.get(resolved)
+                        if hit is not None:
+                            return hit
+                    except Exception:
+                        pass
                 try:
                     resolved = str(Path(s).resolve())
                     hit = path_to_entry.get(resolved)
@@ -877,7 +1033,7 @@ class ExtractorRegistry:
                     edges=edges,
                     hyperedges=[],
                 )
-            results.update(skipped_oversized)
+            results.update(skipped_deltas)
             return results
         finally:
             for _idx, _fp, _rp, _ext, _txt, _enc, staged_path, is_staged in staged_entries:
@@ -899,6 +1055,17 @@ class ExtractorRegistry:
     ) -> Any:
         """Extract a `GraphDelta` for a single code file via the appropriate backend(s)."""
         from projectbrain.graphify_engine.extractor import GraphDelta, GraphEdge, GraphNode
+
+        filter_target = rel_path if rel_path else file_path
+        if _is_vendored_or_minified_path(filter_target):
+            logger.debug("Skipping vendored/minified asset in single-file AST extraction: %s", filter_target)
+            return GraphDelta(
+                project_id=project_id,
+                branch=branch,
+                nodes=[],
+                edges=[],
+                hyperedges=[],
+            )
 
         ext = _normalize_ext(file_path.suffix)
 
@@ -1061,6 +1228,7 @@ __all__ = [
     "ParserBackend",
     "TreeSitterStrategy",
     "_TREE_SITTER_LOCK",
+    "_is_vendored_or_minified_path",
     "cleanup_staged_file",
     "get_default_registry",
     "register_optional_treesitter_language",

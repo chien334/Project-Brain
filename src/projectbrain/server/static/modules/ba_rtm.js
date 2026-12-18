@@ -300,34 +300,34 @@ function renderRtmTableInnerHtml() {
                             const approval = String(row.doc_approval_status || row.approval_status || '').toLowerCase();
                             return `
                                 <tr>
-                                    <td style="min-width:210px;">
-                                        <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                                    <td style="min-width:170px;max-width:250px;">
+                                        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
                                             <strong class="code-font">${esc(row.req_code || reqId)}</strong>
                                             <span class="status-tag ${getPriorityTone(row.priority)} dh-tag-xs">${esc(row.priority || 'P1')}</span>
                                             ${row.req_status || row.status ? `<span class="dh-role-pill">${esc(row.req_status || row.status)}</span>` : ''}
                                         </div>
-                                        <div style="margin-top:0.25rem;font-size:0.84rem;">${esc(row.title || '')}</div>
+                                        <div style="margin-top:0.25rem;font-size:0.82rem;">${esc(row.title || '')}</div>
                                     </td>
-                                    <td style="min-width:150px;">
+                                    <td style="min-width:130px;max-width:185px;">
                                         ${row.doc_key ? `
-                                            <div class="code-font" style="font-size:0.8rem;">${esc(row.doc_key)}</div>
-                                            <div style="display:flex;gap:0.3rem;flex-wrap:wrap;margin-top:0.2rem;">
+                                            <div class="code-font" style="font-size:0.78rem;word-break:break-word;">${esc(row.doc_key)}</div>
+                                            <div style="display:flex;gap:0.25rem;flex-wrap:wrap;margin-top:0.2rem;">
                                                 ${row.doc_version ? `<span class="dh-ver-chip mono-num">${esc(row.doc_version)}</span>` : ''}
                                                 ${row.unit_index !== null && row.unit_index !== undefined ? `<span class="dh-source-pill mono-num">Unit #${esc(row.unit_index)}</span>` : ''}
                                                 ${approval ? `<span class="status-tag ${approval === 'approved' || approval === 'auto_approved' ? 'success' : 'warning'} dh-tag-xs">${esc(approval)}</span>` : ''}
                                             </div>
                                         ` : '<span class="field-hint">Unanchored</span>'}
                                     </td>
-                                    <td style="min-width:200px;">${renderSourceCodeCellHtml(row)}</td>
-                                    <td style="min-width:200px;">${renderTestUatCellHtml(row)}</td>
-                                    <td>
+                                    <td style="min-width:140px;max-width:200px;">${renderSourceCodeCellHtml(row)}</td>
+                                    <td style="min-width:130px;max-width:190px;">${renderTestUatCellHtml(row)}</td>
+                                    <td style="white-space:nowrap;">
                                         <span class="status-tag ${covTone}">${esc(covStatus)}</span>
                                     </td>
-                                    <td>
-                                        <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+                                    <td style="white-space:nowrap;">
+                                        <div style="display:flex;gap:0.3rem;flex-wrap:nowrap;">
                                             ${canLink && reqId ? `
-                                                <button type="button" class="btn btn-primary btn-sm" data-rtm-action="open-link-modal" data-req-id="${esc(reqId)}">
-                                                    <i class="fa-solid fa-link" aria-hidden="true"></i> Link Symbol/Test
+                                                <button type="button" class="btn btn-primary btn-sm" data-rtm-action="open-link-modal" data-req-id="${esc(reqId)}" title="Link Code Symbol or Test Intent">
+                                                    <i class="fa-solid fa-link" aria-hidden="true"></i> Link
                                                 </button>
                                             ` : ''}
                                             <button type="button" class="btn btn-secondary btn-sm" data-rtm-action="goto-workspace" title="Manage in BA Workspace">
@@ -405,7 +405,16 @@ function renderMainView() {
             </div>
         </div>
 
-        <div class="card" style="margin-bottom:1rem;padding:0.85rem;">
+        ${kpi.total > 0 && kpi.orphan === kpi.total ? `
+            <div class="alert-banner alert-info" style="margin-bottom:1rem;">
+                <div class="alert-banner-body">
+                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <div>All ${esc(kpi.total)} requirements are currently <strong>Orphan</strong> (unlinked). Click <strong>Link</strong> on any row to bind CodeGraph AST symbols or UAT/Test intents for coverage tracking.</div>
+                </div>
+            </div>
+        ` : ''}
+
+        <div class="card" style="margin-bottom:1rem;padding:0.75rem 0.85rem;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
                 <div style="display:flex;gap:0.4rem;flex-wrap:wrap;" role="group" aria-label="RTM coverage filter">
                     ${FILTER_PILLS.map((pill) => {
@@ -417,12 +426,12 @@ function renderMainView() {
                         `;
                     }).join('')}
                 </div>
-                <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
-                    <div class="dh-search-input-wrap" style="min-width:210px;">
+                <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:nowrap;">
+                    <div class="dh-search-input-wrap" style="width:230px;min-width:190px;flex:0 1 auto;">
                         <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
-                        <input type="search" id="rtmSearchInput" value="${esc(state.searchQuery)}" placeholder="Search REQ, doc, symbol, test..." aria-label="Search RTM rows">
+                        <input type="search" id="rtmSearchInput" value="${esc(state.searchQuery)}" placeholder="Search REQ, doc, symbol..." aria-label="Search RTM rows">
                     </div>
-                    <select id="rtmPriorityFilter" aria-label="Filter by priority">
+                    <select id="rtmPriorityFilter" aria-label="Filter by priority" style="width:auto;min-width:130px;flex:0 0 auto;">
                         <option value="">All Priorities</option>
                         <option value="P0"${state.priorityFilter === 'P0' ? ' selected' : ''}>P0</option>
                         <option value="P1"${state.priorityFilter === 'P1' ? ' selected' : ''}>P1</option>

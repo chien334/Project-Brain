@@ -125,7 +125,7 @@ function syncFormFromDom() {
 
 function renderTemplateCardsHtml() {
     return `
-        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:0.55rem;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:0.45rem;max-height:215px;overflow-y:auto;padding-right:0.25rem;">
             ${state.templates.map((tpl) => {
                 const active = tpl.template_key === state.selectedTemplateKey;
                 return `
@@ -133,13 +133,13 @@ function renderTemplateCardsHtml() {
                         class="dh-doc-item${active ? ' is-selected' : ''}"
                         data-ss-action="select-template"
                         data-template-key="${esc(tpl.template_key)}"
-                        style="padding:0.6rem 0.7rem;">
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.35rem;width:100%;">
-                            <strong class="code-font" style="font-size:0.8rem;">${esc(tpl.template_key)}</strong>
+                        style="padding:0.48rem 0.6rem;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.3rem;width:100%;">
+                            <strong class="code-font" style="font-size:0.78rem;">${esc(tpl.template_key)}</strong>
                             <span class="dh-role-pill">${esc(tpl.doc_role || 'spec')}</span>
                         </div>
-                        <div style="font-size:0.82rem;font-weight:600;margin-top:0.2rem;">${esc(tpl.title || tpl.template_key)}</div>
-                        ${tpl.description ? `<div class="field-hint" style="font-size:0.73rem;line-height:1.35;">${esc(String(tpl.description).slice(0, 80))}${String(tpl.description).length > 80 ? '…' : ''}</div>` : ''}
+                        <div style="font-size:0.8rem;font-weight:600;margin-top:0.15rem;">${esc(tpl.title || tpl.template_key)}</div>
+                        ${tpl.description ? `<div class="field-hint" style="font-size:0.71rem;line-height:1.3;">${esc(String(tpl.description).slice(0, 62))}${String(tpl.description).length > 62 ? '…' : ''}</div>` : ''}
                     </button>
                 `;
             }).join('')}

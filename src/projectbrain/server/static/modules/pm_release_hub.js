@@ -40,7 +40,7 @@ const state = {
     branch: 'main',
     activeSubTab: 'gate', // gate | notes | radar | exports
     gateForm: {
-        releaseTag: 'v3.1.0',
+        releaseTag: 'v1.0.0',
         previousReleaseTag: ''
     },
     readiness: null,
@@ -48,7 +48,7 @@ const state = {
     readinessError: '',
 
     notesForm: {
-        releaseTag: 'v3.1.0',
+        releaseTag: 'v1.0.0',
         previousReleaseTag: '',
         title: '',
         docKey: '',
@@ -322,17 +322,16 @@ async function runGenerateReleaseNotes() {
     state.notesError = '';
     renderMain();
     try {
+        const toTag = state.notesForm.releaseTag.trim() || state.gateForm.releaseTag.trim() || 'v1.0.0';
+        const fromTag = state.notesForm.previousReleaseTag.trim() || state.gateForm.previousReleaseTag.trim() || 'initial';
         const payload = {
             project_id: state.projectId || 'default',
             branch: effectiveBranch(),
-            release_tag: state.notesForm.releaseTag.trim() || state.gateForm.releaseTag.trim() || 'v3.1.0',
-            previous_release_tag: state.notesForm.previousReleaseTag.trim() || undefined,
-            base_tag: state.notesForm.previousReleaseTag.trim() || undefined,
-            target_tag: state.notesForm.releaseTag.trim() || undefined,
-            title: state.notesForm.title.trim() || undefined,
+            from_ref: fromTag,
+            to_ref: toTag,
+            release_tag: toTag,
             save_as_doc: Boolean(state.notesForm.saveAsDoc),
-            doc_key: state.notesForm.docKey.trim() || undefined,
-            doc_role: 'release_notes'
+            doc_key: state.notesForm.docKey.trim() || undefined
         };
         const res = await PBWorkbench.apiJson('/pm/release-notes/generate', {
             method: 'POST',
@@ -635,10 +634,23 @@ function renderGatePanelHtml() {
 
     const blockers = Array.isArray(r?.blockers) ? r.blockers : [];
     const waivers = Array.isArray(r?.waivers) ? r.waivers : (Array.isArray(r?.active_waivers) ? r.active_waivers : []);
-    const dims = Array.isArray(r?.dimensions)
-        ? r.dimensions
-        : (r?.breakdown && typeof r.breakdown === 'object'
-            ? Object.entries(r.breakdown).map(([k, v]) => typeof v === 'object' ? { name: k, ...v } : { name: k, score: v })
+    const rawDimsSource = r?.dimensions || r?.breakdown;
+    const dimLabelMap = {
+        uat: 'UAT Execution',
+        doc_approval: 'Doc Approval',
+        rtm_coverage: 'RTM Coverage',
+        kb_freshness: 'KB Freshness',
+        cross_source_contracts: 'Cross-Source Contracts',
+        open_critical_rca: 'Open Critical RCA'
+    };
+    const dims = Array.isArray(rawDimsSource)
+        ? rawDimsSource
+        : (rawDimsSource && typeof rawDimsSource === 'object'
+            ? Object.entries(rawDimsSource).map(([k, v]) => (
+                typeof v === 'object' && v !== null
+                    ? { key: k, name: dimLabelMap[k] || k, ...v }
+                    : { key: k, name: dimLabelMap[k] || k, score: v }
+            ))
             : []);
 
     const prioCardsHtml = PRIORITIES.map((p) => {
@@ -680,11 +692,11 @@ function renderGatePanelHtml() {
             <form id="pmGateFilterForm" class="pm-toolbar">
                 <div class="pm-field">
                     <label for="pmGateReleaseTag">${esc(t('pm.gate.releaseTag', 'Release Tag'))}</label>
-                    <input id="pmGateReleaseTag" class="pm-input" value="${esc(state.gateForm.releaseTag)}" placeholder="v3.1.0" />
+                    <input id="pmGateReleaseTag" class="pm-input" value="${esc(state.gateForm.releaseTag)}" placeholder="v1.0.0" />
                 </div>
                 <div class="pm-field">
                     <label for="pmGatePrevTag">${esc(t('pm.gate.prevReleaseTag', 'Previous Release Tag'))}</label>
-                    <input id="pmGatePrevTag" class="pm-input" value="${esc(state.gateForm.previousReleaseTag)}" placeholder="v3.0.0 (optional)" />
+                    <input id="pmGatePrevTag" class="pm-input" value="${esc(state.gateForm.previousReleaseTag)}" placeholder="v0.9.0 (optional)" />
                 </div>
                 <button type="submit" class="btn btn-primary btn-sm" ${state.loadingReadiness ? 'disabled' : ''}>
                     <i class="fa-solid ${state.loadingReadiness ? 'fa-spinner fa-spin' : 'fa-gauge-high'}" aria-hidden="true"></i>
@@ -882,19 +894,19 @@ function renderReleaseNotesPanelHtml() {
                 <div class="pm-toolbar">
                     <div class="pm-field">
                         <label for="pmNotesReleaseTag">${esc(t('pm.gate.releaseTag', 'Release Tag'))}</label>
-                        <input id="pmNotesReleaseTag" class="pm-input" value="${esc(state.notesForm.releaseTag)}" placeholder="v3.1.0" required />
+                        <input id="pmNotesReleaseTag" class="pm-input" value="${esc(state.notesForm.releaseTag)}" placeholder="v1.0.0" required />
                     </div>
                     <div class="pm-field">
                         <label for="pmNotesPrevTag">${esc(t('pm.gate.prevReleaseTag', 'Previous Release Tag'))}</label>
-                        <input id="pmNotesPrevTag" class="pm-input" value="${esc(state.notesForm.previousReleaseTag)}" placeholder="v3.0.0" />
+                        <input id="pmNotesPrevTag" class="pm-input" value="${esc(state.notesForm.previousReleaseTag)}" placeholder="v0.9.0 (optional)" />
                     </div>
                     <div class="pm-field">
                         <label for="pmNotesTitle">Title (optional)</label>
-                        <input id="pmNotesTitle" class="pm-input" value="${esc(state.notesForm.title)}" placeholder="Release v3.1.0 Summary" />
+                        <input id="pmNotesTitle" class="pm-input" value="${esc(state.notesForm.title)}" placeholder="Release v1.0.0 Summary" />
                     </div>
                     <div class="pm-field">
                         <label for="pmNotesDocKey">${esc(t('pm.notes.docKey', 'Document Key (optional)'))}</label>
-                        <input id="pmNotesDocKey" class="pm-input" value="${esc(state.notesForm.docKey)}" placeholder="release-notes-v3-1-0" />
+                        <input id="pmNotesDocKey" class="pm-input" value="${esc(state.notesForm.docKey)}" placeholder="release-notes-v1-0-0" />
                     </div>
                 </div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
@@ -953,7 +965,7 @@ function renderRadarCategoryCard(title, icon, items, { emptyMsg = 'None detected
                 </h4>
                 <div style="display:flex;align-items:center;gap:0.35rem;">
                     <span class="pm-pill ${list.length > 0 ? 'pm-pill-cond' : 'pm-pill-go'}">${esc(list.length)}</span>
-                    ${routeLink ? `<button type="button" class="btn btn-secondary btn-sm" data-pm-action="navigate" data-route="${esc(routeLink)}">Open</button>` : ''}
+                    ${(routeLink && list.length > 0) ? `<button type="button" class="btn btn-secondary btn-sm" data-pm-action="navigate" data-route="${esc(routeLink)}">Open</button>` : ''}
                 </div>
             </div>
             <div class="pm-radar-list">
@@ -1075,12 +1087,21 @@ function renderExportsPanelHtml() {
                                     ${fname ? `<code>${esc(fname)}</code> · ${esc(formatBytes(p.file?.size_bytes || p.file?.size))}` : 'Not generated yet'}
                                 </div>
                             </div>
-                            <button type="button" class="btn ${fname ? 'btn-primary' : 'btn-secondary'} btn-sm"
-                                data-pm-action="download-export" data-filename="${esc(fname)}"
-                                ${!fname || isBusy ? 'disabled' : ''}>
-                                <i class="fa-solid ${isBusy ? 'fa-spinner fa-spin' : 'fa-download'}" aria-hidden="true"></i>
-                                ${esc(t('common.download', 'Download'))}
-                            </button>
+                            ${fname ? `
+                                <button type="button" class="btn btn-primary btn-sm"
+                                    data-pm-action="download-export" data-filename="${esc(fname)}"
+                                    ${isBusy ? 'disabled' : ''}>
+                                    <i class="fa-solid ${isBusy ? 'fa-spinner fa-spin' : 'fa-download'}" aria-hidden="true"></i>
+                                    ${esc(t('common.download', 'Download'))}
+                                </button>
+                            ` : `
+                                <button type="button" class="btn btn-secondary btn-sm"
+                                    data-pm-action="generate-exports"
+                                    ${state.generatingExports ? 'disabled' : ''}>
+                                    <i class="fa-solid ${state.generatingExports ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}" aria-hidden="true"></i>
+                                    Generate
+                                </button>
+                            `}
                         </div>
                     `;
                 }).join('')}

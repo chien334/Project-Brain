@@ -1,6 +1,8 @@
 import DOMPurify from './vendor/dompurify.min.js';
 import { PBWorkbench } from './modules/workbench_bridge.js';
-import { initPersonaNav, syncPersonaNav, enforcePortalRouteGuard } from './modules/persona_nav.js';
+import { initPersonaNav, syncPersonaNav, enforcePortalRouteGuard } from './modules/persona_nav.js?v=3.2.5';
+
+const PB_MODULE_VERSION = '3.2.6';
 
 export { PBWorkbench, DOMPurify };
 export const getContext = () => PBWorkbench.getContext();
@@ -460,6 +462,7 @@ function bootWorkbenchApp() {
     const kbDeviceSelect = document.getElementById('kbDeviceSelect');
     const kbWorkersInput = document.getElementById('kbWorkersInput');
     const btnRunBuildKb = document.getElementById('btnRunBuildKb');
+    const btnScanKbFolderRag = document.getElementById('btnScanKbFolderRag');
     const kbBuildResult = document.getElementById('kbBuildResult');
     const btnRefreshKbCoverage = document.getElementById('btnRefreshKbCoverage');
     const kbCoveragePanel = document.getElementById('kbCoveragePanel');
@@ -813,7 +816,10 @@ function bootWorkbenchApp() {
                 loadedMod = loadedModuleCache.get(modPath);
             } else {
                 try {
-                    loadedMod = await import(modPath);
+                    const versionedModPath = modPath.includes('?')
+                        ? `${modPath}&v=${PB_MODULE_VERSION}`
+                        : `${modPath}?v=${PB_MODULE_VERSION}`;
+                    loadedMod = await import(versionedModPath);
                     loadedModuleCache.set(modPath, loadedMod);
                     if (loadedMod && typeof loadedMod.init === 'function') {
                         await loadedMod.init({
@@ -1752,8 +1758,8 @@ function bootWorkbenchApp() {
 
         const isReg = tabEl === tabAuthRegister;
         document.title = isReg
-            ? 'Create Account — ProjectBrain v3.0'
-            : 'Sign In — ProjectBrain v3.0';
+            ? 'Create Account — ProjectBrain v3.2'
+            : 'Sign In — ProjectBrain v3.2';
 
         if (updateHistory || replaceHistory) {
             const targetUrl = buildAuthUrl(tabEl);
@@ -2023,6 +2029,7 @@ function bootWorkbenchApp() {
         if (dangerZone) dangerZone.style.display = isReader ? 'none' : 'flex';
         if (btnAddProject) btnAddProject.style.display = isReader ? 'none' : 'inline-flex';
         if (btnRunBuildKb) btnRunBuildKb.style.display = isReader ? 'none' : 'inline-flex';
+        if (btnScanKbFolderRag) btnScanKbFolderRag.style.display = isReader ? 'none' : 'inline-flex';
         if (projectRegCard) projectRegCard.classList.toggle('is-hidden', isReader);
         if (projectRegForm) projectRegForm.classList.toggle('is-hidden', isReader);
         document.querySelectorAll('.btn-new-branch-schema, .btn-drop-branch-schema, .btn-drop-project-db').forEach(btn => {
@@ -2314,7 +2321,7 @@ function bootWorkbenchApp() {
         if (loginScreen && loginScreen.style.display !== 'none') {
             return;
         }
-        document.title = `${activeRoute.title} · ${baseProject} — ProjectBrain v3.0`;
+        document.title = `${activeRoute.title} · ${baseProject} — ProjectBrain v3.2`;
         if (activeRoutePathBadge) {
             const fullRel = window.location.pathname + window.location.search;
             activeRoutePathBadge.textContent = fullRel;
@@ -3296,6 +3303,20 @@ function bootWorkbenchApp() {
 
         // Unified KB Listeners
         if (btnRunBuildKb) btnRunBuildKb.addEventListener('click', buildCompleteKb);
+        if (btnScanKbFolderRag) {
+            btnScanKbFolderRag.addEventListener('click', async () => {
+                const folderPath = (kbWorkspacePath?.value || '').trim();
+                try {
+                    const mod = await import('./modules/doc_hub.js');
+                    const openFn = mod?.openRagIngestModal || mod?.default?.openRagIngestModal || window.PBDocHub?.openRagIngestModal;
+                    if (typeof openFn === 'function') {
+                        openFn({ defaultTab: 'folder', folderPath });
+                    }
+                } catch (err) {
+                    showToast(`Không thể mở trình quét RAG: ${err?.message || ''}`, 'error');
+                }
+            });
+        }
         if (btnRefreshKbCoverage) btnRefreshKbCoverage.addEventListener('click', loadKbCoverage);
         if (btnRunKbTrace) btnRunKbTrace.addEventListener('click', runKbTrace);
         if (kbTraceTarget) {

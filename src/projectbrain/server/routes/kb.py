@@ -15,6 +15,19 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from ...ai.runtime_settings import sanitize_secret
+from ...core.tenant_manager import (
+    _effective_root_branch,
+    is_multi_db_enabled,
+    parse_tenant_spec,
+    tenant_manager,
+)
+from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning
+from ...graphify_engine.blind_spot_analyzer import (
+    analyze_blind_spots,
+    synthesize_module_doc,
+    validate_module_name,
+)
 from ...graphify_engine.doc_synthesizer import ProjectDocSynthesizer
 from ...graphify_engine.kb_linker import UnifiedKBBuilder
 from ...graphify_engine.store import GraphStore, get_graph_store
@@ -133,12 +146,15 @@ def _authorize_kb(
     min_role: str = "reader",
     capability: Optional[str] = None,
     project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
+    eff_source = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
     account = auth._require_capability(
         request,
         min_role=min_role,
         capability=capability,
         project_id=project_id,
+        source_id=eff_source,
     )
     if _is_portal_only(account):
         raise HTTPException(
@@ -207,6 +223,71 @@ class KBExportRequest(BaseModel):
     workspace_path: str = "."
     output_dir: Optional[str] = None
     formats: List[str] = Field(default_factory=lambda: ["wiki", "docx", "xlsx", "pptx"])
+
+
+class KBSynthesizeModuleDocRequest(BaseModel):
+    project_id: str = "project-brain"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    module_name: str
+    doc_key: Optional[str] = None
+    save_to_doc_hub: bool = True
+    initial_status: str = "draft"
+    auto_approve: bool = False
+    max_symbols: int = Field(default=40, ge=1, le=200)
+    working_set_id: Optional[str] = None
+    doc_keys: Optional[List[str]] = None
+
+
+def _resolve_kb_doc_acl_scope(
+    project_id: str,
+    *,
+    account: Optional[Dict[str, Any]],
+    branch: str,
+    source_id: Optional[str],
+    working_set_id: Optional[str] = None,
+    doc_keys: Optional[List[str]] = None,
+) -> Tuple[Optional[List[str]], List[str]]:
+    """Enforce M9 Document ACL (`effective_doc_keys = requested ∩ authorized`) when scoped or ACL-enabled."""
+    eff_ws = working_set_id.strip() if working_set_id and working_set_id.strip() else None
+    clean_keys = [k.strip() for k in (doc_keys or []) if str(k).strip()] or None
+    has_acl = False
+    try:
+        eff_root = _effective_root_branch()
+        if not is_multi_db_enabled() or tenant_manager.has_branch(project_id, eff_root):
+            policy = doc_governance.get_governance_policy(project_id)
+            if bool(policy.get("enforce_doc_acl")):
+                has_acl = True
+            elif len(doc_scope_engine.list_document_access_rules(project_id, include_expired=False)) > 0:
+                has_acl = True
+    except Exception:
+        has_acl = False
+
+    should_scope = bool(account is not None or eff_ws is not None or clean_keys or has_acl)
+    if not should_scope:
+        return None, []
+    if is_multi_db_enabled() and not tenant_manager.has_branch(project_id, branch, source_id=source_id):
+        eff_root = _effective_root_branch()
+        if not tenant_manager.has_branch(project_id, eff_root):
+            if eff_ws is not None:
+                raise doc_scope_engine.NotFoundError(
+                    f"Working set '{eff_ws}' not found in project '{project_id}'"
+                )
+            return ([] if clean_keys is not None else None), []
+
+    scope = doc_scope_engine.resolve_effective_doc_scope(
+        project_id,
+        username=str((account or {}).get("username") or "anonymous").strip() or "anonymous",
+        role=str((account or {}).get("role") or "collaborator").strip().lower() or "collaborator",
+        persona=str((account or {}).get("primary_persona") or "developer").strip().lower() or "developer",
+        branch=branch,
+        source_id=source_id,
+        working_set_id=eff_ws,
+        doc_keys=clean_keys,
+        use_active_working_set=False,
+        approved_only=False,
+    )
+    return scope.get("allowed_doc_keys"), list(scope.get("denied_doc_keys") or [])
 
 
 @router.post("/build")
@@ -473,3 +554,175 @@ async def download_kb_export(
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.get("/blind-spots")
+async def get_kb_blind_spots(
+    project_id: str = Query("project-brain", description="Project identifier"),
+    branch: str = Query("main", description="Branch name"),
+    source_id: Optional[str] = Query(None, description="Optional sub-source identifier"),
+    min_doc_mentions: int = Query(2, ge=0, le=1000),
+    top_god_nodes: int = Query(15, ge=0, le=200),
+    working_set_id: Optional[str] = Query(None, description="Optional M9 working set ID"),
+    doc_keys: Optional[str] = Query(None, description="Optional comma-separated doc keys"),
+    request: Request = None,
+):
+    """Audit documented vs. blind-spot code modules, God Nodes, and static stack risks without executing code."""
+    eff_root = _effective_root_branch()
+    base_proj, parsed_src, parsed_br = parse_tenant_spec(
+        project_id or "project-brain",
+        default_branch=(branch.strip() if branch and branch.strip() else eff_root),
+        default_source=source_id,
+    )
+    eff_source = source_id.strip() if source_id and source_id.strip() else parsed_src
+    eff_branch = (
+        branch.strip()
+        if (branch and branch.strip() and (branch.strip() != "main" or ":" not in (project_id or "")))
+        else (parsed_br or eff_root)
+    )
+    account = _authorize_kb(
+        request,
+        min_role="reader",
+        project_id=base_proj,
+        source_id=eff_source,
+    )
+    parsed_doc_keys = (
+        [k.strip() for k in doc_keys.split(",") if k.strip()]
+        if doc_keys is not None and doc_keys.strip()
+        else None
+    )
+
+    try:
+        allowed_doc_keys, denied_doc_keys = _resolve_kb_doc_acl_scope(
+            base_proj,
+            account=account,
+            branch=eff_branch,
+            source_id=eff_source,
+            working_set_id=working_set_id,
+            doc_keys=parsed_doc_keys,
+        )
+        store = _get_store()
+        try:
+            return analyze_blind_spots(
+                project_id=base_proj,
+                branch=eff_branch,
+                source_id=eff_source,
+                min_doc_mentions=min_doc_mentions,
+                top_god_nodes=top_god_nodes,
+                store=store,
+                allowed_doc_keys=allowed_doc_keys,
+                denied_doc_keys=denied_doc_keys,
+            )
+        finally:
+            store.close()
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (doc_governance.ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("GET /kb/blind-spots failed for %s", base_proj)
+        raise HTTPException(status_code=500, detail=sanitize_secret(exc) or "Blind-spot analysis failed.")
+
+
+@router.post("/synthesize-module-doc")
+async def synthesize_kb_module_doc(
+    req: KBSynthesizeModuleDocRequest,
+    request: Request = None,
+):
+    """Synthesize a structured Architecture & Business Flow Markdown spec for an AST module."""
+    _check_read_only()
+    eff_root = _effective_root_branch()
+    base_proj, parsed_src, parsed_br = parse_tenant_spec(
+        req.project_id or "project-brain",
+        default_branch=(req.branch.strip() if req.branch and req.branch.strip() else eff_root),
+        default_source=req.source_id,
+    )
+    eff_source = req.source_id.strip() if req.source_id and req.source_id.strip() else parsed_src
+    eff_branch = (
+        req.branch.strip()
+        if (req.branch and req.branch.strip() and (req.branch.strip() != "main" or ":" not in (req.project_id or "")))
+        else (parsed_br or eff_root)
+    )
+
+    eff_status = "approved" if req.auto_approve else str(req.initial_status or "draft").strip().lower()
+    if eff_status not in ("draft", "approved", "active"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid initial_status: must be 'draft', 'approved', or 'active'",
+        )
+
+    if eff_status != "draft":
+        account = _authorize_kb(
+            request,
+            min_role="collaborator",
+            capability="doc:approve",
+            project_id=base_proj,
+            source_id=eff_source,
+        )
+    else:
+        account = _authorize_kb(
+            request,
+            min_role="collaborator",
+            project_id=base_proj,
+            source_id=eff_source,
+        )
+
+    try:
+        clean_mod = validate_module_name(req.module_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    actor_username = str((account or {}).get("username") or "system").strip() or "system"
+    actor_role = str((account or {}).get("role") or "system").strip().lower() or "system"
+    actor_persona = str((account or {}).get("primary_persona") or "developer").strip().lower() or "developer"
+    auth_method = str((account or {}).get("auth_method") or "internal").strip().lower() or "internal"
+
+    try:
+        allowed_doc_keys, denied_doc_keys = _resolve_kb_doc_acl_scope(
+            base_proj,
+            account=account,
+            branch=eff_branch,
+            source_id=eff_source,
+            working_set_id=req.working_set_id,
+            doc_keys=req.doc_keys,
+        )
+        store = _get_store()
+        try:
+            return await synthesize_module_doc(
+                project_id=base_proj,
+                module_name=clean_mod,
+                branch=eff_branch,
+                source_id=eff_source,
+                doc_key=req.doc_key,
+                save_to_doc_hub=req.save_to_doc_hub,
+                initial_status=eff_status,
+                max_symbols=req.max_symbols,
+                actor_username=actor_username,
+                actor_role=actor_role,
+                actor_persona=actor_persona,
+                auth_method=auth_method,
+                store=store,
+                allowed_doc_keys=allowed_doc_keys,
+                denied_doc_keys=denied_doc_keys,
+            )
+        finally:
+            store.close()
+    except doc_governance.GovernancePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except doc_governance.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (doc_governance.ConflictError, doc_versioning.ConflictError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except doc_versioning.QuotaExceededError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    except (doc_governance.ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("POST /kb/synthesize-module-doc failed for %s/%s", base_proj, clean_mod)
+        raise HTTPException(status_code=500, detail=sanitize_secret(exc) or "Module doc synthesis failed.")

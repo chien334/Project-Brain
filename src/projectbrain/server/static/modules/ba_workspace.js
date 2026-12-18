@@ -20,6 +20,11 @@ const MODAL_ID = 'baWorkspaceActionDialog';
 const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
 const REQ_TYPES = ['functional', 'non_functional', 'security', 'api_contract', 'ui_ux', 'compliance'];
 const REQ_STATUSES = ['draft', 'in_review', 'approved', 'implemented', 'verified', 'deprecated'];
+const EXTRACTION_MODES = [
+    { value: 'auto', label: 'Auto (LLM / Regex)' },
+    { value: 'deterministic', label: 'Fast (Regex)' },
+    { value: 'llm', label: 'Deep LLM (Legacy Docs)' }
+];
 
 const GHERKIN_SNIPPETS = {
     en: 'Scenario: <Feature behavior>\n  Given <initial precondition>\n  When <user or system action>\n  Then <expected verifiable outcome>',
@@ -48,7 +53,8 @@ const state = {
         docKey: '',
         driftedOnly: false
     },
-    extractBanner: null, // { provider_used, model_used, fallback_reason, extracted_count, doc_key }
+    extractMode: 'auto',
+    extractBanner: null, // { provider_used, model_used, extraction_mode_used, units_processed, units_total, fallback_reason, extracted_count, doc_key }
     impactOpen: false,
     impactDocKey: '',
     impactFromVersion: '',
@@ -202,7 +208,9 @@ function renderExtractBannerHtml() {
                 <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
                     <strong><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Extracted Requirements from <code class="code-font">${esc(b.doc_key || '')}</code></strong>
                     <span class="status-tag info">Provider: ${esc(b.provider_used || 'heuristic_local')}</span>
+                    ${b.extraction_mode_used ? `<span class="status-tag muted">Mode: ${esc(b.extraction_mode_used)}</span>` : ''}
                     ${b.model_used ? `<span class="status-tag muted">Model: ${esc(b.model_used)}</span>` : ''}
+                    ${typeof b.units_processed === 'number' && typeof b.units_total === 'number' ? `<span class="status-tag muted">Units: ${esc(b.units_processed)}/${esc(b.units_total)}</span>` : ''}
                     <span class="status-tag success">Extracted: ${esc(b.extracted_count ?? 0)}</span>
                 </div>
                 <button type="button" class="btn btn-secondary btn-sm" data-ba-action="dismiss-extract-banner">Dismiss</button>
@@ -281,6 +289,14 @@ function renderImpactDrawerHtml() {
             </div>
 
             ${state.impactLoading ? '<div class="loader"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Analyzing OpenAPI diffs, cross-source contracts, requirements, and test DAG...</div>' : ''}
+            ${!state.impactLoading && state.impactVersions.length === 1 ? `
+                <div class="alert-banner alert-info" style="margin-bottom:0.5rem;">
+                    <div class="alert-banner-body">
+                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                        <div>Document <code class="code-font">${esc(state.impactDocKey)}</code> currently has only <strong>1 version</strong> (<code class="code-font">${esc(state.impactVersions[0]?.version || 'v1')}</code>). Upload or publish a second version to diff content changes.</div>
+                    </div>
+                </div>
+            ` : ''}
             ${state.impactError ? `<div class="alert-banner alert-warning"><div class="alert-banner-body"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><div>${esc(state.impactError)}</div></div></div>` : ''}
 
             ${!state.impactLoading && data ? `
@@ -502,14 +518,19 @@ function renderMainView() {
                     · Branch <code class="code-font">${esc(effectiveBranch())}</code>
                 </p>
             </div>
-            <div class="dh-header-actions">
+            <div class="dh-header-actions" style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
                 ${canWrite ? `
                     <button type="button" class="btn btn-primary btn-sm" data-ba-action="open-create">
                         <i class="fa-solid fa-plus" aria-hidden="true"></i> New Requirement
                     </button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-ba-action="open-extract">
-                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Extract Requirements from Doc
-                    </button>
+                    <div style="display:inline-flex;align-items:center;gap:0.35rem;flex-wrap:nowrap;">
+                        <select id="baExtractionModeSelect" class="btn-sm" aria-label="Extraction Mode" title="Extraction Mode" style="width:auto;min-width:165px;flex:0 0 auto;">
+                            ${EXTRACTION_MODES.map(m => `<option value="${esc(m.value)}"${state.extractMode === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
+                        </select>
+                        <button type="button" class="btn btn-secondary btn-sm" data-ba-action="open-extract">
+                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Extract from Doc
+                        </button>
+                    </div>
                 ` : ''}
                 <button type="button" class="btn btn-secondary btn-sm" data-ba-action="toggle-impact">
                     <i class="fa-solid fa-burst" aria-hidden="true"></i> Pre-Approval Impact Preview
@@ -550,26 +571,26 @@ function renderMainView() {
         ${renderExtractBannerHtml()}
         ${renderImpactDrawerHtml()}
 
-        <div class="card" style="margin-bottom:1rem;padding:0.85rem;">
-            <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:center;">
-                <div class="dh-search-input-wrap" style="flex:1;min-width:220px;">
+        <div class="card" style="margin-bottom:1rem;padding:0.75rem 0.85rem;">
+            <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center;">
+                <div class="dh-search-input-wrap" style="flex:1 1 240px;min-width:200px;">
                     <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
                     <input type="search" id="baSearchInput" value="${esc(state.filters.q)}" placeholder="Filter by REQ code, title, Gherkin AC, owner..." aria-label="Search requirements">
                 </div>
-                <select id="baFilterPriority" aria-label="Filter by priority" style="min-width:120px;">
+                <select id="baFilterPriority" aria-label="Filter by priority" style="width:auto;min-width:125px;flex:0 0 auto;">
                     <option value="">All Priorities</option>
                     ${PRIORITIES.map(p => `<option value="${esc(p)}"${state.filters.priority === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}
                 </select>
-                <select id="baFilterStatus" aria-label="Filter by status" style="min-width:140px;">
+                <select id="baFilterStatus" aria-label="Filter by status" style="width:auto;min-width:135px;flex:0 0 auto;">
                     <option value="">All Statuses</option>
                     ${REQ_STATUSES.map(s => `<option value="${esc(s)}"${state.filters.status === s ? ' selected' : ''}>${esc(s)}</option>`).join('')}
                     <option value="drifted"${state.filters.status === 'drifted' ? ' selected' : ''}>drifted</option>
                 </select>
-                <select id="baFilterDocKey" aria-label="Filter by document key" style="min-width:170px;">
+                <select id="baFilterDocKey" aria-label="Filter by document key" style="width:auto;max-width:220px;min-width:165px;flex:0 1 auto;">
                     <option value="">All Documents</option>
                     ${docKeys.map(dk => `<option value="${esc(dk)}"${state.filters.docKey === dk ? ' selected' : ''}>${esc(dk)}</option>`).join('')}
                 </select>
-                <button type="button" class="btn btn-sm ${state.filters.driftedOnly ? 'btn-primary' : 'btn-secondary'}" data-ba-action="filter-drifted">
+                <button type="button" class="btn btn-sm ${state.filters.driftedOnly ? 'btn-primary' : 'btn-secondary'}" data-ba-action="filter-drifted" style="flex:0 0 auto;">
                     <i class="fa-solid fa-anchor" aria-hidden="true"></i> Drifted (${esc(driftedReqs.length)})
                 </button>
             </div>
@@ -919,7 +940,7 @@ async function openExtractModal() {
             <h3><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Extract Requirements from Specification</h3>
             <button type="button" class="btn btn-secondary btn-sm" id="baModalCloseBtn">Close</button>
         </div>
-        <p class="field-hint">Parses Gherkin scenarios (EN: Given/When/Then, VI: Cho/Khi/Thì, JA: 前提/もし/ならば) and requirement statements into anchored REQ-* records.</p>
+        <p class="field-hint">Parses Gherkin scenarios (EN/VI/JA), REQ-* statements, or legacy narrative user manuals (LLM mode) into anchored REQ-* records.</p>
         <form id="baExtractForm" class="stack-form">
             <div class="ai-settings-row">
                 <div class="form-group">
@@ -934,6 +955,18 @@ async function openExtractModal() {
                     <select id="baExtVersion">
                         <option value="">Latest active/draft</option>
                     </select>
+                </div>
+            </div>
+            <div class="ai-settings-row">
+                <div class="form-group">
+                    <label for="baExtMode">Extraction Mode</label>
+                    <select id="baExtMode">
+                        ${EXTRACTION_MODES.map(m => `<option value="${esc(m.value)}"${state.extractMode === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="baExtMaxUnits">Max Units (1–100)</label>
+                    <input type="number" id="baExtMaxUnits" min="1" max="100" value="25">
                 </div>
             </div>
             <div class="ai-settings-row">
@@ -993,10 +1026,21 @@ async function openExtractModal() {
         btn.disabled = true;
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Extracting...';
 
+        const rawMode = String(dialog.querySelector('#baExtMode')?.value || state.extractMode || 'auto').trim().toLowerCase();
+        const extractionMode = EXTRACTION_MODES.some(m => m.value === rawMode) ? rawMode : 'auto';
+        state.extractMode = extractionMode;
+        const quickModeSelect = hostContainer?.querySelector('#baExtractionModeSelect');
+        if (quickModeSelect) quickModeSelect.value = extractionMode;
+        const parsedMaxUnits = Number.parseInt(dialog.querySelector('#baExtMaxUnits')?.value || '25', 10);
+        const maxUnits = Number.isFinite(parsedMaxUnits) ? Math.max(1, Math.min(100, parsedMaxUnits)) : 25;
+
         const payload = {
             project_id: state.projectId || 'default',
             branch: effectiveBranch(),
             doc_key: dk,
+            extraction_mode: extractionMode,
+            max_units: maxUnits,
+            unit_offset: 0,
             language: dialog.querySelector('#baExtLang')?.value || 'auto',
             default_priority: dialog.querySelector('#baExtPriority')?.value || 'P1'
         };
@@ -1020,6 +1064,9 @@ async function openExtractModal() {
                 doc_key: dk,
                 provider_used: res?.provider_used || 'heuristic_local',
                 model_used: res?.model_used || '',
+                extraction_mode_used: res?.extraction_mode_used || extractionMode,
+                units_processed: typeof res?.units_processed === 'number' ? res.units_processed : undefined,
+                units_total: typeof res?.units_total === 'number' ? res.units_total : undefined,
                 fallback_reason: res?.fallback_reason || '',
                 extracted_count: res?.extracted_count ?? res?.count ?? extractedList.length
             };
@@ -1373,7 +1420,10 @@ function bindContainerEvents(container) {
     });
 
     container.addEventListener('change', async (e) => {
-        if (e.target.id === 'baFilterPriority') {
+        if (e.target.id === 'baExtractionModeSelect') {
+            const rawMode = String(e.target.value || 'auto').trim().toLowerCase();
+            state.extractMode = EXTRACTION_MODES.some(m => m.value === rawMode) ? rawMode : 'auto';
+        } else if (e.target.id === 'baFilterPriority') {
             state.filters.priority = e.target.value;
             renderMainView();
         } else if (e.target.id === 'baFilterStatus') {

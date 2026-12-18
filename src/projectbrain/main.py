@@ -649,9 +649,20 @@ def run_graphify_sync(
         "semantic_engine": semantic_engine,
     }
 
+    raw_sync_timeout = (
+        os.getenv("PB_GRAPHIFY_SYNC_TIMEOUT")
+        or os.getenv("OM_GRAPHIFY_SYNC_TIMEOUT")
+        or ""
+    ).strip()
+    try:
+        sync_timeout = float(raw_sync_timeout) if raw_sync_timeout else 300.0
+    except ValueError:
+        sync_timeout = 300.0
+    if sync_timeout <= 0:
+        sync_timeout = 300.0
     print(f"Synchronizing graph delta to {server_url}/graphify/sync...")
     try:
-        resp = httpx.post(f"{server_url}/graphify/sync", json=payload, headers=headers, timeout=120.0)
+        resp = httpx.post(f"{server_url}/graphify/sync", json=payload, headers=headers, timeout=sync_timeout)
         if resp.status_code == 200:
             print("Successfully synchronized Graphify graph to server!")
             print(json.dumps(resp.json(), indent=2))

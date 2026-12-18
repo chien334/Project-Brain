@@ -4942,15 +4942,29 @@ async def upload_batch_documents(
     initial_status: Optional[str] = None,
     actor_username: str = "system",
     auth_method: Optional[str] = None,
+    relative_paths: Optional[Sequence[Optional[str]]] = None,
+    preserve_subfolders: bool = True,
 ) -> Dict[str, Any]:
     """Safely ingest multiple files or ZIP archives (with ZIP-bomb & magic-byte validation)."""
     ensure_doc_versioning_tables()
-    expanded: List[Tuple[str, bytes, str]] = []  # (filename, data, sub_folder)
+    base_folder = "/" + (folder_path or "/").strip().strip("/") if (folder_path or "/").strip().strip("/") else "/"
+    expanded: List[Tuple[str, bytes, str, str]] = []  # (filename, data, sub_folder, rel_hint)
     errors: List[Dict[str, Any]] = []
 
-    for fname, data in files:
+    def _join_folder(sub_dir: str) -> str:
+        clean_sub = (sub_dir or "").replace("\\", "/").strip("/")
+        if not preserve_subfolders or not clean_sub or clean_sub == ".":
+            return base_folder
+        if base_folder == "/":
+            return f"/{clean_sub}"
+        return f"{base_folder}/{clean_sub}"
+
+    for idx, (fname, data) in enumerate(files):
         if not fname:
             continue
+        rel_hint = ""
+        if relative_paths is not None and idx < len(relative_paths) and relative_paths[idx]:
+            rel_hint = str(relative_paths[idx]).replace("\\", "/").strip().lstrip("/")
         if fname.lower().endswith(".zip"):
             try:
                 entry_names = validate_zip_archive(data)
@@ -4966,10 +4980,13 @@ async def upload_batch_documents(
                     if base_name.startswith(".") or base_name.startswith("__MACOSX"):
                         continue
                     sub_dir = Path(ename).parent.as_posix()
-                    eff_dir = folder_path.rstrip("/") + "/" + sub_dir.lstrip("/") if sub_dir not in ("", ".") else folder_path
-                    expanded.append((base_name, zf.read(info), eff_dir or "/"))
+                    eff_dir = _join_folder(sub_dir)
+                    expanded.append((base_name, zf.read(info), eff_dir or "/", ename))
         else:
-            expanded.append((Path(fname).name, data, folder_path or "/"))
+            clean_name = Path(rel_hint or fname).name
+            sub_dir = Path(rel_hint).parent.as_posix() if rel_hint and "/" in rel_hint else ""
+            eff_dir = _join_folder(sub_dir)
+            expanded.append((clean_name, data, eff_dir or "/", rel_hint or clean_name))
 
     target_proj, target_branch, _, eff_source, eff_scope = _resolve_doc_target(
         project_id, branch=branch, source_id=source_id, scope=scope
@@ -4978,15 +4995,22 @@ async def upload_batch_documents(
 
     uploaded: List[Dict[str, Any]] = []
     skipped_unchanged: List[Dict[str, Any]] = []
+    batch_used_keys: Set[str] = set()
 
-    for fname, fbytes, f_folder in expanded:
+    for fname, fbytes, f_folder, rel_hint in expanded:
         try:
             validate_upload_bytes(fname, fbytes)
         except Exception as exc:
-            errors.append({"filename": fname, "error": str(exc)})
+            errors.append({"filename": rel_hint or fname, "error": str(exc)})
             continue
 
         d_key = derive_doc_key(fname)
+        if d_key in batch_used_keys and "/" in (rel_hint or ""):
+            rel_no_ext = str(Path(rel_hint).with_suffix("")).replace("/", "_")
+            disambig = derive_doc_key(fname, explicit_doc_key=rel_no_ext)[:128].strip("_-")
+            if disambig:
+                d_key = disambig
+        batch_used_keys.add(d_key)
         f_sha = hashlib.sha256(fbytes).hexdigest()
 
         # Skip if identical file_sha256 is already active on target
@@ -5004,7 +5028,7 @@ async def upload_batch_documents(
             if existing and existing.get("file_sha256") == f_sha:
                 already_same = True
                 skipped_unchanged.append(
-                    {"filename": fname, "doc_key": d_key, "version": existing["version"]}
+                    {"filename": rel_hint or fname, "doc_key": d_key, "version": existing["version"]}
                 )
 
         if already_same:
@@ -5019,6 +5043,7 @@ async def upload_batch_documents(
                 source_id=eff_source,
                 scope=eff_scope,
                 doc_role=doc_role,
+                doc_key=d_key,
                 folder_path=f_folder,
                 initial_status=initial_status,
                 created_by_username=actor_username,
@@ -5027,14 +5052,15 @@ async def upload_batch_documents(
             )
             uploaded.append(
                 {
-                    "filename": fname,
+                    "filename": rel_hint or fname,
                     "doc_key": res["doc_key"],
                     "doc_version": res["doc_version"],
                     "status": res["status"],
+                    "folder_path": f_folder,
                 }
             )
         except Exception as exc:
-            errors.append({"filename": fname, "error": str(exc)})
+            errors.append({"filename": rel_hint or fname, "error": str(exc)})
 
     return {
         "status": "completed" if not errors else "partial",

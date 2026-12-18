@@ -229,11 +229,12 @@ function openCreateCycleModal() {
             <div class="ai-settings-row">
                 <div class="form-group">
                     <label for="uatNewDocKey">Linked Doc Key (optional)</label>
-                    <input type="text" id="uatNewDocKey" class="code-font" placeholder="payment_srs">
+                    <input type="text" id="uatNewDocKey" list="uatNewDocsDatalist" class="code-font" placeholder="Select or type doc_key...">
+                    <datalist id="uatNewDocsDatalist"></datalist>
                 </div>
                 <div class="form-group">
                     <label for="uatNewDocVer">Doc Version (optional)</label>
-                    <input type="text" id="uatNewDocVer" class="code-font" placeholder="v1">
+                    <input type="text" id="uatNewDocVer" class="code-font" placeholder="e.g. v1.0.0">
                 </div>
             </div>
             <div class="dialog-actions">
@@ -244,6 +245,15 @@ function openCreateCycleModal() {
     `;
     dlg.querySelector('#uatNewClose').addEventListener('click', () => dlg.close());
     dlg.querySelector('#uatNewCancel').addEventListener('click', () => dlg.close());
+    PBWorkbench.apiJson(`/sources/documents?project_id=${encodeURIComponent(state.projectId)}&status=all`)
+        .then((res) => {
+            const dl = dlg.querySelector('#uatNewDocsDatalist');
+            const docs = Array.isArray(res?.documents) ? res.documents : [];
+            if (dl && docs.length) {
+                dl.innerHTML = docs.map(d => `<option value="${esc(d.doc_key)}">${esc(d.title || d.doc_key)} (${esc(d.version || '')})</option>`).join('');
+            }
+        })
+        .catch(() => {});
     dlg.querySelector('#uatNewForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         const btn = dlg.querySelector('#uatNewSubmit');

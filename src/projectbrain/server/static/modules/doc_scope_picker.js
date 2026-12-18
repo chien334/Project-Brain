@@ -23,8 +23,15 @@ const DOC_ROLES = [
 
 const esc = (val) => PBWorkbench.escapeHTML(val);
 
+function formatVersionTag(v) {
+    const raw = String(v ?? '').trim();
+    if (!raw) return '';
+    const cleaned = raw.replace(/^v+/i, '');
+    return cleaned ? `v${cleaned}` : raw;
+}
+
 let initialized = false;
-let hydrating = false;
+let hydrateSeq = 0;
 let lastHydratedKey = '';
 let activeTab = 'discover'; // 'discover' | 'sets' | 'acl'
 
@@ -126,11 +133,12 @@ function injectStyles() {
             font-size: 0.7rem; font-weight: 600; padding: 0.08rem 0.42rem; flex-shrink: 0;
         }
         .doc-scope-clear-btn:hover { border-color: var(--danger); color: var(--danger); }
-        .doc-scope-dialog { width: min(95vw, 880px); max-height: 90dvh; padding: 1.25rem; overflow: hidden; }
-        .doc-scope-dialog[open] { display: flex; flex-direction: column; gap: 0.85rem; }
+        .doc-scope-dialog { width: min(95vw, 880px); max-height: min(88vh, 740px); padding: 1.25rem; overflow: hidden; }
+        .doc-scope-dialog[open] { display: flex; flex-direction: column; gap: 0.75rem; }
         .doc-scope-tabs {
             display: flex; align-items: center; gap: 0.4rem;
             border-bottom: 1px solid var(--border-subtle); padding-bottom: 0.5rem; flex-wrap: wrap;
+            flex-shrink: 0;
         }
         .doc-scope-tab-btn {
             background: transparent; border: 1px solid transparent; color: var(--text-muted);
@@ -141,10 +149,13 @@ function injectStyles() {
         .doc-scope-tab-btn.active {
             color: var(--brand); background: var(--brand-tint); border-color: var(--brand);
         }
-        .doc-scope-body { overflow-y: auto; flex: 1 1 auto; min-height: 280px; display: flex; flex-direction: column; gap: 0.8rem; padding-right: 0.2rem; }
+        .doc-scope-body {
+            overflow: hidden; flex: 1 1 auto; min-height: 0;
+            display: flex; flex-direction: column; gap: 0.75rem;
+        }
         .doc-scope-filter-grid {
             display: grid; grid-template-columns: minmax(180px, 2fr) minmax(130px, 1fr) minmax(130px, 1fr) auto;
-            gap: 0.55rem; align-items: end;
+            gap: 0.55rem; align-items: end; flex-shrink: 0;
         }
         @media (max-width: 720px) {
             .doc-scope-filter-grid { grid-template-columns: 1fr; }
@@ -161,11 +172,12 @@ function injectStyles() {
             display: flex; align-items: center; justify-content: space-between;
             gap: 0.6rem; flex-wrap: wrap; padding: 0.45rem 0.65rem;
             border-radius: var(--radius-sm); background: var(--bg-elevated);
-            border: 1px solid var(--border-subtle); font-size: 0.8rem;
+            border: 1px solid var(--border-subtle); font-size: 0.8rem; flex-shrink: 0;
         }
         .doc-scope-toolbar-actions { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
         .doc-scope-match-list, .doc-scope-sets-list, .doc-scope-acl-list {
             display: flex; flex-direction: column; gap: 0.6rem;
+            max-height: 44vh; overflow-y: auto; flex: 1 1 auto; min-height: 120px; padding-right: 0.25rem;
         }
         .doc-scope-match-card {
             display: flex; gap: 0.75rem; align-items: flex-start;
@@ -194,6 +206,7 @@ function injectStyles() {
         .doc-scope-footer-actions {
             display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
             flex-wrap: wrap; padding-top: 0.65rem; border-top: 1px solid var(--border-subtle);
+            flex-shrink: 0; position: sticky; bottom: 0; background: var(--bg-surface); z-index: 2;
         }
         .doc-scope-save-row { display: flex; align-items: center; gap: 0.45rem; flex: 1 1 320px; min-width: 0; }
         .doc-scope-set-card, .doc-scope-acl-row {
@@ -316,6 +329,7 @@ function getOrCreateDialog() {
 async function hydrateScopeForContext({ force = false } = {}) {
     const account = PBWorkbench.getAccount();
     if (!account) {
+        hydrateSeq += 1;
         lastHydratedKey = '';
         PBWorkbench.clearDocScope({ keepCounts: false, silent: true });
         renderPill();
@@ -324,23 +338,45 @@ async function hydrateScopeForContext({ force = false } = {}) {
 
     const ctx = PBWorkbench.getContext();
     const projectId = ctx.projectId || 'default';
+    const branch = ctx.branch && ctx.branch !== '%' ? ctx.branch : 'main';
     const userKey = account.username || ctx.userId || 'default';
-    const nextKey = `${projectId}::${userKey}`;
+    const nextKey = `${projectId}::${branch}::${userKey}`;
 
-    if (!force && (hydrating || nextKey === lastHydratedKey)) {
+    if (!force && nextKey === lastHydratedKey) {
         return;
     }
 
-    const projectChanged = lastHydratedKey && lastHydratedKey.split('::')[0] !== projectId;
-    hydrating = true;
+    const prevProj = lastHydratedKey ? lastHydratedKey.split('::')[0] : '';
+    const projectChanged = Boolean(prevProj && prevProj !== projectId);
+    const seq = ++hydrateSeq;
     lastHydratedKey = nextKey;
+
+    if (projectChanged) {
+        state.discoverMatches = [];
+        state.discoverSearchedCount = null;
+        state.discoverTotalCount = null;
+        state.workingSets = [];
+        state.draftSelectedKeys.clear();
+        PBWorkbench.setDocScope({
+            workingSetId: null,
+            workingSetName: '',
+            selectedDocKeys: [],
+            authorizedDocsCount: 0,
+            totalProjectDocs: 0,
+            revokedCount: 0
+        }, { silent: true });
+        renderPill();
+    }
 
     try {
         const params = new URLSearchParams({ project_id: projectId });
+        if (branch) params.set('branch', branch);
         const [setsRes, accessRes] = await Promise.allSettled([
             PBWorkbench.apiFetch(`/dms/working-sets?${params.toString()}`, { silentAuth: true }),
             PBWorkbench.apiFetch(`/dms/my-accessible-docs?${params.toString()}`, { silentAuth: true })
         ]);
+
+        if (seq !== hydrateSeq) return;
 
         let authCount = projectChanged ? 0 : ctx.authorizedDocsCount;
         let totalCount = projectChanged ? 0 : ctx.totalProjectDocs;
@@ -348,9 +384,12 @@ async function hydrateScopeForContext({ force = false } = {}) {
         if (accessRes.status === 'fulfilled' && accessRes.value.ok) {
             try {
                 const accessData = await accessRes.value.json();
+                if (seq !== hydrateSeq) return;
                 const docsArr = Array.isArray(accessData?.docs)
                     ? accessData.docs
-                    : (Array.isArray(accessData?.items) ? accessData.items : null);
+                    : (Array.isArray(accessData?.items)
+                        ? accessData.items
+                        : (Array.isArray(accessData?.documents) ? accessData.documents : null));
                 const parsedAuth = accessData?.authorized_docs_count ?? accessData?.authorized_count ?? accessData?.count ?? (docsArr ? docsArr.length : null);
                 const parsedTotal = accessData?.total_project_docs ?? accessData?.total_docs ?? accessData?.total ?? parsedAuth;
                 if (parsedAuth !== null && parsedAuth !== undefined) authCount = Number(parsedAuth) || 0;
@@ -365,6 +404,7 @@ async function hydrateScopeForContext({ force = false } = {}) {
         if (setsRes.status === 'fulfilled' && setsRes.value.ok) {
             try {
                 const setsData = await setsRes.value.json();
+                if (seq !== hydrateSeq) return;
                 const rawArr = Array.isArray(setsData?.working_sets)
                     ? setsData.working_sets
                     : (Array.isArray(setsData?.items) ? setsData.items : (Array.isArray(setsData) ? setsData : []));
@@ -374,6 +414,8 @@ async function hydrateScopeForContext({ force = false } = {}) {
                 // Ignore malformed payload
             }
         }
+
+        if (seq !== hydrateSeq) return;
 
         state.workingSets = setsList;
         const activeSet = setsList.find(s => s.isActive || (activeSetIdFromMeta && s.id === activeSetIdFromMeta)) || null;
@@ -407,8 +449,9 @@ async function hydrateScopeForContext({ force = false } = {}) {
     } catch (_) {
         // Gracefully silent when unauthenticated or endpoints not mounted
     } finally {
-        hydrating = false;
-        renderPill();
+        if (seq === hydrateSeq) {
+            renderPill();
+        }
     }
 }
 
@@ -536,8 +579,8 @@ function renderDiscoverTabHtml() {
     } else {
         matchesHtml = state.discoverMatches.map((item) => {
             const docKey = String(item.doc_key || '');
-            const version = item.version !== undefined && item.version !== null ? String(item.version) : '';
-            const keyVersion = version ? `${docKey}@v${version}` : docKey;
+            const versionTag = formatVersionTag(item.version);
+            const keyVersion = versionTag ? `${docKey}@${versionTag}` : docKey;
             const title = item.title || docKey || 'Untitled Document';
             const folderPath = item.folder_path || '/';
             const rawPct = item.relevance_pct ?? (typeof item.score === 'number' ? Math.round(item.score * 100) : (typeof item.relevance === 'number' ? Math.round(item.relevance * 100) : 0));
@@ -552,10 +595,12 @@ function renderDiscoverTabHtml() {
                     <div class="doc-scope-match-main">
                         <div class="doc-scope-match-top">
                             <span class="doc-scope-match-title">${esc(title)}</span>
-                            <div class="doc-scope-rel-wrap" title="Relevance ${esc(pct)}%">
-                                <div class="doc-scope-rel-bar"><div class="doc-scope-rel-fill" style="width:${esc(pct)}%;"></div></div>
-                                <span class="mono-num" style="font-size:0.74rem;font-weight:600;">${esc(pct)}%</span>
-                            </div>
+                            ${(pct > 0 || state.query.trim()) ? `
+                                <div class="doc-scope-rel-wrap" title="Relevance ${esc(pct)}%">
+                                    <div class="doc-scope-rel-bar"><div class="doc-scope-rel-fill" style="width:${esc(pct)}%;"></div></div>
+                                    <span class="mono-num" style="font-size:0.74rem;font-weight:600;">${esc(pct)}%</span>
+                                </div>
+                            ` : `<span class="status-tag muted" style="font-size:0.71rem;">Sẵn có</span>`}
                         </div>
                         <div class="doc-scope-match-meta">
                             <span class="status-tag info code-font">${esc(keyVersion)}</span>
@@ -1121,12 +1166,21 @@ export function initDocScopePicker() {
         renderPill();
         const account = PBWorkbench.getAccount();
         if (account) {
-            const nextKey = `${ctx.projectId || 'default'}::${account.username || ctx.userId || 'default'}`;
+            const branch = ctx.branch && ctx.branch !== '%' ? ctx.branch : 'main';
+            const nextKey = `${ctx.projectId || 'default'}::${branch}::${account.username || ctx.userId || 'default'}`;
             if (nextKey !== lastHydratedKey) {
                 hydrateScopeForContext({ force: false });
             }
         }
     });
+
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pb:docs-changed', () => {
+            if (PBWorkbench.getAccount()) {
+                hydrateScopeForContext({ force: true });
+            }
+        });
+    }
 
     renderPill();
     if (PBWorkbench.getAccount()) {

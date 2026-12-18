@@ -62,7 +62,7 @@ function injectStyles() {
         .rca-col-pills { display: flex; gap: 0.4rem; flex-wrap: wrap; }
         .rca-col-pill-btn { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.35rem 0.7rem; border-radius: 999px; border: 1px solid var(--border-subtle); background: var(--bg-canvas); color: var(--text-muted); font-size: 0.78rem; font-weight: 600; cursor: pointer; }
         .rca-col-pill-btn.active { background: var(--brand-tint); color: var(--brand); border-color: color-mix(in oklab, var(--brand) 40%, transparent); }
-        .rca-board { display: grid; grid-template-columns: repeat(4, minmax(240px, 1fr)); gap: 0.85rem; align-items: start; overflow-x: auto; }
+        .rca-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.75rem; align-items: start; }
         .rca-board.is-single-col { grid-template-columns: 1fr; }
         .rca-column { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 0.75rem; display: flex; flex-direction: column; gap: 0.65rem; min-height: 360px; }
         .rca-column.is-drop-target { border-color: var(--brand); background: var(--brand-tint); }
@@ -581,9 +581,9 @@ function renderTab() {
                         </button>
                     `).join('')}
                 </div>
-                <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
-                    <input type="text" id="rcaSearchInput" value="${esc(state.filters.q)}" placeholder="Filter signature, UAT ID, commit..." style="width:210px;">
-                    <select id="rcaSeverityFilter">
+                <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:nowrap;">
+                    <input type="text" id="rcaSearchInput" value="${esc(state.filters.q)}" placeholder="Filter signature, UAT ID..." style="width:210px;flex:0 1 auto;">
+                    <select id="rcaSeverityFilter" style="width:auto;min-width:130px;flex:0 0 auto;">
                         <option value="">All Severities</option>
                         ${['critical', 'high', 'medium', 'low'].map(s => `<option value="${s}"${state.filters.severity === s ? ' selected' : ''}>${s}</option>`).join('')}
                     </select>
