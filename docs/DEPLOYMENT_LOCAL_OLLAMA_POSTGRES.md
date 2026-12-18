@@ -336,3 +336,18 @@ cd /path/to/Project-Brain
 OM_METADATA_BACKEND=sqlite PB_METADATA_BACKEND=sqlite PB_DB_URL= OM_DB_URL= \
   .venv/bin/pytest tests/test_ba_llm_extract_and_blind_spots.py tests/test_qc_sanity_validator.py -q
 ```
+
+---
+
+## 6. Đóng gói Full Bộ Docker Production & Nén ZIP trên Windows
+
+Để triển khai trọn bộ qua Docker (5 image: `pgvector/pgvector:pg16`, `ollama/ollama:latest`, `projectbrain-app:3.2.0` từ `python:3.12-slim`, `nginx:1.27-alpine`, `prodrigestivill/postgres-backup-local:16-alpine`):
+
+- Cấu hình Compose trọn bộ: `docker-compose.prod.yml`, `Dockerfile`, `nginx/default.conf`, `.env.prod.example`.
+- Trên máy Windows (đã bật Docker Desktop), chạy script có sẵn để pull/build, export `.tar` và nén thành `projectbrain-prod-docker.zip`:
+
+```powershell
+.\scripts\pack_docker_windows.ps1
+```
+
+Sau khi giải nén `projectbrain-prod-docker.zip` trên máy đích, sửa `.env` (`POSTGRES_PASSWORD` & `PB_SECRET_KEY`) rồi chạy `restore_and_start.ps1` (hoặc `docker load -i projectbrain-images.tar` + `docker compose -f docker-compose.prod.yml up -d`).

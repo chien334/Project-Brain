@@ -9,6 +9,9 @@ scratch/pilot_code/
 scratch/pilot_project/
 backups/
 workspace/
+pb-docker-bundle/
+*.tar
+projectbrain-prod-docker.zip
 dist
 data
 .vscode
