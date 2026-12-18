@@ -15,10 +15,12 @@ import sqlite3
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import psycopg2
+import psycopg2.extensions
 import psycopg2.extras
 import psycopg2.sql as psql
 
@@ -187,6 +189,76 @@ def _dedup_edges(edges: List[GraphEdge]) -> List[GraphEdge]:
 def _dedup_hyperedges(hyperedges: List[GraphHyperedge]) -> List[GraphHyperedge]:
     """Deduplicate hyperedges by primary key (id), keeping the last occurrence."""
     return list({h.id: h for h in hyperedges}.values())
+
+
+def _pg_bulk_execute(
+    cur: Any,
+    batch_sql: Any,
+    row_sql: Any,
+    rows: List[Tuple[Any, ...]],
+    template: Optional[str] = None,
+    page_size: int = 2000,
+) -> int:
+    """Bulk-upsert rows with psycopg2.extras.execute_values on live PG cursors,
+    falling back to per-row cur.execute for mock/unit-test cursors."""
+    if not rows:
+        return 0
+    if isinstance(cur, psycopg2.extensions.cursor):
+        sql_str = batch_sql.as_string(cur) if hasattr(batch_sql, "as_string") else str(batch_sql)
+        psycopg2.extras.execute_values(
+            cur,
+            sql_str,
+            rows,
+            template=template,
+            page_size=page_size,
+        )
+    else:
+        for row in rows:
+            cur.execute(row_sql, row)
+    return len(rows)
+
+
+@contextmanager
+def _pg_atomic_tx(conn: Any, cur: Any) -> Iterator[None]:
+    """Wrap live autocommit psycopg2 cursor writes in an explicit BEGIN/COMMIT/ROLLBACK transaction."""
+    use_explicit_tx = isinstance(cur, psycopg2.extensions.cursor) and bool(
+        getattr(conn, "autocommit", False)
+    )
+    if use_explicit_tx:
+        cur.execute("BEGIN;")
+    try:
+        yield
+        if use_explicit_tx:
+            cur.execute("COMMIT;")
+    except Exception:
+        if use_explicit_tx:
+            try:
+                cur.execute("ROLLBACK;")
+            except Exception:
+                pass
+        raise
+
+
+def _normalize_search_terms(terms: Any, max_terms: int = 12) -> List[str]:
+    """Normalize, filter (>=2 chars), and deduplicate node search terms."""
+    if not terms:
+        return []
+    raw_iter = [terms] if isinstance(terms, str) else terms
+    seen: Dict[str, None] = {}
+    for raw in raw_iter:
+        if raw is None:
+            continue
+        cleaned = str(raw).strip()
+        if len(cleaned) >= 2:
+            seen[cleaned] = None
+            if len(seen) >= max_terms:
+                break
+    return list(seen.keys())
+
+
+def _escape_like_term(term: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters using backslash."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def sanitize_branch_schema_name(project_id: str, branch_name: str) -> str:
@@ -2827,6 +2899,77 @@ class SqliteOverlayGraphStore(GraphStore):
                 })
         return branches
 
+    def search_nodes(
+        self,
+        project_id: str,
+        terms: Sequence[str],
+        branch_name: str = "main",
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Fast SQL-backed node search across the full SQLite graph without loading edges."""
+        clean_terms = _normalize_search_terms(terms)
+        if not clean_terms or limit <= 0:
+            return []
+        patterns = [f"%{_escape_like_term(t).lower()}%" for t in clean_terms]
+        score_expr = " + ".join(
+            "(CASE WHEN lower(label) LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END "
+            "+ CASE WHEN lower(source_file) LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END)"
+            for _ in patterns
+        )
+        where_or = " OR ".join(
+            "lower(label) LIKE ? ESCAPE '\\' OR lower(source_file) LIKE ? ESCAPE '\\'"
+            for _ in patterns
+        )
+        pair_params: List[Any] = []
+        for p in patterns:
+            pair_params.extend([p, p])
+        params = tuple(pair_params) + (project_id,) + tuple(pair_params) + (int(limit),)
+
+        conn = self.get_conn()
+        if self.is_root_branch(branch_name):
+            rows = conn.execute(
+                f"""
+                SELECT *, ({score_expr}) AS _match_score
+                FROM root_nodes
+                WHERE project_id = ?
+                  AND ({where_or})
+                ORDER BY _match_score DESC, length(label) ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        else:
+            schema_name = self._branch_schema_name(project_id, branch_name)
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT *, ({score_expr}) AS _match_score
+                    FROM {schema_name}_v_resolved_nodes
+                    WHERE project_id = ?
+                      AND ({where_or})
+                    ORDER BY _match_score DESC, length(label) ASC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return self.search_nodes(
+                    project_id, clean_terms, branch_name=self.root_branch, limit=limit
+                )
+
+        out = []
+        for r in rows:
+            rd = dict(r)
+            rd.pop("_match_score", None)
+            out.append(
+                _enrich_serialized_item(
+                    rd,
+                    default_source_id=self.source_id,
+                    default_scope=self.default_scope,
+                )
+            )
+        return out
+
     def to_legacy_visjs(
         self,
         project_id: str,
@@ -2916,9 +3059,9 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("CREATE SCHEMA IF NOT EXISTS {rs};").format(rs=rs),
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {rs}.nodes (
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 project_id VARCHAR(100) NOT NULL,
-                label VARCHAR(255) NOT NULL,
+                label TEXT NOT NULL,
                 file_type VARCHAR(50) NOT NULL DEFAULT 'code',
                 source_file TEXT NOT NULL,
                 source_location TEXT,
@@ -2934,8 +3077,8 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {rs}.edges (
                 project_id VARCHAR(100) NOT NULL,
-                source VARCHAR(255) NOT NULL,
-                target VARCHAR(255) NOT NULL,
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
                 relation VARCHAR(100) NOT NULL,
                 confidence VARCHAR(20) NOT NULL DEFAULT 'EXTRACTED',
                 confidence_score FLOAT NOT NULL DEFAULT 1.0,
@@ -2952,9 +3095,9 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("CREATE INDEX IF NOT EXISTS idx_pb_root_edges_tgt ON {rs}.edges(project_id, target);").format(rs=rs),
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {rs}.hyperedges (
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 project_id VARCHAR(100) NOT NULL,
-                label VARCHAR(255) NOT NULL,
+                label TEXT NOT NULL,
                 nodes TEXT[] NOT NULL,
                 relation VARCHAR(100) NOT NULL,
                 confidence VARCHAR(20) NOT NULL DEFAULT 'EXTRACTED',
@@ -2990,9 +3133,9 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("CREATE SCHEMA IF NOT EXISTS {schema};").format(schema=schema_id),
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.node_upserts (
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 project_id VARCHAR(100) NOT NULL,
-                label VARCHAR(255) NOT NULL,
+                label TEXT NOT NULL,
                 file_type VARCHAR(50) NOT NULL DEFAULT 'code',
                 source_file TEXT NOT NULL,
                 source_location TEXT,
@@ -3006,7 +3149,7 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.node_tombstones (
                 project_id VARCHAR(100) NOT NULL,
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 deleted_at TIMESTAMPTZ DEFAULT NOW(),
                 PRIMARY KEY (project_id, id)
             );
@@ -3014,8 +3157,8 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.edge_upserts (
                 project_id VARCHAR(100) NOT NULL,
-                source VARCHAR(255) NOT NULL,
-                target VARCHAR(255) NOT NULL,
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
                 relation VARCHAR(100) NOT NULL,
                 confidence VARCHAR(20) NOT NULL DEFAULT 'EXTRACTED',
                 confidence_score FLOAT NOT NULL DEFAULT 1.0,
@@ -3031,8 +3174,8 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.edge_tombstones (
                 project_id VARCHAR(100) NOT NULL,
-                source VARCHAR(255) NOT NULL,
-                target VARCHAR(255) NOT NULL,
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
                 relation VARCHAR(100) NOT NULL,
                 deleted_at TIMESTAMPTZ DEFAULT NOW(),
                 PRIMARY KEY (project_id, source, target, relation)
@@ -3040,9 +3183,9 @@ class PostgresSchemaGraphStore(GraphStore):
             """).format(schema=schema_id),
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.hyperedge_upserts (
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 project_id VARCHAR(100) NOT NULL,
-                label VARCHAR(255) NOT NULL,
+                label TEXT NOT NULL,
                 nodes TEXT[] NOT NULL,
                 relation VARCHAR(100) NOT NULL,
                 confidence VARCHAR(20) NOT NULL DEFAULT 'EXTRACTED',
@@ -3055,7 +3198,7 @@ class PostgresSchemaGraphStore(GraphStore):
             psql.SQL("""
             CREATE TABLE IF NOT EXISTS {schema}.hyperedge_tombstones (
                 project_id VARCHAR(100) NOT NULL,
-                id VARCHAR(255) NOT NULL,
+                id TEXT NOT NULL,
                 deleted_at TIMESTAMPTZ DEFAULT NOW(),
                 PRIMARY KEY (project_id, id)
             );
@@ -3110,6 +3253,39 @@ class PostgresSchemaGraphStore(GraphStore):
         with conn.cursor() as cur:
             for stmt in self.generate_root_schema_ddl():
                 cur.execute(stmt)
+            if isinstance(cur, psycopg2.extensions.cursor):
+                rs = self._root_schema_sql()
+                use_sp = not bool(getattr(conn, "autocommit", False))
+                if use_sp:
+                    cur.execute("SAVEPOINT pb_pg_trgm_sp;")
+                try:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+                    cur.execute(
+                        psql.SQL(
+                            "CREATE INDEX IF NOT EXISTS idx_pb_root_nodes_label_trgm "
+                            "ON {rs}.nodes USING gin (label gin_trgm_ops);"
+                        ).format(rs=rs)
+                    )
+                    cur.execute(
+                        psql.SQL(
+                            "CREATE INDEX IF NOT EXISTS idx_pb_root_nodes_file_trgm "
+                            "ON {rs}.nodes USING gin (source_file gin_trgm_ops);"
+                        ).format(rs=rs)
+                    )
+                    if use_sp:
+                        cur.execute("RELEASE SAVEPOINT pb_pg_trgm_sp;")
+                except psycopg2.Error as exc:
+                    if use_sp:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT pb_pg_trgm_sp;")
+                            cur.execute("RELEASE SAVEPOINT pb_pg_trgm_sp;")
+                        except psycopg2.Error:
+                            pass
+                    logger.warning(
+                        "Skipping pg_trgm GIN index setup on %s.nodes: %s",
+                        self.root_schema,
+                        exc,
+                    )
 
     def get_branch_lineage(self, project_id: str, branch_name: str, max_depth: int = 8) -> List[str]:
         if self.is_root_branch(branch_name):
@@ -3213,30 +3389,31 @@ class PostgresSchemaGraphStore(GraphStore):
         lineage = self.get_branch_lineage(project_id, branch_name)
         parent_branch = lineage[-2] if len(lineage) >= 2 else self.root_branch
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if not partial:
-                return self._sync_branch_full_pg(
-                    cur,
-                    project_id,
-                    branch_name,
-                    schema_name,
-                    delta,
-                    parent_branch=parent_branch,
-                    source_id=eff_source,
-                    upgrade_mode=eff_upgrade_mode,
-                )
-            else:
-                return self._sync_branch_partial_pg(
-                    cur,
-                    project_id,
-                    branch_name,
-                    schema_name,
-                    delta,
-                    synced_files,
-                    deleted_files,
-                    parent_branch=parent_branch,
-                    source_id=eff_source,
-                    upgrade_mode=eff_upgrade_mode,
-                )
+            with _pg_atomic_tx(conn, cur):
+                if not partial:
+                    return self._sync_branch_full_pg(
+                        cur,
+                        project_id,
+                        branch_name,
+                        schema_name,
+                        delta,
+                        parent_branch=parent_branch,
+                        source_id=eff_source,
+                        upgrade_mode=eff_upgrade_mode,
+                    )
+                else:
+                    return self._sync_branch_partial_pg(
+                        cur,
+                        project_id,
+                        branch_name,
+                        schema_name,
+                        delta,
+                        synced_files,
+                        deleted_files,
+                        parent_branch=parent_branch,
+                        source_id=eff_source,
+                        upgrade_mode=eff_upgrade_mode,
+                    )
 
     def _sync_to_root_pg(
         self,
@@ -3258,59 +3435,99 @@ class PostgresSchemaGraphStore(GraphStore):
         edges_deleted = 0
 
         with conn.cursor() as cur:
-            if not partial:
-                cur.execute(psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s").format(rs=rs), (project_id,))
-                cur.execute(psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s").format(rs=rs), (project_id,))
-                cur.execute(psql.SQL("DELETE FROM {rs}.hyperedges WHERE project_id = %s").format(rs=rs), (project_id,))
-            else:
-                del_files = deleted_files or []
-                if del_files:
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
-                        (project_id, del_files),
-                    )
-                    nodes_deleted += cur.rowcount
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
-                        (project_id, del_files),
-                    )
-                    edges_deleted += cur.rowcount
+            with _pg_atomic_tx(conn, cur):
+                if not partial:
+                    cur.execute(psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s").format(rs=rs), (project_id,))
+                    cur.execute(psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s").format(rs=rs), (project_id,))
+                    cur.execute(psql.SQL("DELETE FROM {rs}.hyperedges WHERE project_id = %s").format(rs=rs), (project_id,))
+                else:
+                    del_files = deleted_files or []
+                    if del_files:
+                        cur.execute(
+                            psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
+                            (project_id, del_files),
+                        )
+                        nodes_deleted += cur.rowcount
+                        cur.execute(
+                            psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
+                            (project_id, del_files),
+                        )
+                        edges_deleted += cur.rowcount
 
-                sync_files = synced_files or [
-                    sf["file_path"] if isinstance(sf, dict) else sf for sf in delta.synced_files
+                    sync_files = synced_files or [
+                        sf["file_path"] if isinstance(sf, dict) else sf for sf in delta.synced_files
+                    ]
+                    if sync_files:
+                        cur.execute(
+                            psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
+                            (project_id, sync_files),
+                        )
+                        cur.execute(
+                            psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
+                            (project_id, sync_files),
+                        )
+
+                    if delta.node_tombstones:
+                        cur.execute(
+                            psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
+                            (project_id, delta.node_tombstones),
+                        )
+                        nodes_deleted += cur.rowcount
+
+                    if delta.edge_tombstones:
+                        dedup_ets = list(
+                            dict.fromkeys(
+                                (et["source"], et["target"], et["relation"])
+                                for et in delta.edge_tombstones
+                            )
+                        )
+                        cur.execute(
+                            psql.SQL(
+                                "DELETE FROM {rs}.edges AS e "
+                                "USING (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]) AS v(source, target, relation)) AS v "
+                                "WHERE e.project_id = %s AND e.source = v.source AND e.target = v.target AND e.relation = v.relation"
+                            ).format(rs=rs),
+                            (
+                                [k[0] for k in dedup_ets],
+                                [k[1] for k in dedup_ets],
+                                [k[2] for k in dedup_ets],
+                                project_id,
+                            ),
+                        )
+                        edges_deleted += cur.rowcount
+
+                # Batch upsert nodes
+                node_rows = [
+                    (
+                        n.id,
+                        project_id,
+                        n.label,
+                        n.file_type,
+                        n.source_file,
+                        n.source_location,
+                        n.community,
+                        json.dumps(
+                            _prepare_item_metadata_dict(
+                                n, default_source_id=eff_source, default_scope=eff_scope
+                            )
+                        ),
+                    )
+                    for n in _dedup_nodes(delta.nodes)
                 ]
-                if sync_files:
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
-                        (project_id, sync_files),
-                    )
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)").format(rs=rs),
-                        (project_id, sync_files),
-                    )
-
-                if delta.node_tombstones:
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.nodes WHERE project_id = %s AND id = ANY(%s)").format(rs=rs),
-                        (project_id, delta.node_tombstones),
-                    )
-                    nodes_deleted += cur.rowcount
-
-                for et in delta.edge_tombstones:
-                    cur.execute(
-                        psql.SQL("DELETE FROM {rs}.edges WHERE project_id = %s AND source = %s AND target = %s AND relation = %s").format(rs=rs),
-                        (project_id, et["source"], et["target"], et["relation"]),
-                    )
-                    edges_deleted += cur.rowcount
-
-            # Upsert nodes
-            for n in _dedup_nodes(delta.nodes):
-                meta_json = json.dumps(
-                    _prepare_item_metadata_dict(
-                        n, default_source_id=eff_source, default_scope=eff_scope
-                    )
-                )
-                cur.execute(
+                nodes_upserted += _pg_bulk_execute(
+                    cur,
+                    psql.SQL("""
+                    INSERT INTO {rs}.nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+                    VALUES %s
+                    ON CONFLICT (project_id, id) DO UPDATE SET
+                        label = EXCLUDED.label,
+                        file_type = EXCLUDED.file_type,
+                        source_file = EXCLUDED.source_file,
+                        source_location = EXCLUDED.source_location,
+                        community = EXCLUDED.community,
+                        metadata = EXCLUDED.metadata,
+                        updated_at = NOW()
+                    """).format(rs=rs),
                     psql.SQL("""
                     INSERT INTO {rs}.nodes (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
@@ -3323,18 +3540,43 @@ class PostgresSchemaGraphStore(GraphStore):
                         metadata = EXCLUDED.metadata,
                         updated_at = NOW()
                     """).format(rs=rs),
-                    (n.id, project_id, n.label, n.file_type, n.source_file, n.source_location, n.community, meta_json),
+                    node_rows,
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s::jsonb, NOW())",
                 )
-                nodes_upserted += 1
 
-            # Upsert edges
-            for e in _dedup_edges(delta.edges):
-                edge_meta_json = json.dumps(
-                    _prepare_item_metadata_dict(
-                        e, default_source_id=eff_source, default_scope=eff_scope
+                # Batch upsert edges
+                edge_rows = [
+                    (
+                        project_id,
+                        e.source,
+                        e.target,
+                        e.relation,
+                        e.confidence,
+                        e.confidence_score,
+                        e.source_file,
+                        e.source_location,
+                        e.weight,
+                        json.dumps(
+                            _prepare_item_metadata_dict(
+                                e, default_source_id=eff_source, default_scope=eff_scope
+                            )
+                        ),
                     )
-                )
-                cur.execute(
+                    for e in _dedup_edges(delta.edges)
+                ]
+                edges_upserted += _pg_bulk_execute(
+                    cur,
+                    psql.SQL("""
+                    INSERT INTO {rs}.edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+                    VALUES %s
+                    ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                        confidence = EXCLUDED.confidence,
+                        confidence_score = EXCLUDED.confidence_score,
+                        source_file = EXCLUDED.source_file,
+                        source_location = EXCLUDED.source_location,
+                        weight = EXCLUDED.weight,
+                        metadata = EXCLUDED.metadata
+                    """).format(rs=rs),
                     psql.SQL("""
                     INSERT INTO {rs}.edges (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -3346,12 +3588,37 @@ class PostgresSchemaGraphStore(GraphStore):
                         weight = EXCLUDED.weight,
                         metadata = EXCLUDED.metadata
                     """).format(rs=rs),
-                    (project_id, e.source, e.target, e.relation, e.confidence, e.confidence_score, e.source_file, e.source_location, e.weight, edge_meta_json),
+                    edge_rows,
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
                 )
-                edges_upserted += 1
 
-            for h in _dedup_hyperedges(delta.hyperedges):
-                cur.execute(
+                # Batch upsert hyperedges
+                hyper_rows = [
+                    (
+                        h.id,
+                        project_id,
+                        h.label,
+                        h.nodes if isinstance(h.nodes, list) else json.loads(h.nodes),
+                        h.relation,
+                        h.confidence,
+                        h.confidence_score,
+                        h.source_file,
+                    )
+                    for h in _dedup_hyperedges(delta.hyperedges)
+                ]
+                _pg_bulk_execute(
+                    cur,
+                    psql.SQL("""
+                    INSERT INTO {rs}.hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+                    VALUES %s
+                    ON CONFLICT (project_id, id) DO UPDATE SET
+                        label = EXCLUDED.label,
+                        nodes = EXCLUDED.nodes,
+                        relation = EXCLUDED.relation,
+                        confidence = EXCLUDED.confidence,
+                        confidence_score = EXCLUDED.confidence_score,
+                        source_file = EXCLUDED.source_file
+                    """).format(rs=rs),
                     psql.SQL("""
                     INSERT INTO {rs}.hyperedges (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
@@ -3363,7 +3630,8 @@ class PostgresSchemaGraphStore(GraphStore):
                         confidence_score = EXCLUDED.confidence_score,
                         source_file = EXCLUDED.source_file
                     """).format(rs=rs),
-                    (h.id, project_id, h.label, h.nodes, h.relation, h.confidence, h.confidence_score, h.source_file),
+                    hyper_rows,
+                    template="(%s, %s, %s, %s::text[], %s, %s, %s, %s)",
                 )
 
         return {
@@ -3397,6 +3665,187 @@ class PostgresSchemaGraphStore(GraphStore):
                 ),
                 (project_id,),
             )
+
+    @staticmethod
+    def _bulk_upsert_branch_nodes_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL("""
+            INSERT INTO {schema}.node_upserts
+            (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+            VALUES %s
+            ON CONFLICT (project_id, id) DO UPDATE SET
+                label = EXCLUDED.label,
+                file_type = EXCLUDED.file_type,
+                source_file = EXCLUDED.source_file,
+                source_location = EXCLUDED.source_location,
+                community = EXCLUDED.community,
+                metadata = EXCLUDED.metadata,
+                updated_at = NOW();
+            """).format(schema=schema_id),
+            psql.SQL("""
+            INSERT INTO {schema}.node_upserts
+            (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (project_id, id) DO UPDATE SET
+                label = EXCLUDED.label,
+                file_type = EXCLUDED.file_type,
+                source_file = EXCLUDED.source_file,
+                source_location = EXCLUDED.source_location,
+                community = EXCLUDED.community,
+                metadata = EXCLUDED.metadata,
+                updated_at = NOW();
+            """).format(schema=schema_id),
+            rows,
+            template="(%s, %s, %s, %s, %s, %s, %s, %s::jsonb, NOW())",
+        )
+
+    @staticmethod
+    def _bulk_insert_branch_node_tombstones_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL(
+                "INSERT INTO {schema}.node_tombstones (project_id, id) VALUES %s ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            psql.SQL(
+                "INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            rows,
+            template="(%s, %s)",
+        )
+
+    @staticmethod
+    def _bulk_upsert_branch_edges_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL("""
+            INSERT INTO {schema}.edge_upserts
+            (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+            VALUES %s
+            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                confidence = EXCLUDED.confidence,
+                confidence_score = EXCLUDED.confidence_score,
+                source_file = EXCLUDED.source_file,
+                source_location = EXCLUDED.source_location,
+                weight = EXCLUDED.weight,
+                metadata = EXCLUDED.metadata;
+            """).format(schema=schema_id),
+            psql.SQL("""
+            INSERT INTO {schema}.edge_upserts
+            (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
+                confidence = EXCLUDED.confidence,
+                confidence_score = EXCLUDED.confidence_score,
+                source_file = EXCLUDED.source_file,
+                source_location = EXCLUDED.source_location,
+                weight = EXCLUDED.weight,
+                metadata = EXCLUDED.metadata;
+            """).format(schema=schema_id),
+            rows,
+            template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
+        )
+
+    @staticmethod
+    def _bulk_insert_branch_edge_tombstones_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL(
+                "INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES %s ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            psql.SQL(
+                "INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            rows,
+            template="(%s, %s, %s, %s)",
+        )
+
+    @staticmethod
+    def _bulk_upsert_branch_hyperedges_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL("""
+            INSERT INTO {schema}.hyperedge_upserts
+            (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+            VALUES %s
+            ON CONFLICT (project_id, id) DO UPDATE SET
+                label = EXCLUDED.label,
+                nodes = EXCLUDED.nodes,
+                relation = EXCLUDED.relation,
+                confidence = EXCLUDED.confidence,
+                confidence_score = EXCLUDED.confidence_score,
+                source_file = EXCLUDED.source_file;
+            """).format(schema=schema_id),
+            psql.SQL("""
+            INSERT INTO {schema}.hyperedge_upserts
+            (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (project_id, id) DO UPDATE SET
+                label = EXCLUDED.label,
+                nodes = EXCLUDED.nodes,
+                relation = EXCLUDED.relation,
+                confidence = EXCLUDED.confidence,
+                confidence_score = EXCLUDED.confidence_score,
+                source_file = EXCLUDED.source_file;
+            """).format(schema=schema_id),
+            rows,
+            template="(%s, %s, %s, %s::text[], %s, %s, %s, %s)",
+        )
+
+    @staticmethod
+    def _bulk_insert_branch_hyperedge_tombstones_pg(
+        cur: Any, schema_id: psql.Composable, rows: List[Tuple[Any, ...]]
+    ) -> int:
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL(
+                "INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES %s ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            psql.SQL(
+                "INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;"
+            ).format(schema=schema_id),
+            rows,
+            template="(%s, %s)",
+        )
+
+    @staticmethod
+    def _bulk_upsert_branch_synced_files_pg(
+        cur: Any,
+        schema_id: psql.Composable,
+        rows: List[Tuple[Any, ...]],
+        *,
+        preserve_nonempty_sha: bool = False,
+    ) -> int:
+        conflict_action = (
+            psql.SQL(
+                "DO UPDATE SET sha256 = CASE WHEN EXCLUDED.sha256 <> '' THEN EXCLUDED.sha256 ELSE {schema}.synced_files.sha256 END;"
+            ).format(schema=schema_id)
+            if preserve_nonempty_sha
+            else psql.SQL("DO UPDATE SET sha256 = EXCLUDED.sha256;")
+        )
+        return _pg_bulk_execute(
+            cur,
+            psql.SQL(
+                "INSERT INTO {schema}.synced_files (project_id, file_path, sha256) VALUES %s "
+                "ON CONFLICT (project_id, file_path) {conflict_action}"
+            ).format(schema=schema_id, conflict_action=conflict_action),
+            psql.SQL(
+                "INSERT INTO {schema}.synced_files (project_id, file_path, sha256) VALUES (%s, %s, %s) "
+                "ON CONFLICT (project_id, file_path) {conflict_action}"
+            ).format(schema=schema_id, conflict_action=conflict_action),
+            rows,
+            template="(%s, %s, %s)",
+        )
 
     def _sync_branch_full_pg(
         self,
@@ -3436,18 +3885,13 @@ class PostgresSchemaGraphStore(GraphStore):
             cur.execute(psql.SQL("SELECT * FROM {rs}.hyperedges WHERE project_id = %s").format(rs=rs), (project_id,))
             root_hyperedges = {r["id"]: dict(r) for r in cur.fetchall()}
 
-        nodes_upserted = 0
-        nodes_tombstoned = 0
-        edges_upserted = 0
-        edges_tombstoned = 0
-
-        delta_node_ids = set()
+        delta_node_ids: Set[str] = set()
+        node_upsert_rows: List[Tuple[Any, ...]] = []
         for n in _dedup_nodes(delta.nodes):
             delta_node_ids.add(n.id)
             meta_dict = _prepare_item_metadata_dict(
                 n, default_source_id=eff_source, default_scope=eff_scope
             )
-            meta_json = json.dumps(meta_dict)
             should_upsert = n.id not in root_nodes
             if not should_upsert:
                 r = root_nodes[n.id]
@@ -3460,40 +3904,36 @@ class PostgresSchemaGraphStore(GraphStore):
                     or _parse_edge_metadata(r.get("metadata")) != meta_dict
                 )
             if should_upsert:
-                cur.execute(
-                    psql.SQL("""
-                    INSERT INTO {schema}.node_upserts
-                    (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (project_id, id) DO UPDATE SET
-                        label = EXCLUDED.label,
-                        file_type = EXCLUDED.file_type,
-                        source_file = EXCLUDED.source_file,
-                        source_location = EXCLUDED.source_location,
-                        community = EXCLUDED.community,
-                        metadata = EXCLUDED.metadata,
-                        updated_at = NOW();
-                    """).format(schema=schema_id),
-                    (n.id, project_id, n.label, n.file_type, n.source_file, n.source_location, n.community, meta_json),
+                node_upsert_rows.append(
+                    (
+                        n.id,
+                        project_id,
+                        n.label,
+                        n.file_type,
+                        n.source_file,
+                        n.source_location,
+                        n.community,
+                        json.dumps(meta_dict),
+                    )
                 )
-                nodes_upserted += 1
 
-        for rid in root_nodes:
-            if rid not in delta_node_ids:
-                cur.execute(
-                    psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                    (project_id, rid),
-                )
-                nodes_tombstoned += 1
+        nodes_upserted = self._bulk_upsert_branch_nodes_pg(cur, schema_id, node_upsert_rows)
 
-        delta_edge_keys = set()
+        node_tombstone_rows = [
+            (project_id, rid) for rid in root_nodes if rid not in delta_node_ids
+        ]
+        nodes_tombstoned = self._bulk_insert_branch_node_tombstones_pg(
+            cur, schema_id, node_tombstone_rows
+        )
+
+        delta_edge_keys: Set[Tuple[str, str, str]] = set()
+        edge_upsert_rows: List[Tuple[Any, ...]] = []
         for e in _dedup_edges(delta.edges):
             ekey = (e.source, e.target, e.relation)
             delta_edge_keys.add(ekey)
             edge_meta_dict = _prepare_item_metadata_dict(
                 e, default_source_id=eff_source, default_scope=eff_scope
             )
-            edge_meta_json = json.dumps(edge_meta_dict)
             should_upsert = ekey not in root_edges
             if not should_upsert:
                 r = root_edges[ekey]
@@ -3506,75 +3946,91 @@ class PostgresSchemaGraphStore(GraphStore):
                     or _parse_edge_metadata(r.get("metadata")) != edge_meta_dict
                 )
             if should_upsert:
-                cur.execute(
-                    psql.SQL("""
-                    INSERT INTO {schema}.edge_upserts
-                    (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                        confidence = EXCLUDED.confidence,
-                        confidence_score = EXCLUDED.confidence_score,
-                        source_file = EXCLUDED.source_file,
-                        source_location = EXCLUDED.source_location,
-                        weight = EXCLUDED.weight,
-                        metadata = EXCLUDED.metadata;
-                    """).format(schema=schema_id),
-                    (project_id, e.source, e.target, e.relation, e.confidence, e.confidence_score, e.source_file, e.source_location, e.weight, edge_meta_json),
+                edge_upsert_rows.append(
+                    (
+                        project_id,
+                        e.source,
+                        e.target,
+                        e.relation,
+                        e.confidence,
+                        e.confidence_score,
+                        e.source_file,
+                        e.source_location,
+                        e.weight,
+                        json.dumps(edge_meta_dict),
+                    )
                 )
-                edges_upserted += 1
 
-        for ekey in root_edges:
-            if ekey not in delta_edge_keys:
-                cur.execute(
-                    psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                    (project_id, ekey[0], ekey[1], ekey[2]),
-                )
-                edges_tombstoned += 1
+        edges_upserted = self._bulk_upsert_branch_edges_pg(cur, schema_id, edge_upsert_rows)
 
-        for htid in delta.hyperedge_tombstones:
-            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, htid))
-            cur.execute(psql.SQL("INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id), (project_id, htid))
+        edge_tombstone_rows = [
+            (project_id, ekey[0], ekey[1], ekey[2])
+            for ekey in root_edges
+            if ekey not in delta_edge_keys
+        ]
+        edges_tombstoned = self._bulk_insert_branch_edge_tombstones_pg(
+            cur, schema_id, edge_tombstone_rows
+        )
 
-        delta_hyper_ids: Set[str] = set()
-        for h in _dedup_hyperedges(delta.hyperedges):
-            delta_hyper_ids.add(h.id)
-            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, h.id))
-            nodes_list = h.nodes if isinstance(h.nodes, list) else json.loads(h.nodes)
+        dedup_hypers = _dedup_hyperedges(delta.hyperedges)
+        delta_hyper_ids = {h.id for h in dedup_hypers}
+
+        explicit_hyper_tombstones = list(dict.fromkeys(delta.hyperedge_tombstones))
+        if explicit_hyper_tombstones:
             cur.execute(
-                psql.SQL("""
-                INSERT INTO {schema}.hyperedge_upserts (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (project_id, id) DO UPDATE SET
-                    label = EXCLUDED.label,
-                    nodes = EXCLUDED.nodes,
-                    relation = EXCLUDED.relation,
-                    confidence = EXCLUDED.confidence,
-                    confidence_score = EXCLUDED.confidence_score,
-                    source_file = EXCLUDED.source_file;
-                """).format(schema=schema_id),
-                (h.id, project_id, h.label, nodes_list, h.relation, h.confidence, h.confidence_score, h.source_file),
+                psql.SQL(
+                    "DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, explicit_hyper_tombstones),
             )
 
+        hyper_tombstone_ids: Dict[str, None] = {
+            htid: None for htid in explicit_hyper_tombstones if htid not in delta_hyper_ids
+        }
         if upgrade_mode == "full_replace":
             for rhid in root_hyperedges:
                 if rhid not in delta_hyper_ids:
-                    cur.execute(
-                        psql.SQL("INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                        (project_id, rhid),
-                    )
+                    hyper_tombstone_ids[rhid] = None
 
+        if dedup_hypers:
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, list(delta_hyper_ids)),
+            )
+            hyper_upsert_rows = [
+                (
+                    h.id,
+                    project_id,
+                    h.label,
+                    h.nodes if isinstance(h.nodes, list) else json.loads(h.nodes),
+                    h.relation,
+                    h.confidence,
+                    h.confidence_score,
+                    h.source_file,
+                )
+                for h in dedup_hypers
+            ]
+            self._bulk_upsert_branch_hyperedges_pg(cur, schema_id, hyper_upsert_rows)
+
+        if hyper_tombstone_ids:
+            self._bulk_insert_branch_hyperedge_tombstones_pg(
+                cur, schema_id, [(project_id, htid) for htid in hyper_tombstone_ids]
+            )
+
+        synced_file_map: Dict[str, str] = {}
         for sf in delta.synced_files:
             fp = sf.get("file_path") if isinstance(sf, dict) else str(sf)
             sh = sf.get("sha256", "") if isinstance(sf, dict) else ""
             if fp:
-                cur.execute(
-                    psql.SQL("""
-                    INSERT INTO {schema}.synced_files (project_id, file_path, sha256)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (project_id, file_path) DO UPDATE SET sha256 = EXCLUDED.sha256;
-                    """).format(schema=schema_id),
-                    (project_id, fp, sh),
-                )
+                synced_file_map[fp] = sh
+        self._bulk_upsert_branch_synced_files_pg(
+            cur,
+            schema_id,
+            [(project_id, fp, sh) for fp, sh in synced_file_map.items()],
+            preserve_nonempty_sha=False,
+        )
 
         return {
             "status": "synced",
@@ -3608,155 +4064,182 @@ class PostgresSchemaGraphStore(GraphStore):
         eff_scope = _resolve_graph_scope(eff_source)
         if upgrade_mode == "full_replace":
             self._clear_branch_overlay_pg(cur, schema_id, project_id)
-        synced_file_set: Set[str] = set(synced_files or [
-            sf["file_path"] if isinstance(sf, dict) else sf for sf in delta.synced_files
-        ])
+
+        synced_sha_map: Dict[str, str] = {}
+        for sf in delta.synced_files:
+            if isinstance(sf, dict) and sf.get("file_path"):
+                synced_sha_map[str(sf["file_path"])] = str(sf.get("sha256", "") or "")
+            elif isinstance(sf, str) and sf:
+                synced_sha_map.setdefault(sf, "")
+
+        synced_file_set: Set[str] = set(
+            synced_files
+            or [sf["file_path"] if isinstance(sf, dict) else sf for sf in delta.synced_files]
+        )
         if not synced_file_set:
             synced_file_set = {n.source_file for n in delta.nodes if n.source_file}
 
         deleted_file_set: Set[str] = set(deleted_files or [])
-        nodes_upserted = 0
-        nodes_tombstoned = 0
-        edges_upserted = 0
-        edges_tombstoned = 0
+        deleted_file_list = sorted(deleted_file_set)
+        synced_file_list = sorted(synced_file_set)
+        all_affected_files = sorted(deleted_file_set | synced_file_set)
 
         use_parent_state = bool(parent_branch and not self.is_root_branch(parent_branch))
         parent_nodes_by_file: Dict[str, Dict[str, Dict[str, Any]]] = {}
         parent_edges_by_file: Dict[str, Dict[Tuple[str, str, str], Dict[str, Any]]] = {}
-        if use_parent_state and (deleted_file_set or synced_file_set):
+        if use_parent_state and all_affected_files:
             parent_state = self.get_resolved_subgraph(project_id, parent_branch, limit=1_000_000)
-            all_target_files = deleted_file_set | synced_file_set
+            target_file_set = set(all_affected_files)
             for n in parent_state.get("nodes", []):
                 sf = n.get("source_file")
-                if sf in all_target_files:
+                if sf in target_file_set:
                     parent_nodes_by_file.setdefault(sf, {})[n["id"]] = dict(n)
             for e in parent_state.get("edges", []):
                 sf = e.get("source_file")
-                if sf in all_target_files:
+                if sf in target_file_set:
                     parent_edges_by_file.setdefault(sf, {})[(e["source"], e["target"], e["relation"])] = dict(e)
 
-        for fpath in deleted_file_set:
-            cur.execute(psql.SQL("DELETE FROM {schema}.node_upserts WHERE project_id = %s AND source_file = %s;").format(schema=schema_id), (project_id, fpath))
-            cur.execute(psql.SQL("DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source_file = %s;").format(schema=schema_id), (project_id, fpath))
+        if all_affected_files:
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.node_upserts WHERE project_id = %s AND source_file = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, all_affected_files),
+            )
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source_file = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, all_affected_files),
+            )
 
+        node_tombstone_ids: Dict[str, None] = {}
+        node_untombstone_ids: Dict[str, None] = {}
+        node_upsert_rows_map: Dict[str, Tuple[Any, ...]] = {}
+
+        edge_tombstone_keys: Dict[Tuple[str, str, str], None] = {}
+        edge_untombstone_keys: Dict[Tuple[str, str, str], None] = {}
+        edge_upsert_rows_map: Dict[Tuple[str, str, str], Tuple[Any, ...]] = {}
+
+        if deleted_file_list:
             if use_parent_state:
-                base_del_nodes = list(parent_nodes_by_file.get(fpath, {}).values())
+                for fpath in deleted_file_list:
+                    for r in parent_nodes_by_file.get(fpath, {}).values():
+                        node_tombstone_ids[r["id"]] = None
+                    for ekey in parent_edges_by_file.get(fpath, {}):
+                        edge_tombstone_keys[ekey] = None
             else:
-                cur.execute(psql.SQL("SELECT id FROM {rs}.nodes WHERE project_id = %s AND source_file = %s").format(rs=rs), (project_id, fpath))
-                base_del_nodes = cur.fetchall()
-            for r in base_del_nodes:
                 cur.execute(
-                    psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                    (project_id, r["id"]),
+                    psql.SQL(
+                        "SELECT id FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)"
+                    ).format(rs=rs),
+                    (project_id, deleted_file_list),
                 )
-                nodes_tombstoned += 1
+                for r in cur.fetchall():
+                    node_tombstone_ids[r["id"]] = None
 
-            if use_parent_state:
-                base_del_edges = list(parent_edges_by_file.get(fpath, {}).values())
-            else:
-                cur.execute(psql.SQL("SELECT source, target, relation FROM {rs}.edges WHERE project_id = %s AND source_file = %s").format(rs=rs), (project_id, fpath))
-                base_del_edges = cur.fetchall()
-            for r in base_del_edges:
                 cur.execute(
-                    psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                    (project_id, r["source"], r["target"], r["relation"]),
+                    psql.SQL(
+                        "SELECT source, target, relation FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)"
+                    ).format(rs=rs),
+                    (project_id, deleted_file_list),
                 )
-                edges_tombstoned += 1
+                for r in cur.fetchall():
+                    edge_tombstone_keys[(r["source"], r["target"], r["relation"])] = None
 
-            cur.execute(psql.SQL("DELETE FROM {schema}.synced_files WHERE project_id = %s AND file_path = %s;").format(schema=schema_id), (project_id, fpath))
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.synced_files WHERE project_id = %s AND file_path = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, deleted_file_list),
+            )
 
-        for fpath in synced_file_set:
-            cur.execute(psql.SQL("DELETE FROM {schema}.node_upserts WHERE project_id = %s AND source_file = %s;").format(schema=schema_id), (project_id, fpath))
-            cur.execute(psql.SQL("DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source_file = %s;").format(schema=schema_id), (project_id, fpath))
-
+        if synced_file_list:
+            root_nodes: Dict[str, Dict[str, Any]] = {}
+            root_edges: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
             if use_parent_state:
-                root_nodes = parent_nodes_by_file.get(fpath, {})
-                root_edges = parent_edges_by_file.get(fpath, {})
+                for fpath in synced_file_list:
+                    root_nodes.update(parent_nodes_by_file.get(fpath, {}))
+                    root_edges.update(parent_edges_by_file.get(fpath, {}))
             else:
-                cur.execute(psql.SQL("SELECT * FROM {rs}.nodes WHERE project_id = %s AND source_file = %s").format(rs=rs), (project_id, fpath))
+                cur.execute(
+                    psql.SQL(
+                        "SELECT * FROM {rs}.nodes WHERE project_id = %s AND source_file = ANY(%s)"
+                    ).format(rs=rs),
+                    (project_id, synced_file_list),
+                )
                 root_nodes = {r["id"]: dict(r) for r in cur.fetchall()}
 
-                cur.execute(psql.SQL("SELECT * FROM {rs}.edges WHERE project_id = %s AND source_file = %s").format(rs=rs), (project_id, fpath))
-                root_edges = {}
+                cur.execute(
+                    psql.SQL(
+                        "SELECT * FROM {rs}.edges WHERE project_id = %s AND source_file = ANY(%s)"
+                    ).format(rs=rs),
+                    (project_id, synced_file_list),
+                )
                 for row in cur.fetchall():
                     rd = dict(row)
                     rd["metadata"] = _parse_edge_metadata(rd.get("metadata"))
                     root_edges[(rd["source"], rd["target"], rd["relation"])] = rd
 
-            delta_file_nodes = _dedup_nodes([n for n in delta.nodes if n.source_file == fpath])
-            delta_node_ids = {n.id for n in delta_file_nodes}
+            delta_sync_nodes = _dedup_nodes(
+                [n for n in delta.nodes if n.source_file in synced_file_set]
+            )
+            delta_node_ids = {n.id for n in delta_sync_nodes}
 
             for rid in root_nodes:
                 if rid not in delta_node_ids:
-                    cur.execute(
-                        psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                        (project_id, rid),
-                    )
-                    nodes_tombstoned += 1
+                    node_tombstone_ids[rid] = None
                 else:
-                    cur.execute(psql.SQL("DELETE FROM {schema}.node_tombstones WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, rid))
+                    node_tombstone_ids.pop(rid, None)
+                    node_untombstone_ids[rid] = None
 
-            for n in delta_file_nodes:
+            for n in delta_sync_nodes:
+                node_tombstone_ids.pop(n.id, None)
+                node_untombstone_ids[n.id] = None
                 meta_dict = _prepare_item_metadata_dict(
                     n, default_source_id=eff_source, default_scope=eff_scope
                 )
-                meta_json = json.dumps(meta_dict)
-                cur.execute(psql.SQL("DELETE FROM {schema}.node_tombstones WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, n.id))
-
                 should_upsert = n.id not in root_nodes
                 if not should_upsert:
                     r = root_nodes[n.id]
                     should_upsert = (
                         r["label"] != n.label
                         or r["file_type"] != n.file_type
+                        or (r.get("source_file") or None) != (n.source_file or None)
                         or (r["source_location"] or None) != (n.source_location or None)
                         or r["community"] != n.community
                         or _parse_edge_metadata(r.get("metadata")) != meta_dict
                     )
                 if should_upsert:
-                    cur.execute(
-                        psql.SQL("""
-                        INSERT INTO {schema}.node_upserts
-                        (id, project_id, label, file_type, source_file, source_location, community, metadata, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                        ON CONFLICT (project_id, id) DO UPDATE SET
-                            label = EXCLUDED.label,
-                            file_type = EXCLUDED.file_type,
-                            source_file = EXCLUDED.source_file,
-                            source_location = EXCLUDED.source_location,
-                            community = EXCLUDED.community,
-                            metadata = EXCLUDED.metadata,
-                            updated_at = NOW();
-                        """).format(schema=schema_id),
-                        (n.id, project_id, n.label, n.file_type, n.source_file, n.source_location, n.community, meta_json),
+                    node_upsert_rows_map[n.id] = (
+                        n.id,
+                        project_id,
+                        n.label,
+                        n.file_type,
+                        n.source_file,
+                        n.source_location,
+                        n.community,
+                        json.dumps(meta_dict),
                     )
-                    nodes_upserted += 1
 
-            delta_file_edges = _dedup_edges([e for e in delta.edges if e.source_file == fpath])
-            delta_edge_keys = {(e.source, e.target, e.relation) for e in delta_file_edges}
+            delta_sync_edges = _dedup_edges(
+                [e for e in delta.edges if e.source_file in synced_file_set]
+            )
+            delta_edge_keys = {(e.source, e.target, e.relation) for e in delta_sync_edges}
 
             for ekey in root_edges:
                 if ekey not in delta_edge_keys:
-                    cur.execute(
-                        psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                        (project_id, ekey[0], ekey[1], ekey[2]),
-                    )
-                    edges_tombstoned += 1
+                    edge_tombstone_keys[ekey] = None
                 else:
-                    cur.execute(
-                        psql.SQL("DELETE FROM {schema}.edge_tombstones WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=schema_id),
-                        (project_id, ekey[0], ekey[1], ekey[2]),
-                    )
+                    edge_tombstone_keys.pop(ekey, None)
+                    edge_untombstone_keys[ekey] = None
 
-            for e in delta_file_edges:
+            for e in delta_sync_edges:
                 ekey = (e.source, e.target, e.relation)
+                edge_tombstone_keys.pop(ekey, None)
+                edge_untombstone_keys[ekey] = None
                 edge_meta_dict = _prepare_item_metadata_dict(
                     e, default_source_id=eff_source, default_scope=eff_scope
-                )
-                edge_meta_json = json.dumps(edge_meta_dict)
-                cur.execute(
-                    psql.SQL("DELETE FROM {schema}.edge_tombstones WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=schema_id),
-                    (project_id, e.source, e.target, e.relation),
                 )
                 should_upsert = ekey not in root_edges
                 if not should_upsert:
@@ -3764,74 +4247,146 @@ class PostgresSchemaGraphStore(GraphStore):
                     should_upsert = (
                         r["confidence"] != e.confidence
                         or abs(r["confidence_score"] - e.confidence_score) > 1e-4
+                        or (r.get("source_file") or None) != (e.source_file or None)
                         or (r["source_location"] or None) != (e.source_location or None)
                         or abs(r["weight"] - e.weight) > 1e-4
                         or _parse_edge_metadata(r.get("metadata")) != edge_meta_dict
                     )
                 if should_upsert:
-                    cur.execute(
-                        psql.SQL("""
-                        INSERT INTO {schema}.edge_upserts
-                        (project_id, source, target, relation, confidence, confidence_score, source_file, source_location, weight, metadata)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (project_id, source, target, relation) DO UPDATE SET
-                            confidence = EXCLUDED.confidence,
-                            confidence_score = EXCLUDED.confidence_score,
-                            source_file = EXCLUDED.source_file,
-                            source_location = EXCLUDED.source_location,
-                            weight = EXCLUDED.weight,
-                            metadata = EXCLUDED.metadata;
-                        """).format(schema=schema_id),
-                        (project_id, e.source, e.target, e.relation, e.confidence, e.confidence_score, e.source_file, e.source_location, e.weight, edge_meta_json),
+                    edge_upsert_rows_map[ekey] = (
+                        project_id,
+                        e.source,
+                        e.target,
+                        e.relation,
+                        e.confidence,
+                        e.confidence_score,
+                        e.source_file,
+                        e.source_location,
+                        e.weight,
+                        json.dumps(edge_meta_dict),
                     )
-                    edges_upserted += 1
 
+        explicit_node_tombstones = list(dict.fromkeys(delta.node_tombstones))
+        if explicit_node_tombstones:
             cur.execute(
-                psql.SQL("""
-                INSERT INTO {schema}.synced_files (project_id, file_path, sha256)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (project_id, file_path) DO NOTHING;
-                """).format(schema=schema_id),
-                (project_id, fpath, ""),
+                psql.SQL(
+                    "DELETE FROM {schema}.node_upserts WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, explicit_node_tombstones),
+            )
+            for tid in explicit_node_tombstones:
+                node_upsert_rows_map.pop(tid, None)
+                node_untombstone_ids.pop(tid, None)
+                node_tombstone_ids[tid] = None
+
+        explicit_edge_tombstones = list(
+            dict.fromkeys((et["source"], et["target"], et["relation"]) for et in delta.edge_tombstones)
+        )
+        if explicit_edge_tombstones:
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.edge_upserts AS t "
+                    "USING (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]) AS v(source, target, relation)) AS v "
+                    "WHERE t.project_id = %s AND t.source = v.source AND t.target = v.target AND t.relation = v.relation;"
+                ).format(schema=schema_id),
+                (
+                    [k[0] for k in explicit_edge_tombstones],
+                    [k[1] for k in explicit_edge_tombstones],
+                    [k[2] for k in explicit_edge_tombstones],
+                    project_id,
+                ),
+            )
+            for ekey in explicit_edge_tombstones:
+                edge_upsert_rows_map.pop(ekey, None)
+                edge_untombstone_keys.pop(ekey, None)
+                edge_tombstone_keys[ekey] = None
+
+        if node_untombstone_ids:
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.node_tombstones WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, list(node_untombstone_ids)),
+            )
+        nodes_tombstoned = self._bulk_insert_branch_node_tombstones_pg(
+            cur, schema_id, [(project_id, tid) for tid in node_tombstone_ids]
+        )
+        nodes_upserted = self._bulk_upsert_branch_nodes_pg(
+            cur, schema_id, list(node_upsert_rows_map.values())
+        )
+
+        if edge_untombstone_keys:
+            untomb_edges = list(edge_untombstone_keys)
+            cur.execute(
+                psql.SQL(
+                    "DELETE FROM {schema}.edge_tombstones AS t "
+                    "USING (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]) AS v(source, target, relation)) AS v "
+                    "WHERE t.project_id = %s AND t.source = v.source AND t.target = v.target AND t.relation = v.relation;"
+                ).format(schema=schema_id),
+                (
+                    [k[0] for k in untomb_edges],
+                    [k[1] for k in untomb_edges],
+                    [k[2] for k in untomb_edges],
+                    project_id,
+                ),
+            )
+        edges_tombstoned = self._bulk_insert_branch_edge_tombstones_pg(
+            cur,
+            schema_id,
+            [(project_id, k[0], k[1], k[2]) for k in edge_tombstone_keys],
+        )
+        edges_upserted = self._bulk_upsert_branch_edges_pg(
+            cur, schema_id, list(edge_upsert_rows_map.values())
+        )
+
+        if synced_file_list:
+            self._bulk_upsert_branch_synced_files_pg(
+                cur,
+                schema_id,
+                [(project_id, fp, synced_sha_map.get(fp, "")) for fp in synced_file_list],
+                preserve_nonempty_sha=True,
             )
 
-        for tid in delta.node_tombstones:
-            cur.execute(psql.SQL("DELETE FROM {schema}.node_upserts WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, tid))
-            cur.execute(psql.SQL("INSERT INTO {schema}.node_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id), (project_id, tid))
-            nodes_tombstoned += 1
-
-        for et in delta.edge_tombstones:
+        dedup_hypers = _dedup_hyperedges(delta.hyperedges)
+        hyper_upsert_ids = {h.id for h in dedup_hypers}
+        explicit_hyper_tombstones = list(dict.fromkeys(delta.hyperedge_tombstones))
+        if explicit_hyper_tombstones:
             cur.execute(
-                psql.SQL("DELETE FROM {schema}.edge_upserts WHERE project_id = %s AND source = %s AND target = %s AND relation = %s;").format(schema=schema_id),
-                (project_id, et["source"], et["target"], et["relation"]),
+                psql.SQL(
+                    "DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, explicit_hyper_tombstones),
             )
-            cur.execute(
-                psql.SQL("INSERT INTO {schema}.edge_tombstones (project_id, source, target, relation) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id),
-                (project_id, et["source"], et["target"], et["relation"]),
+            remaining_hyper_tombs = [
+                (project_id, htid)
+                for htid in explicit_hyper_tombstones
+                if htid not in hyper_upsert_ids
+            ]
+            self._bulk_insert_branch_hyperedge_tombstones_pg(
+                cur, schema_id, remaining_hyper_tombs
             )
-            edges_tombstoned += 1
 
-        for htid in delta.hyperedge_tombstones:
-            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_upserts WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, htid))
-            cur.execute(psql.SQL("INSERT INTO {schema}.hyperedge_tombstones (project_id, id) VALUES (%s, %s) ON CONFLICT DO NOTHING;").format(schema=schema_id), (project_id, htid))
-
-        for h in _dedup_hyperedges(delta.hyperedges):
-            cur.execute(psql.SQL("DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = %s;").format(schema=schema_id), (project_id, h.id))
-            nodes_list = h.nodes if isinstance(h.nodes, list) else json.loads(h.nodes)
+        if dedup_hypers:
             cur.execute(
-                psql.SQL("""
-                INSERT INTO {schema}.hyperedge_upserts (id, project_id, label, nodes, relation, confidence, confidence_score, source_file)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (project_id, id) DO UPDATE SET
-                    label = EXCLUDED.label,
-                    nodes = EXCLUDED.nodes,
-                    relation = EXCLUDED.relation,
-                    confidence = EXCLUDED.confidence,
-                    confidence_score = EXCLUDED.confidence_score,
-                    source_file = EXCLUDED.source_file;
-                """).format(schema=schema_id),
-                (h.id, project_id, h.label, nodes_list, h.relation, h.confidence, h.confidence_score, h.source_file),
+                psql.SQL(
+                    "DELETE FROM {schema}.hyperedge_tombstones WHERE project_id = %s AND id = ANY(%s);"
+                ).format(schema=schema_id),
+                (project_id, list(hyper_upsert_ids)),
             )
+            hyper_upsert_rows = [
+                (
+                    h.id,
+                    project_id,
+                    h.label,
+                    h.nodes if isinstance(h.nodes, list) else json.loads(h.nodes),
+                    h.relation,
+                    h.confidence,
+                    h.confidence_score,
+                    h.source_file,
+                )
+                for h in dedup_hypers
+            ]
+            self._bulk_upsert_branch_hyperedges_pg(cur, schema_id, hyper_upsert_rows)
 
         return {
             "status": "synced",
@@ -4473,6 +5028,106 @@ class PostgresSchemaGraphStore(GraphStore):
                     })
             return branches
 
+    def search_nodes(
+        self,
+        project_id: str,
+        terms: Sequence[str],
+        branch_name: str = "main",
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Fast SQL-backed node search across the full project graph without loading edges."""
+        clean_terms = _normalize_search_terms(terms)
+        if not clean_terms or limit <= 0:
+            return []
+        patterns = [f"%{_escape_like_term(t)}%" for t in clean_terms]
+        # Build relevance score: +3 per term matching label, +2 per term matching source_file
+        score_parts = [
+            psql.SQL(
+                "(CASE WHEN label ILIKE %s THEN 3 ELSE 0 END + CASE WHEN source_file ILIKE %s THEN 2 ELSE 0 END)"
+            )
+            for _ in patterns
+        ]
+        score_expr = psql.SQL(" + ").join(score_parts)
+        score_params: List[Any] = []
+        for p in patterns:
+            score_params.extend([p, p])
+        conn = self.get_conn()
+        rs = self._root_schema_sql()
+        rows: List[Any] = []
+        fallback_to_root = False
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if self.is_root_branch(branch_name):
+                cur.execute(
+                    psql.SQL("""
+                        SELECT *, ({score_expr}) AS _match_score
+                        FROM {rs}.nodes
+                        WHERE project_id = %s
+                          AND (
+                              label ILIKE ANY(%s)
+                              OR source_file ILIKE ANY(%s)
+                          )
+                        ORDER BY _match_score DESC, length(label) ASC
+                        LIMIT %s
+                    """).format(rs=rs, score_expr=score_expr),
+                    tuple(score_params) + (project_id, patterns, patterns, int(limit)),
+                )
+                rows = cur.fetchall()
+            else:
+                schema_name = self._branch_schema_name(project_id, branch_name)
+                schema_id = psql.Identifier(schema_name)
+                use_sp = isinstance(cur, psycopg2.extensions.cursor) and not bool(
+                    getattr(conn, "autocommit", False)
+                )
+                if use_sp:
+                    cur.execute("SAVEPOINT pb_search_branch_sp;")
+                try:
+                    cur.execute(
+                        psql.SQL("""
+                            SELECT *, ({score_expr}) AS _match_score
+                            FROM {schema}.v_resolved_nodes
+                            WHERE project_id = %s
+                              AND (
+                                  label ILIKE ANY(%s)
+                                  OR source_file ILIKE ANY(%s)
+                              )
+                            ORDER BY _match_score DESC, length(label) ASC
+                            LIMIT %s
+                        """).format(schema=schema_id, score_expr=score_expr),
+                        tuple(score_params) + (project_id, patterns, patterns, int(limit)),
+                    )
+                    rows = cur.fetchall()
+                    if use_sp:
+                        cur.execute("RELEASE SAVEPOINT pb_search_branch_sp;")
+                except psycopg2.Error:
+                    if use_sp:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT pb_search_branch_sp;")
+                            cur.execute("RELEASE SAVEPOINT pb_search_branch_sp;")
+                        except psycopg2.Error:
+                            pass
+                    elif not bool(getattr(conn, "autocommit", True)) and hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    fallback_to_root = True
+        if fallback_to_root:
+            return self.search_nodes(
+                project_id, clean_terms, branch_name=self.root_branch, limit=limit
+            )
+        out = []
+        for r in rows:
+            rd = dict(r)
+            rd.pop("_match_score", None)
+            out.append(
+                _enrich_serialized_item(
+                    rd,
+                    default_source_id=self.source_id,
+                    default_scope=self.default_scope,
+                )
+            )
+        return out
+
     def to_legacy_visjs(
         self,
         project_id: str,
@@ -5068,6 +5723,22 @@ class MultiProjectGraphStore(GraphStore):
                     }
                 )
         return branches
+
+    def search_nodes(
+        self,
+        project_id: str,
+        terms: Sequence[str],
+        branch_name: str = "main",
+        limit: int = 50,
+        source_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        proj, eff_src, _ = self._parse_project_and_source(project_id, source_id=source_id)
+        delegate, _ = self._resolve_store_for_project(proj, source_id=eff_src)
+        if hasattr(delegate, "search_nodes"):
+            return delegate.search_nodes(
+                proj, terms, branch_name=branch_name, limit=limit
+            )
+        return []
 
     def to_legacy_visjs(
         self,

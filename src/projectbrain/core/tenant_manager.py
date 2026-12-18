@@ -31,6 +31,7 @@ from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg2
+import psycopg2.extensions
 from psycopg2 import sql as psql
 from psycopg2.extras import RealDictCursor
 
@@ -397,9 +398,21 @@ def _mask_url(url: str) -> str:
 
 def _adapt_ddl_for_postgres(stmt: str) -> str:
     """Adapt SQLite-oriented ANSI DDL statement to PostgreSQL types."""
-    out = re.sub(r"\bAUTOINCREMENT\b", "", stmt, flags=re.IGNORECASE)
+    out = re.sub(
+        r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+        "SERIAL PRIMARY KEY",
+        stmt,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(r"\bAUTOINCREMENT\b", "", out, flags=re.IGNORECASE)
     out = re.sub(r"\bBLOB\b", "BYTEA", out, flags=re.IGNORECASE)
     out = re.sub(r"\bREAL\b", "DOUBLE PRECISION", out, flags=re.IGNORECASE)
+    out = re.sub(
+        r"(\b(?:ts|last_updated|valid_from|valid_to|[a-z0-9_]+_at)\s+)INTEGER\b",
+        r"\1BIGINT",
+        out,
+        flags=re.IGNORECASE,
+    )
     return out
 
 
@@ -1415,25 +1428,39 @@ class ProjectDatabaseManager:
         mdb = self._resolve_master_db()
         self.sync_binding(mdb)
         master_url = resolve_effective_master_url()
-        if getattr(mdb, "conn", None) is not None and isinstance(mdb.conn, sqlite3.Connection):
-            if master_url.startswith("sqlite:///"):
-                raw_target = master_url[len("sqlite:///"):]
-                if raw_target and raw_target != ":memory:" and not raw_target.startswith("file::memory:"):
-                    try:
-                        target_resolved = str(Path(raw_target).expanduser().resolve())
-                        db_rows = mdb.conn.execute("PRAGMA database_list").fetchall()
-                        main_file = ""
-                        for r in db_rows:
-                            row_name = r["name"] if hasattr(r, "keys") else r[1]
-                            row_file = r["file"] if hasattr(r, "keys") else r[2]
-                            if row_name == "main":
-                                main_file = str(row_file or "")
-                                break
-                        if main_file and str(Path(main_file).expanduser().resolve()) != target_resolved:
-                            mdb.conn = None
-                            self._close_cached_connections()
-                    except Exception:
-                        pass
+        cur_conn = getattr(mdb, "conn", None)
+        if cur_conn is not None:
+            if isinstance(cur_conn, sqlite3.Connection):
+                if master_url.startswith(("postgresql://", "postgres://")):
+                    mdb.conn = None
+                    mdb.is_postgres = False
+                    self._close_cached_connections()
+                elif master_url.startswith("sqlite:///"):
+                    raw_target = master_url[len("sqlite:///"):]
+                    if raw_target and raw_target != ":memory:" and not raw_target.startswith("file::memory:"):
+                        try:
+                            target_resolved = str(Path(raw_target).expanduser().resolve())
+                            db_rows = cur_conn.execute("PRAGMA database_list").fetchall()
+                            main_file = ""
+                            for r in db_rows:
+                                row_name = r["name"] if hasattr(r, "keys") else r[1]
+                                row_file = r["file"] if hasattr(r, "keys") else r[2]
+                                if row_name == "main":
+                                    main_file = str(row_file or "")
+                                    break
+                            if main_file and str(Path(main_file).expanduser().resolve()) != target_resolved:
+                                mdb.conn = None
+                                self._close_cached_connections()
+                        except Exception:
+                            pass
+            elif isinstance(cur_conn, psycopg2.extensions.connection) and master_url.startswith("sqlite:///"):
+                try:
+                    cur_conn.close()
+                except Exception:
+                    pass
+                mdb.conn = None
+                mdb.is_postgres = False
+                self._close_cached_connections()
         if getattr(mdb, "conn", None) is None:
             mdb.connect()
             self.sync_binding(mdb)
@@ -1941,6 +1968,31 @@ class ProjectDatabaseManager:
             for stmt in root_indexes:
                 conn.execute(stmt)
 
+    @staticmethod
+    def _ensure_pg_trgm_extension(conn: Any, cur: Any, db_name: str) -> None:
+        """Optionally enable pg_trgm in the project DB (non-fatal if DB user lacks privilege)."""
+        use_sp = isinstance(cur, psycopg2.extensions.cursor) and not bool(
+            getattr(conn, "autocommit", False)
+        )
+        if use_sp:
+            cur.execute("SAVEPOINT pb_pg_trgm_ext_sp;")
+        try:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+            if use_sp:
+                cur.execute("RELEASE SAVEPOINT pb_pg_trgm_ext_sp;")
+        except Exception as exc:
+            if use_sp:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT pb_pg_trgm_ext_sp;")
+                    cur.execute("RELEASE SAVEPOINT pb_pg_trgm_ext_sp;")
+                except Exception:
+                    pass
+            logger.debug(
+                "Optional pg_trgm extension bootstrap skipped for DB '%s': %s",
+                db_name,
+                exc,
+            )
+
     def _init_tenant_tables_pg(self, cur: Any, include_root: bool) -> None:
         common_tables, common_indexes = self._split_ddl_tables_and_indexes(
             _TENANT_COMMON_STATEMENTS
@@ -2143,6 +2195,7 @@ class ProjectDatabaseManager:
 
                 root_conn = self._get_or_open_pg_tenant_conn(db_name, "pb_root", master_url)
                 with root_conn.cursor() as cur:
+                    self._ensure_pg_trgm_extension(root_conn, cur, db_name)
                     cur.execute("CREATE SCHEMA IF NOT EXISTS pb_root;")
                     cur.execute("SET search_path TO pb_root, public;")
                     self._init_tenant_tables_pg(cur, include_root=True)
