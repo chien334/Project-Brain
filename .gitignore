@@ -2,10 +2,13 @@ node_modules
 .env
 .env.*
 !.env.example
+!.env.prod.example
 .env.pg
 projectbrain.toml
 scratch/pilot_code/
 scratch/pilot_project/
+backups/
+workspace/
 dist
 data
 .vscode

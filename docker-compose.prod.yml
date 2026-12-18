@@ -1,0 +1,156 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: projectbrain-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-projectbrain}
+      POSTGRES_USER: ${POSTGRES_USER:-projectbrain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PG_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=1GB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=100"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-projectbrain} -d ${POSTGRES_DB:-projectbrain}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: projectbrain-ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 2
+      OLLAMA_KEEP_ALIVE: 15m
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: projectbrain-app:3.2.0
+    container_name: projectbrain-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    environment:
+      PB_HOST: 0.0.0.0
+      PB_PORT: 8080
+      PB_METADATA_BACKEND: postgres
+      OM_METADATA_BACKEND: postgres
+      PB_MULTI_DB_ENABLED: "true"
+      PB_ROOT_BRANCH: main
+      PB_DB_URL: postgresql://${POSTGRES_USER:-projectbrain}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PG_PASSWORD}@postgres:5432/${POSTGRES_DB:-projectbrain}
+      OM_DB_URL: postgresql://${POSTGRES_USER:-projectbrain}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PG_PASSWORD}@postgres:5432/${POSTGRES_DB:-projectbrain}
+      OM_PG_HOST: postgres
+      OM_PG_PORT: "5432"
+      OM_PG_DB: ${POSTGRES_DB:-projectbrain}
+      OM_PG_USER: ${POSTGRES_USER:-projectbrain}
+      OM_PG_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PG_PASSWORD}
+      PB_DOC_BLOBS_DIR: /app/data/doc_blobs
+      PB_STORE_RAW_DOC_BLOBS: "true"
+      PB_WORKSPACE_ROOT: /workspace
+      PB_REQUIRE_REST_AUTH: ${PB_REQUIRE_REST_AUTH:-true}
+      PB_ALLOW_REGISTRATION: ${PB_ALLOW_REGISTRATION:-false}
+      PB_DEFAULT_SIGNUP_ROLE: ${PB_DEFAULT_SIGNUP_ROLE:-reader}
+      PB_READ_ONLY: ${PB_READ_ONLY:-false}
+      PB_SECRET_KEY: ${PB_SECRET_KEY:-CHANGE_ME_RANDOM_64_HEX_SECRET}
+      PB_AI_PROVIDER: ${PB_AI_PROVIDER:-ollama}
+      PB_AI_FALLBACK_LOCAL_RAG: ${PB_AI_FALLBACK_LOCAL_RAG:-true}
+      OLLAMA_URL: http://ollama:11434
+      PB_OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5-2b-pb}
+      PB_OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5-2b-pb}
+      OM_OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5-2b-pb}
+      PB_OLLAMA_VISION_MODEL: ${PB_OLLAMA_VISION_MODEL:-qwen3.5-2b-pb}
+      OM_EMBED_KIND: ollama
+      PB_EMBED_KIND: ollama
+      PB_OLLAMA_EMBEDDING_MODEL: ${PB_OLLAMA_EMBEDDING_MODEL:-bge-m3}
+      OM_OLLAMA_EMBEDDING_MODEL: ${PB_OLLAMA_EMBEDDING_MODEL:-bge-m3}
+      OM_VEC_DIM: ${OM_VEC_DIM:-1024}
+      PB_OLLAMA_THINK: ${PB_OLLAMA_THINK:-false}
+      PB_OLLAMA_TIMEOUT: ${PB_OLLAMA_TIMEOUT:-360}
+      PB_OLLAMA_MAX_TOKENS: ${PB_OLLAMA_MAX_TOKENS:-900}
+      PB_OLLAMA_MAX_CONTINUATIONS: ${PB_OLLAMA_MAX_CONTINUATIONS:-3}
+      PB_OLLAMA_CONTINUATION_TAIL_CHARS: ${PB_OLLAMA_CONTINUATION_TAIL_CHARS:-2400}
+      PB_DOC_SYNC_GRAPHIFY: ${PB_DOC_SYNC_GRAPHIFY:-false}
+      PB_SILENT_RAG: ${PB_SILENT_RAG:-true}
+      PB_RAG_MAX_MEM_CHARS: ${PB_RAG_MAX_MEM_CHARS:-750}
+      PB_RAG_MAX_CONTEXT_CHARS: ${PB_RAG_MAX_CONTEXT_CHARS:-4000}
+      PB_MAX_UPLOAD_MB: ${PB_MAX_UPLOAD_MB:-50}
+      PB_GRAPHIFY_DEVICE: ${PB_GRAPHIFY_DEVICE:-cpu}
+      PB_GRAPHIFY_WORKERS: ${PB_GRAPHIFY_WORKERS:-4}
+      PB_GRAPHIFY_SEMANTIC_ENGINE: ${PB_GRAPHIFY_SEMANTIC_ENGINE:-ollama}
+      PB_GRAPHIFY_FALLBACK_TO_CPU: ${PB_GRAPHIFY_FALLBACK_TO_CPU:-true}
+      PB_EMBED_DEVICE: ${PB_EMBED_DEVICE:-cpu}
+      PB_OCR_ENGINE: ${PB_OCR_ENGINE:-auto}
+      PB_OCR_DEVICE: ${PB_OCR_DEVICE:-cpu}
+      PB_OCR_CPU_THREADS: ${PB_OCR_CPU_THREADS:-4}
+      OCR_PADDLE_LANG: ${OCR_PADDLE_LANG:-vi}
+    volumes:
+      - doc_blobs:/app/data/doc_blobs
+      - ./workspace:/workspace
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: projectbrain-nginx
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${PB_HTTP_PORT:-80}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+
+  pg-backup:
+    image: prodrigestivill/postgres-backup-local:16-alpine
+    container_name: projectbrain-pg-backup
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-projectbrain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PG_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-projectbrain}
+      POSTGRES_CLUSTER: "TRUE"
+      SCHEDULE: "@daily"
+      BACKUP_KEEP_DAYS: 7
+      BACKUP_KEEP_WEEKS: 4
+      BACKUP_KEEP_MONTHS: 3
+      HEALTHCHECK_PORT: 8080
+    volumes:
+      - ./backups:/backups
+
+volumes:
+  postgres_data:
+  ollama_data:
+  doc_blobs:
