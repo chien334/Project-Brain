@@ -31,6 +31,216 @@ const LANGUAGES = [
 ];
 
 const esc = (v) => PBWorkbench.escapeHTML(v);
+const DH_STYLE_ID = 'docHubUxStyles';
+
+function injectDocHubStyles() {
+    if (typeof document === 'undefined' || document.getElementById(DH_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = DH_STYLE_ID;
+    style.textContent = `
+        .dh-meta-card { padding: 0.8rem 1rem; gap: 0.55rem; }
+        .dh-meta-facts-grid { padding: 0.45rem 0.7rem; gap: 0.45rem; }
+        .dh-action-bar { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; padding-top: 0.45rem; }
+        .dh-action-group { display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+        .dh-action-group + .dh-action-group {
+            padding-left: 0.55rem;
+            border-left: 1px solid var(--border-subtle);
+        }
+        .pb-advanced-disclosure {
+            border: 1px solid var(--border-subtle);
+            border-radius: var(--radius-sm);
+            background: var(--bg-canvas);
+            padding: 0.5rem 0.78rem;
+        }
+        .pb-advanced-disclosure > summary {
+            cursor: pointer;
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: var(--text-muted);
+            display: flex;
+            align-items: center;
+            justify-content: flex-start;
+            gap: 0.45rem;
+            list-style: none;
+            user-select: none;
+        }
+        .pb-advanced-disclosure > summary::-webkit-details-marker { display: none; }
+        .pb-advanced-disclosure > summary::before {
+            content: '▸';
+            display: inline-block;
+            flex-shrink: 0;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            transition: transform 0.15s ease;
+        }
+        .pb-advanced-disclosure[open] > summary::before { transform: rotate(90deg); color: var(--brand); }
+        .pb-advanced-disclosure[open] > summary {
+            color: var(--text-primary);
+            margin-bottom: 0.65rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--border-subtle);
+        }
+        .pb-disclosure-title {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            flex-wrap: wrap;
+            min-width: 0;
+        }
+        .pb-disclosure-hint {
+            margin-left: auto;
+            font-size: 0.73rem;
+            font-weight: 500;
+            color: var(--text-muted);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .dh-pinning-help {
+            margin: 0 0 0.65rem;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            line-height: 1.45;
+        }
+        .dh-pinning-disclosure .dh-pinning-grid {
+            display: grid;
+            grid-template-columns: minmax(210px, 1.45fr) minmax(140px, 1fr) minmax(150px, 1fr) auto;
+            gap: 0.65rem;
+            align-items: end;
+        }
+        @media (max-width: 960px) {
+            .dh-pinning-disclosure .dh-pinning-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+        @media (max-width: 600px) {
+            .dh-pinning-disclosure .dh-pinning-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+        .dh-pinning-field {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+            min-width: 0;
+        }
+        .dh-pinning-field label {
+            font-size: 0.73rem;
+            font-weight: 600;
+            color: var(--text-muted);
+            margin: 0;
+        }
+        .dh-pinning-field select,
+        .dh-pinning-field input {
+            width: 100%;
+            height: 34px;
+            padding: 0.32rem 0.55rem;
+            font-size: 0.8rem;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-surface);
+            color: var(--text-primary);
+        }
+        .dh-pinning-field input:disabled {
+            opacity: 0.58;
+            background: var(--bg-elevated);
+            cursor: not-allowed;
+        }
+        .dh-pinning-submit-wrap {
+            display: flex;
+            align-items: flex-end;
+        }
+        .dh-pinning-submit-wrap .btn {
+            height: 34px;
+            white-space: nowrap;
+        }
+        .dh-dropzone {
+            position: relative;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 0.35rem;
+            padding: 1.15rem 1rem;
+            border: 2px dashed var(--border-strong);
+            border-radius: var(--radius-md);
+            background: var(--bg-elevated);
+            text-align: center;
+            cursor: pointer;
+            transition: border-color var(--transition), background var(--transition);
+        }
+        .dh-dropzone:hover,
+        .dh-dropzone:focus-visible,
+        .dh-dropzone.is-dragover {
+            border-color: var(--brand);
+            background: var(--brand-tint);
+            outline: none;
+        }
+        .dh-dropzone.is-has-file {
+            border-style: solid;
+            border-color: var(--brand);
+            background: var(--bg-surface);
+        }
+        .dh-dropzone-input {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            overflow: hidden;
+            pointer-events: none;
+        }
+        .dh-dropzone-icon { font-size: 1.5rem; color: var(--brand); }
+        .dh-dropzone-title { font-weight: 600; font-size: 0.9rem; color: var(--text-primary); }
+        .dh-dropzone-hint { font-size: 0.76rem; color: var(--text-muted); }
+        .dh-dropzone-file-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+            margin-top: 0.25rem;
+            padding: 0.3rem 0.65rem;
+            border-radius: 999px;
+            background: var(--brand-tint);
+            border: 1px solid var(--brand);
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            max-width: 100%;
+        }
+        .dh-dropzone-file-name {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 320px;
+        }
+        .dh-onboarding-empty {
+            line-height: 1.55;
+            padding: 1rem 0.85rem;
+            border: 1px dashed var(--border-strong);
+            border-radius: var(--radius-md);
+            background: var(--bg-elevated);
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function formatFileSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0 B';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function deriveTitleFromFilename(filename) {
+    const raw = String(filename || '').trim();
+    if (!raw) return '';
+    return raw.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').trim();
+}
+
+function notifyDocsChanged() {
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pb:docs-changed'));
+    }
+}
 
 let hostContainer = null;
 let initialized = false;
@@ -352,18 +562,22 @@ function renderDetailPaneHtml() {
     if (!state.selectedDocKey) {
         const isPortal = PBWorkbench.isPortalOnly();
         const canUpload = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
+        const hasAnyDocs = Array.isArray(state.documents) && state.documents.length > 0;
         return `
             <div class="dh-empty-state card">
                 <i class="fa-regular fa-folder-open dh-empty-icon" aria-hidden="true"></i>
-                <h3>Select a document from the repository tree</h3>
-                <p class="description-text">Inspect versioned Markdown, compare branches/sources side-by-side, manage approval lifecycles, or review unit comments.</p>
+                <h3>${hasAnyDocs ? 'Chọn tài liệu từ cây thư mục bên trái' : 'Kho tài liệu dự án đang trống'}</h3>
+                <p class="description-text">${hasAnyDocs
+                    ? 'Xem nội dung Markdown, so sánh phiên bản, quản lý phê duyệt hoặc trao đổi ghi chú theo từng phần.'
+                    : "Chưa có tài liệu nào trong dự án này. Hãy nhấn 'Tải tài liệu lên' để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm."
+                }</p>
                 ${canUpload ? `
                     <div class="dh-empty-actions">
                         <button type="button" class="btn btn-primary" data-dh-action="open-upload-new">
-                            <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Upload Document
+                            <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Tải tài liệu lên
                         </button>
                         <button type="button" class="btn btn-secondary" data-dh-action="open-batch-upload">
-                            <i class="fa-solid fa-file-zipper" aria-hidden="true"></i> Batch Upload (ZIP / Multi)
+                            <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Nạp nhiều file / Quét Folder RAG
                         </button>
                     </div>
                 ` : ''}
@@ -502,105 +716,147 @@ function renderDetailPaneHtml() {
                     </div>
                 ` : ''}
 
-                ${!isPortal ? `
-                    <div class="dh-pinning-bar">
-                        <span class="telemetry-k"><i class="fa-solid fa-thumbtack" aria-hidden="true"></i> Shared Resolution Mode:</span>
-                        <select id="dhResolutionMode" class="dh-select-sm" aria-label="Resolution mode">
-                            <option value="latest_approved"${curResMode === 'latest_approved' ? ' selected' : ''}>latest_approved</option>
-                            <option value="latest_active"${curResMode === 'latest_active' ? ' selected' : ''}>latest_active</option>
-                            <option value="pinned_version"${curResMode === 'pinned_version' ? ' selected' : ''}>pinned_version</option>
-                            <option value="baseline"${curResMode === 'baseline' ? ' selected' : ''}>baseline</option>
-                        </select>
-                        <input type="text" id="dhPinTargetSource" class="dh-input-xs" value="${esc(curTargetSrc)}" placeholder="Target source (*)" aria-label="Target source">
-                        <input type="text" id="dhPinValue" class="dh-input-xs" value="${esc(curResMode === 'baseline' ? curBaselineTag : curPinnedVer)}" placeholder="Version or baseline tag" aria-label="Pinned version or baseline tag">
+                ${!isPortal ? (() => {
+                    const modeSummaryMap = {
+                        latest_approved: 'Luôn dùng bản đã duyệt mới nhất',
+                        latest_active: 'Luôn dùng bản Active mới nhất',
+                        pinned_version: `Ghim cố định bản ${curPinnedVer || state.selectedVersion || 'v1'}`,
+                        baseline: `Ghim theo Baseline ${curBaselineTag || '—'}`
+                    };
+                    const needsPinVal = curResMode === 'pinned_version' || curResMode === 'baseline';
+                    const targetLabel = curTargetSrc === '*' ? 'Tất cả source' : curTargetSrc;
+                    const pinValLabel = curResMode === 'baseline' ? 'Tag Release Baseline' : 'Phiên bản ghim';
+                    const pinValPlaceholder = curResMode === 'baseline'
+                        ? 'VD: release-2026-q4'
+                        : (curResMode === 'pinned_version' ? `VD: ${state.selectedVersion || 'v1.0.0'}` : 'Tự động theo chế độ mới nhất');
+                    const pinValDisplay = needsPinVal ? (curResMode === 'baseline' ? curBaselineTag : (curPinnedVer || state.selectedVersion || '')) : '';
+                    return `
+                    <details class="pb-advanced-disclosure dh-pinning-disclosure">
+                        <summary>
+                            <span class="pb-disclosure-title">
+                                <i class="fa-solid fa-thumbtack" aria-hidden="true"></i>
+                                <span>Quy tắc phiên bản cho AI &amp; Source khác:</span>
+                                <span class="status-tag info">${esc(modeSummaryMap[curResMode] || curResMode)}</span>
+                                <span class="field-hint">· Áp dụng: <code class="code-font">${esc(targetLabel)}</code></span>
+                            </span>
+                            <span class="pb-disclosure-hint">Cấu hình</span>
+                        </summary>
+                        <p class="dh-pinning-help">
+                            Chọn phiên bản tài liệu mà AI Copilot và các source/repo khác sẽ tự động đọc khi tham chiếu <code class="code-font">${esc(state.selectedDocKey)}</code>.
+                        </p>
+                        <div class="dh-pinning-grid">
+                            <div class="dh-pinning-field">
+                                <label for="dhResolutionMode">Chế độ chọn phiên bản</label>
+                                <select id="dhResolutionMode" aria-label="Chế độ chọn phiên bản">
+                                    <option value="latest_approved"${curResMode === 'latest_approved' ? ' selected' : ''}>Bản đã duyệt mới nhất (latest_approved)</option>
+                                    <option value="latest_active"${curResMode === 'latest_active' ? ' selected' : ''}>Bản đang hoạt động mới nhất (latest_active)</option>
+                                    <option value="pinned_version"${curResMode === 'pinned_version' ? ' selected' : ''}>Ghim cố định 1 phiên bản (pinned_version)</option>
+                                    <option value="baseline"${curResMode === 'baseline' ? ' selected' : ''}>Ghim theo Release Baseline (baseline)</option>
+                                </select>
+                            </div>
+                            <div class="dh-pinning-field">
+                                <label for="dhPinTargetSource" title="Nhập * để áp dụng cho mọi source, hoặc điền Source ID cụ thể">Áp dụng cho Source / Repo</label>
+                                <input type="text" id="dhPinTargetSource" value="${esc(curTargetSrc)}" placeholder="* (Tất cả source)" aria-label="Áp dụng cho Source">
+                            </div>
+                            <div class="dh-pinning-field" id="dhPinValueGroup">
+                                <label for="dhPinValue" id="dhPinValueLabel">${esc(pinValLabel)}</label>
+                                <input type="text" id="dhPinValue" value="${esc(pinValDisplay)}" placeholder="${esc(pinValPlaceholder)}" aria-label="${esc(pinValLabel)}" ${needsPinVal ? '' : 'disabled'}>
+                            </div>
+                            ${canWrite ? `
+                                <div class="dh-pinning-submit-wrap">
+                                    <button type="button" class="btn btn-primary btn-sm" data-dh-action="save-pinning">
+                                        <i class="fa-solid fa-thumbtack" aria-hidden="true"></i> Lưu quy tắc
+                                    </button>
+                                </div>
+                            ` : ''}
+                        </div>
+                    </details>`;
+                })() : ''}
+
+                <div class="dh-action-bar">
+                    <div class="dh-action-group" role="group" aria-label="Primary document actions">
+                        <button type="button" class="btn btn-primary btn-sm" data-dh-action="open-diff">
+                            <i class="fa-solid fa-code-compare" aria-hidden="true"></i> Compare Versions
+                        </button>
+
                         ${canWrite ? `
-                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="save-pinning">
-                                <i class="fa-solid fa-thumbtack" aria-hidden="true"></i> Apply Pinning
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-upload-version">
+                                <i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i> Upload New Version
+                            </button>
+                        ` : ''}
+
+                        ${canWrite && docStatus === 'draft' && (approvalStatus === 'draft' || approvalStatus === 'changes_requested' || approvalStatus === 'rejected') ? `
+                            <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="submit_review">
+                                <i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Submit for Review
+                            </button>
+                        ` : ''}
+
+                        ${canApprove && approvalStatus === 'in_review' ? `
+                            <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="approve">
+                                <i class="fa-solid fa-check" aria-hidden="true"></i> Approve
+                            </button>
+                            <button type="button" class="btn btn-amber btn-sm" data-dh-action="open-review-note" data-transition-action="request_changes">
+                                <i class="fa-solid fa-comment-dots" aria-hidden="true"></i> Request Changes
+                            </button>
+                            <button type="button" class="btn btn-danger btn-sm" data-dh-action="open-review-note" data-transition-action="reject">
+                                <i class="fa-solid fa-ban" aria-hidden="true"></i> Reject
+                            </button>
+                        ` : ''}
+
+                        ${(canApprove || canWrite) && docStatus === 'approved' ? `
+                            <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="publish">
+                                <i class="fa-solid fa-rocket" aria-hidden="true"></i> Publish Active
                             </button>
                         ` : ''}
                     </div>
-                ` : ''}
 
-                <div class="dh-action-bar">
-                    <button type="button" class="btn btn-primary btn-sm" data-dh-action="open-diff">
-                        <i class="fa-solid fa-code-compare" aria-hidden="true"></i> Compare Versions
-                    </button>
+                    <div class="dh-action-group" role="group" aria-label="Inspection and lifecycle actions">
+                        ${!isPortal ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="impact">
+                                <i class="fa-solid fa-burst" aria-hidden="true"></i> Impact
+                            </button>
+                        ` : ''}
 
-                    ${canWrite ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-upload-version">
-                            <i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i> Upload New Version
+                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="comments">
+                            <i class="fa-regular fa-comments" aria-hidden="true"></i> Comments
                         </button>
-                    ` : ''}
 
-                    ${!isPortal ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="impact">
-                            <i class="fa-solid fa-burst" aria-hidden="true"></i> Impact Preview
-                        </button>
-                    ` : ''}
+                        ${!isPortal ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="audit">
+                                <i class="fa-solid fa-shield-check" aria-hidden="true"></i> Audit
+                            </button>
+                        ` : ''}
 
-                    <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="comments">
-                        <i class="fa-regular fa-comments" aria-hidden="true"></i> Comments
-                    </button>
+                        ${canWrite ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-edit-metadata">
+                                <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> Metadata
+                            </button>
+                        ` : ''}
 
-                    ${!isPortal ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="toggle-drawer" data-drawer="audit">
-                            <i class="fa-solid fa-shield-check" aria-hidden="true"></i> Audit Trail
-                        </button>
-                    ` : ''}
+                        ${canWrite && docStatus !== 'archived' && versionsList.length > 1 ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-rollback">
+                                <i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> Rollback
+                            </button>
+                        ` : ''}
 
-                    ${canWrite ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-edit-metadata">
-                            <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> Edit Metadata
-                        </button>
-                    ` : ''}
+                        ${(canApprove || canWrite) && docStatus === 'active' ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-dh-action="transition" data-transition-action="deprecate">
+                                <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Deprecate
+                            </button>
+                        ` : ''}
 
-                    ${canWrite && docStatus !== 'archived' && versionsList.length > 1 ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-rollback">
-                            <i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> Rollback
-                        </button>
-                    ` : ''}
+                        ${canWrite && docStatus !== 'archived' ? `
+                            <button type="button" class="btn btn-danger btn-sm" data-dh-action="archive-doc">
+                                <i class="fa-solid fa-box-archive" aria-hidden="true"></i> Archive
+                            </button>
+                        ` : ''}
 
-                    ${canWrite && docStatus === 'draft' && (approvalStatus === 'draft' || approvalStatus === 'changes_requested' || approvalStatus === 'rejected') ? `
-                        <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="submit_review">
-                            <i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Submit for Review
-                        </button>
-                    ` : ''}
-
-                    ${canApprove && approvalStatus === 'in_review' ? `
-                        <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="approve">
-                            <i class="fa-solid fa-check" aria-hidden="true"></i> Approve
-                        </button>
-                        <button type="button" class="btn btn-amber btn-sm" data-dh-action="open-review-note" data-transition-action="request_changes">
-                            <i class="fa-solid fa-comment-dots" aria-hidden="true"></i> Request Changes
-                        </button>
-                        <button type="button" class="btn btn-danger btn-sm" data-dh-action="open-review-note" data-transition-action="reject">
-                            <i class="fa-solid fa-ban" aria-hidden="true"></i> Reject
-                        </button>
-                    ` : ''}
-
-                    ${(canApprove || canWrite) && docStatus === 'approved' ? `
-                        <button type="button" class="btn btn-primary btn-sm" data-dh-action="transition" data-transition-action="publish">
-                            <i class="fa-solid fa-rocket" aria-hidden="true"></i> Publish Active
-                        </button>
-                    ` : ''}
-
-                    ${(canApprove || canWrite) && docStatus === 'active' ? `
-                        <button type="button" class="btn btn-secondary btn-sm" data-dh-action="transition" data-transition-action="deprecate">
-                            <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Deprecate
-                        </button>
-                    ` : ''}
-
-                    ${canWrite && docStatus !== 'archived' ? `
-                        <button type="button" class="btn btn-danger btn-sm" data-dh-action="archive-doc">
-                            <i class="fa-solid fa-box-archive" aria-hidden="true"></i> Archive
-                        </button>
-                    ` : ''}
-
-                    ${canWrite && docStatus === 'archived' ? `
-                        <button type="button" class="btn btn-primary btn-sm" data-dh-action="restore-doc">
-                            <i class="fa-solid fa-trash-arrow-up" aria-hidden="true"></i> Restore to Draft
-                        </button>
-                    ` : ''}
+                        ${canWrite && docStatus === 'archived' ? `
+                            <button type="button" class="btn btn-primary btn-sm" data-dh-action="restore-doc">
+                                <i class="fa-solid fa-trash-arrow-up" aria-hidden="true"></i> Restore to Draft
+                            </button>
+                        ` : ''}
+                    </div>
                 </div>
             </div>
 
@@ -1033,6 +1289,20 @@ function renderSidebarListHtml(filteredDocs) {
     }
 
     if (filteredDocs.length === 0) {
+        const totalDocs = Array.isArray(state.documents) ? state.documents.length : 0;
+        const hasActiveFilters = Boolean(
+            state.filters.q.trim() ||
+            state.filters.scope ||
+            state.filters.docRole ||
+            state.filters.sourceId ||
+            state.filters.language ||
+            state.filters.folderPath ||
+            (state.filters.status && state.filters.status !== 'all') ||
+            state.viewMode !== 'explorer'
+        );
+        if (totalDocs === 0 && !hasActiveFilters) {
+            return `<div class="placeholder-item dh-onboarding-empty">Chưa có tài liệu nào trong dự án này. Hãy nhấn <strong>'Tải tài liệu lên'</strong> để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm.</div>`;
+        }
         return '<div class="placeholder-item">No documents match the active filters.</div>';
     }
 
@@ -1046,6 +1316,7 @@ function renderSidebarListHtml(filteredDocs) {
 
 function renderMainView() {
     if (!hostContainer) return;
+    injectDocHubStyles();
 
     const isPortal = PBWorkbench.isPortalOnly();
     const canWrite = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
@@ -1089,10 +1360,10 @@ function renderMainView() {
             <div class="dh-header-actions">
                 ${canWrite ? `
                     <button type="button" class="btn btn-primary btn-sm" data-dh-action="open-upload-new">
-                        <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Upload Document
+                        <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Tải tài liệu lên
                     </button>
                     <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-batch-upload">
-                        <i class="fa-solid fa-file-zipper" aria-hidden="true"></i> Batch Upload
+                        <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Nạp RAG (File / Folder)
                     </button>
                 ` : ''}
                 ${canPolicy ? `
@@ -1413,6 +1684,7 @@ function getActionDialog() {
 }
 
 function openUploadModal({ isNewVersion = false } = {}) {
+    injectDocHubStyles();
     const dialog = getActionDialog();
     const doc = isNewVersion ? (getActiveVersionRecord() || state.selectedDocMeta || {}) : {};
     const curVersion = isNewVersion ? (state.selectedVersion || doc.version || 'v1') : '';
@@ -1421,11 +1693,16 @@ function openUploadModal({ isNewVersion = false } = {}) {
     const effRole = isNewVersion ? (doc.doc_role || 'general') : 'general';
     const effLang = isNewVersion ? (doc.language || 'en') : 'en';
     const effFolder = isNewVersion ? normalizeFolderPath(doc.folder_path) : '/';
+    const effTitle = isNewVersion ? (doc.title || '') : '';
+    const versionBadgeText = isNewVersion ? `${state.selectedDocKey} @ ${curVersion || 'v1'}` : '';
 
     dialog.innerHTML = `
         <div class="doc-diff-header">
-            <h3><i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> ${isNewVersion ? `Upload New Version for ${esc(state.selectedDocKey)}` : 'Upload Versioned Document'}</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="dhCloseModalBtn">Close</button>
+            <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <h3><i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> ${isNewVersion ? `Tải phiên bản mới cho ${esc(state.selectedDocKey)}` : 'Tải tài liệu lên (Upload Versioned Document)'}</h3>
+                ${versionBadgeText ? `<span class="status-tag info code-font">${esc(versionBadgeText)}</span>` : ''}
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="dhCloseModalBtn">Đóng</button>
         </div>
         <div id="dhUploadConflictBanner" class="alert-banner alert-warning" hidden>
             <div class="alert-banner-body">
@@ -1439,72 +1716,96 @@ function openUploadModal({ isNewVersion = false } = {}) {
         </div>
         <form id="dhUploadForm" class="stack-form">
             <div class="form-group">
-                <label for="dhUpFile">Document File (PDF, DOCX, XLSX, PPTX, MD, TXT, CSV, Image)</label>
-                <input type="file" id="dhUpFile" required accept=".pdf,.docx,.xlsx,.xls,.pptx,.csv,.txt,.md,.png,.jpg,.jpeg">
-            </div>
-            <div class="ai-settings-row">
-                <div class="form-group">
-                    <label for="dhUpDocKey">Document Key (doc_key)</label>
-                    <input type="text" id="dhUpDocKey" value="${esc(isNewVersion ? state.selectedDocKey : '')}" placeholder="e.g. payment-srs (auto if blank)" pattern="[a-z0-9][a-z0-9_-]{0,127}">
-                </div>
-                <div class="form-group">
-                    <label for="dhUpDocVersion">Explicit Version (Optional)</label>
-                    <input type="text" id="dhUpDocVersion" placeholder="Auto-increment (or e.g. v2)">
-                </div>
-            </div>
-            <div class="ai-settings-row">
-                <div class="form-group">
-                    <label for="dhUpBaseVersion">Base Version</label>
-                    <input type="text" id="dhUpBaseVersion" value="${esc(curVersion)}" placeholder="e.g. v1">
-                </div>
-                <div class="form-group">
-                    <label for="dhUpExpectedParent">Expected Parent Version (Optimistic Lock)</label>
-                    <input type="text" id="dhUpExpectedParent" value="${esc(curVersion)}" placeholder="Prevents stale overwrite">
+                <label for="dhUpFile">Tệp tài liệu (PDF, DOCX, XLSX, PPTX, MD, TXT)</label>
+                <div id="dhUpDropzone" class="dh-dropzone" role="button" tabindex="0" aria-label="Kéo thả tệp vào đây hoặc nhấn để chọn tệp">
+                    <input type="file" id="dhUpFile" class="dh-dropzone-input" accept=".pdf,.docx,.xlsx,.xls,.pptx,.csv,.txt,.md,.png,.jpg,.jpeg">
+                    <i class="fa-solid fa-cloud-arrow-up dh-dropzone-icon" aria-hidden="true"></i>
+                    <div class="dh-dropzone-title" id="dhUpDropzoneTitle">Kéo &amp; thả tệp vào đây, hoặc nhấn để chọn từ máy</div>
+                    <div class="dh-dropzone-hint">Hỗ trợ PDF, DOCX, XLSX, PPTX, MD, TXT</div>
+                    <div id="dhUpFilePreview" class="dh-dropzone-file-pill" hidden>
+                        <i class="fa-regular fa-file-lines" aria-hidden="true"></i>
+                        <span class="dh-dropzone-file-name" id="dhUpFileName"></span>
+                        <span class="mono-num field-hint" id="dhUpFileSize"></span>
+                    </div>
                 </div>
             </div>
             <div class="ai-settings-row">
                 <div class="form-group">
-                    <label for="dhUpScope">Scope</label>
-                    <select id="dhUpScope">
-                        <option value="source"${effScope === 'source' ? ' selected' : ''}>source</option>
-                        <option value="project_shared"${effScope === 'project_shared' ? ' selected' : ''}>project_shared</option>
-                    </select>
+                    <label for="dhUpTitle">Tên tài liệu (Title)</label>
+                    <input type="text" id="dhUpTitle" value="${esc(effTitle)}" placeholder="VD: Đặc tả nghiệp vụ (tự điền theo tên tệp)">
                 </div>
                 <div class="form-group">
-                    <label for="dhUpRole">Document Role</label>
+                    <label for="dhUpRole">Loại tài liệu (Doc Role)</label>
                     <select id="dhUpRole">
                         ${DOC_ROLES.map(r => `<option value="${esc(r)}"${effRole === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
                     </select>
                 </div>
             </div>
-            <div class="ai-settings-row">
-                <div class="form-group">
-                    <label for="dhUpSourceId">Source ID</label>
-                    <input type="text" id="dhUpSourceId" value="${esc(effSource)}" placeholder="__default__ or __shared__">
-                </div>
-                <div class="form-group">
-                    <label for="dhUpFolder">Folder Path</label>
-                    <input type="text" id="dhUpFolder" value="${esc(effFolder)}" placeholder="/specs/payments">
-                </div>
+            <div class="form-group">
+                <label for="dhUpSummary">Ghi chú thay đổi (Change Summary)</label>
+                <input type="text" id="dhUpSummary" value="" placeholder="Mô tả ngắn gọn nội dung hoặc thay đổi ở phiên bản này">
             </div>
-            <div class="ai-settings-row">
-                <div class="form-group">
-                    <label for="dhUpLang">Language</label>
-                    <select id="dhUpLang">
-                        <option value="en"${effLang === 'en' ? ' selected' : ''}>en</option>
-                        <option value="vi"${effLang === 'vi' ? ' selected' : ''}>vi</option>
-                        <option value="ja"${effLang === 'ja' ? ' selected' : ''}>ja</option>
-                    </select>
+
+            <details class="pb-advanced-disclosure" id="dhUpAdvancedDetails">
+                <summary>
+                    <span class="pb-disclosure-title">Tùy chọn nâng cao (Doc Key, Versioning &amp; Multi-Source)</span>
+                    ${versionBadgeText ? `<span class="status-tag info code-font pb-disclosure-hint">${esc(versionBadgeText)}</span>` : '<span class="pb-disclosure-hint">Mặc định tự động</span>'}
+                </summary>
+                <div class="stack-form">
+                    <div class="ai-settings-row">
+                        <div class="form-group">
+                            <label for="dhUpDocKey">Document Key (doc_key)</label>
+                            <input type="text" id="dhUpDocKey" value="${esc(isNewVersion ? state.selectedDocKey : '')}" placeholder="e.g. payment-srs (auto if blank)" pattern="[a-z0-9][a-z0-9_-]{0,127}">
+                        </div>
+                        <div class="form-group">
+                            <label for="dhUpDocVersion">Explicit Version (Optional)</label>
+                            <input type="text" id="dhUpDocVersion" placeholder="Auto-increment (or e.g. v2)">
+                        </div>
+                    </div>
+                    <div class="ai-settings-row">
+                        <div class="form-group">
+                            <label for="dhUpBaseVersion">Base Version</label>
+                            <input type="text" id="dhUpBaseVersion" value="${esc(curVersion)}" placeholder="e.g. v1">
+                        </div>
+                        <div class="form-group">
+                            <label for="dhUpExpectedParent">Expected Parent Version (Optimistic Lock)</label>
+                            <input type="text" id="dhUpExpectedParent" value="${esc(curVersion)}" placeholder="Prevents stale overwrite">
+                        </div>
+                    </div>
+                    <div class="ai-settings-row">
+                        <div class="form-group">
+                            <label for="dhUpScope">Scope</label>
+                            <select id="dhUpScope">
+                                <option value="source"${effScope === 'source' ? ' selected' : ''}>source</option>
+                                <option value="project_shared"${effScope === 'project_shared' ? ' selected' : ''}>project_shared</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="dhUpSourceId">Source ID</label>
+                            <input type="text" id="dhUpSourceId" value="${esc(effSource)}" placeholder="__default__ or __shared__">
+                        </div>
+                    </div>
+                    <div class="ai-settings-row">
+                        <div class="form-group">
+                            <label for="dhUpFolder">Folder Path</label>
+                            <input type="text" id="dhUpFolder" value="${esc(effFolder)}" placeholder="/specs/payments">
+                        </div>
+                        <div class="form-group">
+                            <label for="dhUpLang">Language</label>
+                            <select id="dhUpLang">
+                                <option value="en"${effLang === 'en' ? ' selected' : ''}>en</option>
+                                <option value="vi"${effLang === 'vi' ? ' selected' : ''}>vi</option>
+                                <option value="ja"${effLang === 'ja' ? ' selected' : ''}>ja</option>
+                            </select>
+                        </div>
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="dhUpSummary">Change Summary</label>
-                    <input type="text" id="dhUpSummary" value="" placeholder="Describe what changed in this version">
-                </div>
-            </div>
+            </details>
+
             <div class="dialog-actions">
-                <button type="button" class="btn btn-secondary" id="dhCancelUploadBtn">Cancel</button>
+                <button type="button" class="btn btn-secondary" id="dhCancelUploadBtn">Hủy</button>
                 <button type="submit" class="btn btn-primary" id="dhSubmitUploadBtn">
-                    <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Upload &amp; Version
+                    <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Tải lên &amp; Lưu phiên bản
                 </button>
             </div>
         </form>
@@ -1513,13 +1814,87 @@ function openUploadModal({ isNewVersion = false } = {}) {
     dialog.querySelector('#dhCloseModalBtn').addEventListener('click', () => dialog.close());
     dialog.querySelector('#dhCancelUploadBtn').addEventListener('click', () => dialog.close());
 
+    const dropzone = dialog.querySelector('#dhUpDropzone');
+    const fileInput = dialog.querySelector('#dhUpFile');
+    const filePreview = dialog.querySelector('#dhUpFilePreview');
+    const fileNameEl = dialog.querySelector('#dhUpFileName');
+    const fileSizeEl = dialog.querySelector('#dhUpFileSize');
+    const dropTitleEl = dialog.querySelector('#dhUpDropzoneTitle');
+    const titleInput = dialog.querySelector('#dhUpTitle');
+
+    let selectedFile = null;
+    let titleManuallyEdited = Boolean(effTitle.trim());
+
+    titleInput?.addEventListener('input', (e) => {
+        titleManuallyEdited = e.target.value.trim().length > 0;
+    });
+
+    const applySelectedFile = (file) => {
+        if (!file) return;
+        selectedFile = file;
+        dropzone?.classList.add('is-has-file');
+        if (dropTitleEl) dropTitleEl.textContent = 'Đã chọn tệp — nhấn hoặc kéo tệp khác để thay đổi';
+        if (fileNameEl) fileNameEl.textContent = file.name;
+        if (fileSizeEl) fileSizeEl.textContent = `(${formatFileSize(file.size)})`;
+        if (filePreview) filePreview.hidden = false;
+        if (titleInput && (!titleInput.value.trim() || !titleManuallyEdited)) {
+            const derived = deriveTitleFromFilename(file.name);
+            if (derived) titleInput.value = derived;
+        }
+    };
+
+    dropzone?.addEventListener('click', (e) => {
+        if (e.target === fileInput) return;
+        fileInput?.click();
+    });
+    dropzone?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            fileInput?.click();
+        }
+    });
+    ['dragenter', 'dragover'].forEach((evtName) => {
+        dropzone?.addEventListener(evtName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropzone.classList.add('is-dragover');
+        });
+    });
+    dropzone?.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!dropzone.contains(e.relatedTarget)) {
+            dropzone.classList.remove('is-dragover');
+        }
+    });
+    dropzone?.addEventListener('drop', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove('is-dragover');
+        const f = e.dataTransfer?.files?.[0];
+        if (!f) return;
+        try {
+            if (typeof DataTransfer !== 'undefined' && fileInput) {
+                const dt = new DataTransfer();
+                dt.items.add(f);
+                fileInput.files = dt.files;
+            }
+        } catch (_) {
+            // Fallback uses selectedFile closure
+        }
+        applySelectedFile(f);
+    });
+    fileInput?.addEventListener('change', () => {
+        const f = fileInput.files?.[0];
+        if (f) applySelectedFile(f);
+    });
+
     const form = dialog.querySelector('#dhUploadForm');
     form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const fileInput = dialog.querySelector('#dhUpFile');
-        const file = fileInput?.files?.[0];
+        const file = fileInput?.files?.[0] || selectedFile;
         if (!file) {
-            PBWorkbench.showToast('Please choose a file to upload.', 'warning');
+            PBWorkbench.showToast('Vui lòng chọn hoặc kéo thả tệp cần tải lên.', 'warning');
             return;
         }
 
@@ -1534,6 +1909,7 @@ function openUploadModal({ isNewVersion = false } = {}) {
             const v = dialog.querySelector(`#${id}`)?.value?.trim();
             if (v) fd.append(name, v);
         };
+        setOpt('title', 'dhUpTitle');
         setOpt('doc_key', 'dhUpDocKey');
         setOpt('doc_version', 'dhUpDocVersion');
         setOpt('base_version', 'dhUpBaseVersion');
@@ -1552,6 +1928,8 @@ function openUploadModal({ isNewVersion = false } = {}) {
                 const banner = dialog.querySelector('#dhUploadConflictBanner');
                 dialog.querySelector('#dhUploadConflictMsg').textContent = msg;
                 banner.hidden = false;
+                const advDetails = dialog.querySelector('#dhUpAdvancedDetails');
+                if (advDetails) advDetails.open = true;
                 dialog.querySelector('#dhConflictDiffBtn').onclick = () => {
                     const dk = dialog.querySelector('#dhUpDocKey').value.trim() || state.selectedDocKey;
                     if (dk) {
@@ -1588,6 +1966,7 @@ function openUploadModal({ isNewVersion = false } = {}) {
             state.selectedVersion = data.doc_version;
             state.selectedSourceId = data.source_id || dialog.querySelector('#dhUpSourceId').value.trim() || '__default__';
             await loadDocuments({ preserveSelection: true });
+            notifyDocsChanged();
         } catch (err) {
             PBWorkbench.showToast(err?.message || 'Upload failed.', 'error');
             submitBtn.disabled = false;
@@ -1597,18 +1976,129 @@ function openUploadModal({ isNewVersion = false } = {}) {
     dialog.showModal();
 }
 
-function openBatchUploadModal() {
+const _RAG_ALLOWED_EXTS = new Set([
+    '.md', '.txt', '.csv', '.json', '.yaml', '.yml',
+    '.pdf', '.docx', '.xlsx', '.pptx',
+    '.png', '.jpg', '.jpeg', '.webp', '.xml', '.zip'
+]);
+const _RAG_DOC_EXTS = new Set(['.md', '.txt', '.pdf', '.docx', '.pptx', '.xlsx']);
+const _RAG_DATA_EXTS = new Set(['.json', '.yaml', '.yml', '.csv', '.xml']);
+const _RAG_SKIP_SEGMENTS = new Set([
+    '.git', '.svn', '.hg', 'node_modules', '.venv', 'venv', '__pycache__',
+    'dist', 'build', 'bin', 'obj', '.projectbrain', '.pytest_cache',
+    '.mypy_cache', '.ruff_cache', '.next', '.nuxt', 'target', 'coverage'
+]);
+
+function _formatFileBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function _getFileExtLower(name) {
+    const str = String(name || '');
+    const idx = str.lastIndexOf('.');
+    return idx >= 0 ? str.slice(idx).toLowerCase() : '(none)';
+}
+
+function _shouldSkipBrowserRelPath(relPath) {
+    const parts = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        if (seg.startsWith('.')) return true;
+        if (i < parts.length - 1 && _RAG_SKIP_SEGMENTS.has(seg)) return true;
+    }
+    return false;
+}
+
+function openBatchUploadModal(options = {}) {
+    injectDocHubStyles();
     const dialog = getActionDialog();
+    const initialMode = options?.defaultTab === 'folder' ? 'folder' : 'upload';
+    const initialFolderPath = String(options?.folderPath || '').trim();
+    const sourceQuickHints = (state.sources || [])
+        .map((s) => s?.metadata?.workspace_path || s?.workspace_subpath || '')
+        .map((p) => String(p || '').trim())
+        .filter((p, idx, arr) => p && p !== '.' && arr.indexOf(p) === idx);
+
+    const modalState = {
+        mode: initialMode, // 'upload' | 'folder'
+        uploadItems: [],   // { id, file, relative_path, filename, ext, size_bytes, supported, selected }
+        folderRoot: initialFolderPath,
+        folderItems: [],   // { id, relative_path, filename, ext, size_bytes, supported, exceeds_limit, is_empty, selected }
+        folderMeta: null,
+        scanning: false,
+        filterText: ''
+    };
+
     dialog.innerHTML = `
         <div class="doc-diff-header">
-            <h3><i class="fa-solid fa-file-zipper" aria-hidden="true"></i> Batch Upload Documents (Multi-file or ZIP)</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="dhBatchClose">Close</button>
+            <h3><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Phân tách dữ liệu &amp; Tạo RAG (Upload hoặc Quét Folder)</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="dhBatchClose">Đóng</button>
         </div>
+        <div class="dh-rag-tabs" role="tablist" aria-label="Chế độ nạp dữ liệu RAG">
+            <button type="button" role="tab" class="dh-rag-tab" data-rag-mode="upload">
+                <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> 1. Upload trực tiếp (Files / ZIP / Thư mục)
+            </button>
+            <button type="button" role="tab" class="dh-rag-tab" data-rag-mode="folder">
+                <i class="fa-solid fa-folder-open" aria-hidden="true"></i> 2. Chỉ định Folder có sẵn (Server / Workspace)
+            </button>
+        </div>
+
         <form id="dhBatchForm" class="stack-form">
-            <div class="form-group">
-                <label for="dhBatchFiles">Select multiple files or a single .zip archive</label>
-                <input type="file" id="dhBatchFiles" multiple required accept=".zip,.pdf,.docx,.xlsx,.xls,.pptx,.csv,.txt,.md,.png,.jpg,.jpeg">
+            <div id="dhRagUploadPane" class="dh-rag-pane">
+                <div class="dh-rag-pick-row">
+                    <label class="btn btn-secondary btn-sm dh-file-trigger">
+                        <i class="fa-solid fa-file-circle-plus" aria-hidden="true"></i> Chọn nhiều file / .zip
+                        <input type="file" id="dhBatchFiles" multiple hidden accept=".zip,.pdf,.docx,.xlsx,.xls,.pptx,.csv,.txt,.md,.json,.yaml,.yml,.xml,.png,.jpg,.jpeg,.webp">
+                    </label>
+                    <label class="btn btn-secondary btn-sm dh-file-trigger">
+                        <i class="fa-solid fa-folder-tree" aria-hidden="true"></i> Chọn thư mục từ máy
+                        <input type="file" id="dhBatchDirFiles" webkitdirectory directory multiple hidden>
+                    </label>
+                    <span class="description-text" style="margin:0;font-size:0.8rem;">
+                        Sau khi chọn, tick bỏ bớt file không cần thiết trước khi phân tách tạo RAG.
+                    </span>
+                </div>
             </div>
+
+            <div id="dhRagFolderPane" class="dh-rag-pane" hidden>
+                <div class="form-group">
+                    <label for="dhScanFolderPath">Đường dẫn thư mục có sẵn trên máy chủ / workspace</label>
+                    <div class="dh-rag-scan-bar">
+                        <input type="text" id="dhScanFolderPath" class="code-font" value="${esc(initialFolderPath)}" placeholder="VD: . hoặc /home/user/projects/emr-docs">
+                        <button type="button" class="btn btn-primary btn-sm" id="dhBtnScanFolder">
+                            <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Quét thư mục
+                        </button>
+                    </div>
+                    ${sourceQuickHints.length > 0 ? `
+                        <div class="dh-rag-hints">
+                            <span>Gợi ý nhanh:</span>
+                            ${sourceQuickHints.map((p) => `<button type="button" class="btn-chip" data-scan-hint="${esc(p)}">${esc(p)}</button>`).join('')}
+                        </div>
+                    ` : ''}
+                    <label class="pcop-check-label" style="margin-top:0.4rem;">
+                        <input type="checkbox" id="dhScanRecursive" checked>
+                        <span>Quét đệ quy thư mục con (tự bỏ qua <code class="code-font">.git</code>, <code class="code-font">node_modules</code>, <code class="code-font">.venv</code>, <code class="code-font">bin</code>, <code class="code-font">obj</code>)</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="dh-rag-selector-box">
+                <div class="dh-rag-selector-toolbar">
+                    <input type="search" id="dhRagFilterInput" placeholder="Lọc theo tên hoặc đường dẫn file..." value="">
+                    <div class="dh-rag-quick-ticks">
+                        <button type="button" class="btn btn-secondary btn-xs" id="dhTickAllValid">Tick tất cả hợp lệ</button>
+                        <button type="button" class="btn btn-secondary btn-xs" id="dhTickDocsOnly">Docs (.md/.pdf/.docx)</button>
+                        <button type="button" class="btn btn-secondary btn-xs" id="dhTickDataOnly">Data (.json/.yaml/.csv)</button>
+                        <button type="button" class="btn btn-secondary btn-xs" id="dhUntickAll">Bỏ chọn hết</button>
+                    </div>
+                </div>
+                <div id="dhRagSelectorSummary" class="dh-rag-selector-summary"></div>
+                <div id="dhRagFileList" class="dh-rag-file-list"></div>
+            </div>
+
             <div class="ai-settings-row">
                 <div class="form-group">
                     <label for="dhBatchScope">Scope</label>
@@ -1621,14 +2111,25 @@ function openBatchUploadModal() {
                     <label for="dhBatchSource">Source ID</label>
                     <input type="text" id="dhBatchSource" value="${esc(state.sourceId || '__default__')}">
                 </div>
+                <div class="form-group">
+                    <label for="dhBatchDocRole">Doc Role</label>
+                    <select id="dhBatchDocRole">
+                        <option value="general">general</option>
+                        <option value="spec">spec</option>
+                        <option value="architecture">architecture</option>
+                        <option value="guide">guide</option>
+                        <option value="api_contract">api_contract</option>
+                        <option value="policy">policy</option>
+                    </select>
+                </div>
             </div>
             <div class="ai-settings-row">
                 <div class="form-group">
-                    <label for="dhBatchFolder">Target Folder Path</label>
+                    <label for="dhBatchFolder">Thư mục đích trong Document Hub</label>
                     <input type="text" id="dhBatchFolder" value="/" placeholder="/specs">
                 </div>
                 <div class="form-group">
-                    <label for="dhBatchInitialStatus">Initial Status</label>
+                    <label for="dhBatchInitialStatus">Trạng thái ban đầu</label>
                     <select id="dhBatchInitialStatus">
                         <option value="">Policy Default (Recommended)</option>
                         <option value="draft">draft</option>
@@ -1636,40 +2137,282 @@ function openBatchUploadModal() {
                     </select>
                 </div>
             </div>
+            <label class="pcop-check-label">
+                <input type="checkbox" id="dhPreserveSubfolders" checked>
+                <span>Giữ nguyên cấu trúc thư mục con vào Document Hub (VD: <code class="code-font">/specs/billing/...</code>)</span>
+            </label>
+
             <div id="dhBatchResults" class="dh-batch-results" hidden></div>
             <div class="dialog-actions">
-                <button type="button" class="btn btn-secondary" id="dhBatchCancel">Cancel</button>
-                <button type="submit" class="btn btn-primary" id="dhBatchSubmit">
-                    <i class="fa-solid fa-upload" aria-hidden="true"></i> Start Batch Upload
+                <button type="button" class="btn btn-secondary" id="dhBatchCancel">Hủy</button>
+                <button type="submit" class="btn btn-primary" id="dhBatchSubmit" disabled>
+                    <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Phân tách &amp; Tạo RAG (<span id="dhBatchSubmitCount">0</span>)
                 </button>
             </div>
         </form>
     `;
+
+    const uploadPane = dialog.querySelector('#dhRagUploadPane');
+    const folderPane = dialog.querySelector('#dhRagFolderPane');
+    const tabBtns = dialog.querySelectorAll('.dh-rag-tab');
+    const summaryEl = dialog.querySelector('#dhRagSelectorSummary');
+    const listEl = dialog.querySelector('#dhRagFileList');
+    const submitBtn = dialog.querySelector('#dhBatchSubmit');
+    const submitCountEl = dialog.querySelector('#dhBatchSubmitCount');
+
+    function getActiveItems() {
+        return modalState.mode === 'folder' ? modalState.folderItems : modalState.uploadItems;
+    }
+
+    function renderSelector() {
+        tabBtns.forEach((btn) => {
+            const isActive = btn.getAttribute('data-rag-mode') === modalState.mode;
+            btn.classList.toggle('active', isActive);
+            btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        });
+        uploadPane.hidden = modalState.mode !== 'upload';
+        folderPane.hidden = modalState.mode !== 'folder';
+
+        const items = getActiveItems();
+        const needle = modalState.filterText.trim().toLowerCase();
+        const visible = needle
+            ? items.filter((it) => it.relative_path.toLowerCase().includes(needle) || it.ext.includes(needle))
+            : items;
+        const selectedValid = items.filter((it) => it.selected && it.supported && !it.exceeds_limit);
+        const validCount = items.filter((it) => it.supported && !it.exceeds_limit).length;
+
+        submitCountEl.textContent = String(selectedValid.length);
+        submitBtn.disabled = selectedValid.length === 0 || modalState.scanning;
+
+        if (modalState.scanning) {
+            summaryEl.innerHTML = `<span class="status-tag info"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang quét danh sách tệp...</span>`;
+            listEl.innerHTML = '<div class="placeholder-item" style="padding:1rem;">Đang đọc cây thư mục...</div>';
+            return;
+        }
+
+        if (items.length === 0) {
+            summaryEl.innerHTML = modalState.mode === 'folder'
+                ? '<span class="description-text" style="margin:0;font-size:0.8rem;">Nhập đường dẫn thư mục rồi bấm <strong>Quét thư mục</strong> để xem danh sách tệp.</span>'
+                : '<span class="description-text" style="margin:0;font-size:0.8rem;">Chọn nhiều tệp, file <code>.zip</code>, hoặc một thư mục từ máy của bạn để tick chọn phân tách RAG.</span>';
+            listEl.innerHTML = '<div class="placeholder-item" style="padding:1rem;">Chưa có tệp nào được nạp vào danh sách chọn.</div>';
+            return;
+        }
+
+        summaryEl.innerHTML = `
+            <span class="status-tag info mono-num">Đã tick: ${esc(selectedValid.length)} / ${esc(validCount)} hợp lệ (Tổng ${esc(items.length)} tệp)</span>
+            ${modalState.folderMeta?.truncated && modalState.mode === 'folder' ? '<span class="status-tag warning">Đạt giới hạn quét tối đa</span>' : ''}
+        `;
+
+        listEl.innerHTML = visible.map((it) => {
+            const disabledAttr = (!it.supported || it.exceeds_limit) ? 'disabled' : '';
+            const statusHtml = it.exceeds_limit
+                ? '<span class="status-tag danger">Quá giới hạn MB</span>'
+                : (it.is_empty
+                    ? '<span class="status-tag warning">Tệp rỗng</span>'
+                    : (it.supported
+                        ? '<span class="status-tag success">Hỗ trợ RAG</span>'
+                        : '<span class="status-tag muted">Không hỗ trợ</span>'));
+            return `
+                <label class="dh-rag-file-row${(!it.supported || it.exceeds_limit) ? ' is-disabled' : ''}">
+                    <input type="checkbox" class="dh-rag-file-cb" data-item-id="${esc(it.id)}" ${it.selected && !disabledAttr ? 'checked' : ''} ${disabledAttr}>
+                    <span class="dh-rag-file-path code-font" title="${esc(it.relative_path)}">${esc(it.relative_path)}</span>
+                    <span class="status-tag muted mono-num">${esc(it.ext)}</span>
+                    <span class="dh-rag-file-size mono-num">${esc(_formatFileBytes(it.size_bytes))}</span>
+                    ${statusHtml}
+                </label>
+            `;
+        }).join('');
+    }
+
+    tabBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const nextMode = btn.getAttribute('data-rag-mode');
+            if (nextMode === 'upload' || nextMode === 'folder') {
+                modalState.mode = nextMode;
+                renderSelector();
+            }
+        });
+    });
+
+    function appendBrowserFiles(fileList) {
+        const added = Array.from(fileList || []);
+        const byKey = new Map(modalState.uploadItems.map((it) => [it.relative_path, it]));
+        added.forEach((f, i) => {
+            const rel = (f.webkitRelativePath && f.webkitRelativePath.trim()) ? f.webkitRelativePath.trim() : f.name;
+            if (_shouldSkipBrowserRelPath(rel)) return;
+            const ext = _getFileExtLower(f.name);
+            const supported = _RAG_ALLOWED_EXTS.has(ext);
+            const isEmpty = Number(f.size || 0) === 0;
+            byKey.set(rel, {
+                id: `up_${byKey.size}_${i}`,
+                file: f,
+                relative_path: rel,
+                filename: f.name,
+                ext,
+                size_bytes: f.size || 0,
+                supported,
+                exceeds_limit: false,
+                is_empty: isEmpty,
+                selected: supported && !isEmpty
+            });
+        });
+        modalState.uploadItems = Array.from(byKey.values());
+        renderSelector();
+    }
+
+    dialog.querySelector('#dhBatchFiles')?.addEventListener('change', (e) => {
+        appendBrowserFiles(e.target.files);
+        e.target.value = '';
+    });
+    dialog.querySelector('#dhBatchDirFiles')?.addEventListener('change', (e) => {
+        appendBrowserFiles(e.target.files);
+        e.target.value = '';
+    });
+
+    dialog.querySelectorAll('[data-scan-hint]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const inp = dialog.querySelector('#dhScanFolderPath');
+            if (inp) inp.value = btn.getAttribute('data-scan-hint') || '';
+        });
+    });
+
+    async function runFolderScan() {
+        const folderVal = (dialog.querySelector('#dhScanFolderPath')?.value || '').trim();
+        if (!folderVal) {
+            PBWorkbench.showToast('Vui lòng nhập đường dẫn thư mục cần quét.', 'warning');
+            return;
+        }
+        modalState.scanning = true;
+        renderSelector();
+        try {
+            const res = await PBWorkbench.apiJson('/sources/folder-scan', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    folder_path: folderVal,
+                    project_id: state.projectId || 'default',
+                    source_id: (dialog.querySelector('#dhBatchSource')?.value || '').trim() || null,
+                    recursive: Boolean(dialog.querySelector('#dhScanRecursive')?.checked),
+                    max_files: 500,
+                    include_unsupported: true
+                })
+            });
+            modalState.folderRoot = res.folder_path || folderVal;
+            modalState.folderMeta = res;
+            modalState.folderItems = (res.files || []).map((f, idx) => ({
+                id: `fld_${idx}`,
+                relative_path: f.relative_path,
+                filename: f.filename,
+                ext: f.ext || _getFileExtLower(f.filename),
+                size_bytes: Number(f.size_bytes || 0),
+                supported: Boolean(f.supported),
+                exceeds_limit: Boolean(f.exceeds_limit),
+                is_empty: Boolean(f.is_empty),
+                selected: Boolean(f.selected_default)
+            }));
+            PBWorkbench.showToast(`Đã quét thấy ${modalState.folderItems.length} tệp (${res.supported_count || 0} hợp lệ).`, 'info', 2500);
+        } catch (err) {
+            modalState.folderItems = [];
+            PBWorkbench.showToast(err?.message || 'Không thể quét thư mục.', 'error');
+        } finally {
+            modalState.scanning = false;
+            renderSelector();
+        }
+    }
+
+    dialog.querySelector('#dhBtnScanFolder')?.addEventListener('click', runFolderScan);
+    dialog.querySelector('#dhScanFolderPath')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            runFolderScan();
+        }
+    });
+
+    dialog.querySelector('#dhRagFilterInput')?.addEventListener('input', (e) => {
+        modalState.filterText = e.target.value || '';
+        renderSelector();
+    });
+    listEl?.addEventListener('change', (e) => {
+        const cb = e.target.closest('.dh-rag-file-cb');
+        if (!cb) return;
+        const id = cb.getAttribute('data-item-id');
+        const target = getActiveItems().find((it) => it.id === id);
+        if (target) {
+            target.selected = cb.checked;
+            renderSelector();
+        }
+    });
+
+    dialog.querySelector('#dhTickAllValid')?.addEventListener('click', () => {
+        getActiveItems().forEach((it) => { it.selected = Boolean(it.supported && !it.exceeds_limit && !it.is_empty); });
+        renderSelector();
+    });
+    dialog.querySelector('#dhTickDocsOnly')?.addEventListener('click', () => {
+        getActiveItems().forEach((it) => { it.selected = Boolean(it.supported && !it.exceeds_limit && !it.is_empty && _RAG_DOC_EXTS.has(it.ext)); });
+        renderSelector();
+    });
+    dialog.querySelector('#dhTickDataOnly')?.addEventListener('click', () => {
+        getActiveItems().forEach((it) => { it.selected = Boolean(it.supported && !it.exceeds_limit && !it.is_empty && _RAG_DATA_EXTS.has(it.ext)); });
+        renderSelector();
+    });
+    dialog.querySelector('#dhUntickAll')?.addEventListener('click', () => {
+        getActiveItems().forEach((it) => { it.selected = false; });
+        renderSelector();
+    });
 
     dialog.querySelector('#dhBatchClose').addEventListener('click', () => dialog.close());
     dialog.querySelector('#dhBatchCancel').addEventListener('click', () => dialog.close());
 
     dialog.querySelector('#dhBatchForm').addEventListener('submit', async (e) => {
         e.preventDefault();
-        const files = dialog.querySelector('#dhBatchFiles')?.files;
-        if (!files || files.length === 0) return;
+        const items = getActiveItems().filter((it) => it.selected && it.supported && !it.exceeds_limit);
+        if (items.length === 0) {
+            PBWorkbench.showToast('Vui lòng tick chọn ít nhất 1 tệp hợp lệ.', 'warning');
+            return;
+        }
 
-        const btn = dialog.querySelector('#dhBatchSubmit');
-        btn.disabled = true;
-        const fd = new FormData();
-        Array.from(files).forEach(f => fd.append('files', f));
-        fd.append('project_id', state.projectId || 'default');
-        fd.append('branch', state.branch === '%' ? 'main' : (state.branch || 'main'));
-        fd.append('scope', dialog.querySelector('#dhBatchScope').value);
+        submitBtn.disabled = true;
+        const scopeVal = dialog.querySelector('#dhBatchScope').value;
         const srcVal = dialog.querySelector('#dhBatchSource').value.trim();
-        if (srcVal) fd.append('source_id', srcVal);
-        const folderVal = dialog.querySelector('#dhBatchFolder').value.trim();
-        if (folderVal) fd.append('folder_path', folderVal);
+        const roleVal = dialog.querySelector('#dhBatchDocRole').value || 'general';
+        const folderVal = dialog.querySelector('#dhBatchFolder').value.trim() || '/';
+        const preserveSub = Boolean(dialog.querySelector('#dhPreserveSubfolders')?.checked);
         const initSt = dialog.querySelector('#dhBatchInitialStatus').value;
-        if (initSt) fd.append('initial_status', initSt);
 
         try {
-            const data = await PBWorkbench.apiJson('/sources/upload-batch', { method: 'POST', body: fd });
+            let data;
+            if (modalState.mode === 'folder') {
+                data = await PBWorkbench.apiJson('/sources/ingest-folder', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        local_folder_path: modalState.folderRoot || (dialog.querySelector('#dhScanFolderPath')?.value || '').trim(),
+                        selected_files: items.map((it) => it.relative_path),
+                        project_id: state.projectId || 'default',
+                        branch: state.branch === '%' ? 'main' : (state.branch || 'main'),
+                        source_id: srcVal || null,
+                        scope: scopeVal,
+                        doc_role: roleVal,
+                        folder_path: folderVal,
+                        preserve_subfolders: preserveSub,
+                        initial_status: initSt || null
+                    })
+                });
+            } else {
+                const fd = new FormData();
+                items.forEach((it) => fd.append('files', it.file));
+                fd.append('relative_paths', JSON.stringify(items.map((it) => it.relative_path)));
+                fd.append('preserve_subfolders', preserveSub ? 'true' : 'false');
+                fd.append('project_id', state.projectId || 'default');
+                fd.append('branch', state.branch === '%' ? 'main' : (state.branch || 'main'));
+                fd.append('scope', scopeVal);
+                fd.append('doc_role', roleVal);
+                if (srcVal) fd.append('source_id', srcVal);
+                if (folderVal) fd.append('folder_path', folderVal);
+                if (initSt) fd.append('initial_status', initSt);
+                data = await PBWorkbench.apiJson('/sources/upload-batch', { method: 'POST', body: fd });
+            }
+
             const uploaded = (data?.uploaded || []).length;
             const skipped = (data?.skipped_unchanged || []).length;
             const errors = data?.errors || [];
@@ -1677,22 +2420,27 @@ function openBatchUploadModal() {
             box.hidden = false;
             box.innerHTML = `
                 <div class="doc-diff-summary-strip">
-                    <span class="diff-badge added">Uploaded: ${esc(uploaded)}</span>
-                    <span class="diff-badge">Skipped Unchanged: ${esc(skipped)}</span>
-                    <span class="diff-badge deleted">Errors: ${esc(errors.length)}</span>
+                    <span class="diff-badge added">Đã nạp &amp; tạo RAG: ${esc(uploaded)}</span>
+                    <span class="diff-badge">Giữ nguyên (SHA khớp): ${esc(skipped)}</span>
+                    <span class="diff-badge deleted">Lỗi: ${esc(errors.length)}</span>
                 </div>
-                ${errors.length > 0 ? `<ul>${errors.map(er => `<li>${esc(typeof er === 'string' ? er : JSON.stringify(er))}</li>`).join('')}</ul>` : ''}
+                ${errors.length > 0 ? `<ul>${errors.map(er => `<li>${esc(typeof er === 'string' ? er : (er.filename ? `${er.filename}: ${er.error}` : JSON.stringify(er)))}</li>`).join('')}</ul>` : ''}
             `;
-            PBWorkbench.showToast(`Batch upload finished: ${uploaded} uploaded, ${skipped} unchanged.`, errors.length ? 'warning' : 'success');
+            PBWorkbench.showToast(`Hoàn tất phân tách RAG: ${uploaded} tệp mới, ${skipped} giữ nguyên.`, errors.length ? 'warning' : 'success');
             await loadDocuments({ preserveSelection: true });
+            notifyDocsChanged();
         } catch (err) {
-            PBWorkbench.showToast(err?.message || 'Batch upload failed.', 'error');
+            PBWorkbench.showToast(err?.message || 'Phân tách tài liệu RAG thất bại.', 'error');
         } finally {
-            btn.disabled = false;
+            renderSelector();
         }
     });
 
+    renderSelector();
     dialog.showModal();
+    if (initialMode === 'folder' && initialFolderPath) {
+        runFolderScan();
+    }
 }
 
 function openRollbackModal() {
@@ -1767,6 +2515,7 @@ function openRollbackModal() {
             );
             state.selectedVersion = data.new_version;
             await loadDocuments({ preserveSelection: true });
+            notifyDocsChanged();
         } catch (err) {
             PBWorkbench.showToast(err?.message || 'Rollback failed.', 'error');
             btn.disabled = false;
@@ -2170,6 +2919,7 @@ async function archiveCurrentDocument() {
         }
         PBWorkbench.showToast(`Archived ${state.selectedDocKey} (${state.selectedVersion}).`, 'success');
         await loadDocuments({ preserveSelection: true });
+        notifyDocsChanged();
     } catch (err) {
         PBWorkbench.showToast(err?.message || 'Archive failed.', 'error');
     }
@@ -2200,6 +2950,7 @@ async function restoreCurrentDocument() {
         PBWorkbench.showToast(`Restored ${state.selectedDocKey} to draft.`, 'success');
         state.viewMode = 'explorer';
         await loadDocuments({ preserveSelection: true });
+        notifyDocsChanged();
     } catch (err) {
         PBWorkbench.showToast(err?.message || 'Restore failed.', 'error');
     }
@@ -2483,6 +3234,28 @@ function bindContainerEvents(container) {
             state.unitLimit = Number(e.target.value) || 50;
             state.unitOffset = 0;
             await loadSelectedDocumentDetails();
+        } else if (id === 'dhResolutionMode') {
+            const mode = e.target.value;
+            const pinInput = container.querySelector('#dhPinValue');
+            const pinLabel = container.querySelector('#dhPinValueLabel');
+            const needsVal = mode === 'pinned_version' || mode === 'baseline';
+            if (pinLabel) {
+                pinLabel.textContent = mode === 'baseline' ? 'Tag Release Baseline' : 'Phiên bản ghim';
+            }
+            if (pinInput) {
+                pinInput.disabled = !needsVal;
+                if (!needsVal) {
+                    pinInput.value = '';
+                    pinInput.placeholder = 'Tự động theo chế độ mới nhất';
+                } else if (mode === 'baseline') {
+                    pinInput.placeholder = 'VD: release-2026-q4';
+                } else {
+                    pinInput.placeholder = `VD: ${state.selectedVersion || 'v1.0.0'}`;
+                    if (!pinInput.value.trim() && state.selectedVersion) {
+                        pinInput.value = state.selectedVersion;
+                    }
+                }
+            }
         } else if (id === 'dhCommentUnitFilterInput') {
             state.commentUnitFilter = e.target.value;
             renderMainView();
@@ -2664,7 +3437,12 @@ PBWorkbench.subscribeAccount(() => {
     }
 });
 
+window.PBDocHub = Object.assign(window.PBDocHub || {}, {
+    openRagIngestModal: (options) => openBatchUploadModal(options || {})
+});
+
 export default {
     init,
-    onActivate
+    onActivate,
+    openRagIngestModal: openBatchUploadModal
 };

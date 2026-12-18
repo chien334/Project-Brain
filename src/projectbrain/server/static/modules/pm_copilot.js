@@ -17,6 +17,54 @@
 import { PBWorkbench } from './workbench_bridge.js';
 
 const esc = (val) => PBWorkbench.escapeHTML(val);
+const PCOP_STYLE_ID = 'pmCopilotUxStyles';
+
+function injectCopilotStyles() {
+    if (typeof document === 'undefined' || document.getElementById(PCOP_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = PCOP_STYLE_ID;
+    style.textContent = `
+        .pcop-header-card { padding: 0.75rem 1rem; gap: 0.55rem; }
+        .pcop-search-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem;
+            align-items: center;
+        }
+        .pcop-search-input-main {
+            flex: 1 1 260px;
+            min-width: 0;
+        }
+        .pcop-search-filters-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem;
+            align-items: center;
+            width: 100%;
+            padding-top: 0.25rem;
+        }
+        .pcop-search-filters-row select {
+            flex: 1 1 180px;
+            max-width: 280px;
+        }
+        .pcop-filter-toggle-btn.has-active-filter {
+            border-color: var(--brand);
+            color: var(--brand);
+            background: var(--brand-tint);
+        }
+        .pcop-pinned-bar.is-empty {
+            padding: 0.3rem 0.65rem;
+            font-size: 0.76rem;
+        }
+        .pcop-silent-rag-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            font-weight: 600;
+        }
+    `;
+    document.head.appendChild(style);
+}
 
 const QUICK_PROMPTS = [
     'Phân tích độ lệch (gap) giữa tài liệu và source hiện tại',
@@ -62,6 +110,7 @@ const state = {
     search: {
         sourceFilter: '',
         branchFilter: 'main',
+        filtersOpen: false,
         query: '',
         loading: false,
         error: '',
@@ -81,7 +130,11 @@ const state = {
         prompt: '',
         includeSourceCode: true,
         useWorkingSet: true,
+        useStreaming: true,
+        streamingOverridden: false,
         loading: false,
+        streaming: false,
+        abortController: null,
         error: '',
         result: null,
         lastQuery: ''
@@ -93,12 +146,16 @@ const state = {
         prompt: '',
         includeSourceCode: true,
         useWorkingSet: true,
+        useStreaming: true,
+        streamingOverridden: false,
         saveAsDoc: false,
         docKey: '',
         title: '',
         folderPath: '/',
         changeSummary: '',
         loading: false,
+        streaming: false,
+        abortController: null,
         error: '',
         result: null,
         lastPrompt: ''
@@ -368,11 +425,210 @@ function resolveMountTarget(container) {
 // Data Loaders
 // =========================================================================
 
+function getDefaultStreamingEnabled() {
+    const s = state.aiSettings;
+    if (!s) return true;
+    return Boolean(s.ollama_streaming_default || s.streaming_enabled !== false);
+}
+
+function abortStream(tabKey) {
+    const slice = state[tabKey];
+    if (!slice || !slice.abortController) return;
+    slice.abortController.abort();
+}
+
+function createRenderThrottle(fn, intervalMs = 120) {
+    let timerId = null;
+    let lastRun = 0;
+    let pending = false;
+
+    const run = () => {
+        lastRun = Date.now();
+        pending = false;
+        if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+        fn();
+    };
+
+    return {
+        trigger() {
+            const elapsed = Date.now() - lastRun;
+            if (elapsed >= intervalMs) {
+                run();
+            } else if (!pending) {
+                pending = true;
+                timerId = setTimeout(run, intervalMs - elapsed);
+            }
+        },
+        flush() {
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            pending = false;
+            fn();
+        },
+        cancel() {
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            pending = false;
+        }
+    };
+}
+
+/**
+ * Consume an SSE POST endpoint (`event:` / `data:` frames across arbitrary chunks).
+ * Returns `{ fallback: true }` when endpoint is 404/405 or ReadableStream is unavailable.
+ */
+async function consumeSsePost(url, payload, { signal, onMeta, onDelta, onDone, onError } = {}) {
+    const extraAuth = typeof PBWorkbench.getAuthHeaders === 'function'
+        ? (PBWorkbench.getAuthHeaders() || {})
+        : {};
+    const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+        ...extraAuth
+    };
+
+    const res = await PBWorkbench.apiFetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify(payload),
+        signal
+    });
+
+    if (res.status === 404 || res.status === 405) {
+        return { fallback: true, status: res.status };
+    }
+
+    if (!res.ok) {
+        const message = await PBWorkbench.extractApiError(res, `HTTP ${res.status}`);
+        const err = new Error(message);
+        err.status = res.status;
+        throw err;
+    }
+
+    const contentType = String(res.headers?.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+        const jsonData = await res.json();
+        if (typeof onDone === 'function') onDone(jsonData);
+        return { fallback: false, done: true, data: jsonData };
+    }
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+        return { fallback: true, status: res.status };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    let dataLines = [];
+    let sawDone = false;
+    let sawError = false;
+
+    const dispatchEvent = (evtName, rawData) => {
+        let parsed = null;
+        try {
+            parsed = JSON.parse(rawData);
+        } catch (_) {
+            parsed = { text: rawData };
+        }
+        if (evtName === 'meta') {
+            if (typeof onMeta === 'function') onMeta(parsed);
+        } else if (evtName === 'delta') {
+            if (typeof onDelta === 'function') onDelta(parsed);
+        } else if (evtName === 'done') {
+            sawDone = true;
+            if (typeof onDone === 'function') onDone(parsed);
+        } else if (evtName === 'error') {
+            sawError = true;
+            if (typeof onError === 'function') onError(parsed);
+            const detail = parsed?.detail || parsed?.error || parsed?.message || 'Streaming error';
+            const sseErr = new Error(detail);
+            sseErr.ssePayload = parsed;
+            throw sseErr;
+        }
+    };
+
+    const processLine = (rawLine) => {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (line === '') {
+            if (dataLines.length > 0) {
+                const rawData = dataLines.join('\n');
+                const evtName = currentEvent || 'message';
+                dataLines = [];
+                currentEvent = 'message';
+                dispatchEvent(evtName, rawData);
+            } else {
+                currentEvent = 'message';
+            }
+            return;
+        }
+        if (line.startsWith(':')) return;
+        const colonIdx = line.indexOf(':');
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') {
+            currentEvent = value.trim() || 'message';
+        } else if (field === 'data') {
+            dataLines.push(value);
+        }
+    };
+
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nlIdx;
+            while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+                const line = buffer.slice(0, nlIdx);
+                buffer = buffer.slice(nlIdx + 1);
+                processLine(line);
+            }
+        }
+        buffer += decoder.decode();
+        if (buffer.length > 0) {
+            const remLines = buffer.split('\n');
+            for (const remLine of remLines) {
+                processLine(remLine);
+            }
+        }
+        if (dataLines.length > 0) {
+            processLine('');
+        }
+        return { fallback: false, done: sawDone };
+    } finally {
+        if (!sawDone && !sawError) {
+            try { await reader.cancel(); } catch (_) {}
+        }
+        try { reader.releaseLock(); } catch (_) {}
+    }
+}
+
 async function loadAiSettings() {
     state.aiSettingsLoading = true;
     try {
-        const data = await PBWorkbench.apiJson('/pm/ai-settings?probe_ollama=false', { silentAuth: true });
+        const data = await PBWorkbench.apiJson('/pm/ai-settings?probe_ollama=true', { silentAuth: true });
         state.aiSettings = data || null;
+        const defaultStream = getDefaultStreamingEnabled();
+        if (!state.qa.streamingOverridden) {
+            state.qa.useStreaming = defaultStream;
+            const qaStreamCb = rootEl?.querySelector('#pcopQaStream');
+            if (qaStreamCb) qaStreamCb.checked = defaultStream;
+        }
+        if (!state.doc.streamingOverridden) {
+            state.doc.useStreaming = defaultStream;
+            const docStreamCb = rootEl?.querySelector('#pcopDocStream');
+            if (docStreamCb) docStreamCb.checked = defaultStream;
+        }
     } catch (_) {
         // Keep previous or default pill
     } finally {
@@ -552,6 +808,7 @@ async function runUnifiedSearch() {
 }
 
 async function runQaAnalysis() {
+    if (state.qa.loading) return;
     const query = state.qa.prompt.trim();
     if (!query) {
         PBWorkbench.showToast('Vui lòng nhập câu hỏi hoặc yêu cầu phân tích.', 'warning');
@@ -563,92 +820,309 @@ async function runQaAnalysis() {
     const wsDocKeys = state.qa.useWorkingSet && Array.isArray(wbCtx.selectedDocKeys) ? wbCtx.selectedDocKeys : [];
     const effectiveDocKeys = pinnedKeys.length > 0 ? pinnedKeys : (wsDocKeys.length > 0 ? wsDocKeys : null);
 
+    const payload = {
+        project_id: state.projectId || 'default',
+        branch: getSafeBranch(state.search.branchFilter || state.branch),
+        source_id: (state.search.sourceFilter || state.sourceId) || null,
+        query,
+        doc_keys: effectiveDocKeys,
+        doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
+        include_source_code: Boolean(state.qa.includeSourceCode),
+        include_shared_docs: true,
+        use_active_working_set: Boolean(state.qa.useWorkingSet),
+        working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
+    };
+
+    const shouldStream = Boolean(state.qa.useStreaming);
+    let controller = null;
+    let throttle = null;
+    let accumulatedText = '';
+    let streamDone = false;
+
     state.qa.loading = true;
+    state.qa.streaming = shouldStream;
     state.qa.error = '';
     state.qa.lastQuery = query;
+
+    if (shouldStream) {
+        controller = new AbortController();
+        state.qa.abortController = controller;
+        state.qa.result = {
+            results: '',
+            provider_used: 'streaming',
+            provider_label: 'Đang kết nối AI...',
+            active_scope: null,
+            silent_rag: Boolean(state.aiSettings?.silent_rag)
+        };
+    }
     render();
 
     try {
-        const data = await PBWorkbench.apiJson('/pm/search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                project_id: state.projectId || 'default',
-                branch: getSafeBranch(state.search.branchFilter || state.branch),
-                source_id: (state.search.sourceFilter || state.sourceId) || null,
-                query,
-                doc_keys: effectiveDocKeys,
-                doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
-                include_source_code: Boolean(state.qa.includeSourceCode),
-                include_shared_docs: true,
-                use_active_working_set: Boolean(state.qa.useWorkingSet),
-                working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
-            })
-        });
-        state.qa.result = data || {};
+        if (shouldStream) {
+            throttle = createRenderThrottle(() => {
+                updateStreamingMarkdownDom('#pcopQaMarkdownBody', accumulatedText);
+            }, 120);
+
+            const sseRes = await consumeSsePost('/pm/search/stream', payload, {
+                signal: controller.signal,
+                onMeta: (meta) => {
+                    if (!meta || typeof meta !== 'object') return;
+                    state.qa.result = {
+                        ...(state.qa.result || {}),
+                        ...meta,
+                        results: accumulatedText
+                    };
+                    updateStreamingMetaDom('qa');
+                },
+                onDelta: (delta) => {
+                    const chunk = typeof delta?.text === 'string'
+                        ? delta.text
+                        : (typeof delta === 'string' ? delta : '');
+                    if (!chunk) return;
+                    accumulatedText += chunk;
+                    if (state.qa.result) state.qa.result.results = accumulatedText;
+                    throttle.trigger();
+                },
+                onDone: (done) => {
+                    streamDone = true;
+                    throttle?.cancel();
+                    const finalText = (done?.results !== undefined && done?.results !== null && done?.results !== '')
+                        ? String(done.results)
+                        : accumulatedText;
+                    state.qa.result = {
+                        ...(state.qa.result || {}),
+                        ...(done || {}),
+                        results: finalText
+                    };
+                }
+            });
+
+            if (sseRes.fallback) {
+                throttle.cancel();
+                state.qa.streaming = false;
+                state.qa.abortController = null;
+                state.qa.result = null;
+                render();
+                const data = await PBWorkbench.apiJson('/pm/search', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                state.qa.result = data || {};
+            } else if (!streamDone) {
+                throttle.flush();
+                state.qa.result = {
+                    ...(state.qa.result || {}),
+                    results: accumulatedText
+                };
+            }
+        } else {
+            const data = await PBWorkbench.apiJson('/pm/search', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            state.qa.result = data || {};
+        }
     } catch (err) {
-        state.qa.error = err?.message || 'Không thể thực hiện phân tích Copilot.';
+        throttle?.cancel();
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) {
+            if (state.qa.result) {
+                state.qa.result = {
+                    ...state.qa.result,
+                    results: accumulatedText || state.qa.result.results || '',
+                    stopped_by_user: true
+                };
+            }
+            PBWorkbench.showToast('Đã dừng tạo phản hồi.', 'info', 2400);
+        } else {
+            if (shouldStream && !accumulatedText) {
+                state.qa.result = null;
+            }
+            state.qa.error = err?.message || 'Không thể thực hiện phân tích Copilot.';
+        }
     } finally {
+        throttle?.cancel();
         state.qa.loading = false;
+        state.qa.streaming = false;
+        state.qa.abortController = null;
         render();
     }
 }
 
-async function runGeneratePmDoc() {
+async function runGeneratePmDoc(options = {}) {
+    if (state.doc.loading) return;
     const prompt = state.doc.prompt.trim();
     if (!prompt) {
         PBWorkbench.showToast('Vui lòng nhập yêu cầu tạo tài liệu.', 'warning');
         return;
     }
+    const continueText = (options && typeof options.continueFromText === 'string')
+        ? options.continueFromText
+        : '';
+    const isContinuation = Boolean(continueText.trim());
 
     const wbCtx = PBWorkbench.getContext();
     const { docKeys: pinnedKeys, docVersions } = getPinnedMap();
     const wsDocKeys = state.doc.useWorkingSet && Array.isArray(wbCtx.selectedDocKeys) ? wbCtx.selectedDocKeys : [];
     const effectiveDocKeys = pinnedKeys.length > 0 ? pinnedKeys : (wsDocKeys.length > 0 ? wsDocKeys : null);
 
+    const payload = {
+        project_id: state.projectId || 'default',
+        branch: getSafeBranch(state.search.branchFilter || state.branch),
+        source_id: (state.search.sourceFilter || state.sourceId) || null,
+        prompt,
+        doc_type: state.doc.templateKey || 'prd',
+        template_key: state.doc.templateKey || 'prd',
+        doc_keys: effectiveDocKeys,
+        doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
+        include_source_code: Boolean(state.doc.includeSourceCode),
+        include_shared_docs: true,
+        use_active_working_set: Boolean(state.doc.useWorkingSet),
+        working_set_id: state.doc.useWorkingSet ? (wbCtx.workingSetId || null) : null,
+        save_as_doc: Boolean(state.doc.saveAsDoc)
+    };
+    if (isContinuation) {
+        payload.continue_from_text = continueText;
+    }
+
+    if (state.doc.saveAsDoc) {
+        if (state.doc.docKey.trim()) payload.doc_key = state.doc.docKey.trim();
+        if (state.doc.title.trim()) payload.title = state.doc.title.trim();
+        payload.folder_path = state.doc.folderPath.trim() || '/';
+        payload.change_summary = state.doc.changeSummary.trim() || '';
+    }
+
+    const shouldStream = Boolean(state.doc.useStreaming);
+    let controller = null;
+    let throttle = null;
+    let accumulatedText = isContinuation ? continueText : '';
+    let streamDone = false;
+
     state.doc.loading = true;
+    state.doc.streaming = shouldStream;
     state.doc.error = '';
     state.doc.lastPrompt = prompt;
+
+    if (shouldStream) {
+        controller = new AbortController();
+        state.doc.abortController = controller;
+        state.doc.result = {
+            ...(isContinuation && state.doc.result ? state.doc.result : {}),
+            document: accumulatedText,
+            doc_type: state.doc.templateKey || 'prd',
+            provider_used: 'streaming',
+            provider_label: 'Đang kết nối AI...',
+            active_scope: isContinuation ? (state.doc.result?.active_scope || null) : null,
+            stopped_by_user: false,
+            truncated: false,
+            silent_rag: Boolean(state.aiSettings?.silent_rag)
+        };
+    }
     render();
 
     try {
-        const payload = {
-            project_id: state.projectId || 'default',
-            branch: getSafeBranch(state.search.branchFilter || state.branch),
-            source_id: (state.search.sourceFilter || state.sourceId) || null,
-            prompt,
-            doc_type: state.doc.templateKey || 'prd',
-            template_key: state.doc.templateKey || 'prd',
-            doc_keys: effectiveDocKeys,
-            doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
-            include_source_code: Boolean(state.doc.includeSourceCode),
-            include_shared_docs: true,
-            use_active_working_set: Boolean(state.doc.useWorkingSet),
-            working_set_id: state.doc.useWorkingSet ? (wbCtx.workingSetId || null) : null,
-            save_as_doc: Boolean(state.doc.saveAsDoc)
-        };
+        if (shouldStream) {
+            throttle = createRenderThrottle(() => {
+                updateStreamingMarkdownDom('#pcopDocMarkdownBody', accumulatedText);
+            }, 120);
 
-        if (state.doc.saveAsDoc) {
-            if (state.doc.docKey.trim()) payload.doc_key = state.doc.docKey.trim();
-            if (state.doc.title.trim()) payload.title = state.doc.title.trim();
-            payload.folder_path = state.doc.folderPath.trim() || '/';
-            payload.change_summary = state.doc.changeSummary.trim() || '';
+            const sseRes = await consumeSsePost('/pm/generate-doc/stream', payload, {
+                signal: controller.signal,
+                onMeta: (meta) => {
+                    if (!meta || typeof meta !== 'object') return;
+                    state.doc.result = {
+                        ...(state.doc.result || {}),
+                        ...meta,
+                        document: accumulatedText
+                    };
+                    updateStreamingMetaDom('doc');
+                },
+                onDelta: (delta) => {
+                    const chunk = typeof delta?.text === 'string'
+                        ? delta.text
+                        : (typeof delta === 'string' ? delta : '');
+                    if (!chunk) return;
+                    accumulatedText += chunk;
+                    if (state.doc.result) state.doc.result.document = accumulatedText;
+                    throttle.trigger();
+                },
+                onDone: (done) => {
+                    streamDone = true;
+                    throttle?.cancel();
+                    const finalDoc = (done?.document !== undefined && done?.document !== null && done?.document !== '')
+                        ? String(done.document)
+                        : ((done?.results !== undefined && done?.results !== null && done?.results !== '')
+                            ? String(done.results)
+                            : accumulatedText);
+                    state.doc.result = {
+                        ...(state.doc.result || {}),
+                        ...(done || {}),
+                        document: finalDoc
+                    };
+                }
+            });
+
+            if (sseRes.fallback) {
+                throttle.cancel();
+                state.doc.streaming = false;
+                state.doc.abortController = null;
+                state.doc.result = null;
+                render();
+                const data = await PBWorkbench.apiJson('/pm/generate-doc', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                state.doc.result = data || {};
+            } else if (!streamDone) {
+                throttle.flush();
+                state.doc.result = {
+                    ...(state.doc.result || {}),
+                    document: accumulatedText
+                };
+            }
+        } else {
+            const data = await PBWorkbench.apiJson('/pm/generate-doc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            state.doc.result = data || {};
         }
 
-        const data = await PBWorkbench.apiJson('/pm/generate-doc', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        state.doc.result = data || {};
-        if (data?.saved_doc) {
+        if (state.doc.result?.saved_doc) {
             PBWorkbench.showToast('Đã tạo và lưu tài liệu mới vào Document Hub.', 'success', 3500);
             loadSourcesAndDocs();
         }
     } catch (err) {
-        state.doc.error = err?.message || 'Không thể tạo tài liệu PM/BA.';
+        throttle?.cancel();
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) {
+            if (state.doc.result) {
+                state.doc.result = {
+                    ...state.doc.result,
+                    document: accumulatedText || state.doc.result.document || '',
+                    stopped_by_user: true
+                };
+            }
+            PBWorkbench.showToast('Đã dừng soạn tài liệu.', 'info', 2400);
+        } else {
+            if (shouldStream && !accumulatedText) {
+                state.doc.result = null;
+            } else if (accumulatedText && state.doc.result) {
+                state.doc.result = {
+                    ...state.doc.result,
+                    document: accumulatedText,
+                    truncated: true
+                };
+            }
+            state.doc.error = err?.message || 'Không thể tạo tài liệu PM/BA.';
+        }
     } finally {
+        throttle?.cancel();
         state.doc.loading = false;
+        state.doc.streaming = false;
+        state.doc.abortController = null;
         render();
     }
 }
@@ -957,15 +1431,32 @@ async function copyTestcasesMarkdownGherkin() {
 function renderAiPillHtml() {
     const s = state.aiSettings;
     if (!s) {
-        return `<span class="status-tag info" id="pcopActiveAiPill" title="Đang kiểm tra AI engine"><i class="fa-solid fa-microchip" aria-hidden="true"></i> Engine: Auto</span>`;
+        return `<span class="status-tag info" id="pcopActiveAiPill" title="Đang kiểm tra trạng thái mô hình AI"><i class="fa-solid fa-microchip" aria-hidden="true"></i> Engine: Đang kiểm tra</span>`;
     }
     const resolved = s.resolved_provider || 'local_rag';
-    const shortResolved = getShortProviderLabel(resolved);
     const mode = s.provider || 'auto';
+    if ((resolved === 'ollama' || mode === 'ollama') && s.ollama_reachable === false) {
+        const offlineText = s.fallback_to_local_rag !== false
+            ? 'Ollama Offline (Dự phòng Local RAG)'
+            : 'Ollama Offline';
+        const tip = `Không thể kết nối tới máy chủ Ollama (${s.ollama_url || 'localhost:11434'}). Hệ thống tự động dự phòng bằng Local RAG trên tài liệu dự án.`;
+        return `<span class="status-tag warning" id="pcopActiveAiPill" title="${esc(tip)}"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ${esc(offlineText)}</span>`;
+    }
+    const shortResolved = getShortProviderLabel(resolved);
     const text = mode === 'auto' ? `Engine: Auto (${shortResolved})` : `Engine: ${shortResolved}`;
     const cls = resolved === 'local_rag' ? 'info' : 'success';
     const title = s.resolved_label || shortResolved;
     return `<span class="status-tag ${cls}" id="pcopActiveAiPill" title="${esc(title)}"><i class="fa-solid fa-microchip" aria-hidden="true"></i> ${esc(text)}</span>`;
+}
+
+function renderSilentRagPillHtml() {
+    if (!state.aiSettings?.silent_rag) return '';
+    const tip = 'Chế độ bảo mật & tinh gọn: hệ thống tự động đối chiếu tài liệu và mã nguồn trong nền để trả lời chính xác, không hiển thị đoạn trích thô hay điểm số kỹ thuật.';
+    return `
+        <span class="status-tag info pcop-silent-rag-pill" id="pcopSilentRagPill" title="${esc(tip)}">
+            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Phân tích tài liệu ngầm (Silent RAG)
+        </span>
+    `;
 }
 
 function renderWorkingSetPillHtml() {
@@ -974,11 +1465,11 @@ function renderWorkingSetPillHtml() {
     const authCount = Number(ctx.authorizedDocsCount || 0);
     const isScoped = Boolean(ctx.workingSetId) || selectedCount > 0;
     const label = isScoped
-        ? `Working Set: ${ctx.workingSetName || 'Ad-hoc Focus'} (${selectedCount}/${authCount || selectedCount})`
-        : `Working Set: Tất cả (${authCount} docs)`;
+        ? `Working Set: ${ctx.workingSetName || 'Tập trung tạm thời'} (${selectedCount}/${authCount || selectedCount})`
+        : `Working Set: Tất cả (${authCount} tài liệu)`;
 
     return `
-        <button type="button" id="pcopWorkingSetPill" class="pcop-ws-pill ${isScoped ? 'is-scoped' : ''}" title="Nhấn để quản lý M9 Working Set">
+        <button type="button" id="pcopWorkingSetPill" class="pcop-ws-pill ${isScoped ? 'is-scoped' : ''}" title="Nhấn để chọn phạm vi tài liệu (Working Set)">
             <i class="fa-solid ${isScoped ? 'fa-bullseye' : 'fa-layer-group'}" aria-hidden="true"></i>
             <span>${esc(label)}</span>
         </button>
@@ -991,9 +1482,10 @@ function renderTopMetaOnly() {
     if (!pillWrap) return;
     pillWrap.innerHTML = `
         ${renderAiPillHtml()}
+        ${renderSilentRagPillHtml()}
         ${renderWorkingSetPillHtml()}
         <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-            <i class="fa-solid fa-sliders" aria-hidden="true"></i> AI Settings
+            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
         </a>
     `;
     pillWrap.querySelector('#pcopWorkingSetPill')?.addEventListener('click', openWorkingSetModal);
@@ -1220,37 +1712,97 @@ function renderCitationsHtml(res) {
             `;
         }).join('');
 
-    return `
-        <div class="pcop-citations-stack">
+    const silentRag = Boolean(state.aiSettings?.silent_rag || res?.silent_rag);
+    const docsSectionHtml = silentRag
+        ? ''
+        : `
             <details class="pcop-accordion" ${rawMems.length > 0 ? 'open' : ''}>
                 <summary>
                     <span><i class="fa-solid fa-file-lines" aria-hidden="true"></i> Tài liệu &amp; Phiên bản đã tham chiếu</span>
                     <span class="status-tag info mono-num">${rawMems.length}</span>
                 </summary>
                 <div class="pcop-accordion-body">${docsBody}</div>
-            </details>
-            <details class="pcop-accordion" ${graphMatches.length > 0 ? 'open' : ''}>
+            </details>`;
+
+    return `
+        <div class="pcop-citations-stack">
+            ${docsSectionHtml}
+            <details class="pcop-accordion" ${(!silentRag && graphMatches.length > 0) ? 'open' : ''}>
                 <summary>
                     <span><i class="fa-solid fa-code" aria-hidden="true"></i> Source Code &amp; Graph Symbols</span>
                     <span class="status-tag info mono-num">${graphMatches.length}</span>
                 </summary>
                 <div class="pcop-accordion-body">${graphBody}</div>
             </details>
+            ${crossRels.length > 0 ? `
             <details class="pcop-accordion">
                 <summary>
                     <span><i class="fa-solid fa-diagram-project" aria-hidden="true"></i> Liên kết Cross-Source</span>
                     <span class="status-tag muted mono-num">${crossRels.length}</span>
                 </summary>
                 <div class="pcop-accordion-body">${crossBody}</div>
-            </details>
+            </details>` : ''}
         </div>
     `;
+}
+
+function renderAnswerBadgesHtml(res, { streaming = false, docType = '' } = {}) {
+    if (!res) return '';
+    const providerBadgeText = res.provider_label
+        || (res.provider_used === 'streaming'
+            ? 'Đang kết nối AI...'
+            : `${res.provider_used || 'AI'}${res.model_used ? ` / ${res.model_used}` : ''}`);
+    const providerCls = res.provider_used === 'local_rag' || res.provider_used === 'streaming' ? 'info' : 'success';
+    return `
+        <span class="status-tag ${providerCls}">
+            <i class="fa-solid fa-robot" aria-hidden="true"></i>
+            ${esc(providerBadgeText)}
+        </span>
+        ${docType ? `<span class="status-tag muted">${esc(docType)}</span>` : ''}
+        ${streaming ? `<span class="pcop-stream-pill"><span class="pcop-stream-dot" aria-hidden="true"></span> Đang hiển thị dần...</span>` : ''}
+        ${Number(res.continuations_used || 0) > 0 ? `<span class="status-tag info mono-num">Nối tiếp x${esc(res.continuations_used)}</span>` : ''}
+        ${res.stopped_by_user ? `<span class="status-tag warning">Đã dừng</span>` : ''}
+        ${!streaming && !res.stopped_by_user && res.truncated ? `<span class="status-tag warning">Còn dang dở</span>` : ''}
+        ${typeof res.elapsed_ms === 'number' ? `<span class="status-tag muted mono-num">${esc((res.elapsed_ms / 1000).toFixed(1))}s</span>` : ''}
+        ${renderScopeSummaryHtml(res.active_scope)}
+    `;
+}
+
+function updateStreamingMarkdownDom(selector, text) {
+    if (!rootEl) return;
+    const el = rootEl.querySelector(selector);
+    if (!el) return;
+    const display = text ? text : '_Đang chờ phản hồi từ mô hình AI..._';
+    el.innerHTML = PBWorkbench.renderSafeMarkdown(display);
+}
+
+function updateStreamingMetaDom(tabKey) {
+    if (!rootEl) return;
+    if (tabKey === 'qa' && state.qa.result) {
+        const badgesEl = rootEl.querySelector('#pcopQaAnswerBadges');
+        if (badgesEl) {
+            badgesEl.innerHTML = renderAnswerBadgesHtml(state.qa.result, { streaming: state.qa.streaming });
+        }
+        const citesEl = rootEl.querySelector('#pcopQaCitationsSlot');
+        if (citesEl) {
+            citesEl.innerHTML = renderCitationsHtml(state.qa.result);
+        }
+    } else if (tabKey === 'doc' && state.doc.result) {
+        const badgesEl = rootEl.querySelector('#pcopDocAnswerBadges');
+        if (badgesEl) {
+            badgesEl.innerHTML = renderAnswerBadgesHtml(state.doc.result, {
+                streaming: state.doc.streaming,
+                docType: state.doc.result.doc_type || state.doc.templateKey
+            });
+        }
+    }
 }
 
 function renderTab1QaHtml() {
     const qa = state.qa;
     const res = qa.result;
     const answerText = res ? String(res.results ?? res.answer ?? '') : '';
+    const mdDisplay = answerText || (qa.streaming ? '_Đang chờ phản hồi từ mô hình AI..._' : '_Không có nội dung trả lời._');
 
     return `
         <div class="card pcop-panel-card">
@@ -1277,11 +1829,22 @@ function renderTab1QaHtml() {
                         <input type="checkbox" id="pcopQaUseWs" ${qa.useWorkingSet ? 'checked' : ''}>
                         <span>Áp dụng Working Set đang bật</span>
                     </label>
+                    <label class="pcop-check-label" title="Hiển thị câu trả lời từng chữ ngay khi AI đang xử lý, giúp giảm thời gian chờ đợi trên AI nội bộ.">
+                        <input type="checkbox" id="pcopQaStream" ${qa.useStreaming ? 'checked' : ''} ${qa.loading ? 'disabled' : ''}>
+                        <span>Hiển thị dần từng chữ (Streaming)</span>
+                    </label>
                 </div>
-                <button type="button" id="pcopQaSubmitBtn" class="btn btn-primary" ${qa.loading ? 'disabled' : ''}>
-                    <i class="fa-solid ${qa.loading ? 'fa-spinner fa-spin' : 'fa-paper-plane'}" aria-hidden="true"></i>
-                    ${qa.loading ? 'Đang phân tích...' : 'Phân tích & Trả lời'}
-                </button>
+                <div class="pcop-action-btns">
+                    ${qa.streaming ? `
+                        <button type="button" id="pcopQaStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng tạo phản hồi ngay để giải phóng tài nguyên AI">
+                            <i class="fa-solid fa-stop" aria-hidden="true"></i> Dừng tạo
+                        </button>
+                    ` : ''}
+                    <button type="button" id="pcopQaSubmitBtn" class="btn btn-primary" ${qa.loading ? 'disabled' : ''}>
+                        <i class="fa-solid ${qa.loading ? 'fa-spinner fa-spin' : 'fa-paper-plane'}" aria-hidden="true"></i>
+                        ${qa.streaming ? 'Đang trả lời...' : (qa.loading ? 'Đang phân tích...' : 'Phân tích & Trả lời')}
+                    </button>
+                </div>
             </div>
 
             ${qa.error ? `<div class="status-tag danger" style="margin-top:0.65rem;">${esc(qa.error)}</div>` : ''}
@@ -1290,15 +1853,11 @@ function renderTab1QaHtml() {
         ${res ? `
             <div class="card pcop-answer-card">
                 <div class="pcop-answer-head">
-                    <div class="pcop-answer-badges">
-                        <span class="status-tag ${res.provider_used === 'local_rag' ? 'info' : 'success'}">
-                            <i class="fa-solid fa-robot" aria-hidden="true"></i>
-                            ${esc(res.provider_label || `${res.provider_used || 'AI'}${res.model_used ? ` / ${res.model_used}` : ''}`)}
-                        </span>
-                        ${renderScopeSummaryHtml(res.active_scope)}
+                    <div class="pcop-answer-badges" id="pcopQaAnswerBadges">
+                        ${renderAnswerBadgesHtml(res, { streaming: qa.streaming })}
                     </div>
                     <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyQaAnswerBtn">
-                        <i class="fa-regular fa-copy" aria-hidden="true"></i> Copy Markdown
+                        <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
                     </button>
                 </div>
                 ${res.fallback_reason ? `
@@ -1307,10 +1866,10 @@ function renderTab1QaHtml() {
                         <span>Chuyển dự phòng sang Local RAG: ${esc(res.fallback_reason)}</span>
                     </div>
                 ` : ''}
-                <div class="markdown-body pcop-markdown-body">${PBWorkbench.renderSafeMarkdown(answerText || '_Không có nội dung trả lời._')}</div>
+                <div id="pcopQaMarkdownBody" class="markdown-body pcop-markdown-body${qa.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>
                 <div id="pcopQaFeedbackMount"></div>
             </div>
-            ${renderCitationsHtml(res)}
+            <div id="pcopQaCitationsSlot">${renderCitationsHtml(res)}</div>
         ` : ''}
     `;
 }
@@ -1321,6 +1880,8 @@ function renderTab2DocHtml() {
     const savedDoc = res?.saved_doc || null;
     const savedDocKey = savedDoc?.doc_key || savedDoc?.document?.doc_key || '';
     const savedDocVer = savedDoc?.version || savedDoc?.version_label || '';
+    const docText = res ? String(res.document ?? res.results ?? '') : '';
+    const mdDisplay = docText || (d.streaming ? '_Đang chờ phản hồi từ mô hình AI..._' : '');
 
     return `
         <div class="card pcop-panel-card">
@@ -1339,6 +1900,10 @@ function renderTab2DocHtml() {
                     <label class="pcop-check-label">
                         <input type="checkbox" id="pcopDocUseWs" ${d.useWorkingSet ? 'checked' : ''}>
                         <span>Áp dụng Working Set</span>
+                    </label>
+                    <label class="pcop-check-label" title="Hiển thị nội dung từng chữ ngay khi AI đang soạn thảo, giúp giảm thời gian chờ đợi trên AI nội bộ.">
+                        <input type="checkbox" id="pcopDocStream" ${d.useStreaming ? 'checked' : ''} ${d.loading ? 'disabled' : ''}>
+                        <span>Hiển thị dần từng chữ (Streaming)</span>
                     </label>
                 </div>
             </div>
@@ -1379,10 +1944,17 @@ function renderTab2DocHtml() {
                 <span class="description-text" style="margin:0;font-size:0.8rem;">
                     Tự động kế thừa tài liệu đã ghim, phiên bản cụ thể và quy tắc M8 đã duyệt.
                 </span>
-                <button type="button" id="pcopDocGenerateBtn" class="btn btn-primary" ${d.loading ? 'disabled' : ''}>
-                    <i class="fa-solid ${d.loading ? 'fa-spinner fa-spin' : 'fa-file-pen'}" aria-hidden="true"></i>
-                    ${d.loading ? 'Đang soạn tài liệu...' : 'Tạo Tài liệu PM / BA'}
-                </button>
+                <div class="pcop-action-btns">
+                    ${d.streaming ? `
+                        <button type="button" id="pcopDocStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng soạn thảo ngay để giải phóng tài nguyên AI">
+                            <i class="fa-solid fa-stop" aria-hidden="true"></i> Dừng tạo
+                        </button>
+                    ` : ''}
+                    <button type="button" id="pcopDocGenerateBtn" class="btn btn-primary" ${d.loading ? 'disabled' : ''}>
+                        <i class="fa-solid ${d.loading ? 'fa-spinner fa-spin' : 'fa-file-pen'}" aria-hidden="true"></i>
+                        ${d.streaming ? 'Đang soạn dần...' : (d.loading ? 'Đang soạn tài liệu...' : 'Tạo Tài liệu PM / BA')}
+                    </button>
+                </div>
             </div>
 
             ${d.error ? `<div class="status-tag danger" style="margin-top:0.65rem;">${esc(d.error)}</div>` : ''}
@@ -1391,16 +1963,17 @@ function renderTab2DocHtml() {
         ${res ? `
             <div class="card pcop-answer-card">
                 <div class="pcop-answer-head">
-                    <div class="pcop-answer-badges">
-                        <span class="status-tag ${res.provider_used === 'local_rag' ? 'info' : 'success'}">
-                            ${esc(res.provider_label || res.provider_used || 'Copilot')}
-                        </span>
-                        <span class="status-tag muted">${esc(res.doc_type || d.templateKey)}</span>
-                        ${renderScopeSummaryHtml(res.active_scope)}
+                    <div class="pcop-answer-badges" id="pcopDocAnswerBadges">
+                        ${renderAnswerBadgesHtml(res, { streaming: d.streaming, docType: res.doc_type || d.templateKey })}
                     </div>
                     <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+                        ${(!d.streaming && !d.loading && String(res.document || '').trim() && (res.stopped_by_user || res.truncated || d.error)) ? `
+                            <button type="button" class="btn btn-primary btn-sm" id="pcopContinueDocBtn" title="Tiếp tục sinh nối tiếp từ phần đã có">
+                                <i class="fa-solid fa-forward-step" aria-hidden="true"></i> Tiếp tục nối tiếp
+                            </button>
+                        ` : ''}
                         <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyDocMdBtn">
-                            <i class="fa-regular fa-copy" aria-hidden="true"></i> Copy Markdown
+                            <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
                         </button>
                         ${savedDocKey ? `
                             <a href="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" class="btn btn-primary btn-sm" data-route="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" data-route-link>
@@ -1409,13 +1982,19 @@ function renderTab2DocHtml() {
                         ` : ''}
                     </div>
                 </div>
+                ${res.fallback_reason ? `
+                    <div class="ai-fallback-banner" role="status" style="margin-bottom:0.75rem;">
+                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                        <span>Chuyển dự phòng sang Local RAG: ${esc(res.fallback_reason)}</span>
+                    </div>
+                ` : ''}
                 ${savedDoc ? `
                     <div class="pcop-saved-banner">
                         <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
                         <span>Đã lưu thành công vào Document Hub: <code class="code-font">${esc(savedDocKey || 'document')}</code>${savedDocVer ? ` · phiên bản <strong>${esc(savedDocVer)}</strong>` : ''}.</span>
                     </div>
                 ` : ''}
-                <div class="markdown-body pcop-markdown-body">${PBWorkbench.renderSafeMarkdown(res.document || '')}</div>
+                <div id="pcopDocMarkdownBody" class="markdown-body pcop-markdown-body${d.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>
                 <div id="pcopDocFeedbackMount"></div>
             </div>
         ` : ''}
@@ -1624,6 +2203,7 @@ function renderTab3QcHtml() {
 
 function render() {
     if (!rootEl) return;
+    injectCopilotStyles();
 
     if (PBWorkbench.isPortalOnly()) {
         rootEl.innerHTML = `<div class="card"><div class="status-tag warning">Workspace Copilot chỉ dành cho thành viên nội bộ.</div></div>`;
@@ -1636,6 +2216,11 @@ function render() {
             ? renderTab2DocHtml()
             : renderTab3QcHtml();
 
+    const hasSearchFilter = Boolean(
+        state.search.sourceFilter ||
+        (state.search.branchFilter && state.search.branchFilter !== getSafeBranch(state.branch))
+    );
+
     rootEl.innerHTML = `
         <div class="pcop-shell">
             <!-- Top Unified Context & Quick Search Strip -->
@@ -1644,34 +2229,43 @@ function render() {
                     <div>
                         <h2 class="pcop-title">
                             <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true" style="color:var(--brand);"></i>
-                            Workspace Copilot (Docs + Source + QC)
+                            Trợ lý Dự án — Workspace Copilot (Tài liệu + Source + QC)
                         </h2>
-                        <p class="description-text" style="margin:0.2rem 0 0;">
-                            Copilot · Tài liệu · Source Version — tìm kiếm hợp nhất, ghim đúng phiên bản tài liệu, phân tích source code và sinh testcase QC.
+                        <p class="description-text" style="margin:0.15rem 0 0;">
+                            Tìm kiếm hợp nhất, ghim đúng phiên bản tài liệu, phân tích mã nguồn và sinh testcase QC.
                         </p>
                     </div>
                     <div class="pcop-top-pills" id="pcopTopPillsSlot">
                         ${renderAiPillHtml()}
+                        ${renderSilentRagPillHtml()}
                         ${renderWorkingSetPillHtml()}
                         <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-                            <i class="fa-solid fa-sliders" aria-hidden="true"></i> AI Settings
+                            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
                         </a>
                     </div>
                 </div>
 
                 <form id="pcopUnifiedSearchForm" class="pcop-search-bar">
-                    <select id="pcopSearchSource" aria-label="Lọc theo Source">
-                        <option value="">All Sources</option>
-                        <option value="__shared__"${state.search.sourceFilter === '__shared__' ? ' selected' : ''}>Shared Docs (__shared__)</option>
-                        ${state.sourcesList.map(src => `<option value="${esc(src.source_id)}"${state.search.sourceFilter === src.source_id ? ' selected' : ''}>${esc(src.name)} (${esc(src.source_id)})</option>`).join('')}
-                    </select>
-                    <select id="pcopSearchBranch" class="code-font" aria-label="Chọn Branch">
-                        ${state.branchOptions.map(br => `<option value="${esc(br)}"${state.search.branchFilter === br ? ' selected' : ''}>${esc(br)}</option>`).join('')}
-                    </select>
-                    <input type="search" id="pcopSearchInput" value="${esc(state.search.query)}" placeholder="Tìm nhanh tài liệu, phiên bản hoặc symbol trong source...">
+                    <input type="search" id="pcopSearchInput" class="pcop-search-input-main" value="${esc(state.search.query)}" placeholder="Tìm nhanh tài liệu, phiên bản hoặc symbol trong source...">
+                    <button type="button" id="pcopToggleSearchFiltersBtn" class="btn btn-secondary btn-sm pcop-filter-toggle-btn${hasSearchFilter ? ' has-active-filter' : ''}" aria-expanded="${state.search.filtersOpen ? 'true' : 'false'}" title="Mở rộng bộ lọc Source / Branch">
+                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        <span>Source / Branch${hasSearchFilter ? ' •' : ''}</span>
+                    </button>
                     <button type="submit" id="pcopSearchSubmitBtn" class="btn btn-primary btn-sm" ${state.search.loading ? 'disabled' : ''}>
                         <i class="fa-solid ${state.search.loading ? 'fa-spinner fa-spin' : 'fa-magnifying-glass'}" aria-hidden="true"></i> Tìm
                     </button>
+                    ${state.search.filtersOpen ? `
+                        <div class="pcop-search-filters-row">
+                            <select id="pcopSearchSource" aria-label="Lọc theo Source">
+                                <option value="">Tất cả Source</option>
+                                <option value="__shared__"${state.search.sourceFilter === '__shared__' ? ' selected' : ''}>Tài liệu dùng chung (__shared__)</option>
+                                ${state.sourcesList.map(src => `<option value="${esc(src.source_id)}"${state.search.sourceFilter === src.source_id ? ' selected' : ''}>${esc(src.name)} (${esc(src.source_id)})</option>`).join('')}
+                            </select>
+                            <select id="pcopSearchBranch" class="code-font" aria-label="Chọn Branch">
+                                ${state.branchOptions.map(br => `<option value="${esc(br)}"${state.search.branchFilter === br ? ' selected' : ''}>${esc(br)}</option>`).join('')}
+                            </select>
+                        </div>
+                    ` : ''}
                 </form>
 
                 ${renderSearchTrayHtml()}
@@ -1707,6 +2301,10 @@ function bindEvents() {
     rootEl.querySelector('#pcopWorkingSetPill')?.addEventListener('click', openWorkingSetModal);
 
     // Unified Search bar
+    rootEl.querySelector('#pcopToggleSearchFiltersBtn')?.addEventListener('click', () => {
+        state.search.filtersOpen = !state.search.filtersOpen;
+        render();
+    });
     rootEl.querySelector('#pcopSearchSource')?.addEventListener('change', (e) => {
         state.search.sourceFilter = e.target.value;
     });
@@ -1819,6 +2417,11 @@ function bindEvents() {
         });
         rootEl.querySelector('#pcopQaIncludeSource')?.addEventListener('change', (e) => { state.qa.includeSourceCode = e.target.checked; });
         rootEl.querySelector('#pcopQaUseWs')?.addEventListener('change', (e) => { state.qa.useWorkingSet = e.target.checked; });
+        rootEl.querySelector('#pcopQaStream')?.addEventListener('change', (e) => {
+            state.qa.useStreaming = e.target.checked;
+            state.qa.streamingOverridden = true;
+        });
+        rootEl.querySelector('#pcopQaStopBtn')?.addEventListener('click', () => abortStream('qa'));
         rootEl.querySelector('#pcopQaSubmitBtn')?.addEventListener('click', runQaAnalysis);
         rootEl.querySelector('#pcopCopyQaAnswerBtn')?.addEventListener('click', async () => {
             try {
@@ -1829,7 +2432,7 @@ function bindEvents() {
             }
         });
         const qaFbMount = rootEl.querySelector('#pcopQaFeedbackMount');
-        if (qaFbMount && state.qa.result) {
+        if (qaFbMount && state.qa.result && !state.qa.streaming) {
             const firstPin = state.pinnedDocs[0];
             mountM8Feedback(qaFbMount, {
                 sourceSurface: 'pm_search',
@@ -1852,6 +2455,10 @@ function bindEvents() {
         rootEl.querySelector('#pcopDocTemplate')?.addEventListener('change', (e) => { state.doc.templateKey = e.target.value; });
         rootEl.querySelector('#pcopDocIncludeSource')?.addEventListener('change', (e) => { state.doc.includeSourceCode = e.target.checked; });
         rootEl.querySelector('#pcopDocUseWs')?.addEventListener('change', (e) => { state.doc.useWorkingSet = e.target.checked; });
+        rootEl.querySelector('#pcopDocStream')?.addEventListener('change', (e) => {
+            state.doc.useStreaming = e.target.checked;
+            state.doc.streamingOverridden = true;
+        });
         const docTa = rootEl.querySelector('#pcopDocPrompt');
         docTa?.addEventListener('input', (e) => { state.doc.prompt = e.target.value; });
         docTa?.addEventListener('keydown', (e) => {
@@ -1868,7 +2475,14 @@ function bindEvents() {
         rootEl.querySelector('#pcopDocSaveTitle')?.addEventListener('input', (e) => { state.doc.title = e.target.value; });
         rootEl.querySelector('#pcopDocSaveFolder')?.addEventListener('input', (e) => { state.doc.folderPath = e.target.value; });
         rootEl.querySelector('#pcopDocSaveSummary')?.addEventListener('input', (e) => { state.doc.changeSummary = e.target.value; });
-        rootEl.querySelector('#pcopDocGenerateBtn')?.addEventListener('click', runGeneratePmDoc);
+        rootEl.querySelector('#pcopDocStopBtn')?.addEventListener('click', () => abortStream('doc'));
+        rootEl.querySelector('#pcopDocGenerateBtn')?.addEventListener('click', () => runGeneratePmDoc());
+        rootEl.querySelector('#pcopContinueDocBtn')?.addEventListener('click', () => {
+            const currentDoc = String(state.doc.result?.document || '');
+            if (currentDoc.trim()) {
+                runGeneratePmDoc({ continueFromText: currentDoc });
+            }
+        });
         rootEl.querySelector('#pcopCopyDocMdBtn')?.addEventListener('click', async () => {
             try {
                 await navigator.clipboard.writeText(String(state.doc.result?.document || ''));
@@ -1878,7 +2492,7 @@ function bindEvents() {
             }
         });
         const docFbMount = rootEl.querySelector('#pcopDocFeedbackMount');
-        if (docFbMount && state.doc.result) {
+        if (docFbMount && state.doc.result && !state.doc.streaming) {
             const savedKey = state.doc.result?.saved_doc?.doc_key || state.doc.docKey || state.pinnedDocs[0]?.docKey;
             mountM8Feedback(docFbMount, {
                 sourceSurface: 'copilot',
@@ -2010,6 +2624,8 @@ function ensureSubscribersBound() {
         syncBranchOptionsFromHeader();
 
         if (projChanged) {
+            abortStream('qa');
+            abortStream('doc');
             state.search.sourceFilter = nextSrc;
             state.search.branchFilter = nextBr;
             state.pinnedDocs = [];
