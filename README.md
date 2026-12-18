@@ -9,6 +9,15 @@
 
 ProjectBrain v3.0 unifies zero-token AST code graphs, multi-branch PostgreSQL/SQLite overlays, multimodal document intelligence, and a 100% plugin-driven microkernel serving as **Layer 1 (Knowledge Base, Verified UDCP Script Cache & Synchronized Telemetry Evidence Store)** for AI software engineering and multi-device / embedded test automation.
 
+## 📚 Hướng dẫn Sử dụng & Triển khai (User & Deployment Guides)
+
+| Tài liệu / Guide | Đối tượng | Nội dung chính |
+| :--- | :--- | :--- |
+| **[Sổ tay Hướng dẫn Sử dụng (Tiếng Việt) — v3.2.0](docs/USER_GUIDE_VI.md)** | PM, Tech Lead, BA, QC, Admin | Kiến trúc 2 lớp CodeGraph AST + Silent Background RAG, bắt đầu nhanh trong 5 phút, playbook theo từng vai trò (Blind-Spots, RTM, Testcase + Sanity Warnings), kịch bản thực chiến & Troubleshooting. |
+| **[Triển khai Production: Local Ollama MoE + PostgreSQL 16](docs/DEPLOYMENT_LOCAL_OLLAMA_POSTGRES.md)** | DevOps, SysAdmin, Tech Lead | Định cỡ phần cứng 32 GB RAM (`qwen3.5:35b-a3b` + `bge-m3`), tối ưu Ollama `systemd --user`, PostgreSQL 16 (`pgvector` + `pg_trgm`), cài đặt `uv`, bảng biến môi trường v3.2.0 & vận hành hằng ngày. |
+| **[Workflows & System Architecture Reference](docs/WORKFLOWS_AND_ARCHITECTURE.md)** | Architects, Core Engineers | Kiến trúc chi tiết 4 tầng, 10 luồng workflow end-to-end (Mermaid), hợp đồng REST/MCP và ma trận module. |
+| **[AI SSH Deploy & Client MCP Kit Guide](docs/AI_SSH_DEPLOY_AND_MCP_CLIENT_GUIDE.md)** | AI Operators, DevOps, Developers | Triển khai tự động qua SSH cho Server B, cài đặt Client MCP Kit cho IDE (Cursor, Claude Code, Antigravity, Codex, VS Code) và đo KPI Pilot. |
+
 ## Key Capabilities
 
 - **Hybrid Graphify Memory Core**: Replaces legacy codegraph workflows with zero-token Tree-sitter AST extraction across 22+ languages (`GraphifyExtractor`), Leiden community clustering, SHA256 incremental caching, and a **3-Tier Hybrid Resolver** merging `Local Partial (.projectbrain/local_graph/) -> Server Branch Overlay -> Server Root` while preserving legacy Vis.js Web UI graph compatibility.
