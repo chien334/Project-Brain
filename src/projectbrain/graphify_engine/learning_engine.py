@@ -33,6 +33,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -46,20 +47,27 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from ..core.db import db, q
 from ..core.tenant_manager import (
     _effective_root_branch,
+    is_multi_db_enabled,
     parse_tenant_spec,
     tenant_context,
     tenant_manager,
 )
 from ..core.vector_store import vector_store as store
-from ..memory.hsg import add_hsg_memory, invalidate_source_query_cache
+from ..memory.hsg import (
+    add_hsg_memory,
+    invalidate_source_query_cache,
+    quarantine_mistake_memories,
+)
 from ..server.security_guards import (
     sanitize_spreadsheet_cell,
     strip_external_markdown_images,
+    strip_memory_echo_blocks,
     strip_prompt_injection_delimiters,
 )
 from .v31_contracts import (
     LearnedRulesProvider,
     get_audit_hook,
+    get_mistake_signal_observer,
     register_learned_rules_provider,
 )
 
@@ -118,6 +126,7 @@ VALID_VISIBILITIES: Tuple[str, ...] = ("internal", "client_visible")
 VALID_SCOPE_TYPES: Tuple[str, ...] = ("project", "source", "doc_key", "persona")
 VALID_DECISIONS: Tuple[str, ...] = ("approve", "reject", "needs_info")
 VALID_RULE_STATUSES: Tuple[str, ...] = (
+    "pending",
     "active",
     "needs_revalidation",
     "superseded",
@@ -213,10 +222,23 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "duoc",
         "khong",
         "co",
+        "bi",
+        "goi",
+        "tao",
+        "moi",
         "tai",
         "nhu",
         "tu",
         "den",
+    }
+)
+
+_GENERIC_QUERY_WORDS: frozenset[str] = frozenset(
+    {
+        "loi",
+        "error",
+        "bug",
+        "issue",
     }
 )
 
@@ -239,6 +261,11 @@ def _get_project_rule_lock(project_id: str) -> threading.Lock:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _get_system_learner_user() -> str:
+    val = str(os.getenv("PB_M8_SYSTEM_LEARNER_USER", "system_learner") or "").strip()
+    return val or "system_learner"
 
 
 def _normalize_project_id(project_id: str) -> str:
@@ -298,9 +325,31 @@ def _tokenize_multilingual(text: str, *, drop_stopwords: bool = False) -> List[s
     return tokens
 
 
-def _tf_cosine_similarity(text_a: str, text_b: str) -> float:
-    toks_a = _tokenize_multilingual(text_a, drop_stopwords=False)
-    toks_b = _tokenize_multilingual(text_b, drop_stopwords=False)
+def _tokenize_raw_content(text: str) -> List[str]:
+    """Lowercase NFC-normalized content tokens preserving Vietnamese diacritics."""
+    if not text:
+        return []
+    tokens: List[str] = []
+    for raw_tok in _WORD_RE.findall(unicodedata.normalize("NFC", str(text))):
+        if _CJK_RE.fullmatch(raw_tok):
+            continue
+        lowered = raw_tok.lower()
+        folded = _fold_accents(lowered)
+        if not folded or folded in _STOP_WORDS or folded in _GENERIC_QUERY_WORDS:
+            continue
+        if len(folded) >= 2 or folded.isdigit():
+            tokens.append(lowered)
+    return tokens
+
+
+def _tf_cosine_similarity(
+    text_a: str,
+    text_b: str,
+    *,
+    drop_stopwords: bool = False,
+) -> float:
+    toks_a = _tokenize_multilingual(text_a, drop_stopwords=drop_stopwords)
+    toks_b = _tokenize_multilingual(text_b, drop_stopwords=drop_stopwords)
     if not toks_a or not toks_b:
         return 0.0
     ca = Counter(toks_a)
@@ -331,6 +380,205 @@ def _derive_default_trigger_pattern(
     if doc_key:
         return f"Document rule for {doc_key}"
     return "General domain correction"
+
+
+def _dedup_str_list(values: Any) -> List[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw in values:
+        cleaned = str(raw or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _tighten_visibility_from_memories(
+    project_id: str,
+    memory_ids: Sequence[Any],
+    current_visibility: str,
+    *,
+    branch: str = "main",
+    source_id: str = "__default__",
+) -> str:
+    """Fail-closed visibility taint check over referenced `source_memory_ids` (`L-02`).
+
+    If `current_visibility` is `"client_visible"`, inspects `memories.meta.visibility`
+    in chunks of <= 500 IDs. Tightens to `"internal"` if any referenced memory is
+    missing, belongs to another project, is unscoped (`meta.visibility != "client_visible"`),
+    or triggers a lookup error.
+    """
+    eff_vis = str(current_visibility or "internal").strip().lower()
+    if eff_vis != "client_visible":
+        return "internal"
+
+    clean_ids = _dedup_str_list(list(memory_ids or ()))
+    if not clean_ids:
+        return "client_visible"
+
+    proj = _normalize_project_id(project_id)
+    eff_root = _effective_root_branch()
+    eff_branch = str(branch or eff_root).strip() or eff_root
+    eff_source = str(source_id or "__default__").strip() or "__default__"
+
+    def _row_is_client_visible(row_d: Dict[str, Any]) -> bool:
+        meta = _safe_json_loads(row_d.get("meta"), None)
+        if not isinstance(meta, dict):
+            return False
+        meta_proj = str(meta.get("project_id") or "").strip()
+        if meta_proj and meta_proj != proj:
+            return False
+        if not meta_proj and not is_multi_db_enabled() and "user_id" in row_d:
+            m_uid = str(row_d.get("user_id") or "").strip()
+            if not m_uid or m_uid == "anonymous":
+                if proj != "default":
+                    return False
+            else:
+                m_proj, _, _ = parse_tenant_spec(m_uid, default_branch=eff_root)
+                if m_proj != proj:
+                    return False
+        return str(meta.get("visibility") or "").strip().lower() == "client_visible"
+
+    def _lookup_in_ctx(ids_to_check: Sequence[str], out: Dict[str, Dict[str, Any]]) -> None:
+        for idx in range(0, len(ids_to_check), 500):
+            chunk = ids_to_check[idx : idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.fetchall(
+                f"SELECT id, meta, user_id FROM memories WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for raw in rows or ():
+                row_d = dict(raw) if not isinstance(raw, dict) else raw
+                mid = str(row_d.get("id") or "").strip()
+                if mid and mid not in out:
+                    out[mid] = row_d
+
+    try:
+        found: Dict[str, Dict[str, Any]] = {}
+        contexts: List[Tuple[str, str, Optional[str]]] = []
+        for mid in clean_ids:
+            hint = tenant_manager.lookup_memory_hint(mid)
+            if hint and hint[0] == proj:
+                h_src = tenant_manager.lookup_memory_source_hint(mid)
+                ctx = (hint[0], hint[1], h_src)
+                if ctx not in contexts:
+                    contexts.append(ctx)
+        for cand_src in (eff_source, "__shared__", "__default__"):
+            ctx = (proj, eff_branch, _ctx_source_arg(cand_src))
+            if ctx not in contexts:
+                contexts.append(ctx)
+
+        for c_proj, c_br, c_src in contexts:
+            missing = [mid for mid in clean_ids if mid not in found]
+            if not missing:
+                break
+            with tenant_context(c_proj, c_br, source_id=c_src):
+                _lookup_in_ctx(missing, found)
+
+        for mid in clean_ids:
+            row_d = found.get(mid)
+            if row_d is None or not _row_is_client_visible(row_d):
+                return "internal"
+        return "client_visible"
+    except Exception as exc:
+        logger.debug("Visibility taint check failed in learning_engine (fail-closed): %s", exc)
+        return "internal"
+
+
+def _find_linked_mistake_observations(
+    project_id: str,
+    *,
+    pending_rule_id: Optional[str] = None,
+    fb: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Locate `mistake_observations` rows linked via `proposed_rule_id` or `source_episode_ids`."""
+    proj = _normalize_project_id(project_id)
+    found: Dict[str, Dict[str, Any]] = {}
+    p_rid = str(pending_rule_id or "").strip()
+
+    try:
+        with tenant_context(proj, _effective_root_branch()):
+            if p_rid:
+                rows = db.fetchall(
+                    "SELECT * FROM mistake_observations "
+                    "WHERE project_id = ? AND proposed_rule_id = ?",
+                    (proj, p_rid),
+                )
+                for raw in rows or ():
+                    row_d = dict(raw) if not isinstance(raw, dict) else raw
+                    oid = str(row_d.get("observation_id") or "").strip()
+                    if oid:
+                        found[oid] = row_d
+
+            if fb:
+                fb_subj = (
+                    str(fb.get("doc_key") or "").strip()
+                    or str(fb.get("source_surface") or "").strip()
+                )
+                fb_facet = str(fb.get("feedback_type") or "").strip().lower()
+                fb_actor = str(fb.get("submitted_by_username") or "").strip()
+                fb_branch = str(fb.get("branch") or "").strip()
+                fb_raw_corr = str(fb.get("user_correction_text") or "").strip()
+                fb_clean_corr = strip_prompt_injection_delimiters(
+                    strip_external_markdown_images(strip_memory_echo_blocks(fb_raw_corr))
+                ).strip()
+                cand_summaries = {
+                    s
+                    for s in (
+                        fb_raw_corr,
+                        fb_clean_corr,
+                        fb_raw_corr[:4000],
+                        fb_clean_corr[:4000],
+                    )
+                    if s
+                }
+                matched_ep_ids: Set[str] = set()
+                if fb_subj and fb_facet and cand_summaries:
+                    ep_rows = db.fetchall(
+                        "SELECT mistake_id, summary, actor_username FROM mistake_episodes "
+                        "WHERE project_id = ? AND signal_source = 'human_feedback' "
+                        "AND subject = ? AND facet = ?",
+                        (proj, fb_subj, fb_facet),
+                    )
+                    for raw_ep in ep_rows or ():
+                        ep_d = dict(raw_ep) if not isinstance(raw_ep, dict) else raw_ep
+                        ep_sum = str(ep_d.get("summary") or "").strip()
+                        if ep_sum not in cand_summaries:
+                            continue
+                        ep_actor = str(ep_d.get("actor_username") or "").strip()
+                        if fb_actor and ep_actor and ep_actor.lower() != fb_actor.lower():
+                            continue
+                        ep_id = str(ep_d.get("mistake_id") or "").strip()
+                        if ep_id:
+                            matched_ep_ids.add(ep_id)
+
+                if matched_ep_ids:
+                    obs_rows = db.fetchall(
+                        "SELECT * FROM mistake_observations WHERE project_id = ?",
+                        (proj,),
+                    )
+                    for raw_obs in obs_rows or ():
+                        obs_d = dict(raw_obs) if not isinstance(raw_obs, dict) else raw_obs
+                        oid = str(obs_d.get("observation_id") or "").strip()
+                        if not oid or oid in found:
+                            continue
+                        obs_br = str(obs_d.get("branch") or "").strip()
+                        if fb_branch and obs_br and obs_br != fb_branch:
+                            continue
+                        obs_eps = set(
+                            _dedup_str_list(
+                                _safe_json_loads(obs_d.get("source_episode_ids"), [])
+                            )
+                        )
+                        if obs_eps & matched_ep_ids:
+                            found[oid] = obs_d
+    except Exception as exc:
+        logger.debug("Linked mistake_observations lookup failed (non-fatal): %s", exc)
+        return []
+
+    return list(found.values())
 
 
 def _is_integrity_error(exc: Exception) -> bool:
@@ -606,13 +854,13 @@ def submit_feedback(
     persona = str(submitted_by_persona or "developer").strip().lower() or "developer"
     role = str(submitted_by_role or "collaborator").strip().lower() or "collaborator"
 
-    correction = str(user_correction_text or "").strip()
-    if not correction:
+    raw_correction = str(user_correction_text or "").strip()
+    if not raw_correction:
         raise LearningValidationError("user_correction_text is required")
 
     effective_is_client = bool(is_client or persona == "client")
     if effective_is_client:
-        if len(correction) > MAX_CLIENT_FEEDBACK_LENGTH:
+        if len(raw_correction) > MAX_CLIENT_FEEDBACK_LENGTH:
             raise LearningValidationError(
                 f"Client feedback user_correction_text exceeds {MAX_CLIENT_FEEDBACK_LENGTH} characters"
             )
@@ -620,7 +868,7 @@ def submit_feedback(
         eff_req_id = None
         eff_mem_ids: List[str] = []
     else:
-        if len(correction) > MAX_INTERNAL_FEEDBACK_LENGTH:
+        if len(raw_correction) > MAX_INTERNAL_FEEDBACK_LENGTH:
             raise LearningValidationError(
                 f"user_correction_text exceeds {MAX_INTERNAL_FEEDBACK_LENGTH} characters"
             )
@@ -631,6 +879,14 @@ def submit_feedback(
             )
         eff_req_id = str(requirement_id).strip() if requirement_id else None
         eff_mem_ids = [str(m).strip() for m in (source_memory_ids or []) if str(m).strip()]
+
+    correction = strip_memory_echo_blocks(raw_correction).strip()
+    if not correction:
+        raise LearningValidationError("user_correction_text is required")
+
+    clean_query_text = strip_memory_echo_blocks(str(query_text or ""))
+    clean_ai_answer = strip_memory_echo_blocks(str(ai_original_answer or ""))
+    clean_rationale = strip_memory_echo_blocks(str(rationale or ""))
 
     eff_source = str(source_id or "__default__").strip() or "__default__"
     eff_branch = str(branch or _effective_root_branch()).strip() or _effective_root_branch()
@@ -643,6 +899,16 @@ def submit_feedback(
     now = _now_ms()
 
     db.connect()
+    # BUG-L02-SUBMIT: Tighten visibility before persisting pending feedback so portal clients
+    # cannot read a `client_visible` record that cites internal/missing/unscoped memories.
+    if not effective_is_client and eff_mem_ids:
+        eff_vis = _tighten_visibility_from_memories(
+            proj,
+            eff_mem_ids,
+            eff_vis,
+            branch=eff_branch,
+            source_id=eff_source,
+        )
     with tenant_context(proj, _effective_root_branch()):
         db.execute(
             """
@@ -678,13 +944,13 @@ def submit_feedback(
                 int(unit_index) if unit_index is not None else None,
                 eff_req_id,
                 eff_comment_id,
-                str(query_text or ""),
-                str(ai_original_answer or ""),
+                clean_query_text,
+                clean_ai_answer,
                 str(ai_provider_used or ""),
                 str(ai_model_used or ""),
                 json.dumps(eff_mem_ids, ensure_ascii=False),
                 correction,
-                str(rationale or ""),
+                clean_rationale,
                 submitter,
                 persona,
                 role,
@@ -727,6 +993,32 @@ def submit_feedback(
             "responsible_owner": eff_owner,
         },
     )
+
+    try:
+        get_mistake_signal_observer().record_mistake_signal(
+            project_id=proj,
+            signal_source="human_feedback",
+            summary=correction,
+            subject=eff_doc_key or surface,
+            facet=fb_type,
+            claim_type="agent_claim",
+            method_and_evidence=clean_rationale[:4000],
+            rejected_alternative=clean_ai_answer[:1000],
+            source_memory_ids=eff_mem_ids,
+            source_surface=surface,
+            source_id=eff_source,
+            branch=eff_branch,
+            doc_key=eff_doc_key,
+            severity=sev,
+            visibility=eff_vis,
+            actor_username=submitter,
+            occurred_at=now,
+        )
+    except Exception as exc:
+        logger.debug(
+            "MistakeSignalObserver.record_mistake_signal failed in submit_feedback: %s",
+            exc,
+        )
 
     result = _format_feedback_row(row or {})
     result["audit_id"] = audit_id
@@ -778,8 +1070,10 @@ def create_feedback_from_comment(
     if inherited_vis not in VALID_VISIBILITIES:
         inherited_vis = "internal"
 
-    correction = str(
-        user_correction_text if user_correction_text is not None else (comment.get("body") or "")
+    correction = strip_memory_echo_blocks(
+        str(
+            user_correction_text if user_correction_text is not None else (comment.get("body") or "")
+        )
     ).strip()
     if not correction:
         raise LearningValidationError("Comment body / user_correction_text is empty")
@@ -1127,11 +1421,24 @@ def _allocate_and_insert_rule_row(
     contributed_by_username: str,
     contributed_by_persona: str,
     responsible_owner: Optional[str],
-    approved_by_username: str,
-    approved_at: int,
+    approved_by_username: str = "",
+    approved_at: int = 0,
+    status: str = "active",
     max_retries: int = 12,
 ) -> Tuple[str, str]:
     """Atomically allocate sequential `LR-xxx` and commit `learned_knowledge_rules` BEFORE HSG write."""
+    eff_status = str(status or "active").strip().lower()
+    if eff_status not in ("pending", "active"):
+        raise LearningValidationError(
+            f"Invalid initial rule status '{status}'; expected 'pending' or 'active'"
+        )
+    if eff_status == "pending":
+        eff_approved_by = ""
+        eff_approved_at = 0
+    else:
+        eff_approved_by = str(approved_by_username or "")
+        eff_approved_at = int(approved_at or 0)
+
     proj = _normalize_project_id(project_id)
     lock = _get_project_rule_lock(proj)
     rule_id = f"lr_{uuid.uuid4().hex}"
@@ -1196,9 +1503,9 @@ def _allocate_and_insert_rule_row(
                             contributed_by_username,
                             contributed_by_persona,
                             responsible_owner,
-                            approved_by_username,
-                            approved_at,
-                            "active",
+                            eff_approved_by,
+                            eff_approved_at,
+                            eff_status,
                             None,
                             None,
                             0,
@@ -1335,7 +1642,7 @@ async def review_feedback(
         else str(fb.get("user_correction_text") or "")
     )
     sanitized_corr = strip_prompt_injection_delimiters(
-        strip_external_markdown_images(str(raw_corr))
+        strip_external_markdown_images(strip_memory_echo_blocks(str(raw_corr)))
     ).strip()
 
     eff_doc_key = (
@@ -1375,7 +1682,7 @@ async def review_feedback(
         )
     )
     eff_trigger = strip_prompt_injection_delimiters(
-        strip_external_markdown_images(eff_trigger_raw)
+        strip_external_markdown_images(strip_memory_echo_blocks(eff_trigger_raw))
     ).strip()
 
     eff_target_persona = (
@@ -1389,12 +1696,66 @@ async def review_feedback(
         else (str(fb.get("responsible_owner") or "").strip() or submitter)
     )
 
+    with tenant_context(proj, _effective_root_branch()):
+        existing_pending_rule = db.fetchone(
+            "SELECT * FROM learned_knowledge_rules "
+            "WHERE project_id = ? AND feedback_id = ? AND status = 'pending' "
+            "LIMIT 1",
+            (proj, feedback_id),
+        )
+        if not existing_pending_rule and fb.get("learned_rule_id"):
+            existing_pending_rule = db.fetchone(
+                "SELECT * FROM learned_knowledge_rules "
+                "WHERE project_id = ? AND id = ? AND status = 'pending' "
+                "LIMIT 1",
+                (proj, str(fb.get("learned_rule_id"))),
+            )
+
     fb_vis = str(fb.get("visibility") or "internal").strip().lower()
     eff_vis = str(visibility).strip().lower() if visibility is not None else fb_vis
     if eff_vis not in VALID_VISIBILITIES:
         raise LearningValidationError(
             f"Invalid visibility '{visibility}'; expected one of {VALID_VISIBILITIES}"
         )
+    if existing_pending_rule:
+        existing_vis = str(existing_pending_rule.get("visibility") or fb_vis or "internal").strip().lower()
+        # Strict visibility lattice on promotion: allow downgrade client_visible -> internal only.
+        if existing_vis == "internal":
+            eff_vis = "internal"
+        pending_scope = str(existing_pending_rule.get("scope_type") or "").strip().lower()
+        if sc_type == "project" and pending_scope == "doc_key" and eff_doc_key:
+            sc_type = "doc_key"
+        pending_src = str(existing_pending_rule.get("source_id") or "").strip()
+        if pending_src and eff_source_id == "__shared__":
+            eff_source_id = pending_src
+
+    pending_rule_id = (
+        str(existing_pending_rule.get("id") or "").strip()
+        if existing_pending_rule
+        else (str(fb.get("learned_rule_id") or "").strip() or None)
+    )
+    linked_observations = _find_linked_mistake_observations(
+        proj,
+        pending_rule_id=pending_rule_id,
+        fb=fb,
+    )
+    eff_source_mem_ids = _dedup_str_list(_safe_json_loads(fb.get("source_memory_ids_json"), []))
+    for obs in linked_observations:
+        obs_vis = str(obs.get("visibility") or "internal").strip().lower()
+        if obs_vis != "client_visible":
+            eff_vis = "internal"
+        for extra_mid in _dedup_str_list(_safe_json_loads(obs.get("source_memory_ids"), [])):
+            if extra_mid not in eff_source_mem_ids:
+                eff_source_mem_ids.append(extra_mid)
+
+    # L-02: Enforce fail-closed visibility taint against all referenced memories.
+    eff_vis = _tighten_visibility_from_memories(
+        proj,
+        eff_source_mem_ids,
+        eff_vis,
+        branch=eff_branch,
+        source_id=fb_source_id,
+    )
 
     conflicts = detect_rule_conflicts(
         proj,
@@ -1403,7 +1764,7 @@ async def review_feedback(
         target_doc_key=eff_doc_key,
     )
 
-    proposed_rule = {
+    proposed_rule: Dict[str, Any] = {
         "project_id": proj,
         "source_id": eff_source_id,
         "branch": eff_branch,
@@ -1421,6 +1782,9 @@ async def review_feedback(
         "responsible_owner": eff_owner,
         "approved_by_username": reviewer,
     }
+    if existing_pending_rule:
+        proposed_rule["rule_id"] = str(existing_pending_rule.get("id") or "")
+        proposed_rule["rule_code"] = str(existing_pending_rule.get("rule_code") or "")
 
     if dry_run:
         return {
@@ -1434,6 +1798,7 @@ async def review_feedback(
     now = _now_ms()
     if dec in ("reject", "needs_info"):
         new_fb_status = "rejected" if dec == "reject" else "needs_info"
+        revoked_pending_code: Optional[str] = None
         with tenant_context(proj, _effective_root_branch()):
             db.execute(
                 "UPDATE ai_feedback_records "
@@ -1442,7 +1807,37 @@ async def review_feedback(
                 "WHERE id = ? AND project_id = ?",
                 (new_fb_status, reviewer, now, str(review_notes or ""), now, feedback_id, proj),
             )
+            if dec == "reject" and existing_pending_rule:
+                revoked_pending_code = str(existing_pending_rule.get("rule_code") or "")
+                db.execute(
+                    "UPDATE learned_knowledge_rules "
+                    "SET status = 'revoked', updated_at = ? "
+                    "WHERE id = ? AND project_id = ? AND status = 'pending'",
+                    (now, existing_pending_rule["id"], proj),
+                )
             db.commit()
+        if dec == "reject" and existing_pending_rule:
+            _emit_audit(
+                project_id=proj,
+                entity_type="learned_rule",
+                entity_key=revoked_pending_code or str(existing_pending_rule["id"]),
+                action="reject_pending_learned_rule",
+                actor_username=reviewer,
+                actor_role=r_role,
+                actor_persona=r_persona,
+                source_id=str(existing_pending_rule.get("source_id") or fb_source_id),
+                branch=str(existing_pending_rule.get("branch") or eff_branch),
+                before_state={"status": "pending"},
+                after_state={
+                    "status": "revoked",
+                    "feedback_id": feedback_id,
+                    "review_notes": str(review_notes or ""),
+                },
+                summary=(
+                    f"Rejected pending learned rule {revoked_pending_code} "
+                    f"for feedback {feedback_id} by @{reviewer}"
+                ),
+            )
         audit_id = _emit_audit(
             project_id=proj,
             entity_type="feedback",
@@ -1454,7 +1849,11 @@ async def review_feedback(
             source_id=fb_source_id,
             branch=eff_branch,
             before_state={"status": fb_status},
-            after_state={"status": new_fb_status, "review_notes": str(review_notes or "")},
+            after_state={
+                "status": new_fb_status,
+                "review_notes": str(review_notes or ""),
+                "revoked_pending_rule_code": revoked_pending_code,
+            },
             summary=f"Feedback {feedback_id} marked {new_fb_status} by @{reviewer}",
         )
         return {
@@ -1468,33 +1867,82 @@ async def review_feedback(
         }
 
     # --- decision == "approve" ---
+    if any(
+        str(obs.get("status") or "").strip().lower() == "ended"
+        for obs in linked_observations
+    ):
+        raise LearningValidationError(
+            "Cannot approve rule: linked mistake observation has ended"
+        )
     if not sanitized_corr:
         raise LearningValidationError("verified_correction must not be empty when approving")
 
     wrong_summary = str(fb.get("ai_original_answer") or "")[:500]
     contributed_persona = str(fb.get("submitted_by_persona") or "developer").strip() or "developer"
 
-    # Step 1: Atomically allocate LR-xxx and commit learned_knowledge_rules BEFORE HSG write
-    rule_id, rule_code = _allocate_and_insert_rule_row(
-        project_id=proj,
-        source_id=eff_source_id,
-        branch=eff_branch,
-        feedback_id=feedback_id,
-        scope_type=sc_type,
-        target_doc_key=eff_doc_key,
-        target_doc_version=eff_doc_ver,
-        target_unit_sha256=eff_unit_sha256,
-        target_persona=eff_target_persona,
-        trigger_pattern=eff_trigger,
-        wrong_pattern_summary=wrong_summary,
-        verified_correction=sanitized_corr,
-        visibility=eff_vis,
-        contributed_by_username=submitter,
-        contributed_by_persona=contributed_persona,
-        responsible_owner=eff_owner,
-        approved_by_username=reviewer,
-        approved_at=now,
-    )
+    # Step 1: Promote existing pending LR-xxx in place OR atomically allocate & commit BEFORE HSG write
+    if existing_pending_rule:
+        rule_id = str(existing_pending_rule["id"])
+        rule_code = str(existing_pending_rule["rule_code"])
+        with tenant_context(proj, _effective_root_branch()):
+            db.execute(
+                """
+                UPDATE learned_knowledge_rules
+                SET status = 'active',
+                    approved_by_username = ?,
+                    approved_at = ?,
+                    scope_type = ?,
+                    target_doc_key = ?,
+                    target_doc_version = ?,
+                    target_unit_sha256 = ?,
+                    target_persona = ?,
+                    trigger_pattern = ?,
+                    verified_correction = ?,
+                    visibility = ?,
+                    responsible_owner = ?,
+                    updated_at = ?
+                WHERE id = ? AND project_id = ?
+                """,
+                (
+                    reviewer,
+                    now,
+                    sc_type,
+                    eff_doc_key,
+                    eff_doc_ver,
+                    eff_unit_sha256,
+                    eff_target_persona,
+                    eff_trigger,
+                    sanitized_corr,
+                    eff_vis,
+                    eff_owner,
+                    now,
+                    rule_id,
+                    proj,
+                ),
+            )
+            db.commit()
+    else:
+        rule_id, rule_code = _allocate_and_insert_rule_row(
+            project_id=proj,
+            source_id=eff_source_id,
+            branch=eff_branch,
+            feedback_id=feedback_id,
+            scope_type=sc_type,
+            target_doc_key=eff_doc_key,
+            target_doc_version=eff_doc_ver,
+            target_unit_sha256=eff_unit_sha256,
+            target_persona=eff_target_persona,
+            trigger_pattern=eff_trigger,
+            wrong_pattern_summary=wrong_summary,
+            verified_correction=sanitized_corr,
+            visibility=eff_vis,
+            contributed_by_username=submitter,
+            contributed_by_persona=contributed_persona,
+            responsible_owner=eff_owner,
+            approved_by_username=reviewer,
+            approved_at=now,
+            status="active",
+        )
 
     # Step 2: Dual-layer write into HSG reflective sector with salience=0.95 & skip_simhash_dedup=True
     hsg_meta: Dict[str, Any] = {
@@ -1557,14 +2005,19 @@ async def review_feedback(
         )
         db.commit()
 
-    # Step 3: Bounded negative salience decay on source_memory_ids (never delete!)
-    source_mem_ids = _safe_json_loads(fb.get("source_memory_ids_json"), [])
-    decayed_memories = _apply_bounded_salience_decay(
+    # Step 3: Grounded source-memory quarantine + bounded salience decay (single pass, never double-decay, never delete!)
+    quarantined_memories = quarantine_mistake_memories(
         proj,
-        source_mem_ids if isinstance(source_mem_ids, list) else [],
+        eff_source_mem_ids,
+        reason="review_approved_correction",
+        superseded_by=rule_code,
+        salience_decay_step=NEGATIVE_SALIENCE_DECAY_STEP,
+        salience_floor=NEGATIVE_SALIENCE_FLOOR,
+        actor_username=reviewer,
         branch=eff_branch,
         source_id=fb_source_id,
     )
+    decayed_memories = list(quarantined_memories.get("details") or [])
 
     # Step 4: Supersede older rules + 3-Step Full HSG Purge on each superseded rule
     superseded_ids_done: List[str] = []
@@ -1712,6 +2165,36 @@ async def review_feedback(
             (rule_id, proj),
         )
 
+    # Step 7: BUG-03 — Link any active unproposed mistake_observations row covering this
+    # feedback's episode to `rule_id` instead of emitting a duplicate mistake signal.
+    if linked_observations:
+        try:
+            link_now = _now_ms()
+            linked_any = False
+            with tenant_context(proj, _effective_root_branch()):
+                for obs in linked_observations:
+                    obs_id = str(obs.get("observation_id") or "").strip()
+                    obs_status = str(obs.get("status") or "").strip().lower()
+                    obs_prop = str(obs.get("proposed_rule_id") or "").strip()
+                    if not obs_id or obs_status != "active" or obs_prop:
+                        continue
+                    db.execute(
+                        "UPDATE mistake_observations "
+                        "SET proposed_rule_id = ?, updated_at = ? "
+                        "WHERE observation_id = ? AND project_id = ? "
+                        "AND status = 'active' "
+                        "AND (proposed_rule_id IS NULL OR proposed_rule_id = '')",
+                        (rule_id, link_now, obs_id, proj),
+                    )
+                    linked_any = True
+                if linked_any:
+                    db.commit()
+        except Exception as exc:
+            logger.debug(
+                "Linking mistake_observations.proposed_rule_id failed in review_feedback: %s",
+                exc,
+            )
+
     return {
         "dry_run": False,
         "decision": "approve",
@@ -1723,6 +2206,7 @@ async def review_feedback(
         "superseded_rule_ids": superseded_ids_done,
         "superseded_rule_codes": superseded_codes_done,
         "decayed_memories": decayed_memories,
+        "quarantined_memories": quarantined_memories,
         "outdated_doc_alert_comment_id": outdated_comment_id,
         "audit_id": audit_id,
     }
@@ -2089,7 +2573,8 @@ def get_attribution_report(
         rid = str(r["id"])
         fb = fb_by_id.get(str(r.get("feedback_id") or ""), {})
         vis = str(r.get("visibility") or "internal").strip().lower()
-        if client_only and vis != "client_visible":
+        r_status = str(r.get("status") or "").strip().lower()
+        if client_only and (vis != "client_visible" or r_status == "pending"):
             continue
 
         eff_doc = r.get("target_doc_key") or fb.get("doc_key")
@@ -2107,10 +2592,12 @@ def get_attribution_report(
             )
             if not matched_req:
                 continue
+
+        raw_approver = str(r.get("approved_by_username") or "").strip()
         if f_username:
             actors = {
                 str(r.get("contributed_by_username") or "").strip().lower(),
-                str(r.get("approved_by_username") or "").strip().lower(),
+                raw_approver.lower(),
                 str(r.get("responsible_owner") or "").strip().lower(),
                 str(fb.get("submitted_by_username") or "").strip().lower(),
             }
@@ -2119,6 +2606,11 @@ def get_attribution_report(
 
         succ_code, supersedes_codes, lineage_chain = _build_supersede_lineage(
             rid, rules_by_id, children_by_successor
+        )
+        display_approver = (
+            raw_approver
+            if raw_approver
+            else ("pending_approval" if r_status == "pending" else "")
         )
 
         report.append(
@@ -2137,10 +2629,10 @@ def get_attribution_report(
                 "source_surface": fb.get("source_surface"),
                 "trigger_pattern": r.get("trigger_pattern"),
                 "verified_correction": r.get("verified_correction"),
-                "contributed_by_username": r.get("contributed_by_username"),
-                "contributed_by_persona": r.get("contributed_by_persona"),
-                "approved_by_username": r.get("approved_by_username"),
-                "approved_at": r.get("approved_at"),
+                "contributed_by_username": r.get("contributed_by_username") or "",
+                "contributed_by_persona": r.get("contributed_by_persona") or "",
+                "approved_by_username": display_approver,
+                "approved_at": int(r.get("approved_at") or 0),
                 "responsible_owner": r.get("responsible_owner"),
                 "times_applied": int(r.get("times_applied") or 0),
                 "positive_confirmations": int(r.get("positive_confirmations") or 0),
@@ -2180,7 +2672,9 @@ _ATTRIBUTION_EXPORT_COLUMNS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def _format_export_cell(val: Any) -> Any:
+def _format_export_cell(val: Any, *, column_key: str = "") -> Any:
+    if column_key == "approved_by_username" and (val is None or str(val).strip() == ""):
+        return "pending_approval"
     if val is None:
         return ""
     if isinstance(val, list):
@@ -2197,7 +2691,10 @@ def export_attribution_csv(rows: Sequence[Dict[str, Any]]) -> str:
     writer.writerow([label for _, label in _ATTRIBUTION_EXPORT_COLUMNS])
     for row in rows:
         writer.writerow(
-            [_format_export_cell(row.get(key)) for key, _ in _ATTRIBUTION_EXPORT_COLUMNS]
+            [
+                _format_export_cell(row.get(key), column_key=key)
+                for key, _ in _ATTRIBUTION_EXPORT_COLUMNS
+            ]
         )
     return buf.getvalue()
 
@@ -2212,7 +2709,10 @@ def export_attribution_xlsx(rows: Sequence[Dict[str, Any]]) -> bytes:
     ws.append([label for _, label in _ATTRIBUTION_EXPORT_COLUMNS])
     for row in rows:
         ws.append(
-            [_format_export_cell(row.get(key)) for key, _ in _ATTRIBUTION_EXPORT_COLUMNS]
+            [
+                _format_export_cell(row.get(key), column_key=key)
+                for key, _ in _ATTRIBUTION_EXPORT_COLUMNS
+            ]
         )
 
     ws_sum = wb.create_sheet("Summary")
@@ -2262,6 +2762,73 @@ def query_attribution_matrix(
 # =========================================================================
 
 
+def record_rule_application_outcome(
+    project_id: str,
+    *,
+    outcome: str,
+    application_ids: Sequence[str] = (),
+    episode_id: Optional[str] = None,
+    rule_scores: Optional[Dict[str, float]] = None,
+    query_hash: Optional[str] = None,
+) -> int:
+    """Update `learned_rule_applications` rows with post-execution `episode_id`, `outcome`, and `score`."""
+    proj = _normalize_project_id(project_id)
+    eff_outcome = str(outcome or "applied").strip() or "applied"
+    eff_ep_id = str(episode_id).strip() if episode_id and str(episode_id).strip() else None
+    app_id_list = [str(a).strip() for a in (application_ids or ()) if str(a).strip()]
+    scores_map = dict(rule_scores or {})
+
+    db.connect()
+    updated = 0
+    with tenant_context(proj, _effective_root_branch()):
+        if app_id_list:
+            for app_id in app_id_list:
+                row = db.fetchone(
+                    "SELECT id, rule_id, score FROM learned_rule_applications "
+                    "WHERE id = ? AND project_id = ?",
+                    (app_id, proj),
+                )
+                if not row:
+                    continue
+                rid = str(row.get("rule_id") or "")
+                eff_score = (
+                    float(scores_map[rid])
+                    if rid in scores_map and scores_map[rid] is not None
+                    else row.get("score")
+                )
+                db.execute(
+                    "UPDATE learned_rule_applications "
+                    "SET outcome = ?, episode_id = COALESCE(?, episode_id), score = ? "
+                    "WHERE id = ? AND project_id = ?",
+                    (eff_outcome, eff_ep_id, eff_score, app_id, proj),
+                )
+                updated += 1
+        elif query_hash and str(query_hash).strip():
+            q_hash = str(query_hash).strip()
+            rows = db.fetchall(
+                "SELECT id, rule_id, score FROM learned_rule_applications "
+                "WHERE project_id = ? AND query_hash = ? AND episode_id IS NULL",
+                (proj, q_hash),
+            )
+            for row in rows:
+                rid = str(row.get("rule_id") or "")
+                eff_score = (
+                    float(scores_map[rid])
+                    if rid in scores_map and scores_map[rid] is not None
+                    else row.get("score")
+                )
+                db.execute(
+                    "UPDATE learned_rule_applications "
+                    "SET outcome = ?, episode_id = ?, score = ? "
+                    "WHERE id = ? AND project_id = ?",
+                    (eff_outcome, eff_ep_id, eff_score, row["id"], proj),
+                )
+                updated += 1
+        if updated:
+            db.commit()
+    return updated
+
+
 class SQLLearnedRulesProvider(LearnedRulesProvider):
     """M8 `LearnedRulesProvider` backed by `learned_knowledge_rules` + 3-Step HSG Purge."""
 
@@ -2277,6 +2844,7 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
         top_k: int = 5,
         source_surface: str = "rag",
         actor_username: Optional[str] = None,
+        episode_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Hybrid offline/zero-key retrieval over active learned rules with strict visibility filtering."""
         proj = _normalize_project_id(project_id)
@@ -2310,6 +2878,7 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
         q_toks = set(_tokenize_multilingual(q_text, drop_stopwords=True))
         q_all_toks = set(_tokenize_multilingual(q_text, drop_stopwords=False))
         q_folded = _fold_accents(q_text).lower()
+        q_raw_content = set(_tokenize_raw_content(q_text))
 
         scored: List[Tuple[float, Dict[str, Any]]] = []
         for row in rows:
@@ -2341,25 +2910,49 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
             trig_toks = set(_tokenize_multilingual(r_trigger, drop_stopwords=True))
             corr_toks = set(_tokenize_multilingual(r_corr, drop_stopwords=True))
 
-            trig_overlap = (
-                len(q_toks & trig_toks) / max(1, min(len(q_toks), len(trig_toks)))
-                if (q_toks and trig_toks)
-                else 0.0
-            )
-            corr_overlap = (
-                len(q_toks & corr_toks) / max(1, min(len(q_toks), len(corr_toks)))
-                if (q_toks and corr_toks)
-                else 0.0
-            )
-            cos_score = _tf_cosine_similarity(q_text, r_full) if q_text else 0.0
+            specific_trig_overlap = (q_toks & trig_toks) - _GENERIC_QUERY_WORDS
+            specific_corr_overlap = (q_toks & corr_toks) - _GENERIC_QUERY_WORDS
+            has_specific_overlap = bool(specific_trig_overlap or specific_corr_overlap)
 
+            trig_overlap = 0.0
+            corr_overlap = 0.0
+            cos_score = 0.0
             phrase_bonus = 0.0
-            trig_folded = _fold_accents(r_trigger).lower()
-            if q_folded and trig_folded:
-                if trig_folded in q_folded or q_folded in trig_folded:
-                    phrase_bonus = 0.25
-                elif q_all_toks and trig_toks and (trig_toks.issubset(q_all_toks)):
-                    phrase_bonus = 0.15
+            diacritic_bonus = 0.0
+
+            if has_specific_overlap:
+                trig_overlap = (
+                    len(q_toks & trig_toks) / max(1, min(len(q_toks), len(trig_toks)))
+                    if (q_toks and trig_toks)
+                    else 0.0
+                )
+                corr_overlap = (
+                    len(q_toks & corr_toks) / max(1, min(len(q_toks), len(corr_toks)))
+                    if (q_toks and corr_toks)
+                    else 0.0
+                )
+                cos_score = (
+                    _tf_cosine_similarity(q_text, r_full, drop_stopwords=True)
+                    if q_text
+                    else 0.0
+                )
+
+                trig_folded = _fold_accents(r_trigger).lower()
+                if specific_trig_overlap and q_folded and trig_folded:
+                    if trig_folded in q_folded or q_folded in trig_folded:
+                        phrase_bonus = 0.25
+                    elif q_all_toks and trig_toks and (trig_toks.issubset(q_all_toks)):
+                        phrase_bonus = 0.15
+
+                if q_raw_content:
+                    r_raw_content = set(_tokenize_raw_content(r_full))
+                    if r_raw_content:
+                        raw_common = q_raw_content & r_raw_content
+                        if raw_common:
+                            diacritic_bonus = 0.08 * (
+                                len(raw_common)
+                                / max(1, min(len(q_raw_content), len(r_raw_content)))
+                            )
 
             doc_bonus = 0.15 if (req_doc and r_doc and req_doc == r_doc) else 0.0
             persona_bonus = 0.10 if (req_persona and r_persona and req_persona == r_persona) else 0.0
@@ -2369,6 +2962,7 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
                 + 0.25 * corr_overlap
                 + 0.30 * cos_score
                 + phrase_bonus
+                + diacritic_bonus
                 + doc_bonus
                 + persona_bonus
             )
@@ -2391,13 +2985,24 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
 
         if matched:
             now = _now_ms()
-            q_hash = hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:32]
+            q_norm = " ".join(q_text.lower().split())
+            q_hash = hashlib.sha256(q_norm.encode("utf-8")).hexdigest()[:32]
+            eff_ep_id = (
+                str(episode_id).strip() if episode_id and str(episode_id).strip() else None
+            )
             with tenant_context(proj, _effective_root_branch()):
                 for rule_item in matched:
                     rid = str(rule_item["id"])
+                    app_id = f"lra_{uuid.uuid4().hex}"
+                    eff_score = (
+                        float(rule_item["score"])
+                        if rule_item.get("score") is not None
+                        else None
+                    )
                     new_times = int(rule_item.get("times_applied") or 0) + 1
                     rule_item["times_applied"] = new_times
                     rule_item["last_applied_at"] = now
+                    rule_item["application_id"] = app_id
                     db.execute(
                         "UPDATE learned_knowledge_rules "
                         "SET times_applied = times_applied + 1, last_applied_at = ?, updated_at = ? "
@@ -2408,17 +3013,19 @@ class SQLLearnedRulesProvider(LearnedRulesProvider):
                         """
                         INSERT INTO learned_rule_applications (
                             id, project_id, rule_id, source_surface, query_hash,
-                            actor_username, outcome, created_at
-                        ) VALUES (?,?,?,?,?,?,?,?)
+                            actor_username, outcome, episode_id, score, created_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
-                            f"lra_{uuid.uuid4().hex}",
+                            app_id,
                             proj,
                             rid,
                             str(source_surface or "rag").strip() or "rag",
                             q_hash,
                             actor_username,
                             "applied",
+                            eff_ep_id,
+                            eff_score,
                             now,
                         ),
                     )
@@ -2630,6 +3237,7 @@ __all__ = [
     "export_attribution_csv",
     "export_attribution_xlsx",
     "query_attribution_matrix",
+    "record_rule_application_outcome",
     "SQLLearnedRulesProvider",
     "learned_rules_provider",
 ]

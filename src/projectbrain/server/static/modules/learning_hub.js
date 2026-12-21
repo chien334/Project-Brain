@@ -1,7 +1,8 @@
 /**
  * ProjectBrain v3.1 — AI Feedback & Self-Learning Hub (`learning_hub.js`)
  *
- * Implements `/app/learning` (`learningHubTab`) for M8 (`AC-LEARN-01..05`):
+ * Implements `/app/learning` (`learningHubTab`) for M8 (`AC-LEARN-01..05`)
+ * and M8 v2 Hindsight-Inspired Self-Learning (`AC-M8V2-23`):
  * 1. Review Queue (`pending_review` & `needs_revalidation`):
  *    - Side-by-side comparison cards (`AI trả lời sai` vs `Góp ý sửa của @user` +
  *      `rationale` + `responsible_owner` + contributor persona badge).
@@ -9,17 +10,24 @@
  *    - Explicit `visibility` override selector (`internal` vs `client_visible`).
  *    - Approve / Approve & Supersede / Request Info / Reject actions
  *      (`POST /learning/feedback/{id}/review`, gated by `learning:approve`).
- * 2. Learned Rules Registry:
+ * 2. Machine-Proposed Lessons (`proposed` — internal only):
+ *    - Pending `LR-n` rules proposed by `@system_learner` (`GET /learning/rules?status=pending`).
+ *    - Live Conflict Check (`dry_run=true`) and 1-click Approve / Reject wired to
+ *      the existing 2-person `POST /learning/feedback/{id}/review` gate.
+ * 3. Mistake Observations (`observations` — internal only):
+ *    - Consolidated beliefs (`GET /learning/observations?include_history=true`) with
+ *      `proof_count`, status/severity filters, expandable evolution history drawer,
+ *      and manual "Consolidate Now" trigger (`POST /learning/consolidate`).
+ * 4. Living Project Pitfalls Page (`pitfalls`):
+ *    - Zero-LLM preview (`GET /learning/pitfalls-page`) rendered via vendored
+ *      `DOMPurify.sanitize(...)` + `esc(...)` with version badge, visibility pill,
+ *      and `based_on_observation_ids` chips (portal clients see `client_visible` only).
+ * 5. Learned Rules Registry:
  *    - Filterable list (`active`, `needs_revalidation`, `superseded`, `revoked`, `all`)
  *      via `GET /learning/rules`.
- *    - Shows `rule_code`, `trigger_pattern`, `verified_correction` (safe Markdown),
- *      effectiveness bar (`positive_confirmations` vs `re_reported_errors`, `times_applied`),
- *      `target_doc_key@version`, attribution tags (`Góp ý`, `Duyệt`, `Chịu trách nhiệm`),
- *      and 1-click Revoke (`POST /learning/rules/{id}/revoke`, passing `project_id`).
- * 3. Accountability & Attribution Ledger ("Ai góp ý & Chịu trách nhiệm?"):
+ * 6. Accountability & Attribution Ledger ("Ai góp ý & Chịu trách nhiệm?" — internal only):
  *    - Filterable by `username`, `responsible_owner`, `doc_key`, `req_code`, `rule_code`
  *      calling `GET /learning/attribution`.
- *    - Full supersede history timeline (`LR-001 -> LR-014`) + 1-click Export CSV / XLSX.
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
@@ -27,8 +35,20 @@ import { openFeedbackModal, openRuleLineagePopover } from './feedback_widget.js'
 
 const STYLE_ID = 'pb-learning-hub-styles';
 const REVOKE_DIALOG_ID = 'pbLearningRevokeDialog';
+const VALID_SUBTABS = new Set(['queue', 'proposed', 'observations', 'pitfalls', 'rules', 'ledger']);
+const INTERNAL_ONLY_SUBTABS = new Set(['ledger', 'proposed', 'observations']);
 
 const esc = (v) => PBWorkbench.escapeHTML(v);
+
+function renderSafeSanitizedMarkdown(mdText) {
+    const raw = String(mdText ?? '');
+    if (!raw.trim()) return '';
+    const rendered = PBWorkbench.renderSafeMarkdown(raw);
+    if (PBWorkbench.DOMPurify && typeof PBWorkbench.DOMPurify.sanitize === 'function') {
+        return PBWorkbench.DOMPurify.sanitize(rendered);
+    }
+    return esc(raw);
+}
 
 let hostContainer = null;
 let initialized = false;
@@ -39,7 +59,7 @@ const state = {
     projectId: 'default',
     sourceId: '',
     branch: 'main',
-    activeSubTab: 'queue', // queue | rules | ledger
+    activeSubTab: 'queue', // queue | proposed | observations | pitfalls | rules | ledger
     queueFilters: {
         status: 'pending_review', // pending_review | needs_info | all | approved_learned | rejected
         feedbackType: '',
@@ -61,8 +81,21 @@ const state = {
         reqCode: '',
         ruleCode: ''
     },
+    observationFilters: {
+        status: 'active', // active | superseded | ended | all
+        severity: '',
+        subject: ''
+    },
     feedbackItems: [],
     revalidationRules: [],
+    proposedRules: [],
+    proposedFeedbackMap: new Map(),
+    proposedProofCountMap: new Map(),
+    observations: [],
+    expandedObservationIds: new Set(),
+    pitfallsPage: null,
+    consolidating: false,
+    lastConsolidationSummary: null,
     rules: [],
     ledgerRows: [],
     // Map<feedbackId, { loading, conflicts, checkedAt, selectedSupersedeIds, error, selfBlocked }>
@@ -301,6 +334,121 @@ function ensureStyles() {
             color: var(--text-primary, #0f172a);
             font-size: 0.8rem;
         }
+        .lh-obs-list {
+            display: flex;
+            flex-direction: column;
+            gap: 0.85rem;
+        }
+        .lh-obs-card,
+        .lh-pitfalls-card {
+            display: flex;
+            flex-direction: column;
+            gap: 0.7rem;
+            padding: 1rem;
+            border-radius: var(--radius-md, 10px);
+            background: var(--bg-surface, #ffffff);
+            border: 1px solid var(--border-subtle, #d5dfe8);
+            box-shadow: var(--shadow-card);
+        }
+        .lh-obs-statement {
+            font-size: 0.9rem;
+            line-height: 1.5;
+            color: var(--text-primary, #0f172a);
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .lh-history-drawer {
+            margin-top: 0.25rem;
+            padding: 0.7rem 0.85rem;
+            border-radius: var(--radius-sm, 6px);
+            background: var(--bg-canvas, #f4f7f9);
+            border: 1px solid var(--border-subtle, #d5dfe8);
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+        .lh-history-item {
+            padding: 0.5rem 0.65rem;
+            border-radius: var(--radius-sm, 6px);
+            background: var(--bg-surface, #ffffff);
+            border-left: 3px solid var(--brand, #0f766e);
+            font-size: 0.8rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+        .lh-pitfalls-meta {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            padding-bottom: 0.6rem;
+            border-bottom: 1px solid var(--border-subtle, #d5dfe8);
+        }
+        .lh-chip-list {
+            display: flex;
+            align-items: center;
+            gap: 0.35rem;
+            flex-wrap: wrap;
+        }
+        .lh-chip {
+            font-family: var(--font-mono, monospace);
+            font-size: 0.74rem;
+            padding: 0.14rem 0.45rem;
+            border-radius: 999px;
+            background: var(--bg-elevated, #edf2f7);
+            border: 1px solid var(--border-subtle, #d5dfe8);
+            color: var(--text-primary, #0f172a);
+        }
+        .lh-pitfalls-body {
+            padding: 0.85rem 1rem;
+            border-radius: var(--radius-sm, 6px);
+            background: var(--bg-canvas, #f4f7f9);
+            border: 1px solid var(--border-subtle, #d5dfe8);
+            font-size: 0.88rem;
+            line-height: 1.55;
+            word-break: break-word;
+        }
+        .lh-consolidate-banner {
+            padding: 0.6rem 0.85rem;
+            border-radius: var(--radius-sm, 6px);
+            background: var(--success-tint, rgba(5, 150, 105, 0.12));
+            border: 1px solid color-mix(in oklab, var(--success, #059669) 35%, transparent);
+            font-size: 0.82rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+        }
+        .pb-attr-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.22rem 0.55rem;
+            border-radius: 999px;
+            border: 1px solid color-mix(in oklab, var(--brand, #0f766e) 38%, transparent);
+            background: var(--brand-tint, rgba(15, 118, 110, 0.11));
+            color: var(--text-primary, #0f172a);
+            font-size: 0.74rem;
+            line-height: 1.3;
+            cursor: pointer;
+            transition: background var(--transition, 160ms ease), border-color var(--transition, 160ms ease);
+        }
+        .pb-attr-badge:hover {
+            border-color: var(--brand, #0f766e);
+            background: color-mix(in oklab, var(--brand, #0f766e) 18%, transparent);
+        }
+        .pb-attr-badge-code {
+            font-family: var(--font-mono, monospace);
+            font-weight: 700;
+            color: var(--brand, #0f766e);
+        }
+        .pb-fw-meta-hint {
+            font-size: 0.73rem;
+            color: var(--text-muted, #475569);
+        }
         @media (max-width: 900px) {
             .lh-compare-grid {
                 grid-template-columns: 1fr;
@@ -352,8 +500,8 @@ function formatTs(epochOrIso) {
 function statusTone(status) {
     const st = String(status || '').toLowerCase();
     if (st === 'active' || st === 'approved_learned') return 'success';
-    if (st === 'pending_review' || st === 'needs_revalidation' || st === 'needs_info') return 'warning';
-    if (st === 'revoked' || st === 'rejected') return 'danger';
+    if (st === 'pending' || st === 'pending_review' || st === 'needs_revalidation' || st === 'needs_info') return 'warning';
+    if (st === 'revoked' || st === 'rejected' || st === 'ended') return 'danger';
     return 'muted';
 }
 
@@ -379,13 +527,18 @@ function personaLabel(persona) {
 
 function getReviewDraft(fb) {
     if (!state.reviewDrafts.has(fb.id)) {
+        const explicitOwner = String(fb.responsible_owner || '').trim();
+        const submitter = String(fb.submitted_by_username || '').trim();
+        const reviewerUsername = String(PBWorkbench.getAccount()?.username || '').trim();
+        const defaultOwner = explicitOwner
+            || (submitter === 'system_learner' ? reviewerUsername : submitter);
         state.reviewDrafts.set(fb.id, {
             triggerPattern: String(fb.query_text || '').trim().slice(0, 300),
             verifiedCorrection: String(fb.user_correction_text || ''),
             scopeType: 'project',
             targetDocKey: String(fb.doc_key || ''),
             targetPersona: '',
-            responsibleOwner: String(fb.responsible_owner || fb.submitted_by_username || ''),
+            responsibleOwner: defaultOwner,
             visibility: String(fb.visibility || 'internal') === 'client_visible' ? 'client_visible' : 'internal',
             reviewNotes: ''
         });
@@ -406,11 +559,75 @@ function getConflictState(fbId) {
     return state.conflictPreviews.get(fbId);
 }
 
+function findFeedbackForReview(feedbackId) {
+    if (!feedbackId) return null;
+    const direct = state.feedbackItems.find(item => item.id === feedbackId);
+    if (direct) return direct;
+    if (state.proposedFeedbackMap.has(feedbackId)) {
+        return state.proposedFeedbackMap.get(feedbackId);
+    }
+    const proposedRule = state.proposedRules.find(r => r.feedback_id === feedbackId);
+    if (proposedRule) {
+        return {
+            id: proposedRule.feedback_id,
+            submitted_by_username: proposedRule.contributed_by_username || 'system_learner',
+            submitted_by_persona: proposedRule.contributed_by_persona || 'system',
+            query_text: proposedRule.trigger_pattern || '',
+            user_correction_text: proposedRule.verified_correction || '',
+            doc_key: proposedRule.target_doc_key || '',
+            responsible_owner: proposedRule.responsible_owner || '',
+            visibility: proposedRule.visibility || 'internal',
+            status: 'pending_review'
+        };
+    }
+    return null;
+}
+
+async function triggerManualConsolidation() {
+    if (PBWorkbench.isPortalOnly() || !can('learning:approve') || state.consolidating) {
+        return;
+    }
+    state.consolidating = true;
+    renderMainView();
+    try {
+        const res = await PBWorkbench.apiJson('/learning/consolidate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                branch: state.branch || 'main',
+                source_id: '__shared__',
+                use_llm: true
+            })
+        });
+        state.lastConsolidationSummary = res || null;
+        const processed = Number(res?.processed || 0);
+        const proposed = Array.isArray(res?.proposed_rules)
+            ? res.proposed_rules.length
+            : Number(res?.proposed_rules || 0);
+        const mode = String(res?.mode || 'deterministic_fallback');
+        PBWorkbench.showToast(
+            `Đã tổng hợp ${processed} mistake episodes (${mode}); đề xuất ${proposed} quy tắc mới; pitfalls v${res?.page_version ?? 0}.`,
+            'success',
+            4500
+        );
+        await loadSubTabData();
+    } catch (err) {
+        PBWorkbench.showToast(
+            err?.message || 'Không thể chạy tổng hợp mistake consolidation.',
+            err?.status === 403 ? 'warning' : 'error'
+        );
+    } finally {
+        state.consolidating = false;
+        renderMainView();
+    }
+}
+
 async function loadSubTabData() {
     const seq = ++activeFetchSeq;
     const isPortalOnly = PBWorkbench.isPortalOnly();
 
-    if (isPortalOnly && state.activeSubTab === 'ledger') {
+    if (isPortalOnly && INTERNAL_ONLY_SUBTABS.has(state.activeSubTab)) {
         state.activeSubTab = 'rules';
     }
 
@@ -452,6 +669,89 @@ async function loadSubTabData() {
             if (revalRes.status === 'fulfilled') {
                 state.revalidationRules = extractList(revalRes.value, ['rules', 'items', 'data']);
             }
+        } else if (state.activeSubTab === 'proposed') {
+            const pendingRulesParams = new URLSearchParams({
+                project_id: proj,
+                status: 'pending'
+            });
+            const pendingFbParams = new URLSearchParams({
+                project_id: proj,
+                status: 'pending_review'
+            });
+            const needsInfoFbParams = new URLSearchParams({
+                project_id: proj,
+                status: 'needs_info'
+            });
+            const obsParams = new URLSearchParams({
+                project_id: proj,
+                status: 'active',
+                branch: state.branch || 'main'
+            });
+
+            const [rulesRes, fbRes, needsInfoFbRes, obsRes] = await Promise.allSettled([
+                PBWorkbench.apiJson(`/learning/rules?${pendingRulesParams.toString()}`),
+                PBWorkbench.apiJson(`/learning/feedback?${pendingFbParams.toString()}`),
+                PBWorkbench.apiJson(`/learning/feedback?${needsInfoFbParams.toString()}`),
+                PBWorkbench.apiJson(`/learning/observations?${obsParams.toString()}`)
+            ]);
+            if (seq !== activeFetchSeq) return;
+
+            if (rulesRes.status === 'fulfilled') {
+                state.proposedRules = extractList(rulesRes.value, ['rules', 'items', 'data']);
+            } else {
+                state.error = rulesRes.reason?.message || 'Không thể tải danh sách Machine-Proposed Lessons.';
+            }
+
+            state.proposedFeedbackMap.clear();
+            for (const res of [fbRes, needsInfoFbRes]) {
+                if (res.status === 'fulfilled') {
+                    const fbList = extractList(res.value, ['feedback', 'items', 'records', 'data']);
+                    fbList.forEach((fb) => {
+                        if (fb && fb.id) state.proposedFeedbackMap.set(fb.id, fb);
+                    });
+                }
+            }
+
+            state.proposedProofCountMap.clear();
+            if (obsRes.status === 'fulfilled') {
+                const obsList = extractList(obsRes.value, ['observations', 'items', 'data']);
+                obsList.forEach((obs) => {
+                    if (obs && obs.proposed_rule_id) {
+                        state.proposedProofCountMap.set(obs.proposed_rule_id, Number(obs.proof_count || 1));
+                    }
+                });
+            }
+        } else if (state.activeSubTab === 'observations') {
+            const params = new URLSearchParams({
+                project_id: proj,
+                include_history: 'true',
+                branch: state.branch || 'main'
+            });
+            if (state.observationFilters.status && state.observationFilters.status !== 'all') {
+                params.set('status', state.observationFilters.status);
+            }
+            if (state.observationFilters.severity) {
+                params.set('severity', state.observationFilters.severity);
+            }
+            if (state.observationFilters.subject) {
+                params.set('subject', state.observationFilters.subject);
+            }
+
+            const data = await PBWorkbench.apiJson(`/learning/observations?${params.toString()}`);
+            if (seq !== activeFetchSeq) return;
+            state.observations = extractList(data, ['observations', 'items', 'data']);
+        } else if (state.activeSubTab === 'pitfalls') {
+            const params = new URLSearchParams({
+                project_id: proj,
+                source_id: '__shared__',
+                branch: state.branch || 'main',
+                slug: 'pitfalls'
+            });
+            const data = await PBWorkbench.apiJson(`/learning/pitfalls-page?${params.toString()}`);
+            if (seq !== activeFetchSeq) return;
+            state.pitfallsPage = (data && typeof data === 'object' && data.page && typeof data.page === 'object')
+                ? data.page
+                : (data || null);
         } else if (state.activeSubTab === 'rules') {
             const params = new URLSearchParams({
                 project_id: proj,
@@ -498,7 +798,7 @@ async function loadSubTabData() {
 }
 
 async function runConflictDryRun(feedbackId) {
-    const fb = state.feedbackItems.find(item => item.id === feedbackId);
+    const fb = findFeedbackForReview(feedbackId);
     if (!fb) return null;
 
     const account = PBWorkbench.getAccount();
@@ -553,7 +853,7 @@ async function runConflictDryRun(feedbackId) {
 }
 
 async function submitReviewDecision(feedbackId, decision, { supersedeSelected = false } = {}) {
-    const fb = state.feedbackItems.find(item => item.id === feedbackId);
+    const fb = findFeedbackForReview(feedbackId);
     if (!fb) return;
 
     const draft = getReviewDraft(fb);
@@ -840,6 +1140,7 @@ function renderQueueSubTab() {
             const draft = getReviewDraft(fb);
             const cState = getConflictState(fb.id);
             const isFinal = fb.status === 'approved_learned' || fb.status === 'superseded';
+            const isInternalLocked = String(fb.visibility || 'internal') === 'internal';
             const submitter = String(fb.submitted_by_username || 'unknown');
             const isSelf = Boolean(currentUser && submitter.toLowerCase() === currentUser);
             const docLabel = fb.doc_key
@@ -897,7 +1198,7 @@ function renderQueueSubTab() {
                     <div class="lh-review-fields">
                         <div class="form-group">
                             <label>Visibility Override (khi kích hoạt)</label>
-                            <select class="lh-draft-input" data-feedback-id="${esc(fb.id)}" data-field="visibility">
+                            <select class="lh-draft-input" data-feedback-id="${esc(fb.id)}" data-field="visibility" ${isInternalLocked ? 'disabled' : ''}>
                                 <option value="internal" ${draft.visibility === 'internal' ? 'selected' : ''}>internal (Nội bộ)</option>
                                 <option value="client_visible" ${draft.visibility === 'client_visible' ? 'selected' : ''}>client_visible (Hiển thị cho Client)</option>
                             </select>
@@ -1258,14 +1559,419 @@ function renderLedgerSubTab() {
     return `${filterHtml}${rowsHtml}`;
 }
 
+function renderConflictPanel(fbId, cState) {
+    if (!cState) return '';
+    if (cState.selfBlocked) {
+        return `<div class="lh-self-notice"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> ${esc(cState.error)}</div>`;
+    }
+    if (cState.error) {
+        return `<div class="lh-conflict-box"><span style="color: var(--danger); font-size: 0.82rem;">${esc(cState.error)}</span></div>`;
+    }
+    if (!Array.isArray(cState.conflicts)) return '';
+    if (cState.conflicts.length === 0) {
+        return `
+            <div class="lh-conflict-box is-clean">
+                <span style="font-size: 0.82rem; font-weight: 600; color: var(--success);">
+                    <i class="fa-solid fa-circle-check" aria-hidden="true"></i> Dry-Run Conflict Check: Không phát hiện quy tắc xung đột.
+                </span>
+            </div>
+        `;
+    }
+    return `
+        <div class="lh-conflict-box">
+            <strong style="font-size: 0.83rem;">
+                <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                Phát hiện ${esc(cState.conflicts.length)} quy tắc đang active có khả năng xung đột — chọn để Supersede khi duyệt:
+            </strong>
+            ${cState.conflicts.map((cf) => {
+                const simPct = Math.round(Number(cf.similarity || 0) * 100);
+                const checked = cState.selectedSupersedeIds.has(cf.rule_id) ? 'checked' : '';
+                return `
+                    <label class="lh-conflict-item">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;">
+                            <span>
+                                <input type="checkbox" class="lh-supersede-cb" data-feedback-id="${esc(fbId)}" value="${esc(cf.rule_id)}" ${checked}>
+                                <strong class="code-font">${esc(cf.rule_code)}</strong>
+                                <span class="status-tag warning">Similarity ${esc(simPct)}%</span>
+                                <span class="status-tag muted">${esc(cf.conflict_reason)}</span>
+                            </span>
+                            <span class="pb-fw-meta-hint">Góp ý: @${esc(cf.contributed_by_username || '—')} · Owner: @${esc(cf.responsible_owner || '—')}</span>
+                        </div>
+                        <div><strong>Trigger:</strong> ${esc(cf.trigger_pattern)}</div>
+                        <div class="dh-markdown-body">${renderSafeSanitizedMarkdown(cf.verified_correction || '')}</div>
+                    </label>
+                `;
+            }).join('')}
+        </div>
+    `;
+}
+
+function renderProposedSubTab() {
+    if (PBWorkbench.isPortalOnly()) {
+        return `<div class="card"><div class="placeholder-item">Machine-Proposed Lessons không khả dụng trên tài khoản Client Portal.</div></div>`;
+    }
+
+    const canApprove = can('learning:approve');
+    const account = PBWorkbench.getAccount();
+    const currentUser = String(account?.username || '').trim().toLowerCase();
+
+    const headerBanner = `
+        <div class="lh-self-notice">
+            <i class="fa-solid fa-robot" aria-hidden="true"></i>
+            <strong>Machine-Proposed Lessons (<code>status=pending</code>):</strong>
+            Các quy tắc <code>LR-n</code> do <code>@system_learner</code> tự động đề xuất từ cụm lỗi lặp lại sẽ <strong>chưa bao giờ</strong> được đưa vào RAG prompt cho tới khi thành viên có quyền <code>learning:approve</code> phê duyệt (2-person gate).
+        </div>
+    `;
+
+    if (state.proposedRules.length === 0) {
+        return `
+            ${headerBanner}
+            <div class="card">
+                <div class="placeholder-item">
+                    Hiện chưa có Machine-Proposed Lesson nào đang chờ phê duyệt (<code>status=pending</code>).
+                </div>
+            </div>
+        `;
+    }
+
+    const cardsHtml = state.proposedRules.map((rule) => {
+        const fbId = String(rule.feedback_id || '').trim();
+        const fb = fbId ? findFeedbackForReview(fbId) : null;
+        const draft = fb ? getReviewDraft(fb) : null;
+        const cState = fbId ? getConflictState(fbId) : null;
+        const contributor = String(rule.contributed_by_username || 'system_learner');
+        const isSelf = Boolean(currentUser && contributor.toLowerCase() === currentUser);
+        const proofCount = state.proposedProofCountMap.get(rule.id);
+        const rationale = String(fb?.rationale || '').trim();
+        const fbStatus = String(fb?.status || '').trim();
+        const reviewNotes = String(fb?.review_notes || '').trim();
+        const isInternalLocked = String(fb?.visibility || rule.visibility || 'internal') === 'internal';
+
+        const controlsHtml = (canApprove && fbId && draft)
+            ? `
+                <div class="lh-review-fields">
+                    <div class="form-group">
+                        <label>Visibility (khi kích hoạt)</label>
+                        <select class="lh-draft-input" data-feedback-id="${esc(fbId)}" data-field="visibility" ${isInternalLocked ? 'disabled' : ''}>
+                            <option value="internal" ${draft.visibility === 'internal' ? 'selected' : ''}>internal (Nội bộ)</option>
+                            <option value="client_visible" ${draft.visibility === 'client_visible' ? 'selected' : ''}>client_visible (Client)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Responsible Owner</label>
+                        <input type="text" class="lh-draft-input" data-feedback-id="${esc(fbId)}" data-field="responsibleOwner" value="${esc(draft.responsibleOwner)}" placeholder="username">
+                    </div>
+                    <div class="form-group">
+                        <label>Trigger Pattern</label>
+                        <input type="text" class="lh-draft-input" data-feedback-id="${esc(fbId)}" data-field="triggerPattern" value="${esc(draft.triggerPattern)}" placeholder="Trigger pattern...">
+                    </div>
+                    <div class="form-group">
+                        <label>Ghi chú duyệt (Review Notes)</label>
+                        <input type="text" class="lh-draft-input" data-feedback-id="${esc(fbId)}" data-field="reviewNotes" value="${esc(draft.reviewNotes)}" placeholder="Lý do duyệt / từ chối">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Proposed Verified Correction (có thể tinh chỉnh trước khi Approve)</label>
+                    <textarea rows="3" class="lh-draft-input" data-feedback-id="${esc(fbId)}" data-field="verifiedCorrection">${esc(draft.verifiedCorrection)}</textarea>
+                </div>
+                ${renderConflictPanel(fbId, cState)}
+                <div class="lh-review-actions">
+                    <div class="lh-filter-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" data-lh-action="dry-run-conflict" data-feedback-id="${esc(fbId)}" ${(cState?.loading || isSelf) ? 'disabled' : ''}>
+                            <i class="fa-solid fa-magnifying-glass-chart" aria-hidden="true"></i>
+                            ${cState?.loading ? 'Đang kiểm tra...' : 'Kiểm tra xung đột (dry_run)'}
+                        </button>
+                    </div>
+                    <div class="lh-filter-actions">
+                        <button type="button" class="btn btn-danger btn-sm" data-lh-action="review-decision" data-decision="reject" data-feedback-id="${esc(fbId)}" ${isSelf ? 'disabled' : ''}>
+                            <i class="fa-solid fa-xmark" aria-hidden="true"></i> Reject
+                        </button>
+                        <button type="button" class="btn btn-amber btn-sm" data-lh-action="review-supersede" data-feedback-id="${esc(fbId)}" ${isSelf ? 'disabled' : ''}>
+                            Approve &amp; Supersede
+                        </button>
+                        <button type="button" class="btn btn-primary btn-sm" data-lh-action="review-decision" data-decision="approve" data-feedback-id="${esc(fbId)}" ${isSelf ? 'disabled' : ''}>
+                            <i class="fa-solid fa-check" aria-hidden="true"></i> Approve
+                        </button>
+                    </div>
+                </div>
+            `
+            : (!canApprove
+                ? `<div class="lh-self-notice">Bạn cần quyền <code>learning:approve</code> (PM / BA / Tech Lead / Admin) để phê duyệt Machine-Proposed Lesson.</div>`
+                : `<div class="lh-self-notice">Bản ghi đề xuất này chưa gắn <code>feedback_id</code> để duyệt trực tiếp.</div>`);
+
+        return `
+            <article class="lh-review-card" data-proposed-rule-id="${esc(rule.id)}" data-feedback-id="${esc(fbId)}">
+                <div class="lh-card-head">
+                    <div class="lh-badge-row">
+                        <span class="pb-attr-badge">
+                            <span class="pb-attr-badge-code">${esc(rule.rule_code || rule.id)}</span>
+                        </span>
+                        <span class="status-tag info">
+                            <i class="fa-solid fa-robot" aria-hidden="true"></i> @${esc(contributor)}
+                        </span>
+                        <span class="status-tag ${statusTone(rule.status || 'pending')}">${esc(rule.status || 'pending')}</span>
+                        ${fbStatus === 'needs_info' ? `<span class="status-tag warning">feedback: needs_info</span>` : ''}
+                        <span class="status-tag ${rule.visibility === 'client_visible' ? 'info' : 'muted'}">${esc(rule.visibility || 'internal')}</span>
+                        ${proofCount !== undefined ? `<span class="status-tag warning">proof_count: ${esc(proofCount)}</span>` : ''}
+                    </div>
+                    <div class="lh-badge-row">
+                        <span class="status-tag muted">Scope: ${esc(rule.scope_type || 'project')}</span>
+                        <span class="pb-fw-meta-hint">${esc(formatTs(rule.created_at || rule.updated_at))}</span>
+                    </div>
+                </div>
+
+                <div>
+                    <div class="pb-fw-meta-hint"><strong>Trigger Pattern:</strong> ${esc(rule.trigger_pattern || '—')}</div>
+                    <div class="dh-markdown-body" style="margin-top: 0.35rem;">${renderSafeSanitizedMarkdown(rule.verified_correction || '')}</div>
+                </div>
+
+                ${rationale ? `<div class="lh-rationale-box"><strong>Evidence / Rationale:</strong> ${esc(rationale)}</div>` : ''}
+                ${reviewNotes ? `<div class="lh-rationale-box"><strong>Review Notes (@${esc(fb?.reviewed_by_username || '—')}):</strong> ${esc(reviewNotes)}</div>` : ''}
+
+                ${controlsHtml}
+            </article>
+        `;
+    }).join('');
+
+    return `
+        ${headerBanner}
+        <div class="lh-queue-list">${cardsHtml}</div>
+    `;
+}
+
+function renderObservationsSubTab() {
+    if (PBWorkbench.isPortalOnly()) {
+        return `<div class="card"><div class="placeholder-item">Mistake Observations không khả dụng trên tài khoản Client Portal.</div></div>`;
+    }
+
+    const canApprove = can('learning:approve');
+
+    const filterHtml = `
+        <form class="lh-filter-bar" id="lhObsFilterForm">
+            <div class="form-group">
+                <label for="lhObsStatus">Trạng thái Observation</label>
+                <select id="lhObsStatus">
+                    <option value="active" ${state.observationFilters.status === 'active' ? 'selected' : ''}>Active</option>
+                    <option value="superseded" ${state.observationFilters.status === 'superseded' ? 'selected' : ''}>Superseded</option>
+                    <option value="ended" ${state.observationFilters.status === 'ended' ? 'selected' : ''}>Ended</option>
+                    <option value="all" ${state.observationFilters.status === 'all' ? 'selected' : ''}>All</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="lhObsSeverity">Mức độ (Severity)</label>
+                <select id="lhObsSeverity">
+                    <option value="" ${state.observationFilters.severity === '' ? 'selected' : ''}>Tất cả</option>
+                    <option value="critical" ${state.observationFilters.severity === 'critical' ? 'selected' : ''}>critical</option>
+                    <option value="high" ${state.observationFilters.severity === 'high' ? 'selected' : ''}>high</option>
+                    <option value="medium" ${state.observationFilters.severity === 'medium' ? 'selected' : ''}>medium</option>
+                    <option value="low" ${state.observationFilters.severity === 'low' ? 'selected' : ''}>low</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="lhObsSubject">Subject</label>
+                <input type="text" id="lhObsSubject" placeholder="VD: auth, db, api..." value="${esc(state.observationFilters.subject)}">
+            </div>
+            <div class="lh-filter-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Lọc</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-lh-action="reset-obs-filters">Đặt lại</button>
+                ${canApprove ? `
+                    <button type="button" class="btn btn-amber btn-sm" data-lh-action="run-consolidate" ${state.consolidating ? 'disabled' : ''}>
+                        <i class="fa-solid ${state.consolidating ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}" aria-hidden="true"></i>
+                        ${state.consolidating ? 'Đang tổng hợp...' : 'Consolidate Now'}
+                    </button>
+                ` : ''}
+            </div>
+        </form>
+    `;
+
+    const summary = state.lastConsolidationSummary;
+    const summaryBanner = summary
+        ? `
+            <div class="lh-consolidate-banner">
+                <span>
+                    <i class="fa-solid fa-circle-check" style="color: var(--success);" aria-hidden="true"></i>
+                    <strong>Lần tổng hợp gần nhất (${esc(summary.mode || 'deterministic_fallback')}):</strong>
+                    processed=${esc(summary.processed ?? 0)},
+                    created=${esc(summary.created ?? 0)},
+                    repeated=${esc(summary.repeated ?? 0)},
+                    changed=${esc(summary.changed ?? 0)},
+                    ended=${esc(summary.ended ?? 0)},
+                    pitfalls v${esc(summary.page_version ?? 0)}
+                </span>
+            </div>
+        `
+        : '';
+
+    const listHtml = state.observations.length === 0
+        ? `<div class="card"><div class="placeholder-item">Chưa có Mistake Observation nào khớp bộ lọc hiện tại.</div></div>`
+        : state.observations.map((obs) => {
+            const obsId = String(obs.observation_id || '');
+            const history = Array.isArray(obs.history) ? obs.history : [];
+            const isExpanded = state.expandedObservationIds.has(obsId);
+            const proofCount = Number(obs.proof_count || 1);
+            const proposedRuleId = String(obs.proposed_rule_id || '').trim();
+
+            const historyHtml = isExpanded
+                ? `
+                    <div class="lh-history-drawer" data-obs-history="${esc(obsId)}">
+                        <div class="lh-pane-title">
+                            <i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i>
+                            Observation History (${esc(history.length)})
+                        </div>
+                        ${history.length === 0
+                            ? `<div class="pb-fw-meta-hint">Chưa có bản ghi lịch sử tiến hóa.</div>`
+                            : history.map((h) => `
+                                <div class="lh-history-item">
+                                    <div class="lh-badge-row">
+                                        <span class="status-tag info">${esc(h.relation || 'created')}</span>
+                                        <span class="pb-fw-meta-hint">${esc(formatTs(h.recorded_at))}</span>
+                                        ${h.trigger_mistake_id ? `<span class="lh-chip">trigger: ${esc(h.trigger_mistake_id)}</span>` : ''}
+                                    </div>
+                                    ${h.previous_statement ? `<div class="pb-fw-meta-hint"><strong>Before:</strong> ${esc(h.previous_statement)}</div>` : ''}
+                                    <div><strong>Statement:</strong> ${esc(h.new_statement || '')}</div>
+                                </div>
+                            `).join('')}
+                    </div>
+                `
+                : '';
+
+            return `
+                <article class="lh-obs-card" data-observation-id="${esc(obsId)}">
+                    <div class="lh-card-head">
+                        <div class="lh-badge-row">
+                            <strong class="code-font">${esc(obs.subject || 'general')} / ${esc(obs.facet || 'behavior')}</strong>
+                            <span class="status-tag ${statusTone(obs.status || 'active')}">${esc(obs.status || 'active')}</span>
+                            <span class="status-tag ${severityTone(obs.severity)}">${esc(obs.severity || 'medium')}</span>
+                            <span class="status-tag ${obs.visibility === 'client_visible' ? 'info' : 'muted'}">${esc(obs.visibility || 'internal')}</span>
+                            <span class="status-tag warning">proof_count: ${esc(proofCount)}</span>
+                        </div>
+                        <div class="lh-badge-row">
+                            ${proposedRuleId ? `<span class="lh-chip">proposed_rule: ${esc(proposedRuleId)}</span>` : ''}
+                            <span class="pb-fw-meta-hint">${esc(formatTs(obs.occurred_start))} → ${esc(formatTs(obs.occurred_end))}</span>
+                        </div>
+                    </div>
+
+                    <div class="lh-obs-statement">${esc(obs.statement || '')}</div>
+
+                    <div class="lh-review-actions">
+                        <div class="lh-badge-row">
+                            <span class="lh-chip">${esc(obsId)}</span>
+                            <span class="pb-fw-meta-hint">Episodes: ${esc((obs.source_episode_ids || []).length)} · Source memories: ${esc((obs.source_memory_ids || []).length)}</span>
+                        </div>
+                        <div class="lh-filter-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" data-lh-action="toggle-obs-history" data-obs-id="${esc(obsId)}" aria-expanded="${isExpanded}">
+                                <i class="fa-solid ${isExpanded ? 'fa-chevron-up' : 'fa-clock-rotate-left'}" aria-hidden="true"></i>
+                                ${isExpanded ? 'Ẩn lịch sử' : `Xem lịch sử (${esc(history.length)})`}
+                            </button>
+                        </div>
+                    </div>
+
+                    ${historyHtml}
+                </article>
+            `;
+        }).join('');
+
+    return `
+        ${filterHtml}
+        ${summaryBanner}
+        <div class="lh-obs-list">${listHtml}</div>
+    `;
+}
+
+function renderPitfallsSubTab() {
+    const isPortalOnly = PBWorkbench.isPortalOnly();
+    const canApprove = !isPortalOnly && can('learning:approve');
+    const page = state.pitfallsPage;
+
+    if (!page) {
+        return `<div class="card"><div class="placeholder-item">Chưa có dữ liệu Living Project Pitfalls Page cho dự án này.</div></div>`;
+    }
+
+    const obsIds = Array.isArray(page.based_on_observation_ids) ? page.based_on_observation_ids : [];
+    const blocks = Array.isArray(page.blocks) ? page.blocks : [];
+    const version = Number(page.version || 0);
+    const visibility = String(page.visibility || (isPortalOnly ? 'client_visible' : 'internal'));
+    const safeMarkdownHtml = renderSafeSanitizedMarkdown(page.content_md || '');
+
+    const chipsHtml = obsIds.length > 0
+        ? `
+            <div class="lh-chip-list" aria-label="Based-on observation IDs">
+                <span class="pb-fw-meta-hint"><strong>Based on (${esc(obsIds.length)}):</strong></span>
+                ${obsIds.map((oid) => `<span class="lh-chip">${esc(oid)}</span>`).join('')}
+            </div>
+        `
+        : `<div class="pb-fw-meta-hint">Chưa có observation đang active nào gắn với trang này.</div>`;
+
+    const blocksHtml = blocks.length > 0
+        ? `
+            <div class="lh-obs-list" style="margin-top: 0.5rem;">
+                ${blocks.map((blk) => {
+                    const bObs = Array.isArray(blk.based_on_observation_ids) ? blk.based_on_observation_ids : [];
+                    const notes = Array.isArray(blk.retracted_notes) ? blk.retracted_notes : [];
+                    return `
+                        <div class="lh-conflict-item" data-block-id="${esc(blk.block_id || '')}">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;">
+                                <strong>${esc(blk.heading || blk.block_id || 'Pitfall')}</strong>
+                                <div class="lh-badge-row">
+                                    <span class="status-tag ${blk.visibility === 'client_visible' ? 'info' : 'muted'}">${esc(blk.visibility || 'internal')}</span>
+                                    ${bObs.map((oid) => `<span class="lh-chip">${esc(oid)}</span>`).join('')}
+                                </div>
+                            </div>
+                            <div class="dh-markdown-body">${renderSafeSanitizedMarkdown(blk.body_md || '')}</div>
+                            ${notes.length > 0 ? notes.map((n) => `<div class="pb-fw-meta-hint">${esc(n)}</div>`).join('') : ''}
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+        `
+        : '';
+
+    return `
+        <article class="lh-pitfalls-card">
+            <div class="lh-pitfalls-meta">
+                <div class="lh-badge-row">
+                    <h3 style="margin: 0;">${esc(page.title || 'Project Pitfalls & Lessons')}</h3>
+                    <span class="status-tag info">v${esc(version)}</span>
+                    <span class="status-tag ${visibility === 'client_visible' ? 'info' : 'muted'}">${esc(visibility)}</span>
+                    <span class="pb-fw-meta-hint">Cập nhật: ${esc(formatTs(page.updated_at))}</span>
+                </div>
+                <div class="lh-filter-actions">
+                    ${canApprove ? `
+                        <button type="button" class="btn btn-amber btn-sm" data-lh-action="run-consolidate" ${state.consolidating ? 'disabled' : ''}>
+                            <i class="fa-solid ${state.consolidating ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}" aria-hidden="true"></i>
+                            ${state.consolidating ? 'Đang tổng hợp...' : 'Consolidate Now'}
+                        </button>
+                    ` : ''}
+                    <button type="button" class="btn btn-secondary btn-sm" data-lh-action="refresh">
+                        <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Tải lại
+                    </button>
+                </div>
+            </div>
+
+            ${chipsHtml}
+
+            <div class="lh-pitfalls-body dh-markdown-body">
+                ${safeMarkdownHtml || `<p class="pb-fw-meta-hint">Chưa có nội dung pitfalls nào được tổng hợp.</p>`}
+            </div>
+
+            ${blocksHtml}
+        </article>
+    `;
+}
+
 function renderMainView() {
     if (!hostContainer) return;
     ensureStyles();
 
     const isPortalOnly = PBWorkbench.isPortalOnly();
+    if (isPortalOnly && INTERNAL_ONLY_SUBTABS.has(state.activeSubTab)) {
+        state.activeSubTab = 'rules';
+    }
     const pendingCount = state.feedbackItems.filter(f => f.status === 'pending_review').length;
     const revalCount = state.revalidationRules.length;
     const activeRulesCount = state.rules.filter(r => r.status === 'active').length;
+    const proposedCount = state.proposedRules.length;
+    const obsCount = state.observations.length;
 
     let bodyHtml = '';
     if (state.loading) {
@@ -1279,6 +1985,12 @@ function renderMainView() {
         `;
     } else if (state.activeSubTab === 'queue') {
         bodyHtml = renderQueueSubTab();
+    } else if (state.activeSubTab === 'proposed') {
+        bodyHtml = renderProposedSubTab();
+    } else if (state.activeSubTab === 'observations') {
+        bodyHtml = renderObservationsSubTab();
+    } else if (state.activeSubTab === 'pitfalls') {
+        bodyHtml = renderPitfallsSubTab();
     } else if (state.activeSubTab === 'rules') {
         bodyHtml = renderRulesSubTab();
     } else {
@@ -1291,7 +2003,7 @@ function renderMainView() {
                 <div>
                     <h2>AI Feedback &amp; Self-Learning Hub</h2>
                     <p class="description-text">
-                        Hàng đợi phê duyệt chống đầu độc tri thức, kho quy tắc đã học (<code>LR-xxx</code>) và sổ truy vết trách nhiệm (Project: <code>${esc(state.projectId)}</code>).
+                        Hàng đợi phê duyệt chống đầu độc tri thức, kho quy tắc đã học (<code>LR-xxx</code>), tổng hợp lỗi tự động và Living Project Pitfalls (Project: <code>${esc(state.projectId)}</code>).
                     </p>
                 </div>
                 <div class="dh-header-actions">
@@ -1317,15 +2029,33 @@ function renderMainView() {
                     <span class="lh-kpi-label">Quy tắc đang hiển thị</span>
                     <span class="lh-kpi-value">${esc(state.activeSubTab === 'rules' ? state.rules.length : activeRulesCount)}</span>
                 </div>
-                <div class="lh-kpi-card">
-                    <span class="lh-kpi-label">Bản ghi truy vết (Ledger)</span>
-                    <span class="lh-kpi-value">${esc(state.ledgerRows.length)}</span>
-                </div>
+                ${!isPortalOnly ? `
+                    <div class="lh-kpi-card">
+                        <span class="lh-kpi-label">Machine-Proposed / Observations</span>
+                        <span class="lh-kpi-value">${esc(proposedCount)} / ${esc(obsCount)}</span>
+                    </div>
+                ` : `
+                    <div class="lh-kpi-card">
+                        <span class="lh-kpi-label">Living Pitfalls Version</span>
+                        <span class="lh-kpi-value">v${esc(state.pitfallsPage?.version ?? 0)}</span>
+                    </div>
+                `}
             </div>
 
             <div class="dh-view-tabs" role="tablist" aria-label="AI Learning Hub Sections">
                 <button type="button" role="tab" class="dh-view-tab ${state.activeSubTab === 'queue' ? 'active' : ''}" data-lh-action="switch-subtab" data-subtab="queue" aria-selected="${state.activeSubTab === 'queue'}">
                     <i class="fa-solid fa-inbox" aria-hidden="true"></i> Review Queue
+                </button>
+                ${!isPortalOnly ? `
+                    <button type="button" role="tab" class="dh-view-tab ${state.activeSubTab === 'proposed' ? 'active' : ''}" data-lh-action="switch-subtab" data-subtab="proposed" aria-selected="${state.activeSubTab === 'proposed'}">
+                        <i class="fa-solid fa-robot" aria-hidden="true"></i> Machine-Proposed Lessons
+                    </button>
+                    <button type="button" role="tab" class="dh-view-tab ${state.activeSubTab === 'observations' ? 'active' : ''}" data-lh-action="switch-subtab" data-subtab="observations" aria-selected="${state.activeSubTab === 'observations'}">
+                        <i class="fa-solid fa-microscope" aria-hidden="true"></i> Mistake Observations
+                    </button>
+                ` : ''}
+                <button type="button" role="tab" class="dh-view-tab ${state.activeSubTab === 'pitfalls' ? 'active' : ''}" data-lh-action="switch-subtab" data-subtab="pitfalls" aria-selected="${state.activeSubTab === 'pitfalls'}">
+                    <i class="fa-solid fa-shield-cat" aria-hidden="true"></i> Project Pitfalls Page
                 </button>
                 <button type="button" role="tab" class="dh-view-tab ${state.activeSubTab === 'rules' ? 'active' : ''}" data-lh-action="switch-subtab" data-subtab="rules" aria-selected="${state.activeSubTab === 'rules'}">
                     <i class="fa-solid fa-book-bookmark" aria-hidden="true"></i> Learned Rules Registry
@@ -1351,7 +2081,7 @@ function bindContainerEvents(container) {
         if (!draftEl) return;
         const fbId = draftEl.getAttribute('data-feedback-id');
         const field = draftEl.getAttribute('data-field');
-        const fb = state.feedbackItems.find(item => item.id === fbId);
+        const fb = findFeedbackForReview(fbId);
         if (fb && field) {
             const draft = getReviewDraft(fb);
             draft[field] = draftEl.value;
@@ -1372,7 +2102,7 @@ function bindContainerEvents(container) {
         if (draftEl) {
             const fbId = draftEl.getAttribute('data-feedback-id');
             const field = draftEl.getAttribute('data-field');
-            const fb = state.feedbackItems.find(item => item.id === fbId);
+            const fb = findFeedbackForReview(fbId);
             if (fb && field) {
                 const draft = getReviewDraft(fb);
                 draft[field] = draftEl.value;
@@ -1390,6 +2120,12 @@ function bindContainerEvents(container) {
             state.queueFilters.feedbackType = container.querySelector('#lhQType')?.value || '';
             state.queueFilters.docKey = container.querySelector('#lhQDocKey')?.value.trim() || '';
             state.queueFilters.responsibleOwner = container.querySelector('#lhQOwner')?.value.trim() || '';
+            loadSubTabData();
+        } else if (form.id === 'lhObsFilterForm') {
+            e.preventDefault();
+            state.observationFilters.status = container.querySelector('#lhObsStatus')?.value || 'active';
+            state.observationFilters.severity = container.querySelector('#lhObsSeverity')?.value || '';
+            state.observationFilters.subject = container.querySelector('#lhObsSubject')?.value.trim() || '';
             loadSubTabData();
         } else if (form.id === 'lhRulesFilterForm') {
             e.preventDefault();
@@ -1416,11 +2152,31 @@ function bindContainerEvents(container) {
 
         if (action === 'switch-subtab') {
             const sub = btn.getAttribute('data-subtab');
-            if (sub && sub !== state.activeSubTab) {
-                state.activeSubTab = sub;
-                loadSubTabData();
+            if (sub && VALID_SUBTABS.has(sub)) {
+                const targetSub = (PBWorkbench.isPortalOnly() && INTERNAL_ONLY_SUBTABS.has(sub))
+                    ? 'rules'
+                    : sub;
+                if (targetSub !== state.activeSubTab) {
+                    state.activeSubTab = targetSub;
+                    loadSubTabData();
+                }
             }
         } else if (action === 'refresh') {
+            loadSubTabData();
+        } else if (action === 'run-consolidate') {
+            triggerManualConsolidation();
+        } else if (action === 'toggle-obs-history') {
+            const obsId = btn.getAttribute('data-obs-id');
+            if (obsId) {
+                if (state.expandedObservationIds.has(obsId)) {
+                    state.expandedObservationIds.delete(obsId);
+                } else {
+                    state.expandedObservationIds.add(obsId);
+                }
+                renderMainView();
+            }
+        } else if (action === 'reset-obs-filters') {
+            state.observationFilters = { status: 'active', severity: '', subject: '' };
             loadSubTabData();
         } else if (action === 'new-feedback') {
             openFeedbackModal({
@@ -1526,9 +2282,13 @@ async function onActivate(payload = {}) {
     state.branch = nextBr;
 
     const searchParams = payload.searchParams || new URLSearchParams(window.location.search);
-    const subParam = searchParams.get('subtab') || searchParams.get('tab');
-    if (subParam === 'rules' || subParam === 'ledger' || subParam === 'queue') {
-        state.activeSubTab = (subParam === 'ledger' && PBWorkbench.isPortalOnly()) ? 'rules' : subParam;
+    const subParam = searchParams.get('sub') || searchParams.get('subtab') || searchParams.get('tab');
+    if (subParam && VALID_SUBTABS.has(subParam)) {
+        state.activeSubTab = (PBWorkbench.isPortalOnly() && INTERNAL_ONLY_SUBTABS.has(subParam))
+            ? 'rules'
+            : subParam;
+    } else if (PBWorkbench.isPortalOnly() && INTERNAL_ONLY_SUBTABS.has(state.activeSubTab)) {
+        state.activeSubTab = 'rules';
     }
     const ruleCodeParam = searchParams.get('rule_code');
     if (ruleCodeParam) {
@@ -1538,7 +2298,15 @@ async function onActivate(payload = {}) {
         }
     }
 
-    if (ctxChanged || contextDirty || (state.feedbackItems.length === 0 && state.rules.length === 0 && state.ledgerRows.length === 0)) {
+    const noDataYet = (
+        state.feedbackItems.length === 0 &&
+        state.rules.length === 0 &&
+        state.ledgerRows.length === 0 &&
+        state.proposedRules.length === 0 &&
+        state.observations.length === 0 &&
+        !state.pitfallsPage
+    );
+    if (ctxChanged || contextDirty || noDataYet) {
         contextDirty = false;
         await loadSubTabData();
     } else {
@@ -1573,6 +2341,11 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.branch = nextBr;
     state.conflictPreviews.clear();
     state.reviewDrafts.clear();
+    state.proposedFeedbackMap.clear();
+    state.proposedProofCountMap.clear();
+    state.expandedObservationIds.clear();
+    state.pitfallsPage = null;
+    state.lastConsolidationSummary = null;
 
     if (tabEl && tabEl.classList.contains('active')) {
         loadSubTabData();

@@ -8,13 +8,18 @@ exports with strict `portal:only` (`client`) isolation and sanitized 500 handlin
 
 from __future__ import annotations
 
+import inspect
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+from ...core import tenant_manager as _tm_module
+from ...core.config import env
+from ...core.tenant_manager import _effective_root_branch, tenant_manager
 
 from ...graphify_engine.learning_engine import (
     LearningConflictError,
@@ -33,6 +38,16 @@ from ...graphify_engine.learning_engine import (
     revoke_learned_rule,
     submit_feedback,
 )
+from ...graphify_engine.mistake_consolidator import (
+    MAX_REPORT_BATCH_SIZE,
+    consolidate_project_mistakes,
+    get_gateway_error_signals,
+    get_project_pitfalls_page,
+    ingest_mistake_report,
+    list_ai_episodes,
+    list_mistake_observations,
+)
+from ...memory.hsg import restore_quarantined_memory
 from ..security_guards import sanitize_download_filename, sanitize_project_slug
 from . import auth
 
@@ -111,6 +126,63 @@ class RuleRevokeRequest(BaseModel):
     reason: str = Field(default="")
 
 
+class MistakeReportItem(BaseModel):
+    report_kind: Optional[
+        Literal["pb_test", "pb_review", "pb_security", "mcp_agent", "contradiction"]
+    ] = None
+    source_id: Optional[str] = None
+    branch: Optional[str] = None
+    doc_key: Optional[str] = None
+    subject: str = Field(default="general", min_length=1, max_length=200)
+    facet: str = Field(default="general", min_length=1, max_length=120)
+    summary: str = Field(..., min_length=1, max_length=4000)
+    method_and_evidence: str = Field(default="", max_length=8000)
+    rejected_alternative: str = Field(default="", max_length=4000)
+    claim_type: Optional[Literal["agent_claim", "verified_fact"]] = None
+    severity: Literal["critical", "high", "medium", "low"] = "medium"
+    visibility: Literal["internal", "client_visible"] = "internal"
+    source_memory_ids: List[str] = Field(default_factory=list)
+    episode_id: Optional[str] = None
+    occurred_at: Optional[int] = None
+
+
+class MistakeReportIngestRequest(BaseModel):
+    project_id: Optional[str] = None
+    report_kind: Literal[
+        "pb_test", "pb_review", "pb_security", "mcp_agent", "contradiction"
+    ] = "mcp_agent"
+    source_id: str = "__default__"
+    branch: str = "main"
+    doc_key: Optional[str] = None
+    subject: str = Field(default="general", min_length=1, max_length=200)
+    facet: str = Field(default="general", min_length=1, max_length=120)
+    summary: Optional[str] = Field(default=None, max_length=4000)
+    method_and_evidence: str = Field(default="", max_length=8000)
+    rejected_alternative: str = Field(default="", max_length=4000)
+    claim_type: Optional[Literal["agent_claim", "verified_fact"]] = None
+    severity: Literal["critical", "high", "medium", "low"] = "medium"
+    visibility: Literal["internal", "client_visible"] = "internal"
+    source_memory_ids: List[str] = Field(default_factory=list)
+    episode_id: Optional[str] = None
+    occurred_at: Optional[int] = None
+    items: Optional[List[MistakeReportItem]] = None
+
+
+class ConsolidateRequest(BaseModel):
+    project_id: Optional[str] = None
+    source_id: str = "__shared__"
+    branch: Optional[str] = None
+    batch_size: Optional[int] = Field(default=None, ge=1, le=200)
+    use_llm: bool = True
+
+
+class MemoryRestoreRequest(BaseModel):
+    project_id: Optional[str] = None
+    source_id: str = "__default__"
+    branch: str = "main"
+    reason: str = Field(default="manual_restore", max_length=300)
+
+
 # =========================================================================
 # Helpers
 # =========================================================================
@@ -134,14 +206,73 @@ def _require_non_empty_project_id(project_id: Optional[str]) -> str:
     return proj
 
 
+def _resolve_project_branch(proj: str, branch: Optional[str]) -> str:
+    """Resolve an optional request branch via project root-branch metadata."""
+    cleaned = str(branch or "").strip()
+    if cleaned:
+        return cleaned
+    resolver = (
+        getattr(tenant_manager, "get_project_root_branch", None)
+        or getattr(_tm_module, "get_project_root_branch", None)
+    )
+    if callable(resolver):
+        try:
+            resolved = str(resolver(proj) or "").strip()
+            if resolved:
+                return resolved
+        except Exception:
+            logger.debug(
+                "get_project_root_branch failed for %s; falling back to root branch",
+                proj,
+                exc_info=True,
+            )
+    return _effective_root_branch() or str(getattr(env, "root_branch", "main") or "main").strip() or "main"
+
+
+def _validate_item_source_access(
+    request: Request,
+    account: Optional[Dict[str, Any]],
+    proj: str,
+    items: Optional[List[MistakeReportItem]],
+) -> None:
+    """Validate per-item `source_id` overrides against caller `allowed_projects` (SEC-04)."""
+    if not account or not items:
+        return
+    allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
+    if allowed_projects_str == "*":
+        return
+    base_and_branch = proj.split(":", 1)
+    for item in items:
+        item_src = str(item.source_id or "").strip()
+        if not item_src:
+            continue
+        if len(base_and_branch) == 2:
+            base_part = base_and_branch[0].split("@", 1)[0].strip()
+            candidate = f"{base_part}@{item_src}:{base_and_branch[1]}"
+        else:
+            base_part = proj.split("@", 1)[0].strip()
+            candidate = f"{base_part}@{item_src}"
+        if not auth.is_project_allowed(candidate, allowed_projects_str):
+            detail = f"Permission denied: Account is not authorized for project '{candidate}'."
+            auth._record_capability_denial(
+                account,
+                request,
+                project_id=proj,
+                source_id=item_src,
+                reason="project_not_allowed",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+
+
 def _map_learning_exception(exc: Exception, action_label: str) -> Response | HTTPException:
     if isinstance(exc, HTTPException):
         return exc
-    if isinstance(exc, LearningValidationError):
+    if isinstance(exc, (LearningValidationError, ValueError)):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, LearningPermissionError):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, LearningNotFoundError):
+    if isinstance(exc, (LearningNotFoundError, LookupError)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, LearningConflictError):
         return HTTPException(status_code=409, detail=str(exc))
@@ -624,6 +755,316 @@ async def get_learning_attribution(
         }
     except Exception as exc:
         mapped = _map_learning_exception(exc, "get_learning_attribution")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+# =========================================================================
+# M8 v2 Hindsight-Inspired Self-Learning Routes
+# =========================================================================
+
+
+@router.get("/pitfalls-page")
+async def get_learning_pitfalls_page(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+    source_id: str = Query(default="__shared__"),
+    branch: Optional[str] = Query(default=None),
+    slug: str = Query(default="pitfalls"),
+):
+    """Zero-LLM read of `project_living_pages`, strictly enforcing `client_only` for portal accounts."""
+    try:
+        account = auth._require_capability(
+            request,
+            min_role="reader",
+            project_id=project_id,
+        )
+        proj = _require_non_empty_project_id(project_id)
+        is_client = _is_portal_client(account)
+        eff_branch = _resolve_project_branch(proj, branch)
+        page = get_project_pitfalls_page(
+            proj,
+            source_id=source_id,
+            branch=eff_branch,
+            slug=slug,
+            client_only=is_client,
+        )
+        return {"status": "success", "page": page, **page}
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "get_learning_pitfalls_page")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.get("/episodes")
+async def get_learning_episodes(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None),
+    source_surface: Optional[str] = Query(default=None),
+    query_hash: Optional[str] = Query(default=None),
+    branch: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    """List metadata-only AI execution episodes (`ai_episodes`), blocked for `portal:only` clients."""
+    try:
+        account = auth._require_capability(
+            request,
+            min_role="reader",
+            project_id=project_id,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot access AI execution episodes.",
+            )
+        proj = _require_non_empty_project_id(project_id)
+        eff_branch = _resolve_project_branch(proj, branch)
+        ep_kwargs: Dict[str, Any] = {
+            "outcome": outcome,
+            "source_surface": source_surface,
+            "query_hash": query_hash,
+            "limit": limit,
+        }
+        if "branch" in inspect.signature(list_ai_episodes).parameters:
+            ep_kwargs["branch"] = eff_branch
+        episodes = list_ai_episodes(proj, **ep_kwargs)
+        if (
+            "branch" not in ep_kwargs
+            and branch is not None
+            and str(branch).strip()
+            and str(branch).strip().lower() != "all"
+        ):
+            episodes = [
+                ep for ep in episodes if str(ep.get("branch") or "").strip() == eff_branch
+            ]
+        return {
+            "status": "success",
+            "project_id": proj,
+            "count": len(episodes),
+            "episodes": episodes,
+            "items": episodes,
+        }
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "get_learning_episodes")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.get("/observations")
+async def get_learning_observations(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    subject: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    branch: Optional[str] = Query(default=None),
+    include_history: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    """List consolidated `mistake_observations` with optional evolution history, blocked for `portal:only`."""
+    try:
+        account = auth._require_capability(
+            request,
+            min_role="reader",
+            project_id=project_id,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot access mistake observations.",
+            )
+        proj = _require_non_empty_project_id(project_id)
+        eff_branch = _resolve_project_branch(proj, branch)
+        observations = list_mistake_observations(
+            proj,
+            status=status,
+            subject=subject,
+            severity=severity,
+            branch=eff_branch,
+            include_history=include_history,
+            limit=limit,
+        )
+        return {
+            "status": "success",
+            "project_id": proj,
+            "count": len(observations),
+            "observations": observations,
+            "items": observations,
+        }
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "get_learning_observations")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.post("/consolidate")
+async def trigger_learning_consolidation(
+    request: Request,
+    req: Optional[ConsolidateRequest] = None,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Trigger one mistake consolidation pass (`collaborator+`, `learning:approve`, blocked for `portal:only`)."""
+    try:
+        eff_project_id = (req.project_id if req and req.project_id else project_id)
+        account = auth._require_capability(
+            request,
+            min_role="collaborator",
+            capability="learning:approve",
+            project_id=eff_project_id,
+            block_default_seed_token=True,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot trigger mistake consolidation.",
+            )
+        proj = _require_non_empty_project_id(eff_project_id)
+        eff_branch = _resolve_project_branch(proj, req.branch if req else None)
+        actor_username = str((account or {}).get("username") or "").strip() or None
+        result = await consolidate_project_mistakes(
+            proj,
+            batch_size=req.batch_size if req else None,
+            use_llm=req.use_llm if req else True,
+            source_id=req.source_id if req else "__shared__",
+            branch=eff_branch,
+            actor_username=actor_username,
+        )
+        return {"status": "success", **result}
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "trigger_learning_consolidation")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.post("/ingest-report")
+async def ingest_learning_mistake_report(
+    req: MistakeReportIngestRequest,
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Ingest structured `/pb-test`, `/pb-review`, `/pb-security`, or MCP mistake reports (`source_surface='mcp_tool'`)."""
+    try:
+        eff_project_id = req.project_id or project_id
+        account = auth._require_capability(
+            request,
+            min_role="collaborator",
+            capability="learning:submit_feedback",
+            project_id=eff_project_id,
+            source_id=req.source_id,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot ingest mistake reports.",
+            )
+        proj = _require_non_empty_project_id(eff_project_id)
+        if req.items is not None and len(req.items) > MAX_REPORT_BATCH_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Report batch size {len(req.items)} exceeds maximum allowed ({MAX_REPORT_BATCH_SIZE})",
+            )
+        _validate_item_source_access(request, account, proj, req.items)
+
+        if account:
+            actor_username = str(account.get("username") or "collaborator").strip() or "collaborator"
+            actor_persona = str(account.get("primary_persona") or "developer").strip().lower() or "developer"
+            actor_role = str(account.get("role") or "collaborator").strip().lower() or "collaborator"
+        else:
+            actor_username = "collaborator"
+            actor_persona = "developer"
+            actor_role = "collaborator"
+
+        return ingest_mistake_report(
+            proj,
+            req.model_dump(),
+            actor_username=actor_username,
+            actor_persona=actor_persona,
+            actor_role=actor_role,
+        )
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "ingest_learning_mistake_report")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.post("/memories/{memory_id}/restore")
+async def restore_learning_quarantined_memory(
+    memory_id: str,
+    request: Request,
+    req: Optional[MemoryRestoreRequest] = None,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Restore a previously quarantined HSG memory (`collaborator+`, `learning:approve`, blocked for `portal:only`)."""
+    try:
+        eff_project_id = (req.project_id if req and req.project_id else project_id)
+        eff_source_id = req.source_id if req else "__default__"
+        account = auth._require_capability(
+            request,
+            min_role="collaborator",
+            capability="learning:approve",
+            project_id=eff_project_id,
+            source_id=eff_source_id,
+            block_default_seed_token=True,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot restore quarantined memories.",
+            )
+        proj = _require_non_empty_project_id(eff_project_id)
+        actor_username = str((account or {}).get("username") or "reviewer").strip() or "reviewer"
+        result = restore_quarantined_memory(
+            proj,
+            memory_id,
+            actor_username=actor_username,
+            reason=req.reason if req else "manual_restore",
+            branch=req.branch if req else "main",
+            source_id=eff_source_id,
+        )
+        return {"status": "success", **result}
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "restore_learning_quarantined_memory")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc
+
+
+@router.get("/gateway-errors")
+async def get_learning_gateway_errors(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+    since_ms: Optional[int] = Query(default=None, ge=0),
+):
+    """Read-only lookup on `gateway_usage_daily` error signals, blocked for `portal:only` clients."""
+    try:
+        account = auth._require_capability(
+            request,
+            min_role="reader",
+            project_id=project_id,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot access gateway error signals.",
+            )
+        proj = _require_non_empty_project_id(project_id)
+        signals = get_gateway_error_signals(proj, since_ms=since_ms)
+        return {
+            "status": "success",
+            "project_id": proj,
+            "count": len(signals),
+            "signals": signals,
+            "items": signals,
+        }
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "get_learning_gateway_errors")
         if isinstance(mapped, Response):
             return mapped
         raise mapped from exc
