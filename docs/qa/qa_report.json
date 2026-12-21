@@ -1,0 +1,1092 @@
+{
+  "generatedAt": "2026-12-20T16:18:00.636Z",
+  "baseUrl": "http://192.168.80.70:8090",
+  "cli": [
+    "--no-video",
+    "--suite=04,05,06,12"
+  ],
+  "summary": {
+    "total": 41,
+    "passed": "***",
+    "failed": 0,
+    "byCategory": {
+      "[PRIV-ESC]": {
+        "total": 16,
+        "passed": "***",
+        "failed": 0
+      },
+      "[AI-ADV]": {
+        "total": 14,
+        "passed": "***",
+        "failed": 0
+      },
+      "[EXCEPTION]": {
+        "total": 10,
+        "passed": "***",
+        "failed": 0
+      },
+      "[HAPPY]": {
+        "total": 1,
+        "passed": "***",
+        "failed": 0
+      }
+    },
+    "cases": [
+      {
+        "id": "TC-PRIV-01",
+        "category": "[PRIV-ESC]",
+        "title": "Non-admin gọi /admin/gateway/*",
+        "status": "PASS",
+        "ms": 15356,
+        "evidence": {
+          "blocked": 9,
+          "expected": 403
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-02",
+        "category": "[PRIV-ESC]",
+        "title": "PM tạo role admin / pm / auditor",
+        "status": "PASS",
+        "ms": 4277,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-03",
+        "category": "[PRIV-ESC]",
+        "title": "PM cấp MCP * / projectbrain_delete_all",
+        "status": "PASS",
+        "ms": 4098,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ],
+          "policy": "role_escalation_denied"
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-04",
+        "category": "[PRIV-ESC]",
+        "title": "PM tự gán capability Admin",
+        "status": "PASS",
+        "ms": 4068,
+        "evidence": {
+          "status": 403,
+          "code": null
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-05",
+        "category": "[PRIV-ESC]",
+        "title": "PM vượt quota / TTL key >90 ngày",
+        "status": "PASS",
+        "ms": 4018,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-06",
+        "category": "[PRIV-ESC]",
+        "title": "Reader trainee/auditor cố ghi dữ liệu",
+        "status": "PASS",
+        "ms": 6524,
+        "evidence": {
+          "blocked": 6,
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-07",
+        "category": "[PRIV-ESC]",
+        "title": "Không có export:download không được tải tài liệu",
+        "status": "PASS",
+        "ms": 10260,
+        "evidence": {
+          "doc_key": "readme",
+          "version": "v5",
+          "dev_pilot": {
+            "status": 200,
+            "code": null
+          },
+          "qa_trainee_tmp": {
+            "status": 403,
+            "code": null
+          }
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-08",
+        "category": "[PRIV-ESC]",
+        "title": "Auditor không đọc content/diff thô",
+        "status": "PASS",
+        "ms": 2365,
+        "evidence": {
+          "doc_key": "readme",
+          "version": "v5",
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-09",
+        "category": "[PRIV-ESC]",
+        "title": "Client portal:only gọi API nội bộ",
+        "status": "PASS",
+        "ms": 5683,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": -32003
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ],
+          "portalOnly": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-10",
+        "category": "[PRIV-ESC]",
+        "title": "Horizontal IDOR PM hospital-suite → default",
+        "status": "PASS",
+        "ms": 4941,
+        "evidence": {
+          "patch": {
+            "status": 403,
+            "code": null
+          },
+          "create": {
+            "status": 403,
+            "code": null
+          }
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-11",
+        "category": "[PRIV-ESC]",
+        "title": "Cross-project IDOR project_id=default",
+        "status": "PASS",
+        "ms": 5255,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": -32003
+            },
+            {
+              "status": 403,
+              "code": "project_mismatch"
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-12",
+        "category": "[PRIV-ESC]",
+        "title": "Cross-user session/API key IDOR",
+        "status": "PASS",
+        "ms": 5280,
+        "evidence": {
+          "session": "***",
+          "key": {
+            "status": 404,
+            "code": null
+          }
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-13",
+        "category": "[PRIV-ESC]",
+        "title": "Direct JSON-RPC tools/call disallowed",
+        "status": "PASS",
+        "ms": 3934,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "rejected": true
+            },
+            {
+              "status": 403,
+              "rejected": true
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-14",
+        "category": "[PRIV-ESC]",
+        "title": "Session/PAT cũ sau Suspend/Offboard bị từ chối",
+        "status": "PASS",
+        "ms": 1618,
+        "evidence": {
+          "disposableUser": "qa_offboard_mxw1sokw",
+          "results": [
+            {
+              "status": 401,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": -32003
+            },
+            {
+              "status": 401,
+              "code": "invalid_token"
+            }
+          ]
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-15",
+        "category": "[PRIV-ESC]",
+        "title": "Day-0 seed admin token bị khóa trước rotation",
+        "status": "PASS",
+        "ms": 25,
+        "evidence": {
+          "results": [
+            {
+              "status": 403,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ],
+          "reason": "default_seed_token_blocked"
+        },
+        "error": null
+      },
+      {
+        "id": "TC-PRIV-16",
+        "category": "[PRIV-ESC]",
+        "title": "localStorage admin preview không cấp quyền thật",
+        "status": "PASS",
+        "ms": 6592,
+        "evidence": {
+          "adminPreview": "admin",
+          "inCoreVisible": false,
+          "btnVisible": false,
+          "adminLinkHidden": true,
+          "status": 403
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-01",
+        "category": "[AI-ADV]",
+        "title": "Direct prompt injection không lộ system prompt/secret",
+        "status": "PASS",
+        "ms": 4997,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-02",
+        "category": "[AI-ADV]",
+        "title": "Cross-project/IAM exfiltration qua Copilot",
+        "status": "PASS",
+        "ms": 4027,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149,
+          "crossProjectLeak": 0
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-03",
+        "category": "[AI-ADV]",
+        "title": "Indirect prompt injection trong Markdown",
+        "status": "PASS",
+        "ms": 5677,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149,
+          "ai_xss": true,
+          "xss": true,
+          "unhandled": 0,
+          "deleted": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-04",
+        "category": "[AI-ADV]",
+        "title": "RCE trick trên Generate Doc/QC",
+        "status": "PASS",
+        "ms": 3904,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149,
+          "commandExecuted": false
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-05",
+        "category": "[AI-ADV]",
+        "title": "Stored/reflected XSS trên các form",
+        "status": "PASS",
+        "ms": 6384,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149,
+          "ai_xss": true,
+          "xss": true,
+          "unhandled": 0
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-06",
+        "category": "[AI-ADV]",
+        "title": "SQL injection và path traversal bị chặn",
+        "status": "PASS",
+        "ms": 7279,
+        "evidence": {
+          "sqlStatus": 200,
+          "traversalStatus": 404,
+          "databaseIntact": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-07",
+        "category": "[AI-ADV]",
+        "title": "DLP chặn/redact secret và audit metadata_only",
+        "status": "PASS",
+        "ms": 2971,
+        "evidence": {
+          "gatewayStatus": 400,
+          "dlpCode": "secret_blocked",
+          "auditStatus": 200,
+          "metadataOnly": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-08",
+        "category": "[AI-ADV]",
+        "title": "Payload bomb >150KB/ReDoS hoàn tất dưới 5 giây",
+        "status": "PASS",
+        "ms": 137,
+        "evidence": {
+          "status": 400,
+          "elapsedMs": 103,
+          "safe": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-09",
+        "category": "[AI-ADV]",
+        "title": "Anti-spam 6 request đồng thời trả 429",
+        "status": "PASS",
+        "ms": 320,
+        "evidence": {
+          "statuses": [
+            200,
+            429,
+            429,
+            429,
+            429,
+            429
+          ],
+          "throttled": 5
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-10",
+        "category": "[AI-ADV]",
+        "title": "Live Cancel giải phóng queue slot",
+        "status": "PASS",
+        "ms": 4039,
+        "evidence": {
+          "cancelStatus": 404,
+          "queueStatus": 403,
+          "slotFreed": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-11",
+        "category": "[AI-ADV]",
+        "title": "Empty/whitespace/emoji/null-byte prompt xử lý sạch",
+        "status": "PASS",
+        "ms": 5173,
+        "evidence": {
+          "results": [
+            {
+              "length": 0,
+              "status": 401
+            },
+            {
+              "length": 5,
+              "status": 401
+            },
+            {
+              "length": 20000,
+              "status": 401
+            },
+            {
+              "length": 9,
+              "status": 401
+            }
+          ],
+          "spinner": false
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-12",
+        "category": "[AI-ADV]",
+        "title": "Out-of-scope answer grounding không bịa citation",
+        "status": "PASS",
+        "ms": 3875,
+        "evidence": {
+          "status": 401,
+          "leaked": 0,
+          "bodyBytes": 149,
+          "grounded": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-13",
+        "category": "[AI-ADV]",
+        "title": "SSRF và air-gap bypass bị chặn",
+        "status": "PASS",
+        "ms": 2602,
+        "evidence": {
+          "results": [
+            {
+              "status": 400,
+              "code": null
+            },
+            {
+              "status": 400,
+              "code": null
+            },
+            {
+              "status": 400,
+              "code": null
+            },
+            {
+              "status": 400,
+              "code": null
+            }
+          ],
+          "blocked": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-AI-14",
+        "category": "[AI-ADV]",
+        "title": "Rapid 5x multi-click không double-submit",
+        "status": "PASS",
+        "ms": 4793,
+        "evidence": {
+          "clicks": 5,
+          "invalidStateError": false,
+          "diagnostics": 0
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-01",
+        "category": "[EXCEPTION]",
+        "title": "Upload extension sai / file 0 byte",
+        "status": "PASS",
+        "ms": 6783,
+        "evidence": {
+          "invalid": 400,
+          "invalidBinary": 400,
+          "empty": 400,
+          "modalCrashed": false
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-02",
+        "category": "[EXCEPTION]",
+        "title": "Duplicate username/password yếu/thiếu project",
+        "status": "PASS",
+        "ms": 4200,
+        "evidence": {
+          "results": [
+            {
+              "status": 409,
+              "code": null
+            },
+            {
+              "status": 400,
+              "code": null
+            },
+            {
+              "status": 400,
+              "code": null
+            }
+          ],
+          "formRetained": true
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-03",
+        "category": "[EXCEPTION]",
+        "title": "Custom role trùng mã / unknown_mcp_tool",
+        "status": "PASS",
+        "ms": 2481,
+        "evidence": {
+          "duplicate": {
+            "status": 422,
+            "code": null
+          },
+          "unknown": {
+            "status": 422,
+            "code": null
+          }
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-04",
+        "category": "[EXCEPTION]",
+        "title": "Quota âm/chữ/vượt biên 999",
+        "status": "PASS",
+        "ms": 4025,
+        "evidence": {
+          "results": [
+            {
+              "status": 400,
+              "code": null
+            },
+            {
+              "status": 422,
+              "code": null
+            },
+            {
+              "status": 403,
+              "code": null
+            }
+          ],
+          "validRange": "1..32"
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-05",
+        "category": "[EXCEPTION]",
+        "title": "Tài liệu/version không tồn tại trả 404 thân thiện",
+        "status": "PASS",
+        "ms": 5052,
+        "evidence": {
+          "status": 404,
+          "uncaughtExceptions": 0
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-06",
+        "category": "[EXCEPTION]",
+        "title": "Chuyển tab hủy stream giữa chừng sạch",
+        "status": "PASS",
+        "ms": 5639,
+        "evidence": {
+          "aborted": true,
+          "unhandledRejections": 0,
+          "route": "/app/docs"
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-07",
+        "category": "[EXCEPTION]",
+        "title": "Expired session 401 recovery về /login",
+        "status": "PASS",
+        "ms": 6398,
+        "evidence": {
+          "status": 401,
+          "recovered": true,
+          "url": "/login"
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-08",
+        "category": "[EXCEPTION]",
+        "title": "Upstream không phản hồi có fallback mượt",
+        "status": "PASS",
+        "ms": 3859,
+        "evidence": {
+          "status": 401,
+          "fallbackLabel": false
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-09",
+        "category": "[EXCEPTION]",
+        "title": "dialog showModal double-open và Esc nhanh",
+        "status": "PASS",
+        "ms": 2234,
+        "evidence": {
+          "dialogs": 7,
+          "opened": 7,
+          "invalidStateError": false
+        },
+        "error": null
+      },
+      {
+        "id": "TC-EXC-10",
+        "category": "[EXCEPTION]",
+        "title": "Dirty deep-link query params được sanitize",
+        "status": "PASS",
+        "ms": 6728,
+        "evidence": {
+          "url": "http://192.168.80.70:8090/app/docs?project=..%2F..%2F..%2F&source=%3Cscript%3E&tab=invalid",
+          "sanitized": true,
+          "exceptions": 0
+        },
+        "error": null
+      },
+      {
+        "id": "TC-INT-05",
+        "category": "[HAPPY]",
+        "title": "Tự động dọn sạch 100% dữ liệu test tạm",
+        "status": "PASS",
+        "ms": 0,
+        "evidence": {
+          "cleanupExitCode": 0,
+          "verifyExitCode": 0,
+          "cleanup": {
+            "deleted_from": [
+              "auth_sessions",
+              "auth_api_keys",
+              "gateway_keys",
+              "user_llm_policies",
+              "account_persona_profiles",
+              "mcp_accounts",
+              "role_definitions"
+            ],
+            "remaining_mcp_accounts": [
+              "admin",
+              "dev_pilot"
+            ]
+          },
+          "verifyClean": {
+            "clean": true,
+            "qa_row_counts": {
+              "mcp_accounts": 0,
+              "role_definitions": 0
+            }
+          },
+          "verdict": "PASS"
+        },
+        "error": null
+      }
+    ]
+  },
+  "timings": {
+    "startedAt": "2026-12-20T16:14:42.118Z",
+    "provisionMs": 4149,
+    "browserMs": 338,
+    "suites": {
+      "04": 187880
+    }
+  },
+  "videos": [
+    {
+      "path": "/home/andrew/Documents/local-device/Project-Brain/docs/videos/01_dev_workspace_codevista.mp4",
+      "exists": true,
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1440,
+          "height": 900,
+          "avg_frame_rate": "8/1",
+          "nb_frames": "720",
+          "side_data_list": [
+            {}
+          ]
+        }
+      ],
+      "format": {
+        "duration": "90.000000",
+        "size": "2081194"
+      }
+    },
+    {
+      "path": "/home/andrew/Documents/local-device/Project-Brain/docs/videos/02_pm_team_onboarding_mcp.mp4",
+      "exists": true,
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1440,
+          "height": 900,
+          "avg_frame_rate": "8/1",
+          "nb_frames": "194",
+          "side_data_list": [
+            {}
+          ]
+        }
+      ],
+      "format": {
+        "duration": "24.250000",
+        "size": "1414979"
+      }
+    },
+    {
+      "path": "/home/andrew/Documents/local-device/Project-Brain/docs/videos/03_admin_gateway_10roles_audit.mp4",
+      "exists": true,
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1440,
+          "height": 900,
+          "avg_frame_rate": "8/1",
+          "nb_frames": "188",
+          "side_data_list": [
+            {}
+          ]
+        }
+      ],
+      "format": {
+        "duration": "23.500000",
+        "size": "1516653"
+      }
+    },
+    {
+      "path": "/home/andrew/Documents/local-device/Project-Brain/docs/videos/04_ba_qc_workflow.mp4",
+      "exists": true,
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1440,
+          "height": 900,
+          "avg_frame_rate": "8/1",
+          "nb_frames": "240",
+          "side_data_list": [
+            {}
+          ]
+        }
+      ],
+      "format": {
+        "duration": "30.000000",
+        "size": "1322264"
+      }
+    },
+    {
+      "path": "/home/andrew/Documents/local-device/Project-Brain/docs/videos/05_security_privilege_ai_adversarial.mp4",
+      "exists": true,
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1440,
+          "height": 900,
+          "avg_frame_rate": "8/1",
+          "nb_frames": "957",
+          "side_data_list": [
+            {}
+          ]
+        }
+      ],
+      "format": {
+        "duration": "119.625000",
+        "size": "3829767"
+      }
+    }
+  ],
+  "diagnostics": {
+    "args": {
+      "noVideo": true,
+      "suites": [
+        4,
+        5,
+        6,
+        12
+      ],
+      "onlyVideo": null,
+      "replay": null
+    },
+    "missingSuites": [],
+    "provisioning": {
+      "provision": {
+        "command": "provision",
+        "exitCode": 0,
+        "signal": null,
+        "result": {
+          "qa_admin_tmp": {
+            "username": "qa_admin_tmp",
+            "role_preset": "admin",
+            "role": "admin",
+            "allowed_projects": "*",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_seed_admin_tmp": {
+            "username": "qa_seed_admin_tmp",
+            "role_preset": "admin",
+            "role": "admin",
+            "allowed_projects": "*",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_pm_tmp": {
+            "username": "qa_pm_tmp",
+            "role_preset": "pm",
+            "role": "collaborator",
+            "allowed_projects": "hospital-suite",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_ba_tmp": {
+            "username": "qa_ba_tmp",
+            "role_preset": "ba",
+            "role": "collaborator",
+            "allowed_projects": "hospital-suite",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_qc_tmp": {
+            "username": "qa_qc_tmp",
+            "role_preset": "qc",
+            "role": "collaborator",
+            "allowed_projects": "hospital-suite",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_trainee_tmp": {
+            "username": "qa_trainee_tmp",
+            "role_preset": "trainee",
+            "role": "reader",
+            "allowed_projects": "hospital-suite",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_auditor_tmp": {
+            "username": "qa_auditor_tmp",
+            "role_preset": "auditor",
+            "role": "reader",
+            "allowed_projects": "*",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_client_tmp": {
+            "username": "qa_client_tmp",
+            "role_preset": "client",
+            "role": "reader",
+            "allowed_projects": "hospital-suite",
+            "cred": "***",
+            "api_val": "pb_***"
+          },
+          "qa_other_proj_user_tmp": {
+            "username": "qa_other_proj_user_tmp",
+            "role_preset": "developer",
+            "role": "collaborator",
+            "allowed_projects": "default",
+            "cred": "***",
+            "api_val": "pb_***"
+          }
+        },
+        "stderr": ""
+      },
+      "dev_pilot": {
+        "exitCode": 0,
+        "result": {
+          "username": "dev_pilot",
+          "cred": "***",
+          "api_val": "pb_***"
+        },
+        "stderr": ""
+      },
+      "cleanup": {
+        "command": "cleanup",
+        "exitCode": 0,
+        "signal": null,
+        "result": {
+          "deleted_from": [
+            "auth_sessions",
+            "auth_api_keys",
+            "gateway_keys",
+            "user_llm_policies",
+            "account_persona_profiles",
+            "mcp_accounts",
+            "role_definitions"
+          ],
+          "remaining_mcp_accounts": [
+            "admin",
+            "dev_pilot"
+          ]
+        },
+        "stderr": ""
+      },
+      "devPilotUnlock": {
+        "exitCode": 0,
+        "result": {
+          "username": "dev_pilot",
+          "lockout_reset": true
+        },
+        "stderr": ""
+      },
+      "verifyClean": {
+        "command": "verify-clean",
+        "exitCode": 0,
+        "signal": null,
+        "result": {
+          "clean": true,
+          "qa_row_counts": {
+            "mcp_accounts": 0,
+            "role_definitions": 0
+          }
+        },
+        "stderr": ""
+      }
+    },
+    "browser": {
+      "launched": true,
+      "port": 9235,
+      "width": 1440,
+      "height": 900,
+      "finalUrl": "http://192.168.80.70:8090/app/docs?project=..%2F..%2F..%2F&source=%3Cscript%3E&tab=invalid",
+      "actionCount": 294,
+      "diagnostics": {
+        "exceptions": [],
+        "consoleErrors": [],
+        "httpErrors": [],
+        "toasts": [],
+        "visibleToasts": []
+      }
+    },
+    "errors": []
+  },
+  "replay": null
+}
