@@ -148,8 +148,12 @@ async def apply_decay():
 
             lam = cfg.lambda_hot if m_tier == "hot" else (cfg.lambda_warm if m_tier == "warm" else cfg.lambda_cold)
             dt = max(0, (now_ts - (dict_m["last_seen_at"] or dict_m["updated_at"] or 0)) / cfg.time_unit_ms)
-            act = max(0, dict_m.get("coactivations") or dict_m.get("feedback_score") or 0)
-            sal = max(0.0, min(1.0, (dict_m["salience"] or 0.5) * (1 + math.log1p(act))))
+            raw_fs = float(dict_m.get("coactivations") or dict_m.get("feedback_score") or 0.0)
+            base_sal = float(dict_m["salience"] if dict_m["salience"] is not None else 0.5)
+            if raw_fs >= 0.0:
+                sal = max(0.0, min(1.0, base_sal * (1.0 + math.log1p(raw_fs))))
+            else:
+                sal = max(0.05, min(1.0, base_sal / (1.0 + math.log1p(abs(raw_fs)))))
 
             f = math.exp(-lam * (dt / (sal + 0.1)))
             new_sal = max(0.0, min(1.0, sal * f))

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import bisect
 import concurrent.futures
+import fnmatch
 import hashlib
 import json
 import logging
@@ -160,10 +161,22 @@ DOC_EXTENSIONS: Set[str] = {
     ".adoc",
 }
 
+DOC_HUB_EXTENSIONS: Set[str] = {
+    ".md",
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".txt",
+    ".csv",
+    ".xml",
+}
+
 IGNORED_DIRS: Set[str] = {
     ".git",
     ".projectbrain",
     ".agents",
+    ".gemini",
     "graphify-out",
     "__pycache__",
     ".pytest_cache",
@@ -178,8 +191,92 @@ IGNORED_DIRS: Set[str] = {
     "build",
     ".eggs",
     "tools",
-    "orchestrator",
 }
+
+DOC_DISCOVERY_IGNORED_DIRS: Set[str] = IGNORED_DIRS | {
+    "bin",
+    "obj",
+    "target",
+    "coverage",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".idea",
+    ".vscode",
+    "vendor",
+}
+
+
+def discover_workspace_docs(
+    workspace_path: Union[str, Path],
+    *,
+    scoped_paths: Optional[List[str]] = None,
+    exclude_globs: Optional[List[str]] = None,
+) -> List[str]:
+    """Discover Document Hub-compatible documents across a workspace.
+
+    Walks ``workspace_path`` (respecting ``scoped_paths`` and standard build/vendor
+    ignored directories), collects files matching :data:`DOC_HUB_EXTENSIONS`,
+    excludes any relative path or basename matching ``exclude_globs`` via
+    :func:`fnmatch.fnmatch`, and returns sorted POSIX relative paths.
+    """
+    ws_root = Path(workspace_path).resolve()
+    if not ws_root.is_dir():
+        return []
+
+    clean_globs = [g.strip() for g in (exclude_globs or []) if g and str(g).strip()]
+    candidate_files: List[Path] = []
+
+    if scoped_paths:
+        for raw_scope in scoped_paths:
+            scope_str = str(raw_scope or "").strip()
+            if not scope_str:
+                continue
+            resolved = (ws_root / scope_str).resolve()
+            try:
+                resolved.relative_to(ws_root)
+            except ValueError:
+                continue
+            if resolved.is_file():
+                candidate_files.append(resolved)
+            elif resolved.is_dir():
+                for root, dirs, files in os.walk(resolved):
+                    dirs[:] = [d for d in dirs if d not in DOC_DISCOVERY_IGNORED_DIRS]
+                    for fname in files:
+                        candidate_files.append(Path(root) / fname)
+    else:
+        for root, dirs, files in os.walk(ws_root):
+            dirs[:] = [d for d in dirs if d not in DOC_DISCOVERY_IGNORED_DIRS]
+            for fname in files:
+                candidate_files.append(Path(root) / fname)
+
+    discovered: Set[str] = set()
+    for fpath in candidate_files:
+        if not fpath.is_file():
+            continue
+        try:
+            rel_path = fpath.relative_to(ws_root).as_posix()
+        except ValueError:
+            continue
+
+        parent_parts = rel_path.split("/")[:-1]
+        if any(part in DOC_DISCOVERY_IGNORED_DIRS for part in parent_parts):
+            continue
+
+        if fpath.suffix.lower() not in DOC_HUB_EXTENSIONS:
+            continue
+
+        basename = fpath.name
+        if clean_globs and any(
+            fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(basename, pat)
+            for pat in clean_globs
+        ):
+            continue
+
+        discovered.add(rel_path)
+
+    return sorted(discovered)
 
 
 def _strip_markdown_frontmatter(content: bytes) -> bytes:
@@ -3276,10 +3373,11 @@ class GraphifyExtractor:
             except ValueError:
                 rel_path = str(fpath).replace("\\", "/")
 
+            parent_parts = rel_path.split("/")[:-1]
             if any(
-                part in ("tools", "orchestrator", ".agents", "node_modules", ".venv", "venv", "__pycache__")
-                for part in rel_path.split("/")
-            ):
+                part in ("tools", ".agents", ".gemini", "node_modules", ".venv", "venv", "__pycache__")
+                for part in parent_parts
+            ) or rel_path == "tools/orchestrator" or rel_path.startswith("tools/orchestrator/"):
                 continue
             if rel_path in seen_rel_paths:
                 continue

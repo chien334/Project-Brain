@@ -3,6 +3,8 @@ import math
 import asyncio
 import hashlib
 import json
+import logging
+import os
 import re
 import random
 import numpy as np
@@ -35,7 +37,10 @@ from ..ops.dynamics import (
     applyRetrievalTraceReinforcementToMemory,
     propagateAssociativeReinforcementToLinkedNodes
 )
+from ..server.security_guards import strip_memory_echo_blocks
 from .user_summary import update_user_summary
+
+logger = logging.getLogger(__name__)
 SCORING_WEIGHTS = {
     "similarity": 0.35,
     "overlap": 0.20,
@@ -589,6 +594,7 @@ async def add_hsg_memory(
     salience: Optional[float] = None,
     sector: Optional[str] = None,
 ) -> Dict[str, Any]:
+    content = strip_memory_echo_blocks(content)
     uid = user_id or "anonymous"
     eff_root = _effective_root_branch()
     active_tenant = get_current_tenant()
@@ -1059,8 +1065,10 @@ def _memory_passes_learned_rule_quarantine(
     doc_key: Optional[str] = None,
     target_branch: Optional[str] = None,
 ) -> bool:
-    """Enforce M8 learned-rule quarantine on retrieved HSG memories."""
+    """Enforce M8/M8v2 quarantine (invalidated/superseded + learned-rule gates) on HSG memories."""
     m_meta = _parse_meta_dict(mem.get("meta"))
+    if m_meta.get("invalidated") is True or bool(str(m_meta.get("superseded_by") or "").strip()):
+        return False
     is_rule = bool(m_meta.get("is_learned_rule") or m_meta.get("rule_id"))
     if not is_rule:
         return True
@@ -1089,6 +1097,343 @@ def _memory_passes_learned_rule_quarantine(
         return False
 
     return True
+
+
+def _candidate_memory_contexts(
+    project_id: str,
+    memory_id: str,
+    *,
+    branch: str,
+    source_id: str,
+) -> List[Tuple[str, str, Optional[str]]]:
+    """Build ordered, deduplicated tenant contexts scoped strictly to `project_id`."""
+    contexts: List[Tuple[str, str, Optional[str]]] = []
+    hint = tenant_manager.lookup_memory_hint(memory_id)
+    if hint and hint[0] == project_id:
+        h_src = tenant_manager.lookup_memory_source_hint(memory_id)
+        contexts.append((hint[0], hint[1], h_src))
+    for cand_src in (source_id, "__shared__", "__default__"):
+        ctx = (project_id, branch, _ctx_source_arg(cand_src))
+        if ctx not in contexts:
+            contexts.append(ctx)
+    return contexts
+
+
+def _memory_belongs_to_project(mem: Dict[str, Any], project_id: str, eff_root: str) -> bool:
+    """Guard single-DB lookups against cross-project memory quarantine/restore."""
+    if is_multi_db_enabled():
+        return True
+    norm_proj = str(project_id or "").strip() or "default"
+    m_meta = _parse_meta_dict(mem.get("meta"))
+    meta_proj = str(m_meta.get("project_id") or "").strip()
+    if meta_proj == norm_proj:
+        return True
+    if meta_proj and meta_proj != norm_proj:
+        return False
+    m_uid = str(mem.get("user_id") or "").strip()
+    if not m_uid or m_uid == "anonymous":
+        return norm_proj == "default"
+    m_proj, _, _ = parse_tenant_spec(m_uid, default_branch=eff_root)
+    return m_proj == norm_proj
+
+
+def _resolve_feedback_score_penalty(feedback_score_delta: Optional[float]) -> float:
+    if feedback_score_delta is not None:
+        val = abs(float(feedback_score_delta))
+        return val if math.isfinite(val) else 1.0
+    try:
+        raw_env = os.getenv("PB_M8_FEEDBACK_SCORE_PENALTY", "1.0")
+        parsed_env = float(raw_env)
+        if math.isfinite(parsed_env) and parsed_env > 0.0:
+            return parsed_env
+    except (TypeError, ValueError):
+        pass
+    return 1.0
+
+
+def quarantine_mistake_memories(
+    project_id: str,
+    memory_ids: Sequence[str],
+    *,
+    reason: str,
+    superseded_by: Optional[str] = None,
+    feedback_score_delta: Optional[float] = None,
+    salience_decay_step: float = 0.2,
+    salience_floor: float = 0.1,
+    actor_username: str = "system_learner",
+    branch: str = "main",
+    source_id: str = "__default__",
+    allow_learned_rules: bool = False,
+) -> Dict[str, Any]:
+    """Quarantine source memories in place without deleting rows (auditable & restorable)."""
+    proj = str(project_id or "default").strip() or "default"
+    eff_root = _effective_root_branch()
+    eff_branch = str(branch or eff_root).strip() or eff_root
+    eff_source = str(source_id or "__default__").strip() or "__default__"
+    delta = _resolve_feedback_score_penalty(feedback_score_delta)
+    decay_step = abs(float(salience_decay_step))
+    floor = max(0.0, min(1.0, float(salience_floor)))
+    clean_reason = str(reason or "mistake_confirmed")[:300]
+    clean_actor = str(actor_username or "system_learner")
+    clean_superseded = str(superseded_by).strip() if superseded_by is not None else ""
+    now_ms = int(time.time() * 1000)
+
+    quarantined_ids: List[str] = []
+    skipped_ids: List[str] = []
+    skipped_reasons: Dict[str, str] = {}
+    details: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    meta_updated_any = False
+
+    for raw_mid in memory_ids:
+        mid = str(raw_mid or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+
+        updated = False
+        skip_reason: Optional[str] = None
+        contexts = _candidate_memory_contexts(
+            proj, mid, branch=eff_branch, source_id=eff_source
+        )
+        for c_proj, c_br, c_src in contexts:
+            try:
+                with tenant_context(c_proj, c_br, source_id=c_src):
+                    mem = q.get_mem(mid)
+                    if not mem or not _memory_belongs_to_project(mem, proj, eff_root):
+                        continue
+                    old_fs = float(
+                        mem.get("feedback_score")
+                        if mem.get("feedback_score") is not None
+                        else 0.0
+                    )
+                    old_sal = float(
+                        mem.get("salience") if mem.get("salience") is not None else 0.5
+                    )
+                    meta = _parse_meta_dict(mem.get("meta"))
+                    if not allow_learned_rules and (
+                        bool(meta.get("is_learned_rule"))
+                        or bool(str(meta.get("rule_id") or "").strip())
+                    ):
+                        skip_reason = "protected_learned_rule"
+                        logger.info(
+                            "Skipping protected learned rule memory=%s during quarantine (project=%s)",
+                            mid,
+                            proj,
+                        )
+                        break
+                    # BUG-09: Idempotent quarantine — never double-decay salience or feedback_score.
+                    if meta.get("invalidated") is True:
+                        if clean_superseded and not str(meta.get("superseded_by") or "").strip():
+                            meta["superseded_by"] = clean_superseded
+                            db.execute(
+                                "UPDATE memories SET meta = ?, updated_at = ? WHERE id = ?",
+                                (json.dumps(meta), now_ms, mid),
+                            )
+                            db.commit()
+                            meta_updated_any = True
+                        skip_reason = "already_quarantined"
+                        break
+                    if "prev_feedback_score" not in meta:
+                        meta["prev_feedback_score"] = old_fs
+                    if "prev_salience" not in meta:
+                        meta["prev_salience"] = old_sal
+                    meta["invalidated"] = True
+                    meta["invalidation_reason"] = clean_reason
+                    meta["invalidated_at"] = now_ms
+                    meta["invalidated_by"] = clean_actor
+                    if clean_superseded:
+                        meta["superseded_by"] = clean_superseded
+
+                    new_fs = round(old_fs - delta, 6)
+                    new_sal = max(floor, round(old_sal - decay_step, 6))
+                    db.execute(
+                        "UPDATE memories SET feedback_score = ?, salience = ?, meta = ?, updated_at = ? WHERE id = ?",
+                        (new_fs, new_sal, json.dumps(meta), now_ms, mid),
+                    )
+                    db.commit()
+                    quarantined_ids.append(mid)
+                    details.append(
+                        {
+                            "memory_id": mid,
+                            "old_salience": old_sal,
+                            "new_salience": new_sal,
+                            "old_feedback_score": old_fs,
+                            "new_feedback_score": new_fs,
+                        }
+                    )
+                    updated = True
+                    break
+            except Exception as exc:
+                logger.debug(
+                    "Quarantine lookup failed for memory=%s ctx=(%s,%s,%s): %s",
+                    mid,
+                    c_proj,
+                    c_br,
+                    c_src,
+                    exc,
+                )
+
+        if not updated:
+            skipped_ids.append(mid)
+            if skip_reason:
+                skipped_reasons[mid] = skip_reason
+
+    if quarantined_ids or meta_updated_any:
+        invalidate_source_query_cache(proj)
+
+    return {
+        "project_id": proj,
+        "quarantined_ids": quarantined_ids,
+        "skipped_ids": skipped_ids,
+        "skipped_reasons": skipped_reasons,
+        "count": len(quarantined_ids),
+        "details": details,
+    }
+
+
+def restore_quarantined_memory(
+    project_id: str,
+    memory_id: str,
+    *,
+    actor_username: str,
+    reason: str = "manual_restore",
+    branch: str = "main",
+    source_id: str = "__default__",
+) -> Dict[str, Any]:
+    """Restore a previously quarantined HSG memory and emit an audit record."""
+    proj = str(project_id or "default").strip() or "default"
+    mid = str(memory_id or "").strip()
+    if not mid:
+        raise LookupError(f"Memory '{memory_id}' not found in project '{proj}'")
+
+    eff_root = _effective_root_branch()
+    eff_branch = str(branch or eff_root).strip() or eff_root
+    eff_source = str(source_id or "__default__").strip() or "__default__"
+    clean_actor = str(actor_username or "system")
+    clean_reason = str(reason or "manual_restore")[:300]
+    now_ms = int(time.time() * 1000)
+
+    contexts = _candidate_memory_contexts(
+        proj, mid, branch=eff_branch, source_id=eff_source
+    )
+    restored_state: Optional[Dict[str, Any]] = None
+    for c_proj, c_br, c_src in contexts:
+        try:
+            with tenant_context(c_proj, c_br, source_id=c_src):
+                mem = q.get_mem(mid)
+                if not mem or not _memory_belongs_to_project(mem, proj, eff_root):
+                    continue
+                old_fs = float(
+                    mem.get("feedback_score")
+                    if mem.get("feedback_score") is not None
+                    else 0.0
+                )
+                old_sal = float(
+                    mem.get("salience") if mem.get("salience") is not None else 0.5
+                )
+                meta = _parse_meta_dict(mem.get("meta"))
+                was_invalidated = meta.get("invalidated") is True
+                prev_superseded_by = meta.get("superseded_by")
+
+                for key in (
+                    "invalidated",
+                    "invalidation_reason",
+                    "invalidated_at",
+                    "invalidated_by",
+                    "superseded_by",
+                ):
+                    meta.pop(key, None)
+
+                new_fs = old_fs
+                if "prev_feedback_score" in meta:
+                    raw_prev_fs = meta.pop("prev_feedback_score")
+                    try:
+                        if raw_prev_fs is not None:
+                            new_fs = float(raw_prev_fs)
+                    except (TypeError, ValueError):
+                        new_fs = old_fs
+
+                new_sal = old_sal
+                if "prev_salience" in meta:
+                    raw_prev_sal = meta.pop("prev_salience")
+                    try:
+                        if raw_prev_sal is not None:
+                            new_sal = float(raw_prev_sal)
+                    except (TypeError, ValueError):
+                        new_sal = old_sal
+
+                meta["restored_at"] = now_ms
+                meta["restored_by"] = clean_actor
+                meta["restore_reason"] = clean_reason
+
+                db.execute(
+                    "UPDATE memories SET feedback_score = ?, salience = ?, meta = ?, updated_at = ? WHERE id = ?",
+                    (new_fs, new_sal, json.dumps(meta), now_ms, mid),
+                )
+                db.commit()
+                restored_state = {
+                    "old_fs": old_fs,
+                    "new_fs": new_fs,
+                    "old_sal": old_sal,
+                    "new_sal": new_sal,
+                    "was_invalidated": was_invalidated,
+                    "prev_superseded_by": prev_superseded_by,
+                }
+                break
+        except Exception as exc:
+            logger.debug(
+                "Restore lookup failed for memory=%s ctx=(%s,%s,%s): %s",
+                mid,
+                c_proj,
+                c_br,
+                c_src,
+                exc,
+            )
+
+    if restored_state is None:
+        raise LookupError(f"Memory '{mid}' not found in project '{proj}'")
+
+    invalidate_source_query_cache(proj)
+
+    audit_id = ""
+    try:
+        from ..graphify_engine.v31_contracts import get_audit_hook
+
+        audit_id = get_audit_hook().record_audit(
+            project_id=proj,
+            entity_type="memory",
+            entity_key=mid,
+            action="restore_quarantined_memory",
+            actor_username=clean_actor,
+            source_id=eff_source,
+            branch=eff_branch,
+            status="success",
+            summary=f"Restored quarantined memory {mid}: {clean_reason}",
+            before_state={
+                "feedback_score": restored_state["old_fs"],
+                "salience": restored_state["old_sal"],
+                "invalidated": bool(restored_state["was_invalidated"]),
+                "superseded_by": restored_state["prev_superseded_by"],
+            },
+            after_state={
+                "feedback_score": restored_state["new_fs"],
+                "salience": restored_state["new_sal"],
+                "invalidated": False,
+                "superseded_by": None,
+            },
+        )
+    except Exception as exc:
+        logger.debug("AuditHook.record_audit failed in restore_quarantined_memory: %s", exc)
+
+    return {
+        "project_id": proj,
+        "memory_id": mid,
+        "restored": True,
+        "feedback_score": restored_state["new_fs"],
+        "salience": restored_state["new_sal"],
+        "audit_id": audit_id,
+    }
 
 
 def _normalize_doc_key_set(doc_keys: Optional[Sequence[str]]) -> Optional[Set[str]]:

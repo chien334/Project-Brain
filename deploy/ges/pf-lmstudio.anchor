@@ -1,0 +1,30 @@
+# /etc/pf.anchors/com.ges.lmstudio
+# GES ODC Zero-Bypass Firewall Anchor for Mac Mini M5 Pro (LM Studio Server :1234)
+#
+# Invariant (INV-08 / T-07):
+#   Developer workstations MUST NEVER reach LM Studio (:1234) directly.
+#   Only Project-Brain GES Gateway (192.168.80.70) and local loopback (127.0.0.1)
+#   are permitted to connect to TCP port 1234. All other LAN hosts are dropped.
+#
+# Activation on macOS:
+#   sudo cp deploy/ges/pf-lmstudio.anchor /etc/pf.anchors/com.ges.lmstudio
+#   # Add to /etc/pf.conf BEFORE broad default pass rules:
+#   #   anchor "com.ges.lmstudio"
+#   #   load anchor "com.ges.lmstudio" from "/etc/pf.anchors/com.ges.lmstudio"
+#   sudo pfctl -vnf /etc/pf.conf
+#   sudo pfctl -f /etc/pf.conf
+#   sudo pfctl -e   # if pf is not yet enabled
+#
+# Verification:
+#   sudo pfctl -a com.ges.lmstudio -sr
+#   From 192.168.80.70:  curl -m 5 http://<MAC_MINI_LAN_IP>:1234/v1/models   # HTTP 200
+#   From dev laptop:     curl -m 5 http://<MAC_MINI_LAN_IP>:1234/v1/models   # timeout
+
+# Allow Project-Brain GES Gateway host (Ubuntu 192.168.80.70)
+pass in quick proto tcp from 192.168.80.70 to any port 1234 keep state
+
+# Allow local loopback diagnostics on the Mac Mini
+pass in quick proto tcp from 127.0.0.1 to any port 1234 keep state
+
+# Drop all other inbound LAN/WAN TCP connections to LM Studio port 1234
+block drop in quick proto tcp from any to any port 1234

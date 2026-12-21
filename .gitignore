@@ -3,6 +3,7 @@ node_modules
 .env.*
 !.env.example
 !.env.prod.example
+!deploy/ges/.env.ges.example
 .env.pg
 projectbrain.toml
 scratch/pilot_code/

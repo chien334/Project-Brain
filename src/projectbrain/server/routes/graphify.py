@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -235,9 +236,21 @@ class HybridQueryRequest(BaseModel):
 class LocalDiffRequest(BaseModel):
     project_id: str
     branch: str = "main"
+    source_id: Optional[str] = None
     local_delta: Optional[Dict[str, Any]] = None
     local_path: Optional[str] = None
     scoped_only: bool = True
+
+
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+        return kw in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+    except Exception:
+        return False
 
 
 def _prepare_local_path(
@@ -268,9 +281,210 @@ def _normalize_graph_route_spec(
     eff_src = source_id if source_id is not None else parsed_src
     if eff_src is not None:
         eff_src = str(eff_src).strip() or None
-    if eff_src == "__default__":
+    if eff_src is not None and eff_src.lower() in ("__default__", "all", "*"):
         eff_src = None
     return base_proj, eff_branch, eff_src
+
+
+def _normalize_read_source_spec(
+    project_id: str,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], bool]:
+    """Normalize read route `(base_proj, eff_branch, eff_src, explicit_default)`."""
+    raw_arg = str(source_id).strip() if source_id is not None else None
+    base_proj, parsed_src, parsed_br = parse_tenant_spec(
+        project_id,
+        default_branch=branch,
+        default_source=raw_arg,
+    )
+    eff_branch = parsed_br or branch or "main"
+    raw_src = raw_arg if (raw_arg is not None and "@" not in str(project_id or "")) else parsed_src
+    cleaned = str(raw_src).strip() if raw_src is not None else ""
+    explicit_default = cleaned == "__default__"
+    if not cleaned or cleaned.lower() in ("__default__", "all", "*"):
+        return base_proj, eff_branch, None, explicit_default
+    return base_proj, eff_branch, cleaned, False
+
+
+def _route_project_spec(base_proj: str, eff_src: Optional[str], fn: Any) -> str:
+    """Route to `f'{base_proj}@{eff_src}'` when a child source is targeted on a multi-source store."""
+    if eff_src and _supports_kwarg(fn, "source_id"):
+        return base_proj if "@" in base_proj else f"{base_proj}@{eff_src}"
+    return base_proj
+
+
+def _list_registered_child_sources(base_proj: str) -> List[Dict[str, Any]]:
+    """Return registered child sources for `base_proj` from Master catalog (excluding root/shared)."""
+    try:
+        rows = tenant_manager.list_project_sources(base_proj) or []
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for r in rows:
+        sid = str(r.get("source_id") or "").strip()
+        if not sid or sid in ("__default__", "__shared__") or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(r)
+    return out
+
+
+def _tag_graph_items_with_source(
+    items: List[Dict[str, Any]],
+    source_id: str,
+) -> List[Dict[str, Any]]:
+    tagged: List[Dict[str, Any]] = []
+    for item in items or []:
+        if isinstance(item, dict):
+            copy = dict(item)
+            copy.setdefault("source_id", source_id)
+            tagged.append(copy)
+        else:
+            tagged.append(item)
+    return tagged
+
+
+def _filter_graph_nodes_and_edges(
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    query: Optional[str] = None,
+    kinds: Optional[str] = None,
+    limit: int = 500,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    filtered_nodes = list(nodes or [])
+    if kinds and str(kinds).strip():
+        allowed_kinds = {
+            k.strip().lower() for k in str(kinds).split(",") if k.strip()
+        }
+        if allowed_kinds:
+            filtered_nodes = [
+                n
+                for n in filtered_nodes
+                if str(n.get("file_type") or n.get("kind") or "").strip().lower() in allowed_kinds
+            ]
+    if query and str(query).strip():
+        ql = str(query).strip().lower()
+        filtered_nodes = [
+            n
+            for n in filtered_nodes
+            if ql in str(n.get("label") or "").lower()
+            or ql in str(n.get("source_file") or "").lower()
+            or ql in str(n.get("id") or "").lower()
+        ]
+    if limit > 0:
+        filtered_nodes = filtered_nodes[:limit]
+    kept_ids = {str(n.get("id")) for n in filtered_nodes if n.get("id") is not None}
+    filtered_edges = [
+        e
+        for e in (edges or [])
+        if str(e.get("source")) in kept_ids and str(e.get("target")) in kept_ids
+    ]
+    return filtered_nodes, filtered_edges
+
+
+def _call_subgraph(
+    store: Any,
+    base_proj: str,
+    eff_branch: str,
+    *,
+    files: Optional[List[str]] = None,
+    limit: int = 1000,
+    eff_src: Optional[str] = None,
+) -> Dict[str, Any]:
+    fn = store.get_resolved_subgraph
+    target_proj = _route_project_spec(base_proj, eff_src, fn)
+    kwargs: Dict[str, Any] = {
+        "project_id": target_proj,
+        "branch_name": eff_branch,
+        "files": files,
+        "limit": limit,
+    }
+    if eff_src is not None and _supports_kwarg(fn, "source_id"):
+        kwargs["source_id"] = eff_src
+    res = fn(**kwargs)
+    if isinstance(res, dict):
+        res = dict(res)
+        src_tag = eff_src or str(res.get("source_id") or "__default__")
+        res["nodes"] = _tag_graph_items_with_source(res.get("nodes") or [], src_tag)
+        res["edges"] = _tag_graph_items_with_source(res.get("edges") or [], src_tag)
+        res.setdefault("source_id", src_tag)
+    return res
+
+
+def _aggregate_child_subgraphs(
+    store: Any,
+    base_proj: str,
+    eff_branch: str,
+    child_sources: List[Dict[str, Any]],
+    *,
+    files: Optional[List[str]] = None,
+    limit: int = 1000,
+) -> Dict[str, Any]:
+    per_source_limit = max(25, limit // max(1, len(child_sources))) if limit > 0 else 1000
+    agg_nodes: List[Dict[str, Any]] = []
+    agg_edges: List[Dict[str, Any]] = []
+    agg_hyperedges: List[Dict[str, Any]] = []
+    seen_node_keys: set = set()
+    included_sources: List[str] = []
+
+    for src_meta in child_sources:
+        sid = str(src_meta.get("source_id") or "").strip()
+        if not sid:
+            continue
+        try:
+            sub = _call_subgraph(
+                store,
+                base_proj,
+                eff_branch,
+                files=files,
+                limit=per_source_limit,
+                eff_src=sid,
+            )
+        except Exception as exc:
+            logger.debug("Skipping child source %s@%s during subgraph aggregation: %s", base_proj, sid, exc)
+            continue
+        c_nodes = sub.get("nodes") or []
+        c_edges = sub.get("edges") or []
+        c_hyperedges = sub.get("hyperedges") or []
+        if c_nodes or c_edges:
+            included_sources.append(sid)
+        for n in c_nodes:
+            if limit > 0 and len(agg_nodes) >= limit:
+                break
+            nk = (sid, str(n.get("id") or ""))
+            if nk in seen_node_keys:
+                continue
+            seen_node_keys.add(nk)
+            n_copy = dict(n)
+            n_copy["source_id"] = sid
+            agg_nodes.append(n_copy)
+        for e in c_edges:
+            e_copy = dict(e)
+            e_copy["source_id"] = sid
+            agg_edges.append(e_copy)
+        for h in c_hyperedges:
+            h_copy = dict(h) if isinstance(h, dict) else h
+            if isinstance(h_copy, dict):
+                h_copy["source_id"] = sid
+            agg_hyperedges.append(h_copy)
+
+    kept_ids = {str(n.get("id")) for n in agg_nodes if n.get("id") is not None}
+    agg_edges = [
+        e for e in agg_edges
+        if str(e.get("source")) in kept_ids and str(e.get("target")) in kept_ids
+    ]
+    return {
+        "project_id": base_proj,
+        "branch": eff_branch,
+        "source_id": "all",
+        "aggregated_sources": True,
+        "sources_included": included_sources,
+        "nodes": agg_nodes,
+        "edges": agg_edges,
+        "hyperedges": agg_hyperedges,
+    }
 
 
 @router.post("/sync")
@@ -456,33 +670,235 @@ async def get_subgraph(
 ):
     try:
         file_list = [f.strip() for f in files.split(",") if f.strip()] if files else None
-        base_proj, eff_branch, eff_src = _normalize_graph_route_spec(
+        base_proj, eff_branch, eff_src, explicit_default = _normalize_read_source_spec(
             project_id, branch=branch, source_id=source_id
         )
         store = _get_store()
         try:
-            fn = store.get_resolved_subgraph
-            kwargs: Dict[str, Any] = {
-                "project_id": base_proj,
-                "branch_name": eff_branch,
-                "files": file_list,
-                "limit": limit,
-            }
-            try:
-                sig = inspect.signature(fn)
-                if eff_src is not None and (
-                    "source_id" in sig.parameters
-                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                ):
-                    kwargs["source_id"] = eff_src
-            except Exception:
-                pass
-            return fn(**kwargs)
+            if eff_src is not None:
+                return _call_subgraph(
+                    store,
+                    base_proj,
+                    eff_branch,
+                    files=file_list,
+                    limit=limit,
+                    eff_src=eff_src,
+                )
+            root_sub = _call_subgraph(
+                store,
+                base_proj,
+                eff_branch,
+                files=file_list,
+                limit=limit,
+                eff_src=None,
+            )
+            if not explicit_default and not (root_sub.get("nodes") or []):
+                child_sources = _list_registered_child_sources(base_proj)
+                if child_sources:
+                    return _aggregate_child_subgraphs(
+                        store,
+                        base_proj,
+                        eff_branch,
+                        child_sources,
+                        files=file_list,
+                        limit=limit,
+                    )
+            return root_sub
         finally:
             store.close()
     except Exception as e:
         logger.error(f"Failed to get subgraph for {project_id}:{branch}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to retrieve subgraph: {str(e)}")
+
+
+@router.get("/graph")
+async def get_graph(
+    project_id: str,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    query: Optional[str] = None,
+    kinds: Optional[str] = None,
+    files: Optional[str] = None,
+    limit: int = 500,
+    format: str = "raw",
+):
+    """Retrieve codegraph nodes/edges for a project or specific source (multi-source aware)."""
+    try:
+        file_list = [f.strip() for f in files.split(",") if f.strip()] if files else None
+        base_proj, eff_branch, eff_src, explicit_default = _normalize_read_source_spec(
+            project_id, branch=branch, source_id=source_id
+        )
+        store = _get_store()
+        try:
+            if format == "visjs" and hasattr(store, "to_legacy_visjs") and eff_src is not None:
+                fn = store.to_legacy_visjs
+                target_proj = _route_project_spec(base_proj, eff_src, fn)
+                kwargs: Dict[str, Any] = {
+                    "project_id": target_proj,
+                    "branch_name": eff_branch,
+                    "query": query,
+                    "kinds": kinds,
+                    "limit": limit,
+                }
+                if _supports_kwarg(fn, "source_id"):
+                    kwargs["source_id"] = eff_src
+                res = fn(**kwargs)
+                if isinstance(res, dict):
+                    res = dict(res)
+                    res["source_id"] = eff_src
+                    res["nodes"] = _tag_graph_items_with_source(res.get("nodes") or [], eff_src)
+                return res
+
+            fetch_limit = max(limit * 4, 2000) if (query or kinds) else limit
+            if eff_src is not None:
+                sub = _call_subgraph(
+                    store,
+                    base_proj,
+                    eff_branch,
+                    files=file_list,
+                    limit=fetch_limit,
+                    eff_src=eff_src,
+                )
+            else:
+                sub = _call_subgraph(
+                    store,
+                    base_proj,
+                    eff_branch,
+                    files=file_list,
+                    limit=fetch_limit,
+                    eff_src=None,
+                )
+                if not explicit_default and not (sub.get("nodes") or []):
+                    child_sources = _list_registered_child_sources(base_proj)
+                    if child_sources:
+                        sub = _aggregate_child_subgraphs(
+                            store,
+                            base_proj,
+                            eff_branch,
+                            child_sources,
+                            files=file_list,
+                            limit=fetch_limit,
+                        )
+
+            nodes, edges = _filter_graph_nodes_and_edges(
+                sub.get("nodes") or [],
+                sub.get("edges") or [],
+                query=query,
+                kinds=kinds,
+                limit=limit,
+            )
+            out = dict(sub)
+            out["project_id"] = base_proj
+            out["branch"] = eff_branch
+            out["nodes"] = nodes
+            out["edges"] = edges
+            out["node_count"] = len(nodes)
+            out["edge_count"] = len(edges)
+            return out
+        finally:
+            store.close()
+    except Exception as e:
+        logger.error(f"Failed to get graph for {project_id}:{branch}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to retrieve graph: {str(e)}")
+
+
+@router.get("/search")
+async def search_graph(
+    project_id: str,
+    q: str = "",
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    limit: int = 50,
+):
+    """Search graph nodes for a project or specific source (aggregates child sources on multi-source projects)."""
+    try:
+        base_proj, eff_branch, eff_src, explicit_default = _normalize_read_source_spec(
+            project_id, branch=branch, source_id=source_id
+        )
+        clean_q = str(q or "").strip()
+        terms = [t for t in re.split(r"[\s,]+", clean_q) if t] if clean_q else []
+        if not terms:
+            return {
+                "project_id": base_proj,
+                "branch": eff_branch,
+                "source_id": eff_src or ("__default__" if explicit_default else "all"),
+                "query": clean_q,
+                "total": 0,
+                "nodes": [],
+                "results": [],
+            }
+
+        def _search_one(store_obj: Any, src: Optional[str], max_hits: int) -> List[Dict[str, Any]]:
+            src_tag = src or "__default__"
+            if hasattr(store_obj, "search_nodes"):
+                fn = store_obj.search_nodes
+                target_proj = _route_project_spec(base_proj, src, fn)
+                kwargs: Dict[str, Any] = {
+                    "project_id": target_proj,
+                    "terms": terms,
+                    "branch_name": eff_branch,
+                    "limit": max_hits,
+                }
+                if src is not None and _supports_kwarg(fn, "source_id"):
+                    kwargs["source_id"] = src
+                hits = fn(**kwargs) or []
+                return _tag_graph_items_with_source(hits, src_tag)
+            sub = _call_subgraph(store_obj, base_proj, eff_branch, limit=5000, eff_src=src)
+            matched, _ = _filter_graph_nodes_and_edges(
+                sub.get("nodes") or [], [], query=clean_q, limit=max_hits
+            )
+            return _tag_graph_items_with_source(matched, src_tag)
+
+        store = _get_store()
+        try:
+            aggregated = False
+            searched_sources: List[str] = []
+            if eff_src is not None:
+                nodes = _search_one(store, eff_src, limit)
+            else:
+                nodes = _search_one(store, None, limit)
+                if not explicit_default and not nodes:
+                    child_sources = _list_registered_child_sources(base_proj)
+                    if child_sources:
+                        aggregated = True
+                        all_hits: List[Dict[str, Any]] = []
+                        per_src_limit = max(10, limit)
+                        for src_meta in child_sources:
+                            sid = str(src_meta.get("source_id") or "").strip()
+                            if not sid:
+                                continue
+                            try:
+                                c_hits = _search_one(store, sid, per_src_limit)
+                                searched_sources.append(sid)
+                                all_hits.extend(c_hits)
+                            except Exception as exc:
+                                logger.debug("Search skipped child source %s@%s: %s", base_proj, sid, exc)
+                        all_hits.sort(
+                            key=lambda n: (
+                                -float(n.get("_match_score") or 0),
+                                len(str(n.get("label") or "")),
+                            )
+                        )
+                        nodes = all_hits[:limit]
+
+            payload: Dict[str, Any] = {
+                "project_id": base_proj,
+                "branch": eff_branch,
+                "source_id": eff_src or ("all" if aggregated else "__default__"),
+                "query": clean_q,
+                "total": len(nodes),
+                "nodes": nodes,
+                "results": nodes,
+            }
+            if aggregated:
+                payload["aggregated_sources"] = True
+                payload["sources_searched"] = searched_sources
+            return payload
+        finally:
+            store.close()
+    except Exception as e:
+        logger.error(f"Failed to search graph for {project_id}:{branch}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to search graph: {str(e)}")
 
 
 @router.get("/diff")
@@ -493,27 +909,41 @@ async def diff_graph(
     target_branch: Optional[str] = None,
     file_filter: Optional[str] = None,
     community: Optional[int] = None,
+    source_id: Optional[str] = None,
 ):
     try:
+        base_proj, _, eff_src, _ = _normalize_read_source_spec(
+            project_id, branch=branch or "main", source_id=source_id
+        )
         store = _get_store()
         try:
             effective_base = base_branch or store.root_branch
             if target_branch:
-                res = store.diff_branches(
-                    project_id=project_id,
-                    base_branch=effective_base,
-                    target_branch=target_branch,
-                    file_filter=file_filter,
-                    community=community,
-                )
+                fn = store.diff_branches
+                target_proj = _route_project_spec(base_proj, eff_src, fn)
+                kwargs: Dict[str, Any] = {
+                    "project_id": target_proj,
+                    "base_branch": effective_base,
+                    "target_branch": target_branch,
+                    "file_filter": file_filter,
+                    "community": community,
+                }
+                if eff_src is not None and _supports_kwarg(fn, "source_id"):
+                    kwargs["source_id"] = eff_src
+                res = fn(**kwargs)
             else:
+                fn = store.diff_branch_vs_root
+                target_proj = _route_project_spec(base_proj, eff_src, fn)
                 diff_target = branch or target_branch or store.root_branch
-                res = store.diff_branch_vs_root(
-                    project_id=project_id,
-                    branch_name=diff_target,
-                    file_filter=file_filter,
-                    community=community,
-                )
+                kwargs = {
+                    "project_id": target_proj,
+                    "branch_name": diff_target,
+                    "file_filter": file_filter,
+                    "community": community,
+                }
+                if eff_src is not None and _supports_kwarg(fn, "source_id"):
+                    kwargs["source_id"] = eff_src
+                res = fn(**kwargs)
         finally:
             store.close()
 
@@ -827,12 +1257,16 @@ async def local_diff(req: LocalDiffRequest):
     local_path, temp_path = _prepare_local_path(req.local_path, req.local_delta)
 
     try:
+        base_proj, eff_branch, eff_src, _ = _normalize_read_source_spec(
+            req.project_id, branch=req.branch, source_id=req.source_id
+        )
         store = _get_store()
         try:
             resolver = HybridResolver(store=store)
+            target_proj = f"{base_proj}@{eff_src}" if eff_src else base_proj
             res = resolver.diff_local_vs_remote(
-                project_id=req.project_id,
-                branch=req.branch,
+                project_id=target_proj,
+                branch=eff_branch,
                 local_path=local_path,
                 scoped_only=req.scoped_only,
             )
@@ -852,16 +1286,31 @@ async def local_diff(req: LocalDiffRequest):
 
 
 @router.get("/branches")
-async def list_branches(project_id: str):
+async def list_branches(project_id: str, source_id: Optional[str] = None):
     try:
+        base_proj, _, eff_src, _ = _normalize_read_source_spec(
+            project_id, source_id=source_id
+        )
         store = _get_store()
         try:
-            branches = store.list_branches(project_id)
+            fn = store.list_branches
+            target_proj = _route_project_spec(base_proj, eff_src, fn)
+            if eff_src is not None and _supports_kwarg(fn, "source_id"):
+                branches = fn(target_proj, source_id=eff_src)
+            else:
+                branches = fn(target_proj)
             db_name = next(
                 (str(b["db_name"]) for b in branches if isinstance(b, dict) and b.get("db_name")),
                 None,
-            ) or _resolve_project_db_name(project_id)
-            return {"project_id": project_id, "db_name": db_name, "branches": branches}
+            ) or _resolve_project_db_name(base_proj)
+            payload: Dict[str, Any] = {
+                "project_id": base_proj if eff_src else project_id,
+                "db_name": db_name,
+                "branches": branches,
+            }
+            if eff_src is not None:
+                payload["source_id"] = eff_src
+            return payload
         finally:
             store.close()
     except Exception as e:
@@ -870,13 +1319,32 @@ async def list_branches(project_id: str):
 
 
 @router.delete("/branches")
-async def delete_branch(project_id: str = Query(...), branch: str = Query(...)):
+async def delete_branch(
+    project_id: str = Query(...),
+    branch: str = Query(...),
+    source_id: Optional[str] = Query(default=None),
+):
     _check_read_only()
     try:
+        base_proj, eff_branch, eff_src, _ = _normalize_read_source_spec(
+            project_id, branch=branch, source_id=source_id
+        )
         store = _get_store()
         try:
-            success = store.delete_branch(project_id, branch)
-            return {"status": "deleted" if success else "not_found", "project_id": project_id, "branch": branch}
+            fn = store.delete_branch
+            target_proj = _route_project_spec(base_proj, eff_src, fn)
+            if eff_src is not None and _supports_kwarg(fn, "source_id"):
+                success = fn(target_proj, eff_branch, source_id=eff_src)
+            else:
+                success = fn(target_proj, eff_branch)
+            res: Dict[str, Any] = {
+                "status": "deleted" if success else "not_found",
+                "project_id": base_proj if eff_src else project_id,
+                "branch": eff_branch,
+            }
+            if eff_src is not None:
+                res["source_id"] = eff_src
+            return res
         finally:
             store.close()
     except Exception as e:
@@ -885,11 +1353,75 @@ async def delete_branch(project_id: str = Query(...), branch: str = Query(...)):
 
 
 @router.get("/stats")
-async def get_stats(project_id: str, branch: str = "main"):
+async def get_stats(
+    project_id: str,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+):
     try:
+        base_proj, eff_branch, eff_src, explicit_default = _normalize_read_source_spec(
+            project_id, branch=branch, source_id=source_id
+        )
         store = _get_store()
         try:
-            stats = store.get_stats(project_id, branch)
+            fn = store.get_stats
+            if eff_src is not None:
+                target_proj = _route_project_spec(base_proj, eff_src, fn)
+                if _supports_kwarg(fn, "source_id"):
+                    stats = fn(target_proj, eff_branch, source_id=eff_src)
+                else:
+                    stats = fn(target_proj, eff_branch)
+                if isinstance(stats, dict):
+                    stats = dict(stats)
+                    stats["project_id"] = base_proj
+                    stats["source_id"] = eff_src
+                return stats
+
+            stats = fn(base_proj, eff_branch)
+            if isinstance(stats, dict):
+                stats = dict(stats)
+                if not explicit_default and int(stats.get("node_count") or 0) == 0:
+                    child_sources = _list_registered_child_sources(base_proj)
+                    if child_sources:
+                        total_nodes = 0
+                        total_edges = 0
+                        total_hyperedges = 0
+                        breakdown: List[Dict[str, Any]] = []
+                        for src_meta in child_sources:
+                            sid = str(src_meta.get("source_id") or "").strip()
+                            if not sid:
+                                continue
+                            try:
+                                c_target = _route_project_spec(base_proj, sid, fn)
+                                if _supports_kwarg(fn, "source_id"):
+                                    c_stats = fn(c_target, eff_branch, source_id=sid)
+                                else:
+                                    c_stats = fn(c_target, eff_branch)
+                            except Exception as exc:
+                                logger.debug("Stats skipped child source %s@%s: %s", base_proj, sid, exc)
+                                c_stats = {}
+                            nc = int((c_stats or {}).get("node_count") or 0)
+                            ec = int((c_stats or {}).get("edge_count") or 0)
+                            hc = int((c_stats or {}).get("hyperedge_count") or 0)
+                            total_nodes += nc
+                            total_edges += ec
+                            total_hyperedges += hc
+                            breakdown.append(
+                                {
+                                    "source_id": sid,
+                                    "display_name": str(src_meta.get("display_name") or sid),
+                                    "source_type": str(src_meta.get("source_type") or "repo"),
+                                    "node_count": nc,
+                                    "edge_count": ec,
+                                    "hyperedge_count": hc,
+                                }
+                            )
+                        stats["node_count"] = total_nodes
+                        stats["edge_count"] = total_edges
+                        stats["hyperedge_count"] = total_hyperedges
+                        stats["source_id"] = "all"
+                        stats["aggregated_sources"] = True
+                        stats["sources_breakdown"] = breakdown
             return stats
         finally:
             store.close()

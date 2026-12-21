@@ -676,7 +676,7 @@ def resolve_authorized_doc_keys(
     clean_user = str(username or "anonymous").strip() or "anonymous"
     norm_role = str(role or "collaborator").strip().lower() or "collaborator"
     norm_persona = str(persona or "developer").strip().lower() or "developer"
-    eff_approved_only = bool(approved_only or norm_persona == "client")
+    eff_approved_only = bool(approved_only or norm_persona in ("client", "trainee"))
 
     candidate_docs = _load_candidate_documents(
         proj,
@@ -830,7 +830,7 @@ def is_doc_authorized(
         return False
     if auth["restricted"]:
         return dk in (auth["authorized_doc_keys"] or set())
-    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() == "client")
+    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() in ("client", "trainee"))
     if eff_approved_only:
         return dk in {str(d.get("doc_key") or "").strip() for d in auth["authorized_docs"]}
     return True
@@ -1576,7 +1576,7 @@ def create_working_set(
             f"Working set contains {len(normalized_items)} documents, exceeding max_docs_limit={limit}"
         )
 
-    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() == "client")
+    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() in ("client", "trainee"))
     auth = resolve_authorized_doc_keys(
         proj,
         username=clean_owner,
@@ -1892,7 +1892,7 @@ def update_working_set(
 
     ws_branch = str(ws.get("branch") or "main")
     ws_source = ws.get("source_id")
-    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() == "client")
+    eff_approved_only = bool(approved_only or str(persona or "").strip().lower() in ("client", "trainee"))
 
     auth = resolve_authorized_doc_keys(
         proj,

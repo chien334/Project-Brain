@@ -45,6 +45,7 @@ from ...core.tenant_manager import (
     parse_tenant_spec,
     tenant_manager,
 )
+from ...gateway.config import is_odc_local_only
 from ..security_guards import (
     ALLOWED_UPLOAD_EXTENSIONS,
     validate_doc_key,
@@ -52,7 +53,7 @@ from ..security_guards import (
     validate_upload_bytes,
     validate_zip_archive,
 )
-from .auth import _require_capability
+from .auth import _log_audit, _require_capability, _resolve_token, extract_bearer_token
 
 logger = logging.getLogger("server.routes.sources")
 
@@ -61,6 +62,49 @@ router = APIRouter(prefix="/sources", tags=["sources"])
 # Allows strict canonical versions plus legacy branch-suffixed tags (e.g. "v3-feat")
 # on backward-compatible v3.0 routes (/upload, /push-processed, /diff).
 _LEGACY_BRANCH_VERSION_RE = re.compile(r"v[0-9]+(?:\.[0-9]+)*-[a-z0-9][a-z0-9_-]{0,31}")
+
+
+_EXTERNAL_CONNECTORS: frozenset[str] = frozenset(
+    {
+        "github",
+        "notion",
+        "google_drive",
+        "google_sheets",
+        "google_slides",
+        "onedrive",
+        "web_crawler",
+    }
+)
+
+
+def _check_odc_external_connector_blocked(
+    connector_name: str,
+    request: Optional[Request] = None,
+) -> None:
+    """Fail closed with HTTP 403 + audit event when PB_ODC_LOCAL_ONLY blocks external connectors."""
+    if not is_odc_local_only():
+        return
+    actor_username: Optional[str] = None
+    if request is not None:
+        try:
+            tok = extract_bearer_token(request)
+            if tok:
+                acct = _resolve_token(tok, touch_timestamps=False)
+                if acct:
+                    actor_username = acct.get("username")
+        except Exception:
+            pass
+    _log_audit(
+        "external_connector_blocked",
+        "denied",
+        actor_username=actor_username,
+        request=request,
+        details={"connector": connector_name, "policy": "PB_ODC_LOCAL_ONLY"},
+    )
+    raise HTTPException(
+        status_code=403,
+        detail="External connector disabled by PB_ODC_LOCAL_ONLY policy.",
+    )
 
 
 def _check_read_only() -> None:
@@ -96,6 +140,42 @@ def _is_client_account(account: Optional[Dict[str, Any]]) -> bool:
     caps = set(account.get("capabilities") or [])
     persona = (account.get("primary_persona") or "").strip().lower()
     return ("portal:only" in caps) or (persona == "client")
+
+
+def _is_approved_only_account(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True for view-only/external personas (`client`, `trainee`) restricted to approved active docs."""
+    if not account:
+        return False
+    if (account.get("role") or "").strip().lower() == "admin":
+        return False
+    persona = (account.get("primary_persona") or "").strip().lower()
+    return _is_client_account(account) or persona in ("client", "trainee")
+
+
+def _deny_auditor_raw_doc_access(
+    account: Optional[Dict[str, Any]],
+    *,
+    required_capability: str = "doc:read",
+    action: str = "read raw source document content",
+) -> None:
+    """Block auditor accounts from reading/downloading raw documents without explicit capability."""
+    if account is None:
+        return
+    eff_role = str(account.get("role") or "").strip().lower()
+    eff_persona = str(account.get("primary_persona") or "").strip().lower()
+    eff_caps = set(account.get("capabilities") or ())
+    if (
+        eff_persona == "auditor"
+        and eff_role != "admin"
+        and required_capability not in eff_caps
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Permission denied: Auditor accounts cannot {action} "
+                f"without '{required_capability}'."
+            ),
+        )
 
 
 def _extract_scope_principal(account: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -1432,9 +1512,9 @@ async def get_documents(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
-    eff_status = "active" if is_client else status
-    eff_approval = None if is_client else approval_status
+    approved_only = _is_approved_only_account(account)
+    eff_status = "active" if approved_only else status
+    eff_approval = None if approved_only else approval_status
     eff_ws_id = working_set_id.strip() if working_set_id and working_set_id.strip() else None
     parsed_doc_keys: Optional[List[str]] = (
         [k.strip() for k in doc_keys.split(",") if k.strip()]
@@ -1460,7 +1540,7 @@ async def get_documents(
             folder_path=folder_path,
             language=language,
             q_filter=q,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
         should_scope = (
             account is not None
@@ -1481,7 +1561,7 @@ async def get_documents(
                 working_set_id=eff_ws_id,
                 doc_keys=parsed_doc_keys,
                 use_active_working_set=False,
-                approved_only=is_client,
+                approved_only=approved_only,
             )
             allowed_keys = active_scope.get("allowed_doc_keys")
             denied_set = {
@@ -1614,7 +1694,7 @@ async def get_document_search_history(
                 working_set_id=eff_ws_id,
                 doc_keys=None,
                 use_active_working_set=False,
-                approved_only=False,
+                approved_only=_is_approved_only_account(account),
             )
             allowed_keys = active_scope.get("allowed_doc_keys")
             denied_set = {
@@ -1690,7 +1770,7 @@ async def get_document_versions(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = (
         branch.strip()
         if branch and branch.strip()
@@ -1702,7 +1782,7 @@ async def get_document_versions(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
 
     try:
@@ -1713,8 +1793,8 @@ async def get_document_versions(
             doc_key=doc_key,
             branch=branch,
             source_id=eff_source_id,
-            include_archived=False if is_client else include_archived,
-            approved_only=is_client,
+            include_archived=False if approved_only else include_archived,
+            approved_only=approved_only,
         )
         return {
             "project_id": project_id,
@@ -1756,7 +1836,12 @@ async def get_document_version_content(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    _deny_auditor_raw_doc_access(
+        account,
+        required_capability="doc:read",
+        action="read raw source document content",
+    )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     _enforce_doc_access(
         base_proj,
@@ -1764,7 +1849,7 @@ async def get_document_version_content(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
 
     try:
@@ -1779,7 +1864,7 @@ async def get_document_version_content(
             unit_offset=unit_offset,
             unit_limit=unit_limit,
             format=format,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
@@ -1814,6 +1899,9 @@ async def download_document_version(
         default_source=eff_source_id,
     )
     cap_source = eff_source_id or parsed_src
+    # Enforce `export:download` for ALL authenticated callers (trainee, auditor,
+    # or any user whose admin revoked download rights) -> HTTP 403 while view-only
+    # `/content` stays accessible on approved active docs.
     account = _require_capability(
         request,
         min_role="reader",
@@ -1821,7 +1909,12 @@ async def download_document_version(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    _deny_auditor_raw_doc_access(
+        account,
+        required_capability="export:download",
+        action="download source documents",
+    )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     _enforce_doc_access(
         base_proj,
@@ -1829,7 +1922,7 @@ async def download_document_version(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
     actor_username = str((account or {}).get("username") or "system")
 
@@ -1846,7 +1939,7 @@ async def download_document_version(
             include_cover=include_cover,
             baseline_tag=baseline_tag,
             actor_username=actor_username,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
         headers = dict(dl.get("headers") or {})
         headers.setdefault("Content-Disposition", f'attachment; filename="{dl["filename"]}"')
@@ -1906,7 +1999,13 @@ async def get_document_diff(
         project_id=base_proj,
         source_id=eff_source_id or eff_from_src or eff_to_src or parsed_src,
     )
-    is_client = _is_client_account(account)
+    if include_content or include_line_diff:
+        _deny_auditor_raw_doc_access(
+            account,
+            required_capability="doc:read",
+            action="read raw source document diff content",
+        )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     check_from_br = (from_branch or eff_scope_branch).strip() or eff_scope_branch
     check_to_br = (to_branch or eff_scope_branch).strip() or eff_scope_branch
@@ -1918,7 +2017,7 @@ async def get_document_diff(
         account=account,
         branch=check_from_br,
         source_id=check_from_src,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
     if (check_to_br, check_to_src) != (check_from_br, check_from_src):
         _enforce_doc_access(
@@ -1927,7 +2026,7 @@ async def get_document_diff(
             account=account,
             branch=check_to_br,
             source_id=check_to_src,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
 
     try:
@@ -1949,7 +2048,7 @@ async def get_document_diff(
             ai_summary=ai_summary,
             unit_offset=unit_offset,
             unit_limit=unit_limit,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
@@ -2292,8 +2391,10 @@ async def list_sources():
 
 
 @router.post("/{source}/ingest")
-async def ingest_source(source: str, req: ingest_req):
+async def ingest_source(source: str, req: ingest_req, request: Request = None):
     _check_read_only()
+    if source in _EXTERNAL_CONNECTORS:
+        _check_odc_external_connector_blocked(source, request)
     from ...connectors import (
         github_connector,
         google_drive_connector,
@@ -2334,6 +2435,7 @@ async def ingest_source(source: str, req: ingest_req):
 @router.post("/webhook/github")
 async def github_webhook(request: Request):
     _check_read_only()
+    _check_odc_external_connector_blocked("webhook.github", request)
     from ...ops.ingest import ingest_document
 
     event_type = request.headers.get("x-github-event", "unknown")
@@ -2381,6 +2483,7 @@ async def github_webhook(request: Request):
 @router.post("/webhook/notion")
 async def notion_webhook(request: Request):
     _check_read_only()
+    _check_odc_external_connector_blocked("webhook.notion", request)
     from ...ops.ingest import ingest_document
 
     payload = await request.json()

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import traceback
 import datetime
+import fnmatch
 import logging
 from typing import Optional, List, Dict, Any, Union, Tuple
 from mcp.server.fastmcp import FastMCP
@@ -1834,9 +1835,421 @@ async def projectbrain_hardware_status(
         return {"status": "error", "error": str(e)}
 
 
+_DOC_HUB_FALLBACK_EXTENSIONS = frozenset(
+    {".md", ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".xml"}
+)
+_DOC_HUB_FALLBACK_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".svn",
+        ".hg",
+        ".projectbrain",
+        ".agents",
+        ".gemini",
+        "graphify-out",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+        "env",
+        ".tox",
+        "dist",
+        "build",
+        ".eggs",
+        "tools",
+        "bin",
+        "obj",
+        "target",
+        "coverage",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        ".idea",
+        ".vscode",
+        "vendor",
+    }
+)
+_NON_WRITABLE_MCP_ROLES_OR_PERSONAS = frozenset({"reader", "trainee", "auditor", "client"})
+
+
+def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
+def _resolve_graphify_include_docs(
+    include_docs: Optional[bool],
+    *,
+    route_docs_to_hub: bool = False,
+) -> bool:
+    """Resolve effective `include_docs` for CodeGraph extraction.
+
+    When `route_docs_to_hub=True`, ALWAYS returns `False` so documents never pollute CodeGraph.
+    When `include_docs is None`, respects `PB_DOC_SYNC_GRAPHIFY` (default `True`).
+    """
+    if route_docs_to_hub:
+        return False
+    if include_docs is not None:
+        return bool(include_docs)
+    return _parse_bool_flag(os.getenv("PB_DOC_SYNC_GRAPHIFY"), True)
+
+
+def _parse_exclude_globs(raw_globs: Optional[Union[str, List[str]]]) -> List[str]:
+    if raw_globs is None:
+        return []
+    if isinstance(raw_globs, str):
+        return [g.strip() for g in raw_globs.split(",") if g.strip()]
+    return [str(g).strip() for g in raw_globs if g and str(g).strip()]
+
+
+def _check_mcp_write_rbac(resolved_project_id: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Enforce collaborator/admin write RBAC (explicitly rejecting reader/trainee/auditor/client)."""
+    raw_req_role = mcp_request_role.get() or os.getenv("PB_MCP_ROLE")
+    if raw_req_role is not None and str(raw_req_role).strip():
+        norm_req_role = str(raw_req_role).strip().lower()
+        if norm_req_role not in ("admin", "collaborator"):
+            return (
+                f"Permission denied: Role '{norm_req_role}' cannot perform mutating operations. "
+                "Required role: collaborator or admin.",
+                {},
+            )
+
+    auth_err, auth_info = _check_mcp_auth_context(
+        resolved_project_id, write=True, allow_portal=False
+    )
+    if auth_err:
+        return auth_err, auth_info
+
+    if auth_info.get("authenticated"):
+        eff_role = str(auth_info.get("role") or "reader").strip().lower()
+        eff_persona = str(auth_info.get("primary_persona") or "").strip().lower()
+        eff_caps = set(auth_info.get("capabilities") or ())
+
+        if eff_role not in ("admin", "collaborator"):
+            return (
+                f"Permission denied: Role '{eff_role}' cannot perform mutating operations. "
+                "Required role: collaborator or admin.",
+                auth_info,
+            )
+        if eff_role != "admin" and (
+            eff_persona in _NON_WRITABLE_MCP_ROLES_OR_PERSONAS
+            or "portal:only" in eff_caps
+        ):
+            return (
+                f"Permission denied: Persona '{eff_persona or 'client'}' cannot perform mutating operations. "
+                "Required role: collaborator or admin.",
+                auth_info,
+            )
+
+    return None, auth_info
+
+
+def _validate_safe_dir_path(raw_path: str, field_name: str = "workspace_path") -> Path:
+    """Validate an existing directory using `_validate_mcp_safe_path` plus symlink and directory checks."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    clean = raw_path.strip()
+    expanded = Path(clean).expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"Symlink {field_name} is not permitted: {raw_path}")
+    resolved = _validate_mcp_safe_path(clean)
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"{field_name} does not exist or is not a directory: {raw_path}")
+    return resolved
+
+
+def _validate_safe_relative_file(root_dir: Path, rel_path: str) -> Path:
+    """Resolve a relative file path strictly inside `root_dir`, rejecting traversal, symlinks, and escapes."""
+    rel_clean = str(rel_path or "").replace("\\", "/").strip()
+    if (
+        not rel_clean
+        or "\x00" in rel_clean
+        or rel_clean.startswith("/")
+        or (len(rel_clean) >= 2 and rel_clean[1] == ":")
+    ):
+        raise ValueError(f"Invalid relative file path: '{rel_path}'")
+
+    parts = [p for p in Path(rel_clean).parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError(f"Path traversal blocked for '{rel_path}'")
+
+    curr = root_dir
+    for part in parts:
+        curr = curr / part
+        if curr.is_symlink():
+            raise ValueError(f"Symlinks are not permitted: '{rel_path}'")
+
+    resolved = curr.resolve()
+    try:
+        resolved.relative_to(root_dir)
+    except ValueError as exc:
+        raise ValueError(f"Path escapes base directory: '{rel_path}'") from exc
+
+    if not resolved.exists() or not resolved.is_file():
+        raise ValueError(f"Selected file does not exist: '{rel_path}'")
+    return resolved
+
+
+def _discover_docs_safe(
+    root_dir: Path,
+    *,
+    scoped_paths: Optional[List[str]] = None,
+    exclude_globs: Optional[List[str]] = None,
+) -> List[str]:
+    """Discover Document Hub-compatible docs inside `root_dir` with safe fallback if extractor helper is absent."""
+    clean_globs = [g.strip() for g in (exclude_globs or []) if g and str(g).strip()]
+    try:
+        from ..graphify_engine.extractor import discover_workspace_docs
+
+        return discover_workspace_docs(
+            root_dir,
+            scoped_paths=scoped_paths,
+            exclude_globs=clean_globs or None,
+        )
+    except ImportError:
+        pass
+
+    candidate_files: List[Path] = []
+    if scoped_paths:
+        for raw_scope in scoped_paths:
+            scope_str = str(raw_scope or "").strip()
+            if not scope_str:
+                continue
+            cand = (root_dir / scope_str).resolve()
+            try:
+                cand.relative_to(root_dir)
+            except ValueError:
+                continue
+            if cand.is_file():
+                candidate_files.append(cand)
+            elif cand.is_dir():
+                for walk_root, dirs, files in os.walk(cand):
+                    dirs[:] = [d for d in dirs if d not in _DOC_HUB_FALLBACK_IGNORED_DIRS]
+                    for fname in files:
+                        candidate_files.append(Path(walk_root) / fname)
+    else:
+        for walk_root, dirs, files in os.walk(root_dir):
+            dirs[:] = [d for d in dirs if d not in _DOC_HUB_FALLBACK_IGNORED_DIRS]
+            for fname in files:
+                candidate_files.append(Path(walk_root) / fname)
+
+    discovered = set()
+    for fpath in candidate_files:
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        try:
+            rel_path = fpath.resolve().relative_to(root_dir).as_posix()
+        except ValueError:
+            continue
+        parent_parts = rel_path.split("/")[:-1]
+        if any(part in _DOC_HUB_FALLBACK_IGNORED_DIRS for part in parent_parts):
+            continue
+        if fpath.suffix.lower() not in _DOC_HUB_FALLBACK_EXTENSIONS:
+            continue
+        basename = fpath.name
+        if clean_globs and any(
+            fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(basename, pat)
+            for pat in clean_globs
+        ):
+            continue
+        discovered.add(rel_path)
+    return sorted(discovered)
+
+
+async def _ingest_local_docs_to_hub(
+    *,
+    root_dir: Path,
+    rel_files: List[str],
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+    scope: str,
+    doc_role: str,
+    target_folder: str,
+    preserve_subfolders: bool,
+    auth_info: Dict[str, Any],
+    strict_selection: bool = False,
+) -> Dict[str, Any]:
+    """Ingest local workspace/folder documents directly into Document Hub + Silent Background RAG (zero CodeGraph writes)."""
+    eff_scope = (
+        "project_shared"
+        if (str(scope or "").strip().lower() == "project_shared" or source_id == "__shared__")
+        else "source"
+    )
+    eff_source = "__shared__" if eff_scope == "project_shared" else source_id
+    eff_doc_role = (doc_role or "guide").strip() or "guide"
+    stripped_folder = (target_folder or "/").strip().strip("/")
+    eff_folder = f"/{stripped_folder}" if stripped_folder else "/"
+
+    max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
+    max_bytes = int(max_mb * 1024 * 1024)
+
+    file_tuples: List[Tuple[str, bytes]] = []
+    rel_paths: List[str] = []
+    pre_errors: List[Dict[str, Any]] = []
+    seen_rel = set()
+
+    for raw_rel in rel_files:
+        rel_norm = str(raw_rel or "").replace("\\", "/").strip()
+        if not strict_selection:
+            rel_norm = rel_norm.lstrip("/")
+        if not rel_norm or rel_norm in seen_rel:
+            continue
+        seen_rel.add(rel_norm)
+
+        try:
+            resolved_file = _validate_safe_relative_file(root_dir, rel_norm)
+        except ValueError as ve:
+            if strict_selection:
+                raise
+            pre_errors.append({"filename": rel_norm, "error": str(ve)})
+            continue
+
+        try:
+            size_bytes = resolved_file.stat().st_size
+            if size_bytes > max_bytes:
+                err_msg = f"Payload Too Large: '{rel_norm}' exceeds {max_mb}MB limit"
+                if strict_selection:
+                    raise ValueError(err_msg)
+                pre_errors.append({"filename": rel_norm, "error": err_msg})
+                continue
+            data = resolved_file.read_bytes()
+        except Exception as read_exc:
+            if strict_selection:
+                raise
+            pre_errors.append({"filename": rel_norm, "error": str(read_exc)})
+            continue
+
+        file_tuples.append((resolved_file.name, data))
+        rel_paths.append(resolved_file.relative_to(root_dir).as_posix())
+
+    if not file_tuples:
+        return {
+            "status": "completed" if not pre_errors else "partial",
+            "mode": "remote" if is_pb_remote_mode() else "local",
+            "project_id": project_id,
+            "branch": branch,
+            "source_id": eff_source,
+            "scope": eff_scope,
+            "doc_role": eff_doc_role,
+            "folder_path": eff_folder,
+            "preserve_subfolders": bool(preserve_subfolders),
+            "graphify_synced": False,
+            "doc_rag_only": True,
+            "discovered_count": len(rel_files),
+            "uploaded_count": 0,
+            "skipped_unchanged_count": 0,
+            "error_count": len(pre_errors),
+            "uploaded": [],
+            "skipped_unchanged": [],
+            "errors": pre_errors,
+        }
+
+    actor_user = (
+        str(
+            auth_info.get("username")
+            or os.getenv("PB_USER_NAME")
+            or os.getenv("OM_USER_NAME")
+            or os.getenv("USER")
+            or "mcp"
+        ).strip()
+        or "mcp"
+    )
+    auth_method = str(auth_info.get("auth_method") or "mcp").strip() or "mcp"
+
+    if is_pb_remote_mode():
+        import httpx
+
+        server_url = get_pb_server_url()
+        api_key = get_pb_api_key()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        multipart_files = [
+            ("files", (fname, fbytes, "application/octet-stream"))
+            for fname, fbytes in file_tuples
+        ]
+        form_data: Dict[str, Any] = {
+            "project_id": project_id,
+            "branch": branch,
+            "scope": eff_scope,
+            "doc_role": eff_doc_role,
+            "folder_path": eff_folder,
+            "relative_paths": json.dumps(rel_paths),
+            "preserve_subfolders": "true" if preserve_subfolders else "false",
+        }
+        if eff_source is not None:
+            form_data["source_id"] = eff_source
+
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(
+                f"{server_url}/sources/upload-batch",
+                files=multipart_files,
+                data=form_data,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            batch_res = resp.json()
+    else:
+        from ..graphify_engine.doc_versioning import upload_batch_documents
+
+        batch_res = await upload_batch_documents(
+            files=file_tuples,
+            project_id=project_id,
+            branch=branch,
+            source_id=eff_source,
+            scope=eff_scope,
+            doc_role=eff_doc_role,
+            folder_path=eff_folder,
+            actor_username=actor_user,
+            auth_method=auth_method,
+            relative_paths=rel_paths,
+            preserve_subfolders=preserve_subfolders,
+        )
+
+    uploaded = list(batch_res.get("uploaded") or [])
+    skipped_unchanged = list(batch_res.get("skipped_unchanged") or [])
+    all_errors = pre_errors + list(batch_res.get("errors") or [])
+    return {
+        "status": "completed" if not all_errors else "partial",
+        "mode": "remote" if is_pb_remote_mode() else "local",
+        "project_id": project_id,
+        "branch": branch,
+        "source_id": eff_source,
+        "scope": eff_scope,
+        "doc_role": eff_doc_role,
+        "folder_path": eff_folder,
+        "preserve_subfolders": bool(preserve_subfolders),
+        "graphify_synced": False,
+        "doc_rag_only": True,
+        "discovered_count": len(rel_files),
+        "uploaded_count": len(uploaded),
+        "skipped_unchanged_count": len(skipped_unchanged),
+        "error_count": len(all_errors),
+        "uploaded": uploaded,
+        "skipped_unchanged": skipped_unchanged,
+        "errors": all_errors,
+    }
+
+
 @mcp_server.tool(
     name="projectbrain_sync_graphify",
-    description="Extract AST code graph and document entities via Graphify and synchronize to ProjectBrain local or remote graph store."
+    description=(
+        "Extract AST code graph via Graphify and synchronize to ProjectBrain local or remote graph store, "
+        "with optional routing of workspace documents directly into Document Hub + Silent Background RAG "
+        "(keeping CodeGraph free of doc pollution)."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False),
 )
 async def projectbrain_sync_graphify(
     workspace_path: str = ".",
@@ -1846,7 +2259,7 @@ async def projectbrain_sync_graphify(
     git_dirty_only: bool = False,
     local_only: bool = False,
     cluster: bool = True,
-    include_docs: bool = True,
+    include_docs: Optional[bool] = None,
     base_branch: Optional[str] = None,
     device: Optional[str] = None,
     workers: Optional[int] = None,
@@ -1855,13 +2268,43 @@ async def projectbrain_sync_graphify(
     source_version: Optional[str] = None,
     upgrade_mode: str = "delta",
     auto_link_sources: bool = True,
+    route_docs_to_hub: bool = False,
+    doc_scope: str = "source",
+    doc_folder: str = "/repo-docs",
+    doc_role: str = "guide",
+    doc_exclude: Optional[str] = None,
 ) -> str:
     """
-    Extract AST code graph and document entities via Graphify and synchronize to ProjectBrain.
+    Extract AST code graph via Graphify and synchronize to ProjectBrain, optionally routing
+    workspace documents into Document Hub + Silent Background RAG without polluting CodeGraph.
     """
     try:
-        if not local_only and check_read_only():
+        if (not local_only or route_docs_to_hub) and check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        eff_doc_scope = (doc_scope or "source").strip().lower() or "source"
+        if eff_doc_scope not in ("source", "project_shared"):
+            return (
+                f"Error executing projectbrain_sync_graphify: Invalid doc_scope '{doc_scope}'. "
+                "Must be 'source' or 'project_shared'."
+            )
+
+        resolved_ws = _validate_safe_dir_path(workspace_path, "workspace_path")
+        if scoped_paths:
+            for raw_sp in scoped_paths:
+                sp_str = str(raw_sp or "").strip()
+                if not sp_str:
+                    continue
+                if "\x00" in sp_str:
+                    raise ValueError(f"Null byte is not allowed in scoped_paths: {raw_sp}")
+                sp_norm = sp_str.replace("\\", "/")
+                if ".." in Path(sp_str).parts or ".." in sp_norm.split("/"):
+                    raise ValueError(f"Path traversal ('..') is not allowed in scoped_paths: {raw_sp}")
+                cand_sp = (resolved_ws / sp_str).resolve()
+                try:
+                    cand_sp.relative_to(resolved_ws)
+                except ValueError as exc:
+                    raise ValueError(f"scoped_paths entry '{raw_sp}' escapes workspace_path") from exc
 
         from ..graphify_engine.extractor import GraphifyExtractor
 
@@ -1869,6 +2312,19 @@ async def projectbrain_sync_graphify(
             project_id, source_id=source_id, branch=branch
         )
         graph_target = _format_graph_target(target_proj, target_source)
+
+        if not local_only or route_docs_to_hub:
+            auth_err, auth_info = _check_mcp_write_rbac(target_proj)
+            if auth_err:
+                return f"Error: {auth_err}"
+        else:
+            auth_err, auth_info = _check_mcp_auth_context(target_proj, write=False)
+            if auth_err:
+                return f"Error: {auth_err}"
+
+        eff_include_docs = _resolve_graphify_include_docs(
+            include_docs, route_docs_to_hub=route_docs_to_hub
+        )
 
         eff_device = device or "auto"
         eff_semantic_engine = semantic_engine or "auto"
@@ -1878,12 +2334,12 @@ async def projectbrain_sync_graphify(
             semantic_engine=eff_semantic_engine,
         )
         delta = extractor.extract_workspace(
-            workspace_path=workspace_path,
+            workspace_path=str(resolved_ws),
             project_id=target_proj,
             branch=target_branch,
             scoped_paths=scoped_paths,
             git_dirty_only=git_dirty_only,
-            include_docs=include_docs,
+            include_docs=eff_include_docs,
             base_branch=base_branch,
             device=eff_device,
             workers=workers,
@@ -1904,10 +2360,33 @@ async def projectbrain_sync_graphify(
         # Always save or update local partial graph cache
         local_file = extractor.save_local_partial_graph(
             delta,
-            output_dir=os.path.join(workspace_path, ".projectbrain", "local_graph")
+            output_dir=os.path.join(str(resolved_ws), ".projectbrain", "local_graph")
         )
 
         is_partial = bool(scoped_paths or git_dirty_only or (base_branch and base_branch != target_branch))
+        synced_files_list = [sf["file_path"] if isinstance(sf, dict) else str(sf) for sf in delta.synced_files]
+
+        routed_docs_res: Optional[Dict[str, Any]] = None
+        if route_docs_to_hub:
+            exclude_list = _parse_exclude_globs(doc_exclude)
+            discovered_docs = _discover_docs_safe(
+                resolved_ws,
+                scoped_paths=scoped_paths,
+                exclude_globs=exclude_list,
+            )
+            routed_docs_res = await _ingest_local_docs_to_hub(
+                root_dir=resolved_ws,
+                rel_files=discovered_docs,
+                project_id=target_proj,
+                branch=target_branch,
+                source_id="__shared__" if eff_doc_scope == "project_shared" else target_source,
+                scope=eff_doc_scope,
+                doc_role=doc_role,
+                target_folder=doc_folder,
+                preserve_subfolders=True,
+                auth_info=auth_info,
+                strict_selection=False,
+            )
 
         if local_only:
             local_out: Dict[str, Any] = {
@@ -1916,18 +2395,33 @@ async def projectbrain_sync_graphify(
                 "branch": target_branch,
                 "base_branch": base_branch,
                 "local_path": local_file,
+                "include_docs": eff_include_docs,
+                "route_docs_to_hub": bool(route_docs_to_hub),
                 "nodes_count": len(delta.nodes),
                 "edges_count": len(delta.edges),
                 "hyperedges_count": len(delta.hyperedges),
                 "partial": is_partial,
+                "codegraph": {
+                    "status": "cached_local",
+                    "project_id": target_proj,
+                    "graph_target": graph_target,
+                    "branch": target_branch,
+                    "source_id": target_source,
+                    "include_docs": eff_include_docs,
+                    "nodes_count": len(delta.nodes),
+                    "edges_count": len(delta.edges),
+                    "hyperedges_count": len(delta.hyperedges),
+                    "synced_files_count": len(synced_files_list),
+                    "partial": is_partial,
+                },
             }
             if target_source is not None:
                 local_out["source_id"] = target_source
                 local_out["source_version"] = source_version
                 local_out["upgrade_mode"] = upgrade_mode
+            if routed_docs_res is not None:
+                local_out["routed_documents"] = routed_docs_res
             return json.dumps(local_out, indent=2)
-
-        synced_files_list = [sf["file_path"] if isinstance(sf, dict) else str(sf) for sf in delta.synced_files]
 
         if is_pb_remote_mode():
             import httpx
@@ -1947,7 +2441,7 @@ async def projectbrain_sync_graphify(
                 "synced_files": delta.synced_files,
                 "deleted_files": delta.deleted_files,
                 "partial": is_partial,
-                "author": os.getenv("USER", "system"),
+                "author": auth_info.get("username") or os.getenv("USER", "system"),
                 "cluster": False,
                 "upgrade_mode": upgrade_mode,
                 "auto_link_sources": auto_link_sources,
@@ -1965,7 +2459,28 @@ async def projectbrain_sync_graphify(
             async with httpx.AsyncClient(timeout=120.0) as client:
                 resp = await client.post(f"{server_url}/graphify/sync", json=payload, headers=headers)
                 resp.raise_for_status()
-                return json.dumps(resp.json(), indent=2)
+                remote_res = resp.json()
+            if isinstance(remote_res, dict):
+                remote_res["include_docs"] = eff_include_docs
+                remote_res["route_docs_to_hub"] = bool(route_docs_to_hub)
+                remote_res["codegraph"] = {
+                    "status": remote_res.get("status", "synced"),
+                    "project_id": target_proj,
+                    "graph_target": graph_target,
+                    "branch": target_branch,
+                    "source_id": target_source,
+                    "include_docs": eff_include_docs,
+                    "nodes_count": len(delta.nodes),
+                    "edges_count": len(delta.edges),
+                    "hyperedges_count": len(delta.hyperedges),
+                    "nodes_upserted": remote_res.get("nodes_upserted", len(delta.nodes)),
+                    "edges_upserted": remote_res.get("edges_upserted", len(delta.edges)),
+                    "synced_files_count": len(synced_files_list),
+                    "partial": is_partial,
+                }
+                if routed_docs_res is not None:
+                    remote_res["routed_documents"] = routed_docs_res
+            return json.dumps(remote_res, indent=2)
         else:
             store = _get_mcp_graph_store()
             try:
@@ -1980,7 +2495,7 @@ async def projectbrain_sync_graphify(
                     partial=is_partial,
                     synced_files=synced_files_list,
                     deleted_files=delta.deleted_files,
-                    author=os.getenv("USER", "system"),
+                    author=auth_info.get("username") or os.getenv("USER", "system"),
                     base_branch=base_branch,
                     **extra_sync,
                 )
@@ -1997,6 +2512,25 @@ async def projectbrain_sync_graphify(
             if isinstance(res, dict):
                 if target_source is not None:
                     res["source_id"] = target_source
+                res["include_docs"] = eff_include_docs
+                res["route_docs_to_hub"] = bool(route_docs_to_hub)
+                res["codegraph"] = {
+                    "status": res.get("status", "synced"),
+                    "project_id": target_proj,
+                    "graph_target": graph_target,
+                    "branch": target_branch,
+                    "source_id": target_source,
+                    "include_docs": eff_include_docs,
+                    "nodes_count": len(delta.nodes),
+                    "edges_count": len(delta.edges),
+                    "hyperedges_count": len(delta.hyperedges),
+                    "nodes_upserted": res.get("nodes_upserted", len(delta.nodes)),
+                    "edges_upserted": res.get("edges_upserted", len(delta.edges)),
+                    "synced_files_count": len(synced_files_list),
+                    "partial": is_partial,
+                }
+                if routed_docs_res is not None:
+                    res["routed_documents"] = routed_docs_res
                 extra = _record_source_upgrade_and_auto_link(
                     project_id=target_proj,
                     source_id=target_source,
@@ -2004,15 +2538,118 @@ async def projectbrain_sync_graphify(
                     source_version=source_version,
                     upgrade_mode=upgrade_mode,
                     auto_link_sources=auto_link_sources,
-                    workspace_path=workspace_path,
+                    workspace_path=str(resolved_ws),
                     nodes_delta=len(delta.nodes),
                     edges_delta=len(delta.edges),
+                    docs_updated=(routed_docs_res.get("uploaded_count", 0) if routed_docs_res else 0),
                 )
                 res.update(extra)
             return json.dumps(res, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_sync_graphify: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_ingest_docs_folder",
+    description=(
+        "Ingest a dedicated local/workspace documents folder directly into ProjectBrain Document Hub "
+        "and Silent Background RAG (zero CodeGraph pollution). Supports subfolder preservation, "
+        "glob exclusions, explicit file selection, and source or project_shared scoping."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_ingest_docs_folder(
+    project_id: str,
+    folder_path_on_disk: str,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    scope: str = "project_shared",
+    doc_role: str = "spec",
+    target_folder: str = "/docs",
+    preserve_subfolders: bool = True,
+    exclude_globs: Optional[Union[str, List[str]]] = None,
+    selected_files: Optional[List[str]] = None,
+) -> str:
+    """
+    Ingest a dedicated documents folder directly into Document Hub + Silent Background RAG
+    without polluting CodeGraph.
+    """
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        eff_scope_in = (scope or "project_shared").strip().lower() or "project_shared"
+        if eff_scope_in not in ("source", "project_shared"):
+            return (
+                f"Error executing projectbrain_ingest_docs_folder: Invalid scope '{scope}'. "
+                "Must be 'source' or 'project_shared'."
+            )
+
+        target_proj, target_source, target_branch = _resolve_project_source_branch(
+            project_id, source_id=source_id, branch=branch, scope=eff_scope_in
+        )
+        eff_scope = (
+            "project_shared"
+            if (eff_scope_in == "project_shared" or target_source == "__shared__")
+            else "source"
+        )
+        eff_source = "__shared__" if eff_scope == "project_shared" else target_source
+
+        auth_err, auth_info = _check_mcp_write_rbac(target_proj)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        resolved_dir = _validate_safe_dir_path(folder_path_on_disk, "folder_path_on_disk")
+        clean_globs = _parse_exclude_globs(exclude_globs)
+
+        if selected_files is not None:
+            if not selected_files:
+                return "Error executing projectbrain_ingest_docs_folder: selected_files must include at least one file."
+            validated_rels: List[str] = []
+            seen_sel = set()
+            for raw_rel in selected_files:
+                rel_norm = str(raw_rel or "").replace("\\", "/").strip()
+                resolved_f = _validate_safe_relative_file(resolved_dir, rel_norm)
+                posix_rel = resolved_f.relative_to(resolved_dir).as_posix()
+                if posix_rel in seen_sel:
+                    continue
+                seen_sel.add(posix_rel)
+                if clean_globs and any(
+                    fnmatch.fnmatch(posix_rel, pat) or fnmatch.fnmatch(resolved_f.name, pat)
+                    for pat in clean_globs
+                ):
+                    continue
+                validated_rels.append(posix_rel)
+            target_rel_files = validated_rels
+            strict_sel = True
+        else:
+            target_rel_files = _discover_docs_safe(
+                resolved_dir,
+                scoped_paths=None,
+                exclude_globs=clean_globs,
+            )
+            strict_sel = False
+
+        ingest_res = await _ingest_local_docs_to_hub(
+            root_dir=resolved_dir,
+            rel_files=target_rel_files,
+            project_id=target_proj,
+            branch=target_branch,
+            source_id=eff_source,
+            scope=eff_scope,
+            doc_role=doc_role,
+            target_folder=target_folder,
+            preserve_subfolders=preserve_subfolders,
+            auth_info=auth_info,
+            strict_selection=strict_sel,
+        )
+        ingest_res["folder_path_on_disk"] = str(resolved_dir)
+        ingest_res["target_folder"] = ingest_res.get("folder_path")
+        return json.dumps(ingest_res, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_ingest_docs_folder: {str(e)}"
 
 @mcp_server.tool(
     name="projectbrain_query_graphify",
@@ -5399,6 +6036,419 @@ async def projectbrain_trace_feedback_attribution(
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_trace_feedback_attribution: {str(e)}"
+
+
+def _resolve_mcp_project_root_branch(project_id: str) -> str:
+    """Resolve canonical root branch via TenantManager API, master_projects, or env."""
+    try:
+        from ..core.tenant_manager import _effective_root_branch, tenant_manager
+
+        if not is_pb_remote_mode():
+            get_root_fn = getattr(tenant_manager, "get_project_root_branch", None)
+            if callable(get_root_fn):
+                rb = get_root_fn(project_id)
+                if rb and str(rb).strip():
+                    return str(rb).strip()
+            if tenant_manager._master_table_exists("master_projects"):
+                row = tenant_manager._master_fetchone(
+                    "SELECT root_branch FROM master_projects WHERE project_id = ?",
+                    (project_id,),
+                )
+                if row and row.get("root_branch"):
+                    return str(row["root_branch"]).strip() or _effective_root_branch()
+        return _effective_root_branch()
+    except Exception:
+        return "main"
+
+
+def _normalize_pitfalls_response(
+    raw: Dict[str, Any],
+    *,
+    target_proj: str,
+    target_source: str,
+    target_branch: str,
+    target_slug: str,
+    client_only: bool,
+) -> Dict[str, Any]:
+    """Normalize local and remote pitfalls responses to a single REST-parity shape."""
+    raw_page = raw.get("page") if isinstance(raw.get("page"), dict) else raw
+    page_dict = dict(raw_page)
+    based_on_ids = list(
+        page_dict.get("based_on_observation_ids")
+        if page_dict.get("based_on_observation_ids") is not None
+        else (raw.get("based_on_observation_ids") or [])
+    )
+    raw_version = (
+        page_dict.get("version")
+        if page_dict.get("version") is not None
+        else raw.get("version")
+    )
+    raw_updated = (
+        page_dict.get("updated_at")
+        if page_dict.get("updated_at") is not None
+        else raw.get("updated_at")
+    )
+    raw_count = (
+        page_dict.get("based_on_count")
+        if page_dict.get("based_on_count") is not None
+        else raw.get("based_on_count")
+    )
+    blocks = (
+        page_dict.get("blocks")
+        if page_dict.get("blocks") is not None
+        else (raw.get("blocks") or [])
+    )
+    content_md = (
+        page_dict.get("content_md")
+        if page_dict.get("content_md") is not None
+        else (raw.get("content_md") or "")
+    )
+    norm_page: Dict[str, Any] = {
+        **page_dict,
+        "page_id": page_dict.get("page_id", raw.get("page_id")),
+        "project_id": page_dict.get("project_id", raw.get("project_id", target_proj)),
+        "source_id": page_dict.get("source_id", raw.get("source_id", target_source)),
+        "branch": page_dict.get("branch", raw.get("branch", target_branch)),
+        "slug": page_dict.get("slug", raw.get("slug", target_slug)),
+        "title": page_dict.get("title") or raw.get("title") or "Project Pitfalls & Lessons",
+        "version": int(raw_version or 0),
+        "updated_at": int(raw_updated or 0),
+        "visibility": page_dict.get(
+            "visibility",
+            raw.get("visibility", "client_visible" if client_only else "internal"),
+        ),
+        "based_on_count": int(len(based_on_ids) if raw_count is None else raw_count),
+        "based_on_observation_ids": based_on_ids,
+        "blocks": blocks,
+        "content_md": content_md,
+        "exists": bool(page_dict.get("exists", raw.get("exists", False))),
+    }
+    return {
+        "status": "success",
+        "page": norm_page,
+        "page_id": norm_page["page_id"],
+        "project_id": norm_page["project_id"],
+        "source_id": norm_page["source_id"],
+        "branch": norm_page["branch"],
+        "slug": norm_page["slug"],
+        "title": norm_page["title"],
+        "version": norm_page["version"],
+        "updated_at": norm_page["updated_at"],
+        "visibility": norm_page["visibility"],
+        "based_on_count": norm_page["based_on_count"],
+        "based_on_observation_ids": norm_page["based_on_observation_ids"],
+        "blocks": norm_page["blocks"],
+        "content_md": norm_page["content_md"],
+        "exists": norm_page["exists"],
+    }
+
+
+@mcp_server.tool(
+    name="projectbrain_get_project_pitfalls",
+    description="Zero-LLM read of the Living Project Pitfalls & Lessons page (M8 v2) with strict project scope and portal visibility isolation.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_get_project_pitfalls(
+    project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    branch: Optional[str] = None,
+    slug: str = "pitfalls",
+) -> str:
+    """Read `project_living_pages` (zero LLM tokens), filtering internal blocks for portal clients."""
+    try:
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch=None
+        )
+        target_branch = resolved_branch or _resolve_mcp_project_root_branch(target_proj)
+        target_source = eff_source or "__shared__"
+        target_slug = str(slug or "pitfalls").strip() or "pitfalls"
+
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=False, allow_portal=True
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        client_only = bool(auth_info.get("client_only"))
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/learning/pitfalls-page",
+                params={
+                    "project_id": target_proj,
+                    "source_id": target_source,
+                    "branch": target_branch,
+                    "slug": target_slug,
+                },
+            )
+            if isinstance(res, dict) and res.get("status") != "error":
+                return json.dumps(
+                    _normalize_pitfalls_response(
+                        res,
+                        target_proj=target_proj,
+                        target_source=target_source,
+                        target_branch=target_branch,
+                        target_slug=target_slug,
+                        client_only=client_only,
+                    ),
+                    default=str,
+                    indent=2,
+                )
+            return json.dumps(res, default=str, indent=2)
+
+        from ..graphify_engine.living_pitfalls import get_project_pitfalls_page
+
+        page = get_project_pitfalls_page(
+            project_id=target_proj,
+            source_id=target_source,
+            branch=target_branch,
+            slug=target_slug,
+            client_only=client_only,
+        )
+        payload = _normalize_pitfalls_response(
+            page,
+            target_proj=target_proj,
+            target_source=target_source,
+            target_branch=target_branch,
+            target_slug=target_slug,
+            client_only=client_only,
+        )
+        return json.dumps(payload, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_get_project_pitfalls: {str(e)}"
+
+
+@mcp_server.tool(
+    name="projectbrain_report_mistake",
+    description="Report a structured mistake, test/review/security finding, or contradiction into the M8 v2 self-learning pipeline (source_surface='mcp_tool').",
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_report_mistake(
+    summary: str,
+    subject: str = "general",
+    facet: str = "general",
+    report_kind: str = "mcp_agent",
+    method_and_evidence: str = "",
+    rejected_alternative: str = "",
+    claim_type: Optional[str] = None,
+    severity: str = "medium",
+    visibility: str = "internal",
+    source_memory_ids: Optional[List[str]] = None,
+    episode_id: Optional[str] = None,
+    doc_key: Optional[str] = None,
+    project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    branch: Optional[str] = None,
+    consolidate: bool = False,
+) -> str:
+    """Record a sanitized mistake episode (`source_surface='mcp_tool'`) and optionally consolidate."""
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
+            project_id, branch=branch, source_id=source_id, default_branch=None
+        )
+        target_branch = resolved_branch or _resolve_mcp_project_root_branch(target_proj)
+        target_source = eff_source or "__default__"
+
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj, write=True, allow_portal=False
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if consolidate:
+            write_err, write_auth_info = _check_mcp_write_rbac(target_proj)
+            if write_err:
+                return f"Error: {write_err}"
+            auth_info = write_auth_info
+            if auth_info.get("authenticated"):
+                if auth_info.get("has_default_token"):
+                    return (
+                        "Error: Permission denied: Default seed token cannot be used "
+                        "to trigger mistake consolidation. Rotate the admin token first."
+                    )
+                eff_role = str(auth_info.get("role") or "reader").strip().lower()
+                eff_caps = set(auth_info.get("capabilities") or ())
+                if eff_role != "admin" and "learning:approve" not in eff_caps:
+                    return (
+                        "Error: Permission denied: Missing required capability "
+                        "'learning:approve' to trigger mistake consolidation."
+                    )
+
+        raw_summary = str(summary or "").strip()
+        if not raw_summary:
+            return "Error executing projectbrain_report_mistake: 'summary' is required."
+
+        from ..graphify_engine.mistake_consolidator import (
+            ALLOWED_REPORT_KINDS,
+            VALID_CLAIM_TYPES,
+            VALID_SEVERITIES,
+            VALID_VISIBILITIES,
+            consolidate_project_mistakes,
+            ingest_mistake_report,
+        )
+        from ..server.security_guards import (
+            strip_external_markdown_images,
+            strip_memory_echo_blocks,
+            strip_prompt_injection_delimiters,
+        )
+
+        def _clean_text(val: Any, max_len: int) -> str:
+            cleaned = strip_memory_echo_blocks("" if val is None else str(val))
+            cleaned = strip_prompt_injection_delimiters(cleaned)
+            cleaned = strip_external_markdown_images(cleaned).strip()
+            return cleaned[:max_len].strip() if len(cleaned) > max_len else cleaned
+
+        clean_kind = str(report_kind or "mcp_agent").strip().lower()
+        if clean_kind not in ALLOWED_REPORT_KINDS:
+            return (
+                f"Error executing projectbrain_report_mistake: Invalid report_kind '{report_kind}'. "
+                f"Must be one of: {', '.join(ALLOWED_REPORT_KINDS)}."
+            )
+
+        clean_severity = str(severity or "medium").strip().lower()
+        if clean_severity not in VALID_SEVERITIES:
+            return (
+                f"Error executing projectbrain_report_mistake: Invalid severity '{severity}'. "
+                f"Must be one of: {', '.join(VALID_SEVERITIES)}."
+            )
+
+        clean_visibility = str(visibility or "internal").strip().lower()
+        if clean_visibility not in VALID_VISIBILITIES:
+            return (
+                f"Error executing projectbrain_report_mistake: Invalid visibility '{visibility}'. "
+                f"Must be one of: {', '.join(VALID_VISIBILITIES)}."
+            )
+
+        clean_claim_type: Optional[str] = None
+        if claim_type is not None and str(claim_type).strip():
+            ct_val = str(claim_type).strip().lower()
+            if ct_val not in VALID_CLAIM_TYPES:
+                return (
+                    f"Error executing projectbrain_report_mistake: Invalid claim_type '{claim_type}'. "
+                    f"Must be one of: {', '.join(VALID_CLAIM_TYPES)}."
+                )
+            clean_claim_type = ct_val
+
+        clean_summary = _clean_text(raw_summary, 4000)
+        if not clean_summary:
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "project_id": target_proj,
+                    "source_surface": "mcp_tool",
+                    "ingested_count": 0,
+                    "deduplicated_count": 0,
+                    "deduplicated": False,
+                    "skipped_echo_only": True,
+                    "mistake_ids": [],
+                    "mistake_id": None,
+                },
+                default=str,
+                indent=2,
+            )
+
+        clean_subject = _clean_text(subject or "general", 200) or "general"
+        clean_facet = _clean_text(facet or "general", 120) or "general"
+        clean_evidence = _clean_text(method_and_evidence, 8000)
+        clean_rejected = _clean_text(rejected_alternative, 4000)
+        clean_mem_ids = [
+            str(m).strip() for m in (source_memory_ids or []) if str(m).strip()
+        ]
+
+        report_payload: Dict[str, Any] = {
+            "project_id": target_proj,
+            "report_kind": clean_kind,
+            "source_id": target_source,
+            "branch": target_branch,
+            "subject": clean_subject,
+            "facet": clean_facet,
+            "summary": clean_summary,
+            "method_and_evidence": clean_evidence,
+            "rejected_alternative": clean_rejected,
+            "severity": clean_severity,
+            "visibility": clean_visibility,
+            "source_memory_ids": clean_mem_ids,
+        }
+        if clean_claim_type is not None:
+            report_payload["claim_type"] = clean_claim_type
+        if episode_id and str(episode_id).strip():
+            report_payload["episode_id"] = str(episode_id).strip()[:120]
+        if doc_key and str(doc_key).strip():
+            report_payload["doc_key"] = str(doc_key).strip()[:200]
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "POST", "/learning/ingest-report", json_body=report_payload
+            )
+            if isinstance(res, dict):
+                out_remote: Dict[str, Any] = {
+                    **res,
+                    "deduplicated": bool(
+                        int(res.get("deduplicated_count") or 0) > 0
+                        and int(res.get("ingested_count") or 0) == 0
+                    ),
+                }
+                if consolidate:
+                    try:
+                        cons_res = await _pb_remote_v3_request(
+                            "POST",
+                            "/learning/consolidate",
+                            json_body={
+                                "project_id": target_proj,
+                                "branch": target_branch,
+                                "source_id": "__shared__",
+                            },
+                        )
+                        out_remote["consolidation"] = (
+                            {"status": "success", **cons_res}
+                            if isinstance(cons_res, dict)
+                            else cons_res
+                        )
+                    except Exception as cons_exc:
+                        out_remote["consolidation_error"] = str(cons_exc)
+                return json.dumps(out_remote, default=str, indent=2)
+            return json.dumps(res, default=str, indent=2)
+
+        actor_username = (
+            auth_info.get("username")
+            or os.getenv("PB_USER_NAME")
+            or os.getenv("USER")
+            or "mcp"
+        )
+        res = ingest_mistake_report(
+            project_id=target_proj,
+            payload=report_payload,
+            actor_username=actor_username,
+            actor_persona=auth_info.get("primary_persona") or "developer",
+            actor_role=auth_info.get("role") or "collaborator",
+        )
+        out: Dict[str, Any] = {
+            **res,
+            "deduplicated": bool(
+                int(res.get("deduplicated_count") or 0) > 0
+                and int(res.get("ingested_count") or 0) == 0
+            ),
+        }
+        if consolidate:
+            cons_res = await consolidate_project_mistakes(
+                project_id=target_proj,
+                branch=target_branch,
+                actor_username=actor_username,
+            )
+            out["consolidation"] = (
+                {"status": "success", **cons_res}
+                if isinstance(cons_res, dict)
+                else cons_res
+            )
+        return json.dumps(out, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return f"Error executing projectbrain_report_mistake: {str(e)}"
 
 
 # ===========================================================================

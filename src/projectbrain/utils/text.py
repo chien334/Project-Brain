@@ -1,5 +1,6 @@
 import re
 import hashlib
+import unicodedata
 from typing import List, Set, Dict
 
 SYN_GRPS = [
@@ -37,7 +38,16 @@ STEM_RULES = [
 ]
 
 CJK_PAT = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
-TOK_PAT = re.compile(rf"[a-z0-9]+|[{CJK_PAT}]+", re.I)
+CJK_RE = re.compile(rf"[{CJK_PAT}]+")
+TOK_PAT = re.compile(rf"[{CJK_PAT}]+|[^\W_{CJK_PAT}]+", re.UNICODE)
+
+
+def _fold_unicode_token(tok: str) -> str:
+    # Vietnamese Đ/đ does not decompose under NFKD; map explicitly before stripping combining marks.
+    mapped = tok.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", mapped)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return stripped.lower()
 
 
 def _expand_cjk_token(tok: str) -> List[str]:
@@ -45,14 +55,17 @@ def _expand_cjk_token(tok: str) -> List[str]:
         return [tok]
     return [tok[i : i + 2] for i in range(len(tok) - 1)]
 
+
 def tokenize(text: str) -> List[str]:
     res: List[str] = []
-    for tok in TOK_PAT.findall(text):
-        low = tok.lower()
-        if re.fullmatch(rf"[{CJK_PAT}]+", tok):
+    normalized = unicodedata.normalize("NFC", text or "")
+    for tok in TOK_PAT.findall(normalized):
+        if CJK_RE.fullmatch(tok):
             res.extend(_expand_cjk_token(tok))
         else:
-            res.append(low)
+            folded = _fold_unicode_token(tok)
+            if folded:
+                res.append(folded)
     return res
 
 def stem(tok: str) -> str:

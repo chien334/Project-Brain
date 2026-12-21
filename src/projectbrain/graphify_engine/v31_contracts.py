@@ -101,6 +101,35 @@ class UATStatusProvider(ABC):
         """Return P0..P3 pass rates, blocked_pct, QC signoff & Client UAT signoff summary."""
 
 
+class MistakeSignalObserver(ABC):
+    """M8 v2 (`mistake_consolidator.py`) implements; learning_engine, brain.oracle, brain.rca, runtime_settings, routes invoke."""
+
+    @abstractmethod
+    def record_mistake_signal(
+        self,
+        *,
+        project_id: str,
+        signal_source: str,
+        summary: str,
+        subject: str = "general",
+        facet: str = "behavior",
+        claim_type: str = "agent_claim",
+        method_and_evidence: str = "",
+        rejected_alternative: str = "",
+        source_memory_ids: Optional[List[str]] = None,
+        episode_id: Optional[str] = None,
+        source_surface: str = "mcp_tool",
+        source_id: str = "__default__",
+        branch: str = "main",
+        doc_key: Optional[str] = None,
+        severity: str = "medium",
+        visibility: str = "internal",
+        actor_username: Optional[str] = None,
+        occurred_at: Optional[int] = None,
+    ) -> Optional[str]:
+        """Persist a normalized mistake episode and return `mistake_id` (or `None` if deduplicated/skipped)."""
+
+
 class NoOpAuditHook(AuditHook):
     """Safe no-op fallback returned when no M2 governance AuditHook is registered."""
 
@@ -193,14 +222,44 @@ class NoOpUATStatusProvider(UATStatusProvider):
         }
 
 
+class NoOpMistakeSignalObserver(MistakeSignalObserver):
+    """Safe no-op fallback returned when no M8 v2 MistakeSignalObserver is registered."""
+
+    def record_mistake_signal(
+        self,
+        *,
+        project_id: str,
+        signal_source: str,
+        summary: str,
+        subject: str = "general",
+        facet: str = "behavior",
+        claim_type: str = "agent_claim",
+        method_and_evidence: str = "",
+        rejected_alternative: str = "",
+        source_memory_ids: Optional[List[str]] = None,
+        episode_id: Optional[str] = None,
+        source_surface: str = "mcp_tool",
+        source_id: str = "__default__",
+        branch: str = "main",
+        doc_key: Optional[str] = None,
+        severity: str = "medium",
+        visibility: str = "internal",
+        actor_username: Optional[str] = None,
+        occurred_at: Optional[int] = None,
+    ) -> Optional[str]:
+        return None
+
+
 _LOCK = threading.RLock()
 _NOOP_AUDIT_HOOK = NoOpAuditHook()
 _NOOP_LEARNED_RULES_PROVIDER = NoOpLearnedRulesProvider()
 _NOOP_UAT_STATUS_PROVIDER = NoOpUATStatusProvider()
+_NOOP_MISTAKE_SIGNAL_OBSERVER = NoOpMistakeSignalObserver()
 
 _audit_hook: Optional[AuditHook] = None
 _learned_rules_provider: Optional[LearnedRulesProvider] = None
 _uat_status_provider: Optional[UATStatusProvider] = None
+_mistake_signal_observer: Optional[MistakeSignalObserver] = None
 
 
 def register_audit_hook(hook: Optional[AuditHook]) -> Optional[AuditHook]:
@@ -257,27 +316,52 @@ def get_uat_status_provider(
         return _NOOP_UAT_STATUS_PROVIDER if fallback_noop else None
 
 
+def register_mistake_signal_observer(
+    observer: Optional[MistakeSignalObserver],
+) -> Optional[MistakeSignalObserver]:
+    """Register the singleton `MistakeSignalObserver` implementation (or `None` to clear)."""
+    global _mistake_signal_observer
+    with _LOCK:
+        _mistake_signal_observer = observer
+        return _mistake_signal_observer
+
+
+def get_mistake_signal_observer() -> MistakeSignalObserver:
+    """Return the registered `MistakeSignalObserver`, falling back to `NoOpMistakeSignalObserver`."""
+    with _LOCK:
+        return (
+            _mistake_signal_observer
+            if _mistake_signal_observer is not None
+            else _NOOP_MISTAKE_SIGNAL_OBSERVER
+        )
+
+
 def reset_v31_contracts() -> None:
     """Reset all registered v3.1.0 contract singletons (intended for test isolation)."""
-    global _audit_hook, _learned_rules_provider, _uat_status_provider
+    global _audit_hook, _learned_rules_provider, _uat_status_provider, _mistake_signal_observer
     with _LOCK:
         _audit_hook = None
         _learned_rules_provider = None
         _uat_status_provider = None
+        _mistake_signal_observer = None
 
 
 __all__ = [
     "AuditHook",
     "LearnedRulesProvider",
     "UATStatusProvider",
+    "MistakeSignalObserver",
     "NoOpAuditHook",
     "NoOpLearnedRulesProvider",
     "NoOpUATStatusProvider",
+    "NoOpMistakeSignalObserver",
     "register_audit_hook",
     "get_audit_hook",
     "register_learned_rules_provider",
     "get_learned_rules_provider",
     "register_uat_status_provider",
     "get_uat_status_provider",
+    "register_mistake_signal_observer",
+    "get_mistake_signal_observer",
     "reset_v31_contracts",
 ]

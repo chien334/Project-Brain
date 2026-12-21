@@ -16,6 +16,7 @@ from .tenant_manager import (
     _effective_root_branch,
     get_current_source,
     get_current_tenant,
+    get_project_root_branch,
     is_multi_db_enabled,
     parse_tenant_from_user_id,
     parse_tenant_spec,
@@ -46,6 +47,18 @@ _MASTER_ONLY_TABLES = (
     "_migrations",
     "stats",
     "embed_logs",
+    "project_policies",
+    "user_llm_policies",
+    "oauth_csrf_tokens",
+    "oauth_codes",
+    "oauth_device_codes",
+    "oauth_refresh_tokens",
+    "gateway_keys",
+    "gateway_upstreams",
+    "gateway_models",
+    "gateway_usage_daily",
+    "gateway_audit_logs",
+    "role_definitions",
 )
 
 _PROJECT_ROOT_TABLES = (
@@ -71,6 +84,11 @@ _PROJECT_ROOT_TABLES = (
     "document_access_rules",
     "document_working_sets",
     "document_working_set_items",
+    "ai_episodes",
+    "mistake_episodes",
+    "mistake_observations",
+    "mistake_observation_history",
+    "project_living_pages",
 )
 
 _PROJECT_NO_BRANCH_TABLES = (
@@ -616,9 +634,10 @@ class DB:
         if active_tenant is not None:
             proj, br = active_tenant
             if any(t in _PROJECT_ROOT_TABLES for t in tables):
+                proj_root = get_project_root_branch(proj)
                 return _RouteDecision(
                     mode="single",
-                    targets=[(proj, root_branch)],
+                    targets=[(proj, proj_root)],
                     source_id="__default__",
                     primary_table=primary_table,
                     op=op,
@@ -665,9 +684,10 @@ class DB:
                         raw_p, default_branch=root_branch
                     )
                     if tbl in _PROJECT_ROOT_TABLES:
+                        proj_root = get_project_root_branch(proj)
                         return _RouteDecision(
                             mode="single",
-                            targets=[(proj, root_branch)],
+                            targets=[(proj, proj_root)],
                             source_id="__default__",
                             primary_table=tbl,
                             op=op,
@@ -834,9 +854,10 @@ class DB:
 
         if any(t in _PROJECT_ROOT_TABLES for t in tables):
             if found_project_id:
+                proj_root = get_project_root_branch(found_project_id)
                 return _RouteDecision(
                     mode="single",
-                    targets=[(found_project_id, root_branch)],
+                    targets=[(found_project_id, proj_root)],
                     source_id="__default__",
                     primary_table=primary_table,
                     op=op,
@@ -1135,6 +1156,19 @@ class DB:
             return merged[off_val : off_val + lim_val]
         return merged
 
+    def _resolve_existing_branch(
+        self, proj: str, br: str, source_id: Optional[str], root_only: bool
+    ) -> Optional[str]:
+        if tenant_manager.has_branch(proj, br, source_id=source_id):
+            return br
+        if root_only:
+            proj_root = get_project_root_branch(proj)
+            if proj_root != br and tenant_manager.has_branch(
+                proj, proj_root, source_id=source_id
+            ):
+                return proj_root
+        return None
+
     def execute(self, sql: str, params: tuple = ()):
         self.connect()
         route = self._analyze_route(sql, params)
@@ -1153,13 +1187,18 @@ class DB:
                     if route.target_sources is not None and idx < len(route.target_sources)
                     else route.source_id
                 )
-                if route.op in ("SELECT", "UPDATE", "DELETE") and not tenant_manager.has_branch(
-                    proj, br, source_id=t_src
-                ):
-                    res, rc = self._exec_on_conn(self.conn, self.is_postgres, sql, params)
-                    last_res = res
-                    total_rc += rc
-                    continue
+                if route.op in ("SELECT", "UPDATE", "DELETE"):
+                    existing_br = self._resolve_existing_branch(
+                        proj, br, t_src, route.root_only
+                    )
+                    if existing_br is None:
+                        res, rc = self._exec_on_conn(
+                            self.conn, self.is_postgres, sql, params
+                        )
+                        last_res = res
+                        total_rc += rc
+                        continue
+                    br = existing_br
                 t_conn, t_is_pg, _, _ = tenant_manager.get_tenant_connection(
                     proj, br, source_id=t_src
                 )
@@ -1255,10 +1294,14 @@ class DB:
 
         if route.mode == "single":
             proj, br = route.targets[0]
-            if not tenant_manager.has_branch(proj, br, source_id=route.source_id):
+            existing_br = self._resolve_existing_branch(
+                proj, br, route.source_id, route.root_only
+            )
+            if existing_br is None:
                 rows = self._fetchall_on_conn(self.conn, self.is_postgres, sql, params)
                 self._last_rowcount = len(rows)
                 return rows
+            br = existing_br
             t_conn, t_is_pg, _, _ = tenant_manager.get_tenant_connection(
                 proj, br, source_id=route.source_id
             )
@@ -1372,10 +1415,14 @@ class DB:
 
         if route.mode == "single":
             proj, br = route.targets[0]
-            if not tenant_manager.has_branch(proj, br, source_id=route.source_id):
+            existing_br = self._resolve_existing_branch(
+                proj, br, route.source_id, route.root_only
+            )
+            if existing_br is None:
                 rows = self._fetchall_on_conn(self.conn, self.is_postgres, sql, params)
                 self._last_rowcount = 1 if rows else 0
                 return rows[0] if rows else None
+            br = existing_br
             t_conn, t_is_pg, _, _ = tenant_manager.get_tenant_connection(
                 proj, br, source_id=route.source_id
             )

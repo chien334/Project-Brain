@@ -1550,7 +1550,11 @@ async def post_push_rca_incident_ticket(
         raise HTTPException(status_code=400, detail="tracker_id or provider is required")
 
     try:
-        from .plugins_v3 import _get_registry_and_bind_db, _resolve_tracker_plugin
+        from .plugins_v3 import (
+            _enforce_odc_tracker_url,
+            _get_registry_and_bind_db,
+            _resolve_tracker_plugin,
+        )
 
         qc_uat._ensure_project_root_tables(proj, write=True)
         inc_row = db.fetchone(
@@ -1588,6 +1592,15 @@ async def post_push_rca_incident_ticket(
             issue_payload.setdefault("project_ref", req.project_ref)
         if req.labels is not None:
             issue_payload.setdefault("labels", req.labels)
+
+        _enforce_odc_tracker_url(
+            tracker_plugin,
+            eff_cfg,
+            payload=issue_payload,
+            project_id=proj,
+            request=request,
+            action="qa_push_ticket",
+        )
 
         if hasattr(tracker_plugin, "acreate_issue"):
             result = await tracker_plugin.acreate_issue(proj, issue_payload, config=eff_cfg)

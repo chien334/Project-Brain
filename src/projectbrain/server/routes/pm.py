@@ -7,7 +7,8 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -15,6 +16,10 @@ from pydantic import BaseModel
 
 from ...ai.gemini import GeminiAdapter  # Kept for backward compatibility
 from ...ai.runtime_settings import (
+    DEFAULT_RAG_GRAPH_LIMIT,
+    MAX_RAG_GRAPH_LIMIT,
+    MAX_REWRITE_DRAFT_CHARS,
+    MAX_REWRITE_INSTRUCTION_CHARS,
     _parse_bool,
     _stitch_draft_continuation,
     get_public_ai_settings_async,
@@ -23,6 +28,7 @@ from ...ai.runtime_settings import (
     run_pm_doc_generation_stream,
     run_rag_chat,
     run_rag_chat_stream,
+    sanitize_conversation_history,
     sanitize_secret,
     test_ai_provider,
     update_ai_settings,
@@ -108,6 +114,10 @@ class PMSearchRequest(BaseModel):
     use_active_working_set: bool = True
     doc_versions: Optional[Dict[str, str]] = None
     include_source_code: bool = True
+    graph_limit: Optional[int] = None
+    conversation_history: Optional[List[Dict[str, str]]] = None
+    rewrite_draft: Optional[str] = None
+    rewrite_instruction: Optional[str] = None
 
 
 class PMDocRequest(BaseModel):
@@ -129,6 +139,7 @@ class PMDocRequest(BaseModel):
     use_active_working_set: bool = True
     doc_versions: Optional[Dict[str, str]] = None
     include_source_code: bool = True
+    graph_limit: Optional[int] = None
     save_as_doc: bool = False
     doc_key: Optional[str] = None
     title: Optional[str] = None
@@ -233,6 +244,356 @@ def _is_portal_only(account: Optional[Dict[str, Any]]) -> bool:
     return ("portal:only" in caps) or (persona == "client")
 
 
+def _is_approved_only_account(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True when caller may only view/cite approved active document versions (client/trainee)."""
+    if not account:
+        return False
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    return _is_portal_only(account) or persona in ("client", "trainee")
+
+
+def _can_download_documents(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True iff caller holds `export:download` capability (or anonymous mode is enabled)."""
+    if account is None:
+        return not auth._is_rest_auth_required()
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return True
+    caps = set(account.get("capabilities") or ())
+    return "export:download" in caps
+
+
+def _version_sort_tuple(version: str) -> Tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", str(version or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _build_source_document_citations(
+    *,
+    base_proj: Optional[str],
+    branch: str,
+    req_source_id: Optional[str],
+    include_shared_docs: bool,
+    account: Optional[Dict[str, Any]],
+    scope: Dict[str, Any],
+    mems: List[Dict[str, Any]],
+    pinned_docs_meta: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Build verifiable, ACL-filtered `source_documents` citations with provenance & gated actions.
+
+    Always returned even when `PB_SILENT_RAG=true` (while `source_memories` stays `[]`),
+    and strictly filtered through M9 Document ACL (`doc_scope_engine.is_doc_authorized`)
+    plus `approved_only` enforcement for `client`/`trainee`.
+    """
+    if not base_proj:
+        return []
+
+    eff_branch = (branch or "main").strip() or "main"
+    username = str((account or {}).get("username") or "anonymous").strip() or "anonymous"
+    role = str((account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
+    persona = str((account or {}).get("primary_persona") or "developer").strip().lower() or "developer"
+    approved_only = _is_approved_only_account(account)
+    can_download = _can_download_documents(account)
+
+    denied_set: Set[str] = {
+        str(k).strip() for k in (scope.get("denied_doc_keys") or []) if str(k).strip()
+    }
+    raw_allowed = scope.get("allowed_doc_keys")
+    allowed_set: Optional[Set[str]] = (
+        {str(k).strip() for k in raw_allowed if str(k).strip()}
+        if raw_allowed is not None
+        else None
+    )
+
+    candidates: Dict[str, Dict[str, Any]] = {}
+
+    def _ensure_candidate(
+        raw_dk: Any,
+        *,
+        version: Optional[str] = None,
+        source_id: Optional[str] = None,
+        doc_branch: Optional[str] = None,
+        pinned: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        dk = str(raw_dk or "").strip()
+        if not dk:
+            return None
+        try:
+            validate_doc_key(dk)
+        except HTTPException:
+            return None
+        entry = candidates.get(dk)
+        if entry is None:
+            entry = {
+                "doc_key": dk,
+                "preferred_version": None,
+                "pinned": False,
+                "source_id": None,
+                "branch": None,
+                "cited_sections": [],
+            }
+            candidates[dk] = entry
+        clean_ver = str(version or "").strip() or None
+        if clean_ver and (pinned or not entry["preferred_version"]):
+            entry["preferred_version"] = clean_ver
+            if pinned:
+                entry["pinned"] = True
+        clean_src = str(source_id or "").strip() or None
+        if clean_src and (pinned or not entry["source_id"]):
+            entry["source_id"] = clean_src
+        clean_br = str(doc_branch or "").strip() or None
+        if clean_br and (pinned or not entry["branch"]):
+            entry["branch"] = clean_br
+        return entry
+
+    # 1. Explicitly pinned documents (preserve pinned version precedence)
+    for p_meta in (pinned_docs_meta or []):
+        if not isinstance(p_meta, dict):
+            continue
+        _ensure_candidate(
+            p_meta.get("doc_key"),
+            version=p_meta.get("version"),
+            source_id=p_meta.get("source_id"),
+            doc_branch=p_meta.get("branch"),
+            pinned=True,
+        )
+
+    # 2. Retrieved RAG memories (extract doc_key + cited unit_heading / section_path / unit_title)
+    for item in (mems or []):
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        entry = _ensure_candidate(
+            meta.get("doc_key") or item.get("doc_key"),
+            version=meta.get("doc_version") or meta.get("version") or item.get("version"),
+            source_id=meta.get("source_id") or item.get("source_id"),
+            doc_branch=meta.get("branch") or item.get("branch"),
+            pinned=bool(meta.get("pinned")),
+        )
+        if entry is None:
+            continue
+        heading = ""
+        for field in ("unit_heading", "section_path", "unit_title"):
+            cand = str(meta.get(field) or item.get(field) or "").strip()
+            if cand:
+                heading = cand
+                break
+        if heading and heading not in entry["cited_sections"]:
+            entry["cited_sections"].append(heading)
+
+    # 3. Active/explicit working set documents (authorized subset)
+    if scope.get("working_set_id"):
+        for ws_dk in (scope.get("allowed_doc_keys") or []):
+            _ensure_candidate(ws_dk, source_id=req_source_id, doc_branch=eff_branch)
+
+    if not candidates:
+        return []
+
+    citations: List[Dict[str, Any]] = []
+    for dk, entry in candidates.items():
+        if dk in denied_set:
+            continue
+        if allowed_set is not None and dk not in allowed_set:
+            continue
+
+        cand_src = entry["source_id"] or req_source_id
+        cand_br = entry["branch"] or eff_branch
+
+        # Strict M9 Document ACL + approved_only check (fail closed on error)
+        try:
+            authorized = doc_scope_engine.is_doc_authorized(
+                base_proj,
+                dk,
+                username=username,
+                role=role,
+                persona=persona,
+                branch=cand_br,
+                source_id=cand_src,
+                approved_only=approved_only,
+            )
+        except Exception as exc:
+            logger.debug("Citation ACL check failed closed for '%s': %s", dk, exc)
+            continue
+        if not authorized:
+            continue
+
+        # Look up authoritative document versions (respecting approved_only & source isolation)
+        src_attempts: List[Optional[str]] = [cand_src]
+        if include_shared_docs and "__shared__" not in src_attempts:
+            src_attempts.append("__shared__")
+        if req_source_id is None and None not in src_attempts:
+            src_attempts.append(None)
+
+        branch_attempts: List[str] = [cand_br]
+        try:
+            lineage = doc_versioning._get_doc_branch_lineage(
+                base_proj, cand_br, cand_src or "__default__"
+            )
+            for anc_br in lineage:
+                if anc_br and anc_br not in branch_attempts:
+                    branch_attempts.append(anc_br)
+        except Exception:
+            pass
+
+        ver_rows: List[Dict[str, Any]] = []
+        resolved_br = cand_br
+        for br_try in branch_attempts:
+            for src_try in src_attempts:
+                try:
+                    found = doc_versioning.list_document_versions(
+                        project_id=base_proj,
+                        doc_key=dk,
+                        branch=br_try,
+                        source_id=src_try,
+                        include_archived=False,
+                        approved_only=approved_only,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping citation lookup for '%s' (%s/%s): %s",
+                        dk,
+                        br_try,
+                        src_try,
+                        exc,
+                    )
+                    continue
+                if found:
+                    ver_rows = found
+                    resolved_br = br_try
+                    break
+            if ver_rows:
+                break
+
+        if not ver_rows:
+            continue
+
+        sorted_vers = sorted(
+            ver_rows,
+            key=lambda r: (
+                int(r.get("created_at") or 0),
+                _version_sort_tuple(str(r.get("version") or "")),
+                str(r.get("version") or ""),
+            ),
+            reverse=True,
+        )
+
+        # Pick exact pinned/retrieved version when present, otherwise newest active row
+        pref_ver = entry["preferred_version"]
+        current: Optional[Dict[str, Any]] = None
+        if pref_ver:
+            current = next(
+                (r for r in sorted_vers if str(r.get("version") or "") == pref_ver),
+                None,
+            )
+        if current is None:
+            current = next(
+                (r for r in sorted_vers if str(r.get("status") or "").lower() == "active"),
+                sorted_vers[0],
+            )
+
+        cur_ver = str(current.get("version") or "").strip()
+        if not cur_ver:
+            continue
+
+        # Double-check draft/approval isolation for approved_only callers
+        if approved_only:
+            cur_status = str(current.get("status") or "").lower()
+            cur_ap = str(current.get("approval_status") or "").lower()
+            if cur_status != "active" or cur_ap not in ("approved", "auto_approved"):
+                continue
+
+        # Restrict version list to same source_id bucket when multiple sources exist
+        eff_src = str(current.get("source_id") or "__default__").strip() or "__default__"
+        same_src_vers = [
+            r
+            for r in sorted_vers
+            if (str(r.get("source_id") or "__default__").strip() or "__default__") == eff_src
+        ]
+        if same_src_vers:
+            sorted_vers = same_src_vers
+
+        version_count = len(sorted_vers)
+        cur_parent = str(current.get("parent_version") or "").strip()
+        other_vers = {
+            str(r.get("version") or "").strip()
+            for r in sorted_vers
+            if str(r.get("version") or "").strip() != cur_ver
+        }
+        if cur_parent and cur_parent in other_vers:
+            previous_version: Optional[str] = cur_parent
+        else:
+            cur_idx = next(
+                (i for i, r in enumerate(sorted_vers) if str(r.get("version") or "").strip() == cur_ver),
+                0,
+            )
+            if cur_idx + 1 < version_count:
+                previous_version = str(sorted_vers[cur_idx + 1].get("version") or "").strip() or None
+            else:
+                previous_version = None
+
+        has_changes = bool(previous_version is not None and version_count > 1)
+        can_diff = has_changes
+
+        eff_doc_branch = str(current.get("branch") or resolved_br or eff_branch).strip() or eff_branch
+        eff_scope = str(
+            current.get("scope") or ("project_shared" if eff_src == "__shared__" else "source")
+        ).strip()
+        eff_approval = str(current.get("approval_status") or "").strip()
+        raw_status = str(current.get("status") or "active").strip()
+        citation_status = eff_approval if eff_approval else raw_status
+
+        q_dk = quote(dk, safe="")
+        q_ver = quote(cur_ver, safe="")
+        qs = f"project_id={quote(base_proj, safe='')}&branch={quote(eff_doc_branch, safe='')}"
+        if eff_src != "__default__":
+            qs += f"&source_id={quote(eff_src, safe='')}"
+
+        view_url = f"/app/docs?doc_key={q_dk}&version={q_ver}"
+        content_api = f"/sources/documents/{q_dk}/versions/{q_ver}/content?{qs}"
+        download_api = f"/sources/documents/{q_dk}/versions/{q_ver}/download?{qs}" if can_download else None
+        diff_url = (
+            f"/app/docs?doc_key={q_dk}&diff_from={quote(previous_version, safe='')}&diff_to={q_ver}"
+            if (can_diff and previous_version)
+            else None
+        )
+
+        raw_approved_at = current.get("approved_at")
+        citations.append(
+            {
+                "doc_key": dk,
+                "title": str(current.get("title") or current.get("filename") or dk),
+                "filename": str(current.get("filename") or f"{dk}.md"),
+                "folder_path": str(current.get("folder_path") or "/"),
+                "source_id": eff_src,
+                "scope": eff_scope,
+                "doc_role": str(current.get("doc_role") or "general"),
+                "version": cur_ver,
+                "status": citation_status,
+                "uploaded_by": str(current.get("created_by_username") or current.get("author") or "system"),
+                "created_at": int(current.get("created_at") or 0),
+                "approved_by": current.get("approved_by"),
+                "approved_at": int(raw_approved_at) if raw_approved_at is not None else None,
+                "version_count": version_count,
+                "has_changes": has_changes,
+                "previous_version": previous_version,
+                "change_summary": str(current.get("change_summary") or ""),
+                "cited_sections": list(entry["cited_sections"]),
+                "can_view": True,
+                "can_download": can_download,
+                "can_diff": can_diff,
+                "view_url": view_url,
+                "content_api": content_api,
+                "download_api": download_api,
+                "diff_url": diff_url,
+            }
+        )
+
+    return citations
+
+
 def _authorize_pm(
     request: Optional[Request],
     *,
@@ -318,6 +679,20 @@ _DOC_NODE_KINDS = frozenset({"document", "shared_doc", "doc_section", "markdown"
 _DOC_FILE_EXTS = (".md", ".markdown", ".pdf", ".docx", ".txt", ".xlsx", ".pptx", ".rst")
 
 
+def _resolve_graph_limit(
+    raw_limit: Optional[int],
+    default: int = DEFAULT_RAG_GRAPH_LIMIT,
+) -> int:
+    if raw_limit is None:
+        val = default
+    else:
+        try:
+            val = int(raw_limit)
+        except (TypeError, ValueError):
+            val = default
+    return max(1, min(val, MAX_RAG_GRAPH_LIMIT))
+
+
 def _resolve_pm_include_sources(
     base_proj: Optional[str],
     *,
@@ -352,7 +727,7 @@ def _resolve_pm_doc_scope(
     doc_keys: Optional[List[str]],
     use_active_working_set: bool,
 ) -> Dict[str, Any]:
-    is_client = _is_portal_only(account)
+    is_approved_only = _is_approved_only_account(account)
     if base_proj:
         return doc_scope_engine.resolve_effective_doc_scope(
             base_proj,
@@ -366,7 +741,7 @@ def _resolve_pm_doc_scope(
             working_set_id=working_set_id,
             doc_keys=doc_keys,
             use_active_working_set=use_active_working_set,
-            approved_only=is_client,
+            approved_only=is_approved_only,
         )
     explicit_keys = (
         list(dict.fromkeys(str(k).strip() for k in doc_keys if str(k).strip()))
@@ -760,10 +1135,14 @@ def _render_extended_local_pm_doc(
         for m in memories[:8]
         if m.get("content")
     ]
-    sym_bullets = [
-        f"- `{n.get('label')}` (`{n.get('kind', 'symbol')}`) in `{n.get('source_file') or 'n/a'}`"
-        for n in graph_nodes[:8]
-    ]
+    sym_bullets: List[str] = []
+    for n in graph_nodes[:20]:
+        loc_str = f" ({n['source_location']})" if n.get("source_location") else ""
+        src_id = str(n.get("source_id") or "").strip()
+        src_str = f" [source: `{src_id}`]" if src_id and src_id != "__default__" else ""
+        sym_bullets.append(
+            f"- `{n.get('label')}` (`{n.get('kind', 'symbol')}`) in `{n.get('source_file') or 'n/a'}`{loc_str}{src_str}"
+        )
 
     if raw_tpl:
         # Preserve template headings while filling {{var}} placeholders cleanly.
@@ -841,8 +1220,24 @@ def _raise_pm_release_http_error(exc: Exception) -> None:
 async def get_ai_settings_endpoint(
     request: Request = None,
     probe_ollama: bool = Query(default=True),
+    project_id: Optional[str] = Query(default=None),
 ):
-    _authorize_pm(request, min_role="reader")
+    effective_pid = (project_id.strip() or None) if isinstance(project_id, str) else None
+    if effective_pid is None and request is not None:
+        acct = auth.get_authenticated_account(request)
+        if (
+            acct
+            and str(acct.get("role") or "").strip().lower() != "admin"
+            and not _is_portal_only(acct)
+        ):
+            raw_allowed = str(acct.get("allowed_projects") or "*").strip() or "*"
+            if raw_allowed not in ("*", "__none__"):
+                for cand in raw_allowed.split(","):
+                    cleaned = cand.strip()
+                    if cleaned and cleaned not in ("*", "__none__"):
+                        effective_pid = cleaned
+                        break
+    _authorize_pm(request, min_role="reader", project_id=effective_pid)
     return await get_public_ai_settings_async(probe_ollama=probe_ollama)
 
 
@@ -900,6 +1295,54 @@ def _is_silent_rag_enabled() -> bool:
     return _parse_bool(os.getenv("PB_SILENT_RAG"), False)
 
 
+def _sanitize_conversation_history(
+    raw_history: Optional[Sequence[Dict[str, Any]]],
+) -> List[Dict[str, str]]:
+    """Permit only `user`/`assistant` roles (dropping `system`/`developer`/etc.), last 20 turns, 8k chars/turn."""
+    return sanitize_conversation_history(raw_history)
+
+
+def _trim_optional_text(val: Optional[str], max_chars: int) -> Optional[str]:
+    if val is None:
+        return None
+    cleaned = str(val).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_chars].strip() or None
+
+
+def _build_pm_retrieval_query(
+    query: str,
+    conversation_history: Sequence[Dict[str, str]],
+    rewrite_draft: Optional[str],
+    rewrite_instruction: Optional[str],
+) -> str:
+    """Enrich short follow-up or rewrite queries with the most recent prior user topic for RAG retrieval."""
+    base_q = (query or "").strip()
+    is_rewrite = bool(rewrite_draft)
+    parts: List[str] = []
+    if conversation_history and (len(base_q) < 120 or is_rewrite):
+        prior_user = next(
+            (
+                str(turn.get("content") or "").strip()
+                for turn in reversed(conversation_history)
+                if turn.get("role") == "user" and str(turn.get("content") or "").strip()
+            ),
+            "",
+        )
+        if prior_user:
+            prior_snip = prior_user[:400].strip()
+            if prior_snip and prior_snip.lower() != base_q.lower():
+                parts.append(prior_snip)
+    if base_q:
+        parts.append(base_q)
+    if is_rewrite and rewrite_instruction:
+        inst_snip = rewrite_instruction.strip()[:300]
+        if inst_snip and inst_snip.lower() not in " ".join(parts).lower():
+            parts.append(inst_snip)
+    return "\n".join(parts).strip() or base_q or (rewrite_instruction or "")
+
+
 async def _prepare_pm_search_context(
     req: PMSearchRequest,
     request: Optional[Request],
@@ -922,6 +1365,18 @@ async def _prepare_pm_search_context(
         else ("client_visible" if _is_portal_only(account) else None)
     )
     actor_username = (account or {}).get("username") or req.author or "anonymous"
+
+    conversation_history = _sanitize_conversation_history(req.conversation_history)
+    rewrite_draft = _trim_optional_text(req.rewrite_draft, MAX_REWRITE_DRAFT_CHARS)
+    rewrite_instruction = _trim_optional_text(
+        req.rewrite_instruction, MAX_REWRITE_INSTRUCTION_CHARS
+    )
+    retrieval_query = _build_pm_retrieval_query(
+        req.query,
+        conversation_history,
+        rewrite_draft,
+        rewrite_instruction,
+    )
 
     try:
         logger.info(
@@ -946,7 +1401,7 @@ async def _prepare_pm_search_context(
             denied_doc_keys=scope["denied_doc_keys"],
             branch=eff_branch,
             source_id=req.source_id,
-            approved_only=_is_portal_only(auth_account),
+            approved_only=_is_approved_only_account(auth_account),
         )
 
         inc_sources = _resolve_pm_include_sources(
@@ -970,7 +1425,7 @@ async def _prepare_pm_search_context(
             },
         )
         mems = await mem.search(
-            req.query,
+            retrieval_query,
             user_id=mem_user_id,
             limit=req.limit or 10,
             source_id=req.source_id,
@@ -981,13 +1436,24 @@ async def _prepare_pm_search_context(
         )
         mems = _prepend_pinned_memories(pinned_mems, list(mems or []))
         if req.include_source_code:
+            eff_graph_limit = _resolve_graph_limit(req.graph_limit)
+            graph_extra_kwargs = _filter_supported_kwargs(
+                lookup_project_graph_matches,
+                (
+                    {"include_sources": inc_sources}
+                    if inc_sources is not None
+                    else {}
+                ),
+            )
             graph_nodes = lookup_project_graph_matches(
-                req.query,
+                retrieval_query,
                 mem_user_id,
+                limit=eff_graph_limit,
                 source_id=req.source_id,
                 include_shared_docs=req.include_shared_docs,
                 relation_depth=req.relation_depth,
                 relation_types=req.relation_types,
+                **graph_extra_kwargs,
             )
             graph_nodes = _filter_graph_nodes_by_doc_scope(
                 list(graph_nodes or []),
@@ -1005,17 +1471,33 @@ async def _prepare_pm_search_context(
             relation_types=req.relation_types,
             include_shared_docs=req.include_shared_docs,
         )
+        source_documents = _build_source_document_citations(
+            base_proj=base_proj,
+            branch=eff_branch,
+            req_source_id=req.source_id,
+            include_shared_docs=req.include_shared_docs,
+            account=auth_account,
+            scope=scope,
+            mems=mems,
+            pinned_docs_meta=pinned_docs_meta,
+        )
         return {
             "base_proj": base_proj,
+            "eff_branch": eff_branch,
             "eff_persona": eff_persona,
             "eff_visibility": eff_visibility,
             "actor_username": actor_username,
             "scope": scope,
             "pinned_docs_meta": pinned_docs_meta,
+            "source_documents": source_documents,
             "mems": mems,
             "graph_nodes": graph_nodes,
             "cross_source_relations": cross_source_relations,
             "silent_rag": _is_silent_rag_enabled(),
+            "conversation_history": conversation_history,
+            "rewrite_draft": rewrite_draft,
+            "rewrite_instruction": rewrite_instruction,
+            "retrieval_query": retrieval_query,
         }
     except doc_governance.GovernancePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1113,7 +1595,7 @@ async def _prepare_pm_doc_context(
             denied_doc_keys=scope["denied_doc_keys"],
             branch=eff_branch,
             source_id=req.source_id,
-            approved_only=_is_portal_only(auth_account),
+            approved_only=_is_approved_only_account(auth_account),
         )
 
         tpl_row = _load_document_template(eff_key, project_id=base_proj)
@@ -1160,14 +1642,24 @@ async def _prepare_pm_doc_context(
         )
         mems = _prepend_pinned_memories(pinned_mems, list(mems or []))
         if req.include_source_code:
+            eff_graph_limit = _resolve_graph_limit(req.graph_limit, default=20)
+            graph_extra_kwargs = _filter_supported_kwargs(
+                lookup_project_graph_matches,
+                (
+                    {"include_sources": inc_sources}
+                    if inc_sources is not None
+                    else {}
+                ),
+            )
             graph_nodes = lookup_project_graph_matches(
                 req.prompt,
                 mem_user_id,
-                limit=10,
+                limit=eff_graph_limit,
                 source_id=req.source_id,
                 include_shared_docs=req.include_shared_docs,
                 relation_depth=req.relation_depth,
                 relation_types=req.relation_types,
+                **graph_extra_kwargs,
             )
             graph_nodes = _filter_graph_nodes_by_doc_scope(
                 list(graph_nodes or []),
@@ -1185,6 +1677,16 @@ async def _prepare_pm_doc_context(
             relation_types=req.relation_types,
             include_shared_docs=req.include_shared_docs,
         )
+        source_documents = _build_source_document_citations(
+            base_proj=base_proj,
+            branch=eff_branch,
+            req_source_id=req.source_id,
+            include_shared_docs=req.include_shared_docs,
+            account=auth_account,
+            scope=scope,
+            mems=mems,
+            pinned_docs_meta=pinned_docs_meta,
+        )
         return {
             "base_proj": base_proj,
             "eff_branch": eff_branch,
@@ -1196,6 +1698,7 @@ async def _prepare_pm_doc_context(
             "auth_method": auth_method,
             "scope": scope,
             "pinned_docs_meta": pinned_docs_meta,
+            "source_documents": source_documents,
             "tpl_row": tpl_row,
             "effective_doc_role": effective_doc_role,
             "save_target": save_target,
@@ -1264,16 +1767,21 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
     actor_username = ctx["actor_username"]
     scope = ctx["scope"]
     pinned_docs_meta = ctx["pinned_docs_meta"]
+    source_documents = ctx["source_documents"]
     mems = ctx["mems"]
     graph_nodes = ctx["graph_nodes"]
     cross_source_relations = ctx["cross_source_relations"]
     silent_rag = ctx["silent_rag"]
+    conversation_history = ctx["conversation_history"]
+    rewrite_draft = ctx["rewrite_draft"]
+    rewrite_instruction = ctx["rewrite_instruction"]
+    effective_query = (req.query or "").strip() or (rewrite_instruction or "")
 
     try:
-        if not mems and not graph_nodes:
+        if not mems and not graph_nodes and not rewrite_draft and not conversation_history:
             applied_rules = await _retrieve_applied_learned_rules(
                 project_id=base_proj,
-                query=req.query,
+                query=effective_query,
                 source_id=req.source_id,
                 doc_key=None,
                 persona=eff_persona,
@@ -1284,6 +1792,7 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
             return {
                 "results": "No relevant memories or graph symbols found to answer the question.",
                 "source_memories": [],
+                "source_documents": source_documents,
                 "graph_matches": [],
                 "pinned_documents": pinned_docs_meta,
                 "cross_source_relations": cross_source_relations,
@@ -1307,6 +1816,9 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
                 "project_id": base_proj,
                 "persona": eff_persona,
                 "visibility_filter": eff_visibility,
+                "conversation_history": conversation_history,
+                "rewrite_draft": rewrite_draft,
+                "rewrite_instruction": rewrite_instruction,
             },
         )
         rag_res = await run_rag_chat(
@@ -1319,7 +1831,7 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
         if applied_rules is None:
             applied_rules = await _retrieve_applied_learned_rules(
                 project_id=base_proj,
-                query=req.query,
+                query=effective_query,
                 source_id=req.source_id,
                 doc_key=None,
                 persona=eff_persona,
@@ -1329,7 +1841,8 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
             )
         return {
             "results": rag_res["answer"],
-            "source_memories": mems,
+            "source_memories": [] if silent_rag else mems,
+            "source_documents": source_documents,
             "graph_matches": graph_nodes,
             "pinned_documents": pinned_docs_meta,
             "cross_source_relations": cross_source_relations,
@@ -1363,10 +1876,15 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
     actor_username = ctx["actor_username"]
     scope = ctx["scope"]
     pinned_docs_meta = ctx["pinned_docs_meta"]
+    source_documents = ctx["source_documents"]
     mems = ctx["mems"]
     graph_nodes = ctx["graph_nodes"]
     cross_source_relations = ctx["cross_source_relations"]
     silent_rag = ctx["silent_rag"]
+    conversation_history = ctx["conversation_history"]
+    rewrite_draft = ctx["rewrite_draft"]
+    rewrite_instruction = ctx["rewrite_instruction"]
+    effective_query = (req.query or "").strip() or (rewrite_instruction or "")
 
     async def _event_generator() -> AsyncIterator[str]:
         t0 = time.perf_counter()
@@ -1380,15 +1898,16 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
                     "cross_source_relations": cross_source_relations,
                     "active_scope": scope,
                     "source_memories": [] if silent_rag else mems,
+                    "source_documents": source_documents,
                 },
             )
             if request is not None and await request.is_disconnected():
                 return
 
-            if not mems and not graph_nodes:
+            if not mems and not graph_nodes and not rewrite_draft and not conversation_history:
                 applied_rules = await _retrieve_applied_learned_rules(
                     project_id=base_proj,
-                    query=req.query,
+                    query=effective_query,
                     source_id=req.source_id,
                     doc_key=None,
                     persona=eff_persona,
@@ -1405,6 +1924,7 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
                         "provider_label": "No Matches",
                         "fallback_reason": None,
                         "applied_learned_rules": applied_rules,
+                        "source_documents": source_documents,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                         "silent_rag": silent_rag,
                     },
@@ -1422,6 +1942,9 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
                     "project_id": base_proj,
                     "persona": eff_persona,
                     "visibility_filter": eff_visibility,
+                    "conversation_history": conversation_history,
+                    "rewrite_draft": rewrite_draft,
+                    "rewrite_instruction": rewrite_instruction,
                 },
             )
             stream = run_rag_chat_stream(
@@ -1444,7 +1967,7 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
                         if applied_rules is None:
                             applied_rules = await _retrieve_applied_learned_rules(
                                 project_id=base_proj,
-                                query=req.query,
+                                query=effective_query,
                                 source_id=req.source_id,
                                 doc_key=None,
                                 persona=eff_persona,
@@ -1461,6 +1984,7 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
                                 "provider_label": ev.get("provider_label"),
                                 "fallback_reason": ev.get("fallback_reason"),
                                 "applied_learned_rules": applied_rules,
+                                "source_documents": source_documents,
                                 "continuations_used": int(ev.get("continuations_used") or 0),
                                 "truncated": bool(ev.get("truncated", False)),
                                 "done_reason": str(ev.get("done_reason") or ""),
@@ -1491,11 +2015,13 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
     actor_username = ctx["actor_username"]
     scope = ctx["scope"]
     pinned_docs_meta = ctx["pinned_docs_meta"]
+    source_documents = ctx["source_documents"]
     tpl_row = ctx["tpl_row"]
     effective_doc_role = ctx["effective_doc_role"]
     mems = ctx["mems"]
     graph_nodes = ctx["graph_nodes"]
     cross_source_relations = ctx["cross_source_relations"]
+    silent_rag = ctx["silent_rag"]
 
     try:
         doc_kwargs = _filter_supported_kwargs(
@@ -1557,7 +2083,8 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             "template_key": eff_key,
             "doc_role": effective_doc_role,
             "template_loaded": tpl_row is not None,
-            "source_memories": mems,
+            "source_memories": [] if silent_rag else mems,
+            "source_documents": source_documents,
             "graph_matches": graph_nodes,
             "pinned_documents": pinned_docs_meta,
             "cross_source_relations": cross_source_relations,
@@ -1571,6 +2098,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             "continuations_used": int(doc_res.get("continuations_used") or 0),
             "truncated": bool(doc_res.get("truncated", False)),
             "done_reason": str(doc_res.get("done_reason") or ""),
+            "silent_rag": silent_rag,
         }
     except doc_governance.GovernancePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1599,6 +2127,7 @@ async def pm_generate_doc_stream(req: PMDocRequest, request: Request = None):
     actor_username = ctx["actor_username"]
     scope = ctx["scope"]
     pinned_docs_meta = ctx["pinned_docs_meta"]
+    source_documents = ctx["source_documents"]
     tpl_row = ctx["tpl_row"]
     effective_doc_role = ctx["effective_doc_role"]
     mems = ctx["mems"]
@@ -1653,6 +2182,7 @@ async def pm_generate_doc_stream(req: PMDocRequest, request: Request = None):
                     "cross_source_relations": cross_source_relations,
                     "active_scope": scope,
                     "source_memories": [] if silent_rag else mems,
+                    "source_documents": source_documents,
                 },
             )
             if request is not None and await request.is_disconnected():
@@ -1736,6 +2266,7 @@ async def pm_generate_doc_stream(req: PMDocRequest, request: Request = None):
                                 "provider_label": ev.get("provider_label"),
                                 "fallback_reason": ev.get("fallback_reason"),
                                 "applied_learned_rules": applied_rules,
+                                "source_documents": source_documents,
                                 "continuations_used": int(ev.get("continuations_used") or 0),
                                 "truncated": bool(ev.get("truncated", False)),
                                 "done_reason": str(ev.get("done_reason") or ""),
@@ -1858,6 +2389,20 @@ async def pm_copilot_unified_search(
 
         source_symbols: List[Dict[str, Any]] = []
         if req.include_source_code and clean_query and mem_user_id:
+            inc_sources = _resolve_pm_include_sources(
+                base_proj,
+                source_id=req.source_id,
+                include_shared_docs=True,
+                mem_user_id=mem_user_id,
+            )
+            graph_extra_kwargs = _filter_supported_kwargs(
+                lookup_project_graph_matches,
+                (
+                    {"include_sources": inc_sources}
+                    if inc_sources is not None
+                    else {}
+                ),
+            )
             raw_nodes = lookup_project_graph_matches(
                 clean_query,
                 mem_user_id,
@@ -1865,6 +2410,7 @@ async def pm_copilot_unified_search(
                 source_id=req.source_id,
                 include_shared_docs=True,
                 relation_depth=1,
+                **graph_extra_kwargs,
             )
             source_symbols = _filter_graph_nodes_by_doc_scope(
                 list(raw_nodes or []),

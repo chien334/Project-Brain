@@ -1,0 +1,73 @@
+# Project-Brain GES ODC Local AI Gateway — Hardened systemd Service Unit
+# Target: Ubuntu Server 192.168.80.70:8090 (Option A parallel instance)
+#
+# System service install:
+#   sudo cp deploy/ges/projectbrain-ges.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now projectbrain-ges
+#   journalctl -u projectbrain-ges -n 50 --no-pager
+#
+# Note on Nginx reverse proxy:
+#   If fronting with deploy/ges/nginx-ges.conf on the same port 8090 (bound to
+#   192.168.80.70:8090), change --host 0.0.0.0 below to --host 127.0.0.1 so
+#   only Nginx accepts LAN traffic. Keep PB_TRUSTED_PROXIES=127.0.0.1.
+#
+# Note on --workers 1:
+#   INV-09 requires a single async event loop so FairConcurrencyQueue and
+#   in-memory RPM/TPM limiters remain exact for the Mac Mini upstream pool.
+#
+# Note on --no-access-log:
+#   Prevents Bearer headers and rejected ?token= query strings from being
+#   written to journald / uvicorn access logs.
+#
+# ------------------------------------------------------------------------------
+# Alternative: Run as a systemd USER service (systemd --user) directly from
+# /home/andrew/Documents/local-device/Project-Brain without root/copying to /opt:
+#
+#   mkdir -p ~/.config/systemd/user
+#   # Copy this unit to ~/.config/systemd/user/projectbrain-ges.service and adjust:
+#   #   - Remove User= (user units run as the invoking user)
+#   #   - Set WorkingDirectory=/home/andrew/Documents/local-device/Project-Brain
+#   #   - Set EnvironmentFile=/home/andrew/Documents/local-device/Project-Brain/.env.ges
+#   #   - Set ExecStart=/home/andrew/Documents/local-device/Project-Brain/.venv/bin/uvicorn projectbrain.server.api:create_app --factory --host 0.0.0.0 --port 8090 --workers 1 --no-access-log --timeout-keep-alive 300
+#   #   - Set ReadWritePaths=/home/andrew/Documents/local-device/Project-Brain
+#   #   - Remove ProtectHome=read-only (otherwise the home repo is read-only)
+#   #   - Change WantedBy=default.target
+#   # Then run:
+#   #   systemctl --user daemon-reload
+#   #   systemctl --user enable --now projectbrain-ges
+#   #   loginctl enable-linger "$USER"   # keep running after SSH logout
+#   #   journalctl --user -u projectbrain-ges -n 50 --no-pager
+# ------------------------------------------------------------------------------
+
+[Unit]
+Description=Project-Brain GES ODC Gateway (:8090)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=projectbrain
+WorkingDirectory=/opt/projectbrain-ges/repo
+EnvironmentFile=/opt/projectbrain-ges/.env.ges
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/projectbrain-ges/.venv/bin/uvicorn projectbrain.server.api:create_app --factory --host 0.0.0.0 --port 8090 --workers 1 --no-access-log --timeout-keep-alive 300
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/projectbrain-ges
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

@@ -17,6 +17,16 @@ from pydantic import BaseModel
 from ...core.config import env
 from ...core.db import db
 from ...core.tenant_manager import is_multi_db_enabled
+from ...gateway.config import apply_odc_auth_locks, is_odc_local_only
+from ...gateway.presets import (
+    AUDITOR_ALLOWED_CAPABILITIES,
+    COLLABORATOR_FORBIDDEN_CAPABILITIES,
+    ODC_ROLE_PRESETS,
+    PM_ASSIGNABLE_PRESETS,
+    TRAINEE_ALLOWED_CAPABILITIES,
+    PolicyViolation,
+    validate_pm_target_scope,
+)
 from ...graphify_engine.v31_contracts import NoOpAuditHook, get_audit_hook
 from ..security_guards import SlidingWindowRateLimiter
 
@@ -41,19 +51,7 @@ PERSONA_CAPABILITIES: Dict[str, Tuple[str, ...]] = {
         "export:download",
         "learning:submit_feedback",
     ),
-    "pm": (
-        "doc:write",
-        "doc:approve",
-        "doc:baseline",
-        "doc:comment",
-        "release:gate",
-        "release:waive",
-        "learning:approve",
-        "learning:submit_feedback",
-        "uat:signoff",
-        "tracker:sync",
-        "export:download",
-    ),
+    "pm": ODC_ROLE_PRESETS["pm"].capabilities,
     "ba": (
         "doc:write",
         "doc:approve",
@@ -91,6 +89,8 @@ PERSONA_CAPABILITIES: Dict[str, Tuple[str, ...]] = {
         "code:sync",
         "export:download",
     ),
+    "trainee": ODC_ROLE_PRESETS["trainee"].capabilities,
+    "auditor": ODC_ROLE_PRESETS["auditor"].capabilities,
     "client": (
         "portal:only",
         "doc:read_approved",
@@ -99,33 +99,7 @@ PERSONA_CAPABILITIES: Dict[str, Tuple[str, ...]] = {
         "uat:client_signoff",
         "export:download",
     ),
-    "admin": (
-        "doc:write",
-        "doc:approve",
-        "doc:baseline",
-        "doc:comment",
-        "req:write",
-        "rtm:export",
-        "copilot:publish",
-        "code:sync",
-        "kb:build",
-        "qa:run",
-        "qa:etl",
-        "qa:oracle",
-        "qa:rca",
-        "uat:write",
-        "uat:signoff",
-        "release:gate",
-        "release:waive",
-        "adr:approve",
-        "contract:approve",
-        "learning:approve",
-        "learning:submit_feedback",
-        "tracker:sync",
-        "tracker:push",
-        "export:download",
-        "iam:admin",
-    ),
+    "admin": ODC_ROLE_PRESETS["admin"].capabilities,
 }
 
 PERSONA_DEFAULT_ROUTES: Dict[str, str] = {
@@ -134,11 +108,15 @@ PERSONA_DEFAULT_ROUTES: Dict[str, str] = {
     "ba": "/app/ba/requirements",
     "qc": "/app/qa/workbench",
     "tech_lead": "/app/docs?view=approvals",
+    "trainee": ODC_ROLE_PRESETS["trainee"].default_route,
+    "auditor": ODC_ROLE_PRESETS["auditor"].default_route,
     "client": "/app/portal",
     "admin": "/app/overview",
 }
 
 _CLIENT_ALLOWED_CAPABILITIES: frozenset[str] = frozenset(PERSONA_CAPABILITIES["client"])
+_TRAINEE_ALLOWED_CAPABILITIES: frozenset[str] = TRAINEE_ALLOWED_CAPABILITIES
+_AUDITOR_ALLOWED_CAPABILITIES: frozenset[str] = AUDITOR_ALLOWED_CAPABILITIES
 _READER_INTERNAL_CAPABILITIES: frozenset[str] = frozenset(
     {"doc:read_approved", "export:download"}
 )
@@ -191,6 +169,12 @@ _MCP_ACCOUNT_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("locked_until", "BIGINT DEFAULT 0"),
     ("last_login_at", "BIGINT"),
     ("updated_at", "BIGINT"),
+    ("managed_by", "TEXT"),
+    ("role_preset", "TEXT"),
+    ("primary_project_id", "TEXT"),
+    ("disabled_at", "BIGINT"),
+    ("disabled_by", "TEXT"),
+    ("disabled_reason", "TEXT"),
 )
 
 _schema_lock = threading.Lock()
@@ -598,6 +582,8 @@ def _read_db_auth_settings() -> Dict[str, str]:
 
 def _is_rest_auth_required() -> bool:
     """Resolve runtime PB_REQUIRE_REST_AUTH (env overrides take precedence for test isolation)."""
+    if is_odc_local_only():
+        return True
     env_val = os.getenv("PB_REQUIRE_REST_AUTH")
     if env_val is not None:
         return _parse_bool(env_val, False)
@@ -636,6 +622,7 @@ def _get_auth_settings() -> Dict[str, Any]:
         ttl_hours = max(1, _parse_int(getattr(env, "session_ttl_hours", 24), 24))
 
     require_rest = _is_rest_auth_required()
+    allow_reg, require_rest = apply_odc_auth_locks(allow_reg, require_rest)
 
     return {
         "allow_registration": allow_reg,
@@ -649,14 +636,20 @@ def sync_auth_settings_on_startup() -> None:
     """Apply persisted auth_settings overrides into os.environ and runtime config on startup."""
     try:
         db_map = _read_db_auth_settings()
-        if "require_rest_auth" in db_map:
-            val = _parse_bool(db_map["require_rest_auth"], False)
-            os.environ["PB_REQUIRE_REST_AUTH"] = "true" if val else "false"
-            env.require_rest_auth = val
-        if "allow_registration" in db_map:
-            val = _parse_bool(db_map["allow_registration"], True)
-            os.environ["PB_ALLOW_REGISTRATION"] = "true" if val else "false"
-            env.allow_registration = val
+        if is_odc_local_only():
+            os.environ["PB_REQUIRE_REST_AUTH"] = "true"
+            env.require_rest_auth = True
+            os.environ["PB_ALLOW_REGISTRATION"] = "false"
+            env.allow_registration = False
+        else:
+            if "require_rest_auth" in db_map:
+                val = _parse_bool(db_map["require_rest_auth"], False)
+                os.environ["PB_REQUIRE_REST_AUTH"] = "true" if val else "false"
+                env.require_rest_auth = val
+            if "allow_registration" in db_map:
+                val = _parse_bool(db_map["allow_registration"], True)
+                os.environ["PB_ALLOW_REGISTRATION"] = "true" if val else "false"
+                env.allow_registration = val
         if "default_signup_role" in db_map:
             role_val = db_map["default_signup_role"].strip().lower()
             if role_val in ("collaborator", "reader"):
@@ -775,9 +768,19 @@ def _clamp_persona_capabilities(
 
     cleaned = [c for c in raw_caps if c != "portal:only"]
     if effective_role == "reader":
-        return list(dict.fromkeys(c for c in cleaned if c in _READER_INTERNAL_CAPABILITIES))
+        if primary_persona == "trainee":
+            allowed_caps = _TRAINEE_ALLOWED_CAPABILITIES
+        elif primary_persona == "auditor":
+            allowed_caps = _AUDITOR_ALLOWED_CAPABILITIES
+        else:
+            allowed_caps = _READER_INTERNAL_CAPABILITIES
+        return list(dict.fromkeys(c for c in cleaned if c in allowed_caps))
     if effective_role == "collaborator":
-        return list(dict.fromkeys(c for c in cleaned if c != "iam:admin"))
+        return list(
+            dict.fromkeys(
+                c for c in cleaned if c not in COLLABORATOR_FORBIDDEN_CAPABILITIES
+            )
+        )
     return list(dict.fromkeys(cleaned))
 
 
@@ -945,6 +948,9 @@ def _build_account_dict(
         "capabilities": persona_info["capabilities"],
         "default_route": persona_info["default_route"],
         "ui_preferences": persona_info["ui_preferences"],
+        "role_preset": row.get("role_preset"),
+        "managed_by": row.get("managed_by"),
+        "primary_project_id": row.get("primary_project_id"),
     }
     if session_id is not None:
         account["session_id"] = session_id
@@ -970,7 +976,8 @@ def _resolve_token(
                 s.session_id, s.expires_at, s.revoked_at,
                 a.username, a.token AS account_token, a.role,
                 a.allowed_tools, a.allowed_projects, a.email,
-                a.display_name, a.password_hash, a.status
+                a.display_name, a.password_hash, a.status,
+                a.managed_by, a.role_preset, a.primary_project_id
             FROM auth_sessions s
             JOIN mcp_accounts a ON a.username = s.username
             WHERE s.token_hash = ?
@@ -982,6 +989,8 @@ def _resolve_token(
         if row.get("revoked_at") is not None or int(row.get("expires_at") or 0) <= now:
             return None
         status = (row.get("status") or "active").strip().lower()
+        if status == "disabled":
+            return None
         if status != "active":
             if allow_suspended:
                 return _build_account_dict(
@@ -1016,7 +1025,8 @@ def _resolve_token(
                 a.username, a.token AS account_token, a.role AS user_role,
                 a.allowed_tools AS user_allowed_tools,
                 a.allowed_projects AS user_allowed_projects,
-                a.email, a.display_name, a.password_hash, a.status
+                a.email, a.display_name, a.password_hash, a.status,
+                a.managed_by, a.role_preset, a.primary_project_id
             FROM auth_api_keys k
             JOIN mcp_accounts a ON a.username = k.username
             WHERE k.token_hash = ?
@@ -1031,6 +1041,8 @@ def _resolve_token(
         if exp is not None and int(exp) <= now:
             return None
         status = (row.get("status") or "active").strip().lower()
+        if status == "disabled":
+            return None
         eff_role = _lower_role(row.get("role_scope"), row.get("user_role"))
         eff_tools = _intersect_scopes(row.get("key_allowed_tools"), row.get("user_allowed_tools"))
         eff_projects = _intersect_scopes(
@@ -1070,7 +1082,8 @@ def _resolve_token(
         SELECT
             username, token AS account_token, role,
             allowed_tools, allowed_projects, email,
-            display_name, password_hash, status
+            display_name, password_hash, status,
+            managed_by, role_preset, primary_project_id
         FROM mcp_accounts
         WHERE token = ?
         """,
@@ -1079,6 +1092,8 @@ def _resolve_token(
     if not row:
         return None
     status = (row.get("status") or "active").strip().lower()
+    if status == "disabled":
+        return None
     if status != "active" and not allow_suspended:
         return None
     return _build_account_dict(
@@ -1106,8 +1121,8 @@ def require_authenticated_user(request: Request) -> Dict[str, Any]:
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required.")
     account = _resolve_token(token, allow_suspended=True, touch_timestamps=True)
-    if not account:
-        raise HTTPException(status_code=401, detail="Invalid or expired credentials.")
+    if not account or account.get("status") == "disabled":
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
     if account.get("status") == "suspended":
         raise HTTPException(status_code=403, detail="Account is suspended.")
     return account
@@ -1229,17 +1244,19 @@ def _require_capability(
     account: Optional[Dict[str, Any]] = None
     if token:
         account = _resolve_token(token, allow_suspended=True, touch_timestamps=True)
+        if account and account.get("status") == "disabled":
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
         if account and account.get("status") == "suspended":
             raise HTTPException(status_code=403, detail="Account is suspended.")
 
     must_auth = _is_rest_auth_required() or bool(require_auth)
     if not account:
         if must_auth:
-            detail = "Invalid or expired credentials." if token else "Authentication required."
+            detail = "Invalid or expired token." if token else "Authentication required."
             raise HTTPException(status_code=401, detail=detail)
         if token:
             # Explicit invalid token provided even when REST auth is optional: deny 401.
-            raise HTTPException(status_code=401, detail="Invalid or expired credentials.")
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
         return None
 
     disallow_seed = bool(block_default_seed_token or disallow_seed_token)
@@ -1413,7 +1430,9 @@ def _load_account_row_by_username(username: str) -> Optional[Dict[str, Any]]:
         SELECT
             username, token AS account_token, role, allowed_tools, allowed_projects,
             email, display_name, password_hash, status, failed_login_count,
-            locked_until, last_login_at, created_at, updated_at
+            locked_until, last_login_at, created_at, updated_at,
+            managed_by, role_preset, primary_project_id,
+            disabled_at, disabled_by, disabled_reason
         FROM mcp_accounts
         WHERE username = ?
         """,
@@ -1489,6 +1508,10 @@ class AccountStatusRequest(BaseModel):
     status: str
 
 
+class OffboardAccountRequest(BaseModel):
+    reason: str = ""
+
+
 class ResetPasswordRequest(BaseModel):
     new_password: str
 
@@ -1509,10 +1532,13 @@ class AuthSettingsUpdateRequest(BaseModel):
 async def get_public_auth_config():
     ensure_auth_schema()
     settings = _get_auth_settings()
+    allow_reg, require_rest = apply_odc_auth_locks(
+        settings["allow_registration"], settings["require_rest_auth"]
+    )
     return {
-        "allow_registration": settings["allow_registration"],
+        "allow_registration": allow_reg,
         "default_signup_role": settings["default_signup_role"],
-        "require_rest_auth": settings["require_rest_auth"],
+        "require_rest_auth": require_rest,
         "session_ttl_hours": settings["session_ttl_hours"],
         "password_login_enabled": True,
         "token_login_enabled": True,
@@ -1551,14 +1577,14 @@ async def login(req: LoginRequest, request: Request, response: Response):
             )
 
         account = _resolve_token(raw_token, allow_suspended=True, touch_timestamps=False)
-        if not account:
+        if not account or account.get("status") == "disabled":
             _log_audit(
                 "login_failed",
                 "failure",
                 request=request,
                 details={"mode": "token", "reason": "invalid_token"},
             )
-            raise HTTPException(status_code=401, detail="Invalid access token.")
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
         if account.get("status") == "suspended":
             _log_audit(
                 "login_failed",
@@ -1644,7 +1670,8 @@ async def login(req: LoginRequest, request: Request, response: Response):
         SELECT
             username, token AS account_token, role, allowed_tools, allowed_projects,
             email, display_name, password_hash, status, failed_login_count,
-            locked_until, last_login_at, created_at, updated_at
+            locked_until, last_login_at, created_at, updated_at,
+            managed_by, role_preset, primary_project_id
         FROM mcp_accounts
         WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)
         """,
@@ -1725,6 +1752,17 @@ async def login(req: LoginRequest, request: Request, response: Response):
             )
         raise HTTPException(status_code=401, detail="Invalid username, email, or password.")
 
+    if status == "disabled":
+        _log_audit(
+            "login_failed",
+            "failure",
+            actor_username=username,
+            target_username=username,
+            request=request,
+            details={"mode": "password", "reason": "disabled"},
+        )
+        raise HTTPException(status_code=403, detail="Account is disabled.")
+
     # Successful password login: clear lockout counters and mint session
     db.execute(
         """
@@ -1768,8 +1806,16 @@ async def login(req: LoginRequest, request: Request, response: Response):
 async def register(req: RegisterRequest, request: Request, response: Response):
     ensure_auth_schema()
     settings = _get_auth_settings()
-    if not settings["allow_registration"]:
-        raise HTTPException(status_code=403, detail="Self-registration is currently disabled.")
+    allow_reg, _ = apply_odc_auth_locks(
+        settings["allow_registration"], settings["require_rest_auth"]
+    )
+    if not allow_reg:
+        detail = (
+            "Self-registration is disabled by ODC local-only policy."
+            if is_odc_local_only()
+            else "Self-registration is currently disabled."
+        )
+        raise HTTPException(status_code=403, detail=detail)
 
     username = (req.username or "").strip()
     if not _USERNAME_RE.match(username):
@@ -1882,8 +1928,8 @@ async def verify_token(request: Request):
 
     try:
         account = _resolve_token(token, allow_suspended=True, touch_timestamps=True)
-        if not account:
-            raise HTTPException(status_code=401, detail="Invalid token. Access denied.")
+        if not account or account.get("status") == "disabled":
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
         if account.get("status") == "suspended":
             raise HTTPException(status_code=403, detail="Account is suspended.")
         return {"status": "success", "account": account}
@@ -2120,19 +2166,53 @@ async def update_persona_profile(
     req: PersonaProfileUpdateRequest,
     request: Request,
 ):
-    """Strictly admin-only endpoint to assign persona profile and capabilities."""
+    """Assign persona profile and capabilities (admin-only; trainee also writable by PM with iam:manage_team)."""
     ensure_auth_schema()
     actor = require_authenticated_user(request)
-    if actor.get("role") != "admin":
+    actor_role = (actor.get("role") or "reader").strip().lower()
+    actor_persona = (actor.get("primary_persona") or "").strip().lower()
+    actor_caps = set(actor.get("capabilities") or [])
+    req_persona_raw = (req.primary_persona or "").strip().lower()
+    is_pm_trainee_write = (
+        actor_persona == "pm"
+        and "iam:manage_team" in actor_caps
+        and req_persona_raw == "trainee"
+    )
+    if actor_role != "admin" and not is_pm_trainee_write:
         _record_capability_denial(
             actor,
             request,
             project_id=req.project_id,
             source_id=None,
-            reason="admin_required_for_persona_update",
+            reason=(
+                "auditor_admin_only"
+                if req_persona_raw == "auditor"
+                else "admin_required_for_persona_update"
+            ),
             detail=f"Non-admin '{actor.get('username')}' attempted PUT /auth/personas/{username}.",
         )
-        raise HTTPException(status_code=403, detail="Permission denied: Admin role required.")
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Permission denied: Only admin may assign the 'auditor' persona."
+                if req_persona_raw == "auditor"
+                else "Permission denied: Admin role required."
+            ),
+        )
+
+    if actor_role != "admin" and username == actor.get("username"):
+        _record_capability_denial(
+            actor,
+            request,
+            project_id=req.project_id,
+            source_id=None,
+            reason="self_persona_update_denied",
+            detail=f"PM '{actor.get('username')}' attempted self persona update.",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: PM cannot modify their own persona profile.",
+        )
 
     target_acct = _load_account_row_by_username(username)
     if not target_acct:
@@ -2140,6 +2220,62 @@ async def update_persona_profile(
 
     base_role = (target_acct.get("role") or "reader").strip().lower()
     existing_prof = _load_persona_profile_row(username)
+    if actor_role != "admin":
+        if base_role == "admin":
+            _record_capability_denial(
+                actor,
+                request,
+                project_id=req.project_id,
+                source_id=None,
+                reason="role_escalation_denied",
+                detail=f"PM '{actor.get('username')}' attempted to modify admin account '{username}'.",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: PM cannot modify admin accounts.",
+            )
+        existing_preset = (target_acct.get("role_preset") or "").strip().lower()
+        if not existing_preset:
+            existing_preset = (
+                (existing_prof.get("primary_persona") or "").strip().lower()
+                if existing_prof
+                else ("client" if base_role == "reader" else "developer")
+            )
+        if existing_preset not in PM_ASSIGNABLE_PRESETS:
+            _record_capability_denial(
+                actor,
+                request,
+                project_id=req.project_id,
+                source_id=None,
+                reason="role_escalation_denied",
+                detail=f"PM '{actor.get('username')}' attempted to overwrite preset '{existing_preset}'.",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: PM cannot modify persona preset '{existing_preset}'.",
+            )
+        actor_projects = {
+            p.strip()
+            for p in str(actor.get("allowed_projects") or "").split(",")
+            if p.strip()
+        }
+        target_projects = {
+            p.strip()
+            for p in str(target_acct.get("allowed_projects") or "").split(",")
+            if p.strip()
+        }
+        try:
+            validate_pm_target_scope(actor_projects, target_projects, strict_subset=True)
+        except PolicyViolation as exc:
+            _record_capability_denial(
+                actor,
+                request,
+                project_id=req.project_id,
+                source_id=None,
+                reason=exc.code,
+                detail=exc.detail,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     fields_set = getattr(req, "model_fields_set", set())
 
     if req.primary_persona is not None:
@@ -2193,6 +2329,20 @@ async def update_persona_profile(
     else:
         allowed_personas = [primary_persona]
 
+    if actor_role != "admin" and any(p != "trainee" for p in allowed_personas):
+        _record_capability_denial(
+            actor,
+            request,
+            project_id=req.project_id,
+            source_id=None,
+            reason="role_escalation_denied",
+            detail=f"PM '{actor.get('username')}' attempted non-trainee allowed_personas {allowed_personas}.",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: PM may only assign the 'trainee' persona.",
+        )
+
     raw_caps_provided = (
         "capabilities" in fields_set
         or "capabilities_json" in fields_set
@@ -2211,6 +2361,19 @@ async def update_persona_profile(
                 status_code=400,
                 detail="Capability 'portal:only' is strictly reserved for the 'client' persona.",
             )
+        if actor_role != "admin" and any(c not in _TRAINEE_ALLOWED_CAPABILITIES for c in capabilities):
+            _record_capability_denial(
+                actor,
+                request,
+                project_id=req.project_id,
+                source_id=None,
+                reason="role_escalation_denied",
+                detail=f"PM '{actor.get('username')}' attempted disallowed trainee capabilities.",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: PM cannot assign capabilities outside the trainee allowlist.",
+            )
     elif existing_prof and req.primary_persona is None:
         capabilities = _safe_json_list(existing_prof.get("capabilities_json"))
         if not capabilities:
@@ -2221,7 +2384,7 @@ async def update_persona_profile(
     capabilities = _clamp_persona_capabilities(
         capabilities,
         primary_persona=primary_persona,
-        effective_role=base_role,
+        effective_role="reader" if actor_role != "admin" else base_role,
     )
 
     if req.default_route is not None and req.default_route.strip():
@@ -2626,7 +2789,8 @@ async def list_accounts(request: Request = None, mask_tokens: bool = Query(defau
             SELECT
                 username, token, role, allowed_tools, allowed_projects,
                 email, display_name, password_hash, status,
-                failed_login_count, locked_until, last_login_at, created_at, updated_at
+                failed_login_count, locked_until, last_login_at, created_at, updated_at,
+                managed_by, role_preset, primary_project_id
             FROM mcp_accounts
             ORDER BY username ASC
             """
@@ -2666,6 +2830,9 @@ async def list_accounts(request: Request = None, mask_tokens: bool = Query(defau
                     "allowed_personas": persona_info["allowed_personas"],
                     "capabilities": persona_info["capabilities"],
                     "default_route": persona_info["default_route"],
+                    "role_preset": r.get("role_preset"),
+                    "managed_by": r.get("managed_by"),
+                    "primary_project_id": r.get("primary_project_id"),
                     "failed_login_count": int(r.get("failed_login_count") or 0),
                     "locked_until": int(r.get("locked_until") or 0),
                     "last_login_at": r.get("last_login_at"),
@@ -2699,8 +2866,11 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
     req_status: Optional[str] = None
     if req.status is not None:
         req_status = req.status.strip().lower()
-        if req_status not in ("active", "suspended"):
-            raise HTTPException(status_code=400, detail="Invalid status. Must be 'active' or 'suspended'.")
+        if req_status not in ("active", "suspended", "disabled"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid status. Must be 'active', 'suspended', or 'disabled'.",
+            )
 
     new_pw_hash: Optional[str] = None
     if req.password is not None and req.password != "":
@@ -2723,17 +2893,42 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
             else:
                 display_name = existing.get("display_name")
 
-            status = req_status if req_status is not None else ((existing.get("status") or "active").strip().lower())
+            prev_status = (existing.get("status") or "active").strip().lower()
+            status = req_status if req_status is not None else prev_status
+            if prev_status == "disabled" and status != "disabled":
+                if not actor or actor.get("role") != "admin":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Permission denied: Only admin may reactivate a disabled account.",
+                    )
             if (
                 existing.get("role") == "admin"
-                and (existing.get("status") or "active").strip().lower() == "active"
-                and (role != "admin" or status == "suspended")
+                and prev_status == "active"
+                and (role != "admin" or status in ("suspended", "disabled"))
                 and _count_other_active_admins(username) == 0
             ):
                 raise HTTPException(
                     status_code=400,
-                    detail="Cannot demote or suspend the last active admin account.",
+                    detail="Cannot demote, suspend, or disable the last active admin account.",
                 )
+
+            if status == "disabled":
+                if prev_status == "disabled" and str(token).startswith("__revoked__"):
+                    disabled_at = existing.get("disabled_at") or ts
+                    disabled_by = existing.get("disabled_by") or (actor or {}).get("username")
+                else:
+                    token = f"__revoked__{secrets.token_hex(24)}"
+                    disabled_at = ts
+                    disabled_by = (actor or {}).get("username")
+                disabled_reason = existing.get("disabled_reason")
+            elif prev_status == "disabled" and status == "active":
+                disabled_at = None
+                disabled_by = None
+                disabled_reason = None
+            else:
+                disabled_at = existing.get("disabled_at")
+                disabled_by = existing.get("disabled_by")
+                disabled_reason = existing.get("disabled_reason")
 
             allowed_tools = (
                 (req.allowed_tools or "*")
@@ -2750,7 +2945,8 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
                 """
                 UPDATE mcp_accounts
                 SET token = ?, role = ?, allowed_tools = ?, allowed_projects = ?,
-                    email = ?, display_name = ?, password_hash = ?, status = ?, updated_at = ?
+                    email = ?, display_name = ?, password_hash = ?, status = ?,
+                    disabled_at = ?, disabled_by = ?, disabled_reason = ?, updated_at = ?
                 WHERE username = ?
                 """,
                 (
@@ -2762,29 +2958,44 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
                     display_name,
                     password_hash,
                     status,
+                    disabled_at,
+                    disabled_by,
+                    disabled_reason,
                     ts,
                     username,
                 ),
             )
-            if status == "suspended":
+            if status in ("suspended", "disabled"):
                 db.execute(
                     "UPDATE auth_sessions SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
                     (ts, username),
                 )
+            if status == "disabled":
+                db.execute(
+                    "UPDATE auth_api_keys SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
+                    (ts, username),
+                )
         else:
-            token = (req.token or "").strip() or f"pb_tok_{secrets.token_hex(12)}"
             status = req_status or "active"
+            token = (
+                f"__revoked__{secrets.token_hex(24)}"
+                if status == "disabled"
+                else ((req.token or "").strip() or f"pb_tok_{secrets.token_hex(12)}")
+            )
             allowed_tools = (req.allowed_tools or "*").strip() or "*"
             allowed_projects = (req.allowed_projects or "*").strip() or "*"
             display_name = (req.display_name or "").strip() or None
+            disabled_at = ts if status == "disabled" else None
+            disabled_by = (actor or {}).get("username") if status == "disabled" else None
 
             db.execute(
                 """
                 INSERT INTO mcp_accounts (
                     username, token, role, allowed_tools, allowed_projects,
                     email, display_name, password_hash, status,
-                    failed_login_count, locked_until, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    failed_login_count, locked_until, disabled_at, disabled_by,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
                 """,
                 (
                     username,
@@ -2796,6 +3007,8 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
                     display_name,
                     new_pw_hash,
                     status,
+                    disabled_at,
+                    disabled_by,
                     ts,
                     ts,
                 ),
@@ -2860,35 +3073,70 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
 async def update_account_status(username: str, req: AccountStatusRequest, request: Request = None):
     actor = _enforce_rest_auth_if_configured(request)
     new_status = (req.status or "").strip().lower()
-    if new_status not in ("active", "suspended"):
-        raise HTTPException(status_code=400, detail="Invalid status. Must be 'active' or 'suspended'.")
+    if new_status not in ("active", "suspended", "disabled"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid status. Must be 'active', 'suspended', or 'disabled'.",
+        )
 
     existing = _load_account_row_by_username(username)
     if not existing:
         raise HTTPException(status_code=404, detail=f"Account '{username}' not found.")
 
+    prev_status = (existing.get("status") or "active").strip().lower()
+    if prev_status == "disabled" and new_status != "disabled":
+        if not actor or actor.get("role") != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Only admin may reactivate a disabled account.",
+            )
+
     now = int(time.time())
-    if new_status == "suspended":
+    if new_status in ("suspended", "disabled"):
         if (
             existing.get("role") == "admin"
-            and (existing.get("status") or "active").strip().lower() == "active"
+            and prev_status == "active"
             and _count_other_active_admins(username) == 0
         ):
-            raise HTTPException(status_code=400, detail="Cannot suspend the last active admin account.")
+            action = "suspend" if new_status == "suspended" else "disable"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot {action} the last active admin account.",
+            )
 
-        db.execute(
-            "UPDATE mcp_accounts SET status = 'suspended', updated_at = ? WHERE username = ?",
-            (now, username),
-        )
-        db.execute(
-            "UPDATE auth_sessions SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
-            (now, username),
-        )
+        if new_status == "suspended":
+            db.execute(
+                "UPDATE mcp_accounts SET status = 'suspended', updated_at = ? WHERE username = ?",
+                (now, username),
+            )
+            db.execute(
+                "UPDATE auth_sessions SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
+                (now, username),
+            )
+        else:
+            revoked_tok = f"__revoked__{secrets.token_hex(24)}"
+            db.execute(
+                """
+                UPDATE mcp_accounts
+                SET status = 'disabled', token = ?, disabled_at = ?, disabled_by = ?, updated_at = ?
+                WHERE username = ?
+                """,
+                (revoked_tok, now, (actor or {}).get("username"), now, username),
+            )
+            db.execute(
+                "UPDATE auth_sessions SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
+                (now, username),
+            )
+            db.execute(
+                "UPDATE auth_api_keys SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL",
+                (now, username),
+            )
     else:
         db.execute(
             """
             UPDATE mcp_accounts
-            SET status = 'active', failed_login_count = 0, locked_until = 0, updated_at = ?
+            SET status = 'active', failed_login_count = 0, locked_until = 0,
+                disabled_at = NULL, disabled_by = NULL, disabled_reason = NULL, updated_at = ?
             WHERE username = ?
             """,
             (now, username),
@@ -2904,6 +3152,69 @@ async def update_account_status(username: str, req: AccountStatusRequest, reques
         details={"status": new_status},
     )
     return {"status": "success", "username": username, "account_status": new_status}
+
+
+@router.post("/accounts/{username}/offboard")
+async def offboard_account(
+    username: str,
+    request: Request,
+    req: Optional[OffboardAccountRequest] = None,
+):
+    """Admin-only 1-Click Offboarding Kill Switch (INV-05)."""
+    ensure_auth_schema()
+    actor = require_authenticated_user(request)
+    if actor.get("role") != "admin":
+        _record_capability_denial(
+            actor,
+            request,
+            project_id=None,
+            source_id=None,
+            reason="admin_required_for_offboard",
+            detail=f"Non-admin '{actor.get('username')}' attempted POST /auth/accounts/{username}/offboard.",
+        )
+        raise HTTPException(status_code=403, detail="Permission denied: Admin role required.")
+
+    if is_odc_local_only() and actor.get("has_default_token"):
+        detail = (
+            "Permission denied: Default seed token cannot be used for offboarding "
+            "while ODC local-only mode is active. Rotate the admin token first."
+        )
+        _record_capability_denial(
+            actor,
+            request,
+            project_id=None,
+            source_id=None,
+            reason="default_seed_token_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    from ...gateway.offboarding import offboard_user
+
+    actor_projects = {
+        p.strip()
+        for p in str(actor.get("allowed_projects") or "").split(",")
+        if p.strip()
+    }
+    try:
+        counts = offboard_user(
+            username,
+            actor_username=actor.get("username") or "",
+            actor_role=actor.get("role") or "admin",
+            actor_persona=actor.get("primary_persona") or "admin",
+            actor_projects=actor_projects,
+            reason=(req.reason if req is not None else ""),
+            is_admin=True,
+        )
+    except PolicyViolation as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return {
+        "status": "success",
+        "username": username,
+        "account_status": "disabled",
+        **counts,
+    }
 
 
 @router.post("/accounts/{username}/rotate-token")
@@ -3052,14 +3363,41 @@ async def get_auth_settings_endpoint(request: Request = None):
 @router.put("/settings")
 async def update_auth_settings_endpoint(req: AuthSettingsUpdateRequest, request: Request = None):
     actor = _enforce_rest_auth_if_configured(request)
+    if is_odc_local_only():
+        if req.allow_registration is True:
+            _log_audit(
+                "auth_settings_blocked",
+                "denied",
+                actor_username=(actor or {}).get("username"),
+                request=request,
+                details={"reason": "odc_local_only", "field": "allow_registration"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot enable self-registration while ODC local-only mode is active.",
+            )
+        if req.require_rest_auth is False:
+            _log_audit(
+                "auth_settings_blocked",
+                "denied",
+                actor_username=(actor or {}).get("username"),
+                request=request,
+                details={"reason": "odc_local_only", "field": "require_rest_auth"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot disable REST authentication while ODC local-only mode is active.",
+            )
+
     now = int(time.time())
     updates: Dict[str, str] = {}
 
     if req.allow_registration is not None:
-        val_str = "true" if req.allow_registration else "false"
+        locked_allow, _ = apply_odc_auth_locks(req.allow_registration, True)
+        val_str = "true" if locked_allow else "false"
         updates["allow_registration"] = val_str
         os.environ["PB_ALLOW_REGISTRATION"] = val_str
-        env.allow_registration = bool(req.allow_registration)
+        env.allow_registration = locked_allow
 
     if req.default_signup_role is not None:
         role_val = req.default_signup_role.strip().lower()
@@ -3081,10 +3419,11 @@ async def update_auth_settings_endpoint(req: AuthSettingsUpdateRequest, request:
         env.session_ttl_hours = ttl_val
 
     if req.require_rest_auth is not None:
-        req_str = "true" if req.require_rest_auth else "false"
+        _, locked_req = apply_odc_auth_locks(False, req.require_rest_auth)
+        req_str = "true" if locked_req else "false"
         updates["require_rest_auth"] = req_str
         os.environ["PB_REQUIRE_REST_AUTH"] = req_str
-        env.require_rest_auth = bool(req.require_rest_auth)
+        env.require_rest_auth = locked_req
 
     for key, val in updates.items():
         db.execute(

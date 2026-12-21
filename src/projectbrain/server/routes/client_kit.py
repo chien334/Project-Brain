@@ -13,8 +13,21 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
+
+from ...graphify_engine.mistake_consolidator import (
+    MAX_REPORT_BATCH_SIZE,
+    ingest_mistake_report,
+)
+from . import auth
+from .learning import (
+    MistakeReportIngestRequest,
+    _is_portal_client,
+    _map_learning_exception,
+    _require_non_empty_project_id,
+    _validate_item_source_access,
+)
 
 router = APIRouter(tags=["client-kit"])
 
@@ -544,3 +557,55 @@ async def download_mcp_stdio_proxy() -> PlainTextResponse:
         media_type="text/x-python; charset=utf-8",
         headers={"Content-Disposition": 'inline; filename="mcp_proxy.py"'},
     )
+
+
+@router.post("/client-kit/reports/ingest")
+async def ingest_client_kit_mistake_report(
+    req: MistakeReportIngestRequest,
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Authenticated project-scoped mistake report ingest for client-kit / coding-agent workflows.
+
+    Explicitly fails closed (401) when unauthenticated and rejects `portal:only` / `client`
+    accounts (403). Forces `source_surface="mcp_tool"` and enforces batch cap `<= 50` (400).
+    """
+    try:
+        eff_project_id = req.project_id or project_id
+        account = auth._require_capability(
+            request,
+            min_role="collaborator",
+            capability="learning:submit_feedback",
+            project_id=eff_project_id,
+            source_id=req.source_id,
+            require_auth=True,
+        )
+        if _is_portal_client(account):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Client/portal accounts cannot ingest mistake reports.",
+            )
+        proj = _require_non_empty_project_id(eff_project_id)
+        if req.items is not None and len(req.items) > MAX_REPORT_BATCH_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Report batch size {len(req.items)} exceeds maximum allowed ({MAX_REPORT_BATCH_SIZE})",
+            )
+        _validate_item_source_access(request, account, proj, req.items)
+
+        actor_username = str((account or {}).get("username") or "collaborator").strip() or "collaborator"
+        actor_persona = str((account or {}).get("primary_persona") or "developer").strip().lower() or "developer"
+        actor_role = str((account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
+
+        return ingest_mistake_report(
+            proj,
+            req.model_dump(),
+            actor_username=actor_username,
+            actor_persona=actor_persona,
+            actor_role=actor_role,
+        )
+    except Exception as exc:
+        mapped = _map_learning_exception(exc, "ingest_client_kit_mistake_report")
+        if isinstance(mapped, Response):
+            return mapped
+        raise mapped from exc

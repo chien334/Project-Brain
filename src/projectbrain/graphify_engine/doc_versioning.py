@@ -2722,43 +2722,43 @@ def _fetch_shared_docs_for_project(
     return shared_rows
 
 
-def list_documents(
-    project_id: str,
-    branch: Optional[str] = None,
-    status: str = "active",
-    source_id: Optional[str] = None,
-    include_shared: bool = True,
-    approval_status: Optional[str] = None,
-    doc_role: Optional[str] = None,
-    tag: Optional[str] = None,
-    folder_path: Optional[str] = None,
-    language: Optional[str] = None,
-    q_filter: Optional[str] = None,
-    approved_only: bool = False,
-) -> List[Dict[str, Any]]:
-    """List documents registered in `document_versions` with strict `source_id` isolation & DMS v2 filters."""
-    ensure_doc_versioning_tables()
-    raw_proj = (project_id or "default").strip() or "default"
-    arg_src = str(source_id).strip() or None if source_id is not None else None
-    parsed_proj, parsed_src, parsed_br = parse_tenant_spec(
-        raw_proj,
-        default_branch=branch or _effective_root_branch(),
-        default_source=arg_src,
-    )
-    if arg_src is not None and "@" not in raw_proj:
-        parsed_src = arg_src
+def _discover_child_source_ids(target_proj: str) -> List[str]:
+    """Discover registered/provisioned child `source_id`s for `target_proj` (excluding root/shared)."""
+    discovered: Set[str] = set()
+    try:
+        for src_meta in tenant_manager.list_project_sources(target_proj) or []:
+            sid = str(src_meta.get("source_id") or "").strip()
+            if sid and sid not in ("__default__", "__shared__"):
+                discovered.add(sid)
+    except Exception:
+        pass
+    try:
+        if tenant_manager._master_table_exists("master_source_branches"):
+            sb_rows = tenant_manager._master_fetchall(
+                "SELECT DISTINCT source_id FROM master_source_branches WHERE project_id = ?",
+                (target_proj,),
+            )
+            for sb in sb_rows or []:
+                sid = str(sb.get("source_id") or "").strip()
+                if sid and sid not in ("__default__", "__shared__"):
+                    discovered.add(sid)
+    except Exception:
+        pass
+    return sorted(discovered)
 
-    target_proj = parsed_proj
-    eff_branch = branch if branch is not None else (parsed_br if ":" in raw_proj else None)
-    eff_source = parsed_src.strip() if parsed_src and str(parsed_src).strip() else None
+
+def _fetch_single_source_docs(
+    target_proj: str,
+    eff_branch: Optional[str],
+    status: str,
+    eff_source: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Fetch `document_versions` rows for `pb_root` (`eff_source=None`/`__default__`) or a single child source."""
     is_child_src = bool(eff_source and eff_source not in ("__default__", "__shared__"))
     ctx_src = _ctx_source_arg(eff_source)
-    explicit_default_only = bool(eff_source == "__default__" and not include_shared)
-
     source_rows: List[Dict[str, Any]] = []
-    if eff_source == "__shared__":
-        source_rows = _fetch_shared_docs_for_project(target_proj, eff_branch, status)
-    elif eff_branch:
+
+    if eff_branch:
         clauses = ["project_id=?", "branch=?"]
         params: List[Any] = [target_proj, eff_branch]
         if eff_source:
@@ -2852,11 +2852,19 @@ def list_documents(
             if not is_child_src:
                 with tenant_context(None):
                     source_rows = [
-                        _tag_doc_row(r, default_source=eff_source or "__default__", default_scope="source")
+                        _tag_doc_row(
+                            r,
+                            default_source=eff_source or "__default__",
+                            default_scope="source",
+                        )
                         for r in db.fetchall(sql, tuple(params))
                     ]
         else:
             for br in registered_branches:
+                if is_child_src and not tenant_manager.has_branch(
+                    target_proj, br, source_id=ctx_src
+                ):
+                    continue
                 with tenant_context(target_proj, br, source_id=ctx_src):
                     for r in db.fetchall(sql, tuple(params)):
                         source_rows.append(
@@ -2866,6 +2874,71 @@ def list_documents(
                                 default_scope="source",
                             )
                         )
+    return source_rows
+
+
+def list_documents(
+    project_id: str,
+    branch: Optional[str] = None,
+    status: str = "active",
+    source_id: Optional[str] = None,
+    include_shared: bool = True,
+    approval_status: Optional[str] = None,
+    doc_role: Optional[str] = None,
+    tag: Optional[str] = None,
+    folder_path: Optional[str] = None,
+    language: Optional[str] = None,
+    q_filter: Optional[str] = None,
+    approved_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """List documents registered in `document_versions` with strict `source_id` isolation & DMS v2 filters."""
+    ensure_doc_versioning_tables()
+    raw_proj = (project_id or "default").strip() or "default"
+    arg_src = str(source_id).strip() or None if source_id is not None else None
+    if arg_src is not None and arg_src.lower() in ("all", "*"):
+        arg_src = None
+    parsed_proj, parsed_src, parsed_br = parse_tenant_spec(
+        raw_proj,
+        default_branch=branch or _effective_root_branch(),
+        default_source=arg_src,
+    )
+    if arg_src is not None and "@" not in raw_proj:
+        parsed_src = arg_src
+
+    target_proj = parsed_proj
+    eff_branch = branch if branch is not None else (parsed_br if ":" in raw_proj else None)
+    eff_source = parsed_src.strip() if parsed_src and str(parsed_src).strip() else None
+    if eff_source is not None and eff_source.lower() in ("all", "*"):
+        eff_source = None
+    is_child_src = bool(eff_source and eff_source not in ("__default__", "__shared__"))
+    explicit_default_only = bool(eff_source == "__default__" and not include_shared)
+
+    source_rows: List[Dict[str, Any]] = []
+    if eff_source == "__shared__":
+        source_rows = _fetch_shared_docs_for_project(target_proj, eff_branch, status)
+    elif eff_source is not None:
+        source_rows = _fetch_single_source_docs(
+            target_proj, eff_branch, status, eff_source
+        )
+    else:
+        # "All Sources" mode: collect root/shared docs + all registered child sources
+        source_rows = _fetch_single_source_docs(
+            target_proj, eff_branch, status, None
+        )
+        for child_sid in _discover_child_source_ids(target_proj):
+            try:
+                source_rows.extend(
+                    _fetch_single_source_docs(
+                        target_proj, eff_branch, status, child_sid
+                    )
+                )
+            except Exception as exc:
+                logger.debug(
+                    "list_documents skipped child source %s@%s: %s",
+                    target_proj,
+                    child_sid,
+                    exc,
+                )
 
     if (not include_shared or explicit_default_only) and eff_source != "__shared__":
         source_rows = [
@@ -2874,8 +2947,8 @@ def list_documents(
             if r.get("scope") != "project_shared" and r.get("source_id") != "__shared__"
         ]
     elif include_shared and eff_source != "__shared__":
-        # For child sources or explicit __default__ with include_shared=True, merge shared docs
-        if is_child_src or eff_source == "__default__":
+        # Merge project_shared docs for child sources, explicit __default__, and All Sources mode
+        if is_child_src or eff_source in (None, "__default__"):
             source_rows.extend(_fetch_shared_docs_for_project(target_proj, eff_branch, status))
 
     merged: List[Dict[str, Any]] = []

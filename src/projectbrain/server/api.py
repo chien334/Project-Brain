@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+import asyncio
 import importlib
 import json
 import logging
@@ -17,7 +18,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from ..core.config import env
-from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit
+from ..gateway.proxy import retention_purge_loop
+from ..gateway.schema import ensure_gateway_schema
+from ..gateway.upstream_pool import registry as upstream_registry
+from ..graphify_engine.mistake_consolidator import (
+    ensure_mistake_signal_observer_registered,
+    mistake_consolidation_loop,
+)
+from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway
 from .routes.auth import (
     get_current_request_auth_context,
     request_allowed_projects_ctx,
@@ -114,6 +122,7 @@ _READ_ONLY_POST_ROUTES = {
     "/graphify/hybrid-query",
     "/graphify/local-diff",
     "/pm/search",
+    "/pm/search/stream",
     "/v3/script-cache/lookup",
     "/v3/planner/test-dag",
     "/v3/oracle/context",
@@ -129,6 +138,10 @@ _PROTECTED_REST_PREFIXES = (
     "/kb",
     "/sources",
     "/pm",
+    "/pm/team",
+    "/pm/projects",
+    "/admin/gateway",
+    "/audit",
     "/plugins",
     "/v3",
     "/dms",
@@ -137,6 +150,7 @@ _PROTECTED_REST_PREFIXES = (
     "/portal",
     "/learning",
     "/notifications",
+    "/client-kit/reports",
 )
 
 _PROJECT_SCOPED_PREFIXES = (
@@ -152,6 +166,7 @@ _PROJECT_SCOPED_PREFIXES = (
     "/learning",
     "/notifications",
     "/v3",
+    "/client-kit/reports",
 )
 
 _CLIENT_ALLOWED_GET_EXACT = frozenset(
@@ -163,6 +178,7 @@ _CLIENT_ALLOWED_GET_EXACT = frozenset(
         "/sources/documents",
         "/learning/rules",
         "/learning/feedback",
+        "/learning/pitfalls-page",
         "/dms/my-accessible-docs",
         "/dms/working-sets",
     }
@@ -223,6 +239,7 @@ _V31_OPTIONAL_ROUTER_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("qa_uat", "/qa", "qa"),
     ("learning", "/learning", "learning"),
     ("portal", "/portal", "portal"),
+    ("onboarding_hub", "", "onboarding"),
 )
 
 
@@ -1040,6 +1057,8 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         auth.init_auth_system()
+        ensure_gateway_schema()
+        upstream_registry.reload_from_db()
         try:
             from ..ai.runtime_settings import sync_ai_settings_from_db
 
@@ -1054,15 +1073,28 @@ def create_app() -> FastAPI:
             mcp_state["session_manager"] = refreshed["session_manager"]
             session_mgr = mcp_state["session_manager"]
 
+        ensure_mistake_signal_observer_registered()
+
         logger.info(
             f"ProjectBrain Server running (database: {_redact_database_url(getattr(env, 'database_url', None))})"
         )
 
-        if session_mgr is not None and hasattr(session_mgr, "run"):
-            async with session_mgr.run():
+        purge_task = asyncio.create_task(retention_purge_loop())
+        consolidate_task = asyncio.create_task(mistake_consolidation_loop())
+        try:
+            if session_mgr is not None and hasattr(session_mgr, "run"):
+                async with session_mgr.run():
+                    yield
+            else:
                 yield
-        else:
-            yield
+        finally:
+            purge_task.cancel()
+            consolidate_task.cancel()
+            for task in (purge_task, consolidate_task):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(title="ProjectBrain API", version="1.2.2", lifespan=lifespan)
 
@@ -1134,7 +1166,16 @@ def create_app() -> FastAPI:
             or path.startswith("/dashboard")
             or path.startswith("/mcp")
             or normalized_path == "/client-kit"
-            or path.startswith("/client-kit/")
+            or (
+                path.startswith("/client-kit/")
+                and not (
+                    normalized_path == "/client-kit/reports"
+                    or path.startswith("/client-kit/reports/")
+                )
+            )
+            or path.startswith("/oauth/")
+            or normalized_path == "/device"
+            or path.startswith("/device/")
         ):
             return await call_next(request)
 
@@ -1163,6 +1204,8 @@ def create_app() -> FastAPI:
             or path.startswith("/memory/mcp/")
             or is_admin_plugin_route
             or is_admin_ai_settings_route
+            or normalized_path == "/admin/gateway"
+            or path.startswith("/admin/gateway/")
         )
         is_docs_subpath = (
             (path.startswith("/docs/") and normalized_path != "/docs/oauth2-redirect")
@@ -1377,6 +1420,14 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
+        path = request.url.path
+        normalized_path = path.rstrip("/") or "/"
+        if (
+            path.startswith("/oauth/")
+            or normalized_path == "/device"
+            or path.startswith("/device/")
+        ):
+            return await call_next(request)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -1396,8 +1447,12 @@ def create_app() -> FastAPI:
     # bypass BaseHTTPMiddleware completely (fixing Starlette StreamingResponse crashes).
     app.add_middleware(_McpAsgiMiddleware, mcp_state=mcp_state)
 
+    # Pure-ASGI middleware added AFTER _McpAsgiMiddleware (outside all BaseHTTPMiddleware
+    # layers) so /v1/* bypasses rest_auth_middleware and streams SSE without buffering.
+    app.add_middleware(gateway_v1._GatewayAsgiMiddleware)
+
     # Pure-ASGI CORSMiddleware added LAST so it is OUTERMOST and handles preflight +
-    # CORS headers (including Mcp-Session-Id) for both MCP transports and REST routes.
+    # CORS headers (including Mcp-Session-Id and Retry-After) for all transports and routes.
     cors_origins = _resolve_cors_origins()
     app.add_middleware(
         CORSMiddleware,
@@ -1405,7 +1460,7 @@ def create_app() -> FastAPI:
         allow_credentials=("*" not in cors_origins),
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id"],
+        expose_headers=["Mcp-Session-Id", "Retry-After"],
     )
 
     app.include_router(health.router)
@@ -1420,6 +1475,10 @@ def create_app() -> FastAPI:
     app.include_router(kb.router)
     app.include_router(plugins_v3.router)
     app.include_router(pm.router, prefix="/pm", tags=["pm"])
+    app.include_router(oauth_broker.router)
+    app.include_router(pm_team.router)
+    app.include_router(admin_gateway.router)
+    app.include_router(admin_gateway.audit_router)
     app.include_router(client_kit.router)
     mounted_v31 = _include_optional_v31_routers(app)
     if mounted_v31:

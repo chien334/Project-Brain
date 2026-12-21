@@ -18,6 +18,8 @@ from . import auth
 from ...core.config import env
 from ...core.db import db
 from ...core.tenant_manager import is_multi_db_enabled
+from ...gateway.config import is_odc_local_only
+from ...gateway.validators import UpstreamURLValidationError, validate_internal_upstream_url
 from ...graphify_engine.models import GraphDelta, GraphEdge, GraphNode
 from ...graphify_engine.store import (
     GraphStore,
@@ -1330,6 +1332,58 @@ def _extract_tracker_project_secret(
     return None
 
 
+def _enforce_odc_tracker_url(
+    tracker_plugin: Any,
+    eff_cfg: Optional[Dict[str, Any]],
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    project_id: Optional[str] = None,
+    request: Optional[Request] = None,
+    action: str = "tracker",
+) -> None:
+    """Block public/cloud tracker URLs when PB_ODC_LOCAL_ONLY is active (INV-10.4)."""
+    if not is_odc_local_only():
+        return
+    cfg = eff_cfg if isinstance(eff_cfg, dict) else {}
+    default_url = str(getattr(tracker_plugin, "default_base_url", "") or "").strip()
+    urls_to_check: List[str] = [str(cfg.get("base_url") or default_url or "").strip()]
+    for key in ("webhook_url", "endpoint_url", "api_url"):
+        extra = str(cfg.get(key) or "").strip()
+        if extra:
+            urls_to_check.append(extra)
+    if isinstance(payload, dict):
+        for key in ("base_url", "webhook_url", "endpoint_url", "api_url"):
+            extra = str(payload.get(key) or "").strip()
+            if extra:
+                urls_to_check.append(extra)
+
+    pid = getattr(getattr(tracker_plugin, "metadata", None), "plugin_id", action)
+    for candidate_url in urls_to_check:
+        try:
+            validate_internal_upstream_url(
+                candidate_url,
+                local_only=True,
+                resolve_dns=True,
+            )
+        except UpstreamURLValidationError as exc:
+            auth._log_audit(
+                "external_connector_blocked",
+                "denied",
+                request=request,
+                details={
+                    "connector": str(pid),
+                    "action": action,
+                    "project_id": project_id,
+                    "code": exc.code,
+                    "policy": "PB_ODC_LOCAL_ONLY",
+                },
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Tracker URL blocked by PB_ODC_LOCAL_ONLY policy ({exc.code}): {exc}",
+            ) from exc
+
+
 @router.post("/v3/webhooks/tracker/{provider}")
 async def v3_tracker_webhook_ingest(provider: str, request: Request):
     """Verify per-project HMAC-SHA256 + 300s skew/nonce webhook and sync resolved tickets to UAT."""
@@ -1361,6 +1415,15 @@ async def v3_tracker_webhook_ingest(provider: str, request: Request):
     reg = _get_registry_and_bind_db(project_id=effective_project_id)
     tracker_plugin = _resolve_tracker_plugin(reg, provider, effective_project_id)
     pid = tracker_plugin.metadata.plugin_id
+    eff_cfg = reg.get_effective_config(pid, project_id=effective_project_id)
+    _enforce_odc_tracker_url(
+        tracker_plugin,
+        eff_cfg,
+        payload=payload,
+        project_id=effective_project_id,
+        request=request,
+        action="tracker_webhook",
+    )
 
     proj_secret = _extract_tracker_project_secret(reg, pid, effective_project_id)
     if proj_secret is None:
@@ -1410,13 +1473,21 @@ async def v3_tracker_webhook_ingest(provider: str, request: Request):
 
 
 @router.post("/v3/trackers/{tracker_id}/push")
-async def v3_tracker_push(tracker_id: str, req: TrackerPushRequest):
+async def v3_tracker_push(tracker_id: str, req: TrackerPushRequest, request: Request = None):
     """Push a new or updated issue/work package through the configured TrackerBridgePlugin."""
     _check_read_only()
     reg = _get_registry_and_bind_db(project_id=req.project_id)
     tracker_plugin = _resolve_tracker_plugin(reg, tracker_id, req.project_id)
     pid = tracker_plugin.metadata.plugin_id
     eff_cfg = reg.get_effective_config(pid, project_id=req.project_id)
+    _enforce_odc_tracker_url(
+        tracker_plugin,
+        eff_cfg,
+        payload=req.payload,
+        project_id=req.project_id,
+        request=request,
+        action="tracker_push",
+    )
 
     action = (req.action or "create").strip().lower()
     if action == "update":

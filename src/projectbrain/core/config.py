@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Literal, List, Optional, Any
@@ -538,6 +539,198 @@ class EnvConfig:
             if db_sec.get("multi_db_enabled") is not None
             else self._initial_multi_db_env,
             True,
+        )
+
+        # GES ODC Local AI Gateway & OAuth Broker configuration
+        # (projectbrain.toml [odc]/[gateway]/[oauth] & PB_ODC_* / PB_GATEWAY_* / PB_OAUTH_* env vars)
+        odc_sec = self._toml.get("odc", {})
+        if not isinstance(odc_sec, dict):
+            odc_sec = {}
+        gw_sec = self._toml.get("gateway", {})
+        if not isinstance(gw_sec, dict):
+            gw_sec = {}
+        oauth_sec = self._toml.get("oauth", {})
+        if not isinstance(oauth_sec, dict):
+            oauth_sec = {}
+
+        self.odc_local_only: bool = _parse_bool(
+            odc_sec.get("local_only")
+            if odc_sec.get("local_only") is not None
+            else pb_getenv("PB_ODC_LOCAL_ONLY"),
+            False,
+        )
+        if self.odc_local_only:
+            self.allow_registration = False
+            self.require_rest_auth = True
+
+        raw_proj_prefix = (
+            db_sec.get("project_db_prefix")
+            if db_sec.get("project_db_prefix") is not None
+            else pb_getenv("PB_PROJECT_DB_PREFIX")
+        )
+        cand_prefix = str(raw_proj_prefix or "").strip()
+        self.project_db_prefix: str = (
+            cand_prefix
+            if re.fullmatch(r"^[a-z][a-z0-9_]{0,19}_$", cand_prefix)
+            else "pb_proj_"
+        )
+
+        raw_public_base = (
+            gw_sec.get("public_base_url")
+            if gw_sec.get("public_base_url") is not None
+            else pb_getenv("PB_PUBLIC_BASE_URL")
+        )
+        self.public_base_url: str = (
+            str(raw_public_base or "").strip().rstrip("/") or "http://localhost:8080"
+        )
+
+        raw_public_gw = (
+            gw_sec.get("public_gateway_url")
+            if gw_sec.get("public_gateway_url") is not None
+            else pb_getenv("PB_PUBLIC_GATEWAY_URL")
+        )
+        self.public_gateway_url: str = (
+            str(raw_public_gw or "").strip().rstrip("/")
+            or f"{self.public_base_url}/v1"
+        )
+
+        raw_allowed_hosts = (
+            gw_sec.get("allowed_upstream_hosts")
+            if gw_sec.get("allowed_upstream_hosts") is not None
+            else pb_getenv("PB_ALLOWED_UPSTREAM_HOSTS")
+        )
+        self.gateway_allowed_upstream_hosts: List[str] = [
+            h.lower() for h in _parse_plugin_list(raw_allowed_hosts)
+        ]
+
+        self.gateway_block_secrets: bool = _parse_bool(
+            gw_sec.get("block_secrets")
+            if gw_sec.get("block_secrets") is not None
+            else pb_getenv("PB_GATEWAY_BLOCK_SECRETS"),
+            True,
+        )
+
+        raw_audit_mode = str(
+            gw_sec.get("audit_mode")
+            if gw_sec.get("audit_mode") is not None
+            else (pb_getenv("PB_GATEWAY_AUDIT_MODE") or "metadata_only")
+        ).strip().lower()
+        self.gateway_audit_mode: str = (
+            raw_audit_mode
+            if raw_audit_mode in ("metadata_only", "masked_preview")
+            else "metadata_only"
+        )
+
+        self.gateway_audit_preview_chars: int = max(
+            0,
+            min(
+                16384,
+                _parse_int(
+                    gw_sec.get("audit_preview_chars")
+                    if gw_sec.get("audit_preview_chars") is not None
+                    else pb_getenv("PB_GATEWAY_AUDIT_PREVIEW_CHARS"),
+                    2000,
+                ),
+            ),
+        )
+
+        self.gateway_audit_retention_days: int = max(
+            1,
+            min(
+                3650,
+                _parse_int(
+                    gw_sec.get("audit_retention_days")
+                    if gw_sec.get("audit_retention_days") is not None
+                    else pb_getenv("PB_AUDIT_RETENTION_DAYS"),
+                    30,
+                ),
+            ),
+        )
+
+        self.oauth_access_token_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("access_token_ttl_seconds")
+                if oauth_sec.get("access_token_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_ACCESS_TOKEN_TTL_SECONDS"),
+                28800,
+            ),
+        )
+
+        self.oauth_refresh_token_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("refresh_token_ttl_seconds")
+                if oauth_sec.get("refresh_token_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_REFRESH_TOKEN_TTL_SECONDS"),
+                2592000,
+            ),
+        )
+
+        self.oauth_auth_code_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("auth_code_ttl_seconds")
+                if oauth_sec.get("auth_code_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_AUTH_CODE_TTL_SECONDS"),
+                60,
+            ),
+        )
+
+        self.oauth_device_code_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("device_code_ttl_seconds")
+                if oauth_sec.get("device_code_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_DEVICE_CODE_TTL_SECONDS"),
+                600,
+            ),
+        )
+
+        self.oauth_device_poll_interval_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("device_poll_interval_seconds")
+                if oauth_sec.get("device_poll_interval_seconds") is not None
+                else pb_getenv("PB_OAUTH_DEVICE_POLL_INTERVAL_SECONDS"),
+                5,
+            ),
+        )
+
+        self.oauth_allow_device_flow: bool = _parse_bool(
+            oauth_sec.get("allow_device_flow")
+            if oauth_sec.get("allow_device_flow") is not None
+            else pb_getenv("PB_OAUTH_ALLOW_DEVICE_FLOW"),
+            True,
+        )
+
+        raw_email_domain = (
+            oauth_sec.get("fallback_email_domain")
+            if oauth_sec.get("fallback_email_domain") is not None
+            else pb_getenv("PB_OAUTH_FALLBACK_EMAIL_DOMAIN")
+        )
+        self.oauth_fallback_email_domain: str = (
+            str(raw_email_domain or "").strip() or "odc.local"
+        )
+
+        self.oauth_rate_limit_ip_max: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("rate_limit_ip_max")
+                if oauth_sec.get("rate_limit_ip_max") is not None
+                else pb_getenv("PB_OAUTH_RATE_LIMIT_IP_MAX"),
+                20,
+            ),
+        )
+
+        self.oauth_rate_limit_user_max: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("rate_limit_user_max")
+                if oauth_sec.get("rate_limit_user_max") is not None
+                else pb_getenv("PB_OAUTH_RATE_LIMIT_USER_MAX"),
+                10,
+            ),
         )
         
     @property
