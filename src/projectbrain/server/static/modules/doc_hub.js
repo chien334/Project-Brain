@@ -33,6 +33,210 @@ const LANGUAGES = [
 const esc = (v) => PBWorkbench.escapeHTML(v);
 const DH_STYLE_ID = 'docHubUxStyles';
 
+function getBridgeActiveProject() {
+    try {
+        if (typeof window !== 'undefined' && window.PBWorkbench && typeof window.PBWorkbench.getActiveProject === 'function') {
+            const raw = window.PBWorkbench.getActiveProject();
+            if (typeof raw === 'string') return raw.trim();
+            if (raw && typeof raw === 'object') {
+                const pid = raw.projectId || raw.baseProject || raw.id || '';
+                return String(pid || '').trim();
+            }
+        }
+    } catch (_) {
+        // Ignore bridge errors.
+    }
+    return '';
+}
+
+function resolveDocHubProjectId(ctx = {}, searchParams = null) {
+    let params = searchParams;
+    if (!params && typeof window !== 'undefined' && window.location) {
+        try {
+            params = new URLSearchParams(window.location.search);
+        } catch (_) {
+            params = null;
+        }
+    }
+    let urlProject = '';
+    try {
+        urlProject = String(params?.get?.('project') || '').trim();
+    } catch (_) {
+        urlProject = '';
+    }
+    let selectVal = '';
+    try {
+        const selectEl = typeof document !== 'undefined' ? document.getElementById('currentProject') : null;
+        selectVal = selectEl ? String(selectEl.value || '').trim() : '';
+    } catch (_) {
+        selectVal = '';
+    }
+    const bridgeProject = getBridgeActiveProject();
+    const ctxProject = String(ctx?.projectId || '').trim();
+    const candidates = [urlProject, selectVal, bridgeProject, ctxProject].filter(Boolean);
+    const nonDefault = candidates.find((pid) => pid.toLowerCase() !== 'default');
+    return nonDefault || candidates[0] || 'default';
+}
+
+async function copyDocTextSafe(text, containerEl = null) {
+    const str = String(text ?? '');
+    try {
+        if (typeof window !== 'undefined' && window.PBWorkbench && typeof window.PBWorkbench.copyText === 'function') {
+            const ok = await window.PBWorkbench.copyText(str, containerEl);
+            if (ok) return true;
+        }
+    } catch (_) {
+        // Fall through to the local top-layer-safe copy fallback.
+    }
+    if (typeof document === 'undefined') return false;
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const previousFocus = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = str;
+    field.setAttribute('readonly', '');
+    field.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(field);
+    let ok = false;
+    try {
+        field.focus({ preventScroll: true });
+        field.select();
+        field.setSelectionRange(0, str.length);
+        ok = document.execCommand('copy');
+    } catch (_) {
+        ok = false;
+    } finally {
+        field.remove();
+        if (previousFocus && typeof previousFocus.focus === 'function' && previousFocus.isConnected) {
+            try { previousFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+    return Boolean(ok);
+}
+
+function getDocLocale() {
+    const i18nLoc = (typeof window !== 'undefined' && window.PB_I18N && typeof window.PB_I18N.getLocale === 'function')
+        ? window.PB_I18N.getLocale()
+        : '';
+    const stored = (typeof localStorage !== 'undefined') ? localStorage.getItem('pb_locale') : '';
+    const raw = i18nLoc || stored || 'vi';
+    return String(raw || 'vi').toLowerCase().startsWith('en') ? 'en' : 'vi';
+}
+
+const DOC_LABELS = {
+    title: { vi: 'Tài liệu dự án', en: 'Project Documents' },
+    segmentDocs: { vi: 'Tài liệu', en: 'Documents' },
+    segmentCode: { vi: 'Mã nguồn', en: 'Codebase' },
+    subtitle: { vi: 'Tài liệu có quản lý phiên bản (Spec, PRD, ADR, Runbook) cho dự án', en: 'Versioned documents (Specs, PRDs, ADRs, Runbooks) for project' },
+    allSources: { vi: 'Tất cả nguồn', en: 'All Sources' },
+    sourceLabel: { vi: 'Nguồn', en: 'Source' },
+    branchLabel: { vi: 'Nhánh', en: 'Branch' },
+    sharedDocs: { vi: 'Tài liệu dùng chung', en: 'Shared Project Docs' },
+    sourceDocs: { vi: 'Tài liệu theo nguồn', en: 'Source-Scoped Docs' },
+    intakeCta: { vi: '+ Nạp tri thức', en: '+ Add Knowledge' },
+    refresh: { vi: 'Làm mới', en: 'Refresh' },
+    governancePolicy: { vi: 'Chính sách quản trị', en: 'Governance Policy' },
+    tabExplorer: { vi: 'Cây tài liệu', en: 'Repository Tree' },
+    tabApprovals: { vi: 'Chờ duyệt', en: 'Approvals' },
+    tabBaselines: { vi: 'Bản chuẩn', en: 'Baselines' },
+    tabTrash: { vi: 'Thùng rác', en: 'Trash' },
+    layerDocs: { vi: 'Tài liệu dự án (Documents)', en: 'Project Documents (Documents)' },
+    layerCode: { vi: 'Mã nguồn (Codebase AST)', en: 'Codebase AST (Source Code)' },
+    layerHint: { vi: 'Tài liệu nghiệp vụ & hướng dẫn nằm tại đây; Mã nguồn AST của các repo được tách riêng tại mục Mã nguồn', en: 'Business documentation & guides live here; repository Codebase AST is separated under Codebase AST.' },
+    docsCount: { vi: 'tài liệu', en: 'docs' },
+    intakeTitle: { vi: 'Nạp tri thức vào dự án', en: 'Add Knowledge to Project' },
+    intakeSubtitle: { vi: 'Chọn cách nạp tài liệu dự án hoặc đồng bộ mã nguồn AST cho repo.', en: 'Choose how to add project documents or sync Codebase AST for a repository.' },
+    intakeClose: { vi: 'Đóng', en: 'Close' },
+    intakeDocTitle: { vi: 'Nạp Tài liệu dự án', en: 'Add Project Documents' },
+    intakeDocDesc: { vi: 'Tài liệu nghiệp vụ, đặc tả, hướng dẫn sẽ được lập chỉ mục RAG và quản lý phiên bản trong kho tài liệu.', en: 'Business docs, specs, and guides are RAG-indexed and version-managed in the document hub.' },
+    intakeUpload: { vi: 'Tải 1 tài liệu (có quản lý phiên bản)', en: 'Upload 1 document (versioned)' },
+    intakeRag: { vi: 'Quét thư mục / Nhiều file RAG', en: 'Scan folder / Multi-file RAG' },
+    intakeCodeTitle: { vi: 'Đồng bộ Source Code (AST)', en: 'Sync Source Code (AST)' },
+    intakeCodeDesc: { vi: 'Mã nguồn được phân tích thành đồ thị AST, tách riêng khỏi tài liệu. Chạy lệnh CLI sau trên máy có repo:', en: 'Source code is parsed into an AST graph, separate from documents. Run this CLI command on the machine with the repo:' },
+    intakeCopyCli: { vi: 'Sao chép lệnh CLI', en: 'Copy CLI command' },
+    intakeCopied: { vi: 'Đã sao chép lệnh CLI.', en: 'CLI command copied.' },
+    intakeCopyFailed: { vi: 'Không thể sao chép lệnh CLI.', en: 'Unable to copy CLI command.' },
+    intakeGoSources: { vi: 'Mở Nguồn & Liên kết (Sources & Relations)', en: 'Open Sources & Relations' },
+    emptySelectTitle: { vi: 'Chọn tài liệu từ cây thư mục bên trái', en: 'Select a document from the tree on the left' },
+    emptyHubTitle: { vi: 'Kho tài liệu dự án đang trống', en: 'Project document hub is empty' },
+    emptySelectDesc: { vi: 'Xem nội dung Markdown, so sánh phiên bản, quản lý phê duyệt hoặc trao đổi ghi chú theo từng phần.', en: 'Read Markdown, compare versions, manage approvals, or discuss section comments.' },
+    emptyHubDesc: { vi: "Chưa có tài liệu nào trong dự án này. Hãy nhấn '+ Nạp tri thức' để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm.", en: "No documents in this project yet. Click '+ Add Knowledge' to load README, specs, or guide PDFs into the background analysis store." },
+    searchPlaceholderFilter: { vi: 'Lọc theo mã, tiêu đề, người sở hữu...', en: 'Filter by key, title, owner...' },
+    searchPlaceholderHistory: { vi: 'Tìm toàn văn trong mọi phiên bản...', en: 'Full-text search all versions...' },
+    searchHistory: { vi: 'Tìm trong toàn bộ lịch sử phiên bản', en: 'Search full version history' },
+    filterAllScopes: { vi: 'Tất cả phạm vi', en: 'All Scopes' },
+    filterAllRoles: { vi: 'Tất cả loại tài liệu', en: 'All Roles' },
+    filterStatusAll: { vi: 'Tất cả đang hoạt động & nháp', en: 'All Active & Draft' },
+    quickAll: { vi: 'Tất cả', en: 'All' },
+    quickActive: { vi: 'Đang hoạt động', en: 'Active' },
+    quickDraft: { vi: 'Nháp', en: 'Draft' },
+    quickInReview: { vi: 'Chờ duyệt', en: 'In Review' },
+    sourceChipAll: { vi: 'Tất cả', en: 'All' },
+    sourceChipShared: { vi: 'Dùng chung', en: 'Shared' },
+    historyShort: { vi: 'Lịch sử', en: 'History' },
+    emptyNoMatch: { vi: 'Không có tài liệu nào khớp bộ lọc hiện tại.', en: 'No documents match the active filters.' },
+    emptySidebarHub: { vi: "Chưa có tài liệu nào trong dự án này. Hãy nhấn '+ Nạp tri thức' để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm.", en: "No documents in this project yet. Click '+ Add Knowledge' to load README, specs, or guide PDFs into the background analysis store." },
+    emptyNoHistory: { vi: 'Không có kết quả lịch sử cho "{q}".', en: 'No historical unit matches for "{q}".' },
+    optionalUploaders: { vi: 'Tệp tài liệu', en: 'Document file' }
+};
+
+function tr(key, vars = null) {
+    const entry = DOC_LABELS[key];
+    if (!entry) return key;
+    const locale = getDocLocale();
+    let text = locale === 'vi' ? entry.vi : entry.en;
+    if (vars && typeof vars === 'object') {
+        text = text.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, token) => {
+            return Object.prototype.hasOwnProperty.call(vars, token) ? String(vars[token]) : match;
+        });
+    }
+    return text;
+}
+
+function navigateToKnowledgeLayer(target) {
+    if (typeof window === 'undefined') return;
+    if (target === 'codebase') {
+        if (typeof window.switchTab === 'function') {
+            try { window.switchTab('graph'); return; } catch (_) {}
+        }
+        const navLink = document.querySelector('#btnTabCodeGraph, a[data-tab="codeGraphTab"], a[href^="/app/graph"]');
+        if (navLink && typeof navLink.click === 'function') {
+            navLink.click();
+            return;
+        }
+        if (typeof PBWorkbench.navigateTo === 'function') {
+            PBWorkbench.navigateTo('/app/graph/explorer');
+            return;
+        }
+        if (window.history && typeof window.history.pushState === 'function') {
+            window.history.pushState({}, '', '/app/graph/explorer');
+            window.dispatchEvent(new Event('popstate'));
+            return;
+        }
+        window.location.href = '/app/graph/explorer';
+        return;
+    }
+    if (target === 'sources') {
+        const navLink = document.querySelector('#btnTabSources, a[data-tab="sourcesHubTab"], a[href="/app/workspace/sources"]');
+        if (navLink && typeof navLink.click === 'function') {
+            navLink.click();
+            return;
+        }
+        if (typeof PBWorkbench.navigateTo === 'function') {
+            PBWorkbench.navigateTo('/app/workspace/sources');
+            return;
+        }
+        if (window.history && typeof window.history.pushState === 'function') {
+            window.history.pushState({}, '', '/app/workspace/sources');
+            window.dispatchEvent(new Event('popstate'));
+            return;
+        }
+        window.location.href = '/app/workspace/sources';
+    }
+}
+
 function injectDocHubStyles() {
     if (typeof document === 'undefined' || document.getElementById(DH_STYLE_ID)) return;
     const style = document.createElement('style');
@@ -218,6 +422,337 @@ function injectDocHubStyles() {
             border-radius: var(--radius-md);
             background: var(--bg-elevated);
         }
+        .dh-origin-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.25rem;
+            padding: 0.1rem 0.45rem;
+            border-radius: 999px;
+            font-size: 0.69rem;
+            font-weight: 600;
+            line-height: 1.3;
+            white-space: nowrap;
+        }
+        .dh-origin-shared {
+            background: rgba(99, 102, 241, 0.14);
+            color: #4f46e5;
+            border: 1px solid rgba(99, 102, 241, 0.32);
+        }
+        .dh-origin-source {
+            background: rgba(13, 148, 136, 0.12);
+            color: #0f766e;
+            border: 1px solid rgba(13, 148, 136, 0.3);
+        }
+        @media (prefers-color-scheme: dark) {
+            .dh-origin-shared { color: #a5b4fc; background: rgba(99, 102, 241, 0.22); }
+            .dh-origin-source { color: #5eead4; background: rgba(13, 148, 136, 0.22); }
+        }
+        .dh-status-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.3rem;
+            margin: 0.45rem 0 0.35rem;
+        }
+        .dh-status-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.2rem 0.5rem;
+            border-radius: 999px;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated);
+            color: var(--text-muted);
+            font-size: 0.72rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+        }
+        .dh-status-chip:hover {
+            border-color: var(--brand);
+            color: var(--text-primary);
+        }
+        .dh-status-chip.is-active {
+            background: var(--brand-tint);
+            border-color: var(--brand);
+            color: var(--text-primary);
+        }
+        .dh-draft-hint-banner {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            padding: 0.45rem 0.65rem;
+            margin: 0.35rem 0 0.45rem;
+            border-radius: var(--radius-sm);
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(245, 158, 11, 0.35);
+            font-size: 0.74rem;
+            color: var(--text-primary);
+        }
+        .dh-domain-hint {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            margin-top: 0.35rem;
+            font-size: 0.77rem;
+            color: var(--text-muted);
+        }
+        .dh-domain-hint a {
+            color: var(--brand);
+            font-weight: 600;
+            text-decoration: none;
+        }
+        .dh-domain-hint a:hover { text-decoration: underline; }
+        .ges-knowledge-switch {
+            display: flex;
+            flex-direction: column;
+            gap: 0.55rem;
+            padding: 0.75rem 0.95rem;
+        }
+        .ges-knowledge-switch-tabs {
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
+            flex-wrap: wrap;
+        }
+        .ges-knowledge-layer {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.42rem 0.8rem;
+            border-radius: var(--radius-sm, 8px);
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated);
+            color: var(--text-muted);
+            font: inherit;
+            font-size: 0.84rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .ges-knowledge-layer.is-active {
+            background: var(--brand-tint);
+            border-color: var(--brand);
+            color: var(--text-primary);
+            cursor: default;
+        }
+        .ges-knowledge-layer:hover {
+            border-color: var(--brand);
+            color: var(--text-primary);
+        }
+        .ges-knowledge-switch-hint {
+            margin: 0;
+            font-size: 0.79rem;
+            color: var(--text-muted);
+            line-height: 1.45;
+        }
+        .dh-intake-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 0.9rem;
+            margin-top: 0.75rem;
+        }
+        .dh-intake-card {
+            display: flex;
+            flex-direction: column;
+            gap: 0.65rem;
+            padding: 0.9rem;
+            border: 1px solid var(--border-subtle);
+            border-radius: var(--radius-md, 10px);
+            background: var(--bg-elevated);
+        }
+        .dh-intake-card h4 {
+            margin: 0;
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
+            font-size: 0.95rem;
+        }
+        .dh-intake-card .description-text {
+            margin: 0;
+            font-size: 0.82rem;
+            line-height: 1.5;
+        }
+        .dh-intake-actions {
+            display: flex;
+            flex-direction: column;
+            gap: 0.45rem;
+        }
+        .dh-intake-cli {
+            margin: 0;
+            padding: 0.65rem 0.75rem;
+            border-radius: var(--radius-sm, 8px);
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-surface);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.76rem;
+            line-height: 1.5;
+            overflow-x: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .ges-doc-toolbar {
+            display: flex;
+            flex-direction: column;
+            gap: 0.32rem;
+            padding: 0.42rem 0.68rem;
+            margin-bottom: 0.5rem;
+        }
+        .ges-doc-toolbar-row {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+            flex-wrap: wrap;
+            min-width: 0;
+        }
+        .ges-doc-toolbar-main {
+            justify-content: space-between;
+        }
+        .ges-doc-toolbar-left {
+            display: flex;
+            align-items: center;
+            gap: 0.42rem;
+            flex-wrap: wrap;
+            min-width: 0;
+        }
+        .ges-doc-toolbar-title {
+            margin: 0;
+            font-size: 1.02rem;
+            font-weight: 700;
+            line-height: 1.25;
+            white-space: nowrap;
+        }
+        .ges-doc-project-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.28rem;
+            padding: 0.1rem 0.46rem;
+            border-radius: 999px;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated);
+            color: var(--text-muted);
+            font-size: 0.71rem;
+            font-weight: 600;
+            max-width: 180px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .ges-doc-segment {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px;
+            gap: 2px;
+            border-radius: 8px;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-canvas);
+        }
+        .ges-doc-seg-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            border: 0;
+            background: transparent;
+            color: var(--text-muted);
+            font: inherit;
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 0.24rem 0.52rem;
+            border-radius: 6px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .ges-doc-seg-btn:hover {
+            color: var(--text-primary);
+            background: var(--bg-elevated);
+        }
+        .ges-doc-seg-btn.is-active {
+            background: var(--bg-surface);
+            color: var(--text-primary);
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+            cursor: default;
+        }
+        .ges-doc-toolbar-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.32rem;
+            margin-inline-start: auto;
+        }
+        .ges-doc-icon-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 32px;
+            height: 32px;
+            padding: 0;
+            border-radius: 8px;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated);
+            color: var(--text-muted);
+            text-decoration: none;
+            cursor: pointer;
+            font: inherit;
+        }
+        .ges-doc-icon-btn:hover {
+            border-color: var(--brand);
+            color: var(--brand);
+            background: var(--brand-tint);
+        }
+        .ges-doc-toolbar-filters {
+            padding-top: 0.3rem;
+            border-top: 1px solid var(--border-subtle);
+            gap: 0.3rem 0.45rem;
+        }
+        .ges-doc-toolbar-filters .ges-doc-view-tabs {
+            margin: 0;
+            padding: 0;
+            border: 0;
+            flex-wrap: nowrap;
+            gap: 0.18rem;
+        }
+        .ges-doc-toolbar-filters .dh-view-tab {
+            padding: 0.26rem 0.56rem;
+            font-size: 0.78rem;
+            gap: 0.3rem;
+            white-space: nowrap;
+        }
+        .ges-doc-toolbar-filters .dh-source-filter-chips {
+            margin: 0;
+            flex-wrap: nowrap;
+            overflow-x: auto;
+            max-width: 100%;
+            scrollbar-width: thin;
+        }
+        .ges-doc-toolbar-filters .dh-status-chip {
+            padding: 0.15rem 0.46rem;
+            font-size: 0.7rem;
+            white-space: nowrap;
+        }
+        .ges-doc-strip-search {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            margin-inline-start: auto;
+            flex: 1 1 220px;
+            max-width: 340px;
+            min-width: 180px;
+        }
+        .ges-doc-strip-search .dh-search-input-wrap {
+            flex: 1 1 auto;
+            min-width: 0;
+        }
+        .ges-doc-strip-search .dh-search-input-wrap input {
+            min-height: 32px;
+            font-size: 0.8rem;
+            padding-top: 0.25rem;
+            padding-bottom: 0.25rem;
+        }
+        .ges-doc-strip-search .dh-history-toggle {
+            white-space: nowrap;
+            font-size: 0.72rem;
+            margin: 0;
+        }
     `;
     document.head.appendChild(style);
 }
@@ -245,12 +780,12 @@ function notifyDocsChanged() {
 let hostContainer = null;
 let initialized = false;
 let contextDirty = false;
-let activeFetchSeq = 0;
 
 const state = {
     projectId: 'default',
     sourceId: '',
     branch: 'main',
+    docFetchSeq: 0,
     viewMode: 'explorer', // explorer | approvals | baselines | trash
     filters: {
         scope: '',
@@ -454,6 +989,47 @@ function countTreeDocs(node) {
     return total;
 }
 
+function getDocOriginInfo(doc) {
+    const isVi = getDocLocale() === 'vi';
+    const src = String(doc?.source_id || '__default__').trim() || '__default__';
+    const scope = String(doc?.scope || '').trim().toLowerCase();
+    const isShared = scope === 'project_shared' || src === '__shared__';
+    if (isShared) {
+        return {
+            isShared: true,
+            label: isVi ? 'Tài liệu dùng chung' : 'Shared Project Doc',
+            cls: 'dh-origin-badge dh-origin-shared',
+            icon: 'fa-globe',
+            sourceId: '__shared__'
+        };
+    }
+    const displaySrc = src === '__default__' ? (isVi ? 'Gốc dự án' : 'Project Root') : src;
+    return {
+        isShared: false,
+        label: `${isVi ? 'Nguồn' : 'Source'}: ${displaySrc}`,
+        cls: 'dh-origin-badge dh-origin-source',
+        icon: 'fa-cube',
+        sourceId: src
+    };
+}
+
+function getDocRowStatusBadge(doc) {
+    const status = String(doc?.status || 'active').toLowerCase();
+    const approval = String(doc?.approval_status || 'auto_approved').toLowerCase();
+    if (status === 'archived') return { label: 'Archived', cls: 'danger' };
+    if (status === 'deprecated') return { label: 'Deprecated', cls: 'warning' };
+    if (status === 'superseded') return { label: 'Superseded', cls: 'muted' };
+    if (status === 'approved') return { label: 'Approved', cls: 'info' };
+    if (status === 'active') {
+        if (approval === 'approved') return { label: 'Approved · Active', cls: 'success' };
+        return { label: 'Active', cls: 'success' };
+    }
+    if (approval === 'in_review') return { label: 'Draft · In Review', cls: 'info' };
+    if (approval === 'changes_requested') return { label: 'Draft · Changes Req.', cls: 'warning' };
+    if (approval === 'rejected') return { label: 'Draft · Rejected', cls: 'danger' };
+    return { label: 'Draft', cls: 'warning' };
+}
+
 function renderDocRowHtml(doc) {
     const docKey = doc.doc_key || '';
     const ver = doc.version || doc.doc_version || 'v1';
@@ -464,7 +1040,8 @@ function renderDocRowHtml(doc) {
         (state.selectedSourceId || '__default__') === src &&
         (state.selectedBranch || br) === br
     );
-    const st = getCanonicalStatusInfo(doc);
+    const origin = getDocOriginInfo(doc);
+    const rowStatus = getDocRowStatusBadge(doc);
     const stale = Boolean(doc.is_translation_stale);
     const title = doc.title || docKey;
 
@@ -481,10 +1058,12 @@ function renderDocRowHtml(doc) {
                 <span class="dh-ver-chip mono-num">${esc(ver)}</span>
             </div>
             <div class="dh-doc-item-meta">
-                <span class="code-font">${esc(docKey)}</span>
-                <span class="status-tag ${esc(st.cls)} dh-tag-xs">${esc(st.approvalLabel)}</span>
+                <span class="${esc(origin.cls)}" title="${origin.isShared ? 'Shared across all sources in this project' : `Scoped to source ${origin.sourceId}`}">
+                    <i class="fa-solid ${esc(origin.icon)}" aria-hidden="true"></i> ${esc(origin.label)}
+                </span>
+                <span class="status-tag ${esc(rowStatus.cls)} dh-tag-xs">${esc(rowStatus.label)}</span>
                 <span class="dh-role-pill">${esc(doc.doc_role || 'general')}</span>
-                <span class="dh-source-pill">${esc(src)}</span>
+                <span class="code-font">${esc(docKey)}</span>
                 ${doc.language ? `<span class="dh-lang-pill">${esc(doc.language)}</span>` : ''}
                 ${stale ? `<span class="status-tag warning dh-tag-xs" title="Translation is older than source document"><i class="fa-solid fa-language" aria-hidden="true"></i> Stale</span>` : ''}
             </div>
@@ -566,18 +1145,15 @@ function renderDetailPaneHtml() {
         return `
             <div class="dh-empty-state card">
                 <i class="fa-regular fa-folder-open dh-empty-icon" aria-hidden="true"></i>
-                <h3>${hasAnyDocs ? 'Chọn tài liệu từ cây thư mục bên trái' : 'Kho tài liệu dự án đang trống'}</h3>
+                <h3>${hasAnyDocs ? esc(tr('emptySelectTitle')) : esc(tr('emptyHubTitle'))}</h3>
                 <p class="description-text">${hasAnyDocs
-                    ? 'Xem nội dung Markdown, so sánh phiên bản, quản lý phê duyệt hoặc trao đổi ghi chú theo từng phần.'
-                    : "Chưa có tài liệu nào trong dự án này. Hãy nhấn 'Tải tài liệu lên' để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm."
+                    ? esc(tr('emptySelectDesc'))
+                    : esc(tr('emptyHubDesc'))
                 }</p>
                 ${canUpload ? `
                     <div class="dh-empty-actions">
-                        <button type="button" class="btn btn-primary" data-dh-action="open-upload-new">
-                            <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Tải tài liệu lên
-                        </button>
-                        <button type="button" class="btn btn-secondary" data-dh-action="open-batch-upload">
-                            <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Nạp nhiều file / Quét Folder RAG
+                        <button type="button" class="btn btn-primary" data-dh-action="open-knowledge-intake">
+                            <i class="fa-solid fa-circle-plus" aria-hidden="true"></i> ${esc(tr('intakeCta'))}
                         </button>
                     </div>
                 ` : ''}
@@ -645,10 +1221,16 @@ function renderDetailPaneHtml() {
                 <div class="dh-meta-top-row">
                     <div class="dh-meta-title-block">
                         <div class="dh-meta-badges">
+                            ${(() => {
+                                const detailOrigin = getDocOriginInfo({
+                                    scope: doc.scope,
+                                    source_id: doc.source_id || state.selectedSourceId || '__default__'
+                                });
+                                return `<span class="${esc(detailOrigin.cls)}"><i class="fa-solid ${esc(detailOrigin.icon)}" aria-hidden="true"></i> ${esc(detailOrigin.label)}</span>`;
+                            })()}
                             <span class="status-tag ${esc(stInfo.cls)}">${esc(stInfo.label)}</span>
                             <span class="status-tag ${esc(stInfo.approvalCls)}">${esc(stInfo.approvalLabel)}</span>
                             <span class="dh-role-pill">${esc(doc.doc_role || 'general')}</span>
-                            <span class="dh-source-pill">${esc(doc.scope || 'source')} · ${esc(doc.source_id || state.selectedSourceId || '__default__')}</span>
                             ${doc.language ? `<span class="dh-lang-pill"><i class="fa-solid fa-globe" aria-hidden="true"></i> ${esc(doc.language)}</span>` : ''}
                             ${doc.is_translation_stale ? `<span class="status-tag warning"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Translation Stale</span>` : ''}
                         </div>
@@ -1266,7 +1848,7 @@ function renderSidebarListHtml(filteredDocs) {
     if (state.filters.historySearch && state.filters.q.trim()) {
         const hits = Array.isArray(state.historyHits) ? state.historyHits : [];
         if (hits.length === 0) {
-            return `<div class="placeholder-item">No historical unit matches for "${esc(state.filters.q)}".</div>`;
+            return `<div class="placeholder-item">${esc(tr('emptyNoHistory', { q: state.filters.q }))}</div>`;
         }
         return `
             <div class="dh-history-hits">
@@ -1289,7 +1871,9 @@ function renderSidebarListHtml(filteredDocs) {
     }
 
     if (filteredDocs.length === 0) {
-        const totalDocs = Array.isArray(state.documents) ? state.documents.length : 0;
+        const allDocs = Array.isArray(state.documents) ? state.documents : [];
+        const totalDocs = allDocs.length;
+        const hiddenDrafts = allDocs.filter(d => String(d.status || '').toLowerCase() === 'draft').length;
         const hasActiveFilters = Boolean(
             state.filters.q.trim() ||
             state.filters.scope ||
@@ -1301,9 +1885,17 @@ function renderSidebarListHtml(filteredDocs) {
             state.viewMode !== 'explorer'
         );
         if (totalDocs === 0 && !hasActiveFilters) {
-            return `<div class="placeholder-item dh-onboarding-empty">Chưa có tài liệu nào trong dự án này. Hãy nhấn <strong>'Tải tài liệu lên'</strong> để nạp README, đặc tả hoặc PDF hướng dẫn vào kho phân tích ngầm.</div>`;
+            return `<div class="placeholder-item dh-onboarding-empty">${esc(tr('emptySidebarHub'))}</div>`;
         }
-        return '<div class="placeholder-item">No documents match the active filters.</div>';
+        if (state.viewMode === 'explorer' && state.filters.status === 'active' && hiddenDrafts > 0) {
+            return `
+                <div class="dh-draft-hint-banner">
+                    <span><i class="fa-solid fa-circle-info" aria-hidden="true"></i> No <strong>Active</strong> docs here, but <strong>${esc(hiddenDrafts)} Draft</strong> document(s) exist.</span>
+                    <button type="button" class="btn btn-secondary btn-xs" data-dh-action="quick-status" data-status="draft">Show Drafts (${esc(hiddenDrafts)})</button>
+                </div>
+            `;
+        }
+        return `<div class="placeholder-item">${esc(tr('emptyNoMatch'))}</div>`;
     }
 
     if (state.viewMode === 'approvals') {
@@ -1321,118 +1913,170 @@ function renderMainView() {
     const isPortal = PBWorkbench.isPortalOnly();
     const canWrite = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
     const canPolicy = !isPortal && (PBWorkbench.getAccount()?.role === 'admin' || PBWorkbench.getAccount()?.active_persona === 'pm');
+    const isVi = getDocLocale() === 'vi';
 
     const filteredDocs = getFilteredDocuments();
-    const inReviewCount = (state.documents || []).filter(d => String(d.approval_status || '').toLowerCase() === 'in_review').length;
-    const archivedCount = (state.documents || []).filter(d => String(d.status || '').toLowerCase() === 'archived').length;
+    const allDocs = Array.isArray(state.documents) ? state.documents : [];
+    const nonArchivedDocs = allDocs.filter(d => String(d.status || 'active').toLowerCase() !== 'archived');
+    const activeCount = nonArchivedDocs.filter(d => String(d.status || 'active').toLowerCase() === 'active').length;
+    const approvedCount = nonArchivedDocs.filter(d => String(d.status || '').toLowerCase() === 'approved').length;
+    const draftCount = nonArchivedDocs.filter(d => String(d.status || '').toLowerCase() === 'draft').length;
+    const deprecatedCount = nonArchivedDocs.filter(d => String(d.status || '').toLowerCase() === 'deprecated').length;
+    const inReviewCount = nonArchivedDocs.filter(d => String(d.approval_status || '').toLowerCase() === 'in_review').length;
+    const archivedCount = allDocs.filter(d => String(d.status || '').toLowerCase() === 'archived').length;
 
     const sourceOptions = [
-        '<option value="">All Sources</option>',
-        `<option value="__shared__"${state.filters.sourceId === '__shared__' ? ' selected' : ''}>__shared__ (Shared Hub)</option>`,
-        `<option value="__default__"${state.filters.sourceId === '__default__' ? ' selected' : ''}>__default__</option>`,
+        `<option value="">${esc(tr('allSources'))}</option>`,
+        `<option value="__shared__"${state.filters.sourceId === '__shared__' ? ' selected' : ''}>${esc(tr('sharedDocs'))} (__shared__)</option>`,
+        `<option value="__default__"${state.filters.sourceId === '__default__' ? ' selected' : ''}>${isVi ? 'Gốc dự án' : 'Project Root'} (__default__)</option>`,
         ...(state.sources || []).map(s => {
             const sid = s.source_id || '';
             if (!sid) return '';
             const sel = state.filters.sourceId === sid ? ' selected' : '';
-            return `<option value="${esc(sid)}"${sel}>${esc(s.display_name ? `${sid} (${s.display_name})` : sid)}</option>`;
+            return `<option value="${esc(sid)}"${sel}>${esc(tr('sourceLabel'))}: ${esc(s.display_name ? `${sid} (${s.display_name})` : sid)}</option>`;
         })
     ].join('');
 
     const roleOptions = [
-        '<option value="">All Roles</option>',
+        `<option value="">${esc(tr('filterAllRoles'))}</option>`,
         ...DOC_ROLES.map(r => `<option value="${esc(r)}"${state.filters.docRole === r ? ' selected' : ''}>${esc(r)}</option>`)
     ].join('');
 
-    const langOptions = LANGUAGES.map(l =>
-        `<option value="${esc(l.value)}"${state.filters.language === l.value ? ' selected' : ''}>${esc(l.label)}</option>`
-    ).join('');
+    const langOptions = LANGUAGES.map((l) => {
+        const label = !l.value
+            ? (isVi ? 'Tất cả ngôn ngữ' : 'All Languages')
+            : (l.value === 'en'
+                ? (isVi ? 'Tiếng Anh (en)' : 'English (en)')
+                : (l.value === 'vi'
+                    ? (isVi ? 'Tiếng Việt (vi)' : 'Vietnamese (vi)')
+                    : (isVi ? 'Tiếng Nhật (ja)' : 'Japanese (ja)')));
+        return `<option value="${esc(l.value)}"${state.filters.language === l.value ? ' selected' : ''}>${esc(label)}</option>`;
+    }).join('');
 
     hostContainer.innerHTML = `
-        <div class="view-header dh-view-header">
-            <div>
-                <h2>Document Hub</h2>
-                <p class="description-text">
-                    Versioned Knowledge &amp; Spec Repository for <code class="code-font">${esc(state.projectId)}</code>
-                    ${state.sourceId ? ` · Source <code class="code-font">${esc(state.sourceId)}</code>` : ''}
-                    · Branch <code class="code-font">${esc(state.branch)}</code>
-                </p>
+        <div class="card ges-doc-toolbar" role="region" aria-label="${esc(isVi ? 'Thanh công cụ tài liệu dự án' : 'Project documents toolbar')}">
+            <div class="ges-doc-toolbar-row ges-doc-toolbar-main">
+                <div class="ges-doc-toolbar-left">
+                    <h2 class="ges-doc-toolbar-title">${esc(tr('title'))}</h2>
+                    <span class="ges-doc-project-pill" title="${esc(state.projectId)} · ${esc(tr('branchLabel'))} ${esc(state.branch)}">
+                        <i class="fa-regular fa-folder" aria-hidden="true"></i> ${esc(state.projectId)}
+                    </span>
+                    <div class="ges-doc-segment" role="group" aria-label="${esc(isVi ? 'Lớp tri thức' : 'Knowledge Layer')}">
+                        <button type="button" class="ges-doc-seg-btn is-active" aria-current="page" data-knowledge-layer="documents">
+                            <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
+                            ${esc(tr('segmentDocs'))} <span class="mono-num">(${esc(nonArchivedDocs.length)})</span>
+                        </button>
+                        <button type="button" class="ges-doc-seg-btn" data-dh-action="switch-to-codebase">
+                            <i class="fa-solid fa-code" aria-hidden="true"></i> ${esc(tr('segmentCode'))}
+                        </button>
+                    </div>
+                </div>
+                <div class="ges-doc-toolbar-actions">
+                    ${!isPortal ? `
+                        <a href="/app/graph/explorer" class="ges-doc-icon-btn" data-route="/app/graph/explorer" data-route-link title="${esc(isVi ? 'Mở CodeGraph Explorer' : 'Open CodeGraph Explorer')}" aria-label="${esc(isVi ? 'Mở CodeGraph Explorer' : 'Open CodeGraph Explorer')}">
+                            <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
+                        </a>
+                    ` : ''}
+                    ${canPolicy ? `
+                        <button type="button" class="ges-doc-icon-btn" data-dh-action="open-governance-policy" title="${esc(tr('governancePolicy'))}" aria-label="${esc(tr('governancePolicy'))}">
+                            <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        </button>
+                    ` : ''}
+                    <button type="button" class="ges-doc-icon-btn" data-dh-action="refresh" title="${esc(tr('refresh'))}" aria-label="${esc(tr('refresh'))}">
+                        <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                    </button>
+                    ${canWrite ? `
+                        <button type="button" class="btn btn-primary btn-sm" id="dhKnowledgeIntakeBtn" data-dh-action="open-knowledge-intake">
+                            <i class="fa-solid fa-circle-plus" aria-hidden="true"></i> ${esc(tr('intakeCta'))}
+                        </button>
+                    ` : ''}
+                </div>
             </div>
-            <div class="dh-header-actions">
-                ${canWrite ? `
-                    <button type="button" class="btn btn-primary btn-sm" data-dh-action="open-upload-new">
-                        <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Tải tài liệu lên
-                    </button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-batch-upload">
-                        <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Nạp RAG (File / Folder)
-                    </button>
-                ` : ''}
-                ${canPolicy ? `
-                    <button type="button" class="btn btn-secondary btn-sm" data-dh-action="open-governance-policy">
-                        <i class="fa-solid fa-sliders" aria-hidden="true"></i> Governance Policy
-                    </button>
-                ` : ''}
-                <button type="button" class="btn btn-secondary btn-sm" data-dh-action="refresh">
-                    <i class="fa-solid fa-rotate" aria-hidden="true"></i> Refresh
-                </button>
-            </div>
-        </div>
 
-        <div class="dh-view-tabs" role="tablist" aria-label="Document Hub Views">
-            <button type="button" role="tab" aria-selected="${state.viewMode === 'explorer' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'explorer' ? ' active' : ''}" data-dh-action="switch-view" data-view="explorer">
-                <i class="fa-solid fa-folder-tree" aria-hidden="true"></i> Repository Tree
-            </button>
-            ${!isPortal ? `
-                <button type="button" role="tab" aria-selected="${state.viewMode === 'approvals' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'approvals' ? ' active' : ''}" data-dh-action="switch-view" data-view="approvals">
-                    <i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Approval Queue
-                    <span class="nav-badge mono-num">${esc(inReviewCount)}</span>
-                </button>
-                <button type="button" role="tab" aria-selected="${state.viewMode === 'baselines' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'baselines' ? ' active' : ''}" data-dh-action="switch-view" data-view="baselines">
-                    <i class="fa-solid fa-bookmark" aria-hidden="true"></i> Baselines &amp; CR Compare
-                </button>
-                <button type="button" role="tab" aria-selected="${state.viewMode === 'trash' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'trash' ? ' active' : ''}" data-dh-action="switch-view" data-view="trash">
-                    <i class="fa-solid fa-trash-can" aria-hidden="true"></i> Trash
-                    <span class="nav-badge mono-num">${esc(archivedCount)}</span>
-                </button>
-            ` : ''}
+            <div class="ges-doc-toolbar-row ges-doc-toolbar-filters">
+                <div class="dh-view-tabs ges-doc-view-tabs" role="tablist" aria-label="${esc(isVi ? 'Các chế độ xem Kho tài liệu' : 'Document Hub Views')}">
+                    <button type="button" role="tab" aria-selected="${state.viewMode === 'explorer' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'explorer' ? ' active' : ''}" data-dh-action="switch-view" data-view="explorer">
+                        <i class="fa-solid fa-folder-tree" aria-hidden="true"></i> ${esc(tr('tabExplorer'))}
+                    </button>
+                    ${!isPortal ? `
+                        <button type="button" role="tab" aria-selected="${state.viewMode === 'approvals' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'approvals' ? ' active' : ''}" data-dh-action="switch-view" data-view="approvals">
+                            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i> ${esc(tr('tabApprovals'))}
+                            <span class="nav-badge mono-num">${esc(inReviewCount)}</span>
+                        </button>
+                        <button type="button" role="tab" aria-selected="${state.viewMode === 'baselines' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'baselines' ? ' active' : ''}" data-dh-action="switch-view" data-view="baselines">
+                            <i class="fa-solid fa-bookmark" aria-hidden="true"></i> ${esc(tr('tabBaselines'))}
+                        </button>
+                        <button type="button" role="tab" aria-selected="${state.viewMode === 'trash' ? 'true' : 'false'}" class="dh-view-tab${state.viewMode === 'trash' ? ' active' : ''}" data-dh-action="switch-view" data-view="trash">
+                            <i class="fa-solid fa-trash-can" aria-hidden="true"></i> ${esc(tr('tabTrash'))}
+                            <span class="nav-badge mono-num">${esc(archivedCount)}</span>
+                        </button>
+                    ` : ''}
+                </div>
+
+                <div class="dh-status-chips dh-source-filter-chips ges-doc-source-chips" role="group" aria-label="${esc(isVi ? 'Lọc nhanh theo nguồn' : 'Quick source filters')}">
+                    <button type="button" class="dh-status-chip${!state.filters.sourceId ? ' is-active' : ''}" data-dh-action="quick-source" data-source-id="">${esc(tr('sourceChipAll'))}</button>
+                    <button type="button" class="dh-status-chip${state.filters.sourceId === '__shared__' ? ' is-active' : ''}" data-dh-action="quick-source" data-source-id="__shared__">${esc(tr('sourceChipShared'))}</button>
+                    ${(state.sources || []).map((s) => {
+                        const sid = String(s.source_id || '').trim();
+                        if (!sid) return '';
+                        return `<button type="button" class="dh-status-chip${state.filters.sourceId === sid ? ' is-active' : ''}" data-dh-action="quick-source" data-source-id="${esc(sid)}">${esc(s.display_name ? `${sid} · ${s.display_name}` : sid)}</button>`;
+                    }).join('')}
+                </div>
+
+                <div class="ges-doc-strip-search">
+                    <div class="dh-search-input-wrap">
+                        <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                        <input type="search" id="dhSearchInput" value="${esc(state.filters.q)}" placeholder="${esc(state.filters.historySearch ? tr('searchPlaceholderHistory') : tr('searchPlaceholderFilter'))}" aria-label="${esc(isVi ? 'Tìm kiếm tài liệu' : 'Search documents')}">
+                    </div>
+                    ${!isPortal ? `
+                        <label class="checkbox-row dh-history-toggle" for="dhHistorySearchToggle" title="${esc(tr('searchHistory'))}">
+                            <input type="checkbox" id="dhHistorySearchToggle" ${state.filters.historySearch ? 'checked' : ''}>
+                            <span>${esc(tr('historyShort'))}</span>
+                        </label>
+                    ` : ''}
+                </div>
+            </div>
         </div>
 
         ${renderApprovalQueueBanner(filteredDocs)}
 
         <div class="dh-shell${state.viewMode === 'baselines' ? ' is-single-pane' : ''}">
             ${state.viewMode !== 'baselines' ? `
-                <aside class="card dh-sidebar" aria-label="Document filters and tree">
-                    <div class="dh-search-box">
-                        <div class="dh-search-input-wrap">
-                            <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
-                            <input type="search" id="dhSearchInput" value="${esc(state.filters.q)}" placeholder="${state.filters.historySearch ? 'Full-text search all versions...' : 'Filter by key, title, owner...'}" aria-label="Search documents">
-                        </div>
-                        ${!isPortal ? `
-                            <label class="checkbox-row dh-history-toggle" for="dhHistorySearchToggle">
-                                <input type="checkbox" id="dhHistorySearchToggle" ${state.filters.historySearch ? 'checked' : ''}>
-                                <span>Search full version history</span>
-                            </label>
-                        ` : ''}
-                    </div>
-
+                <aside class="card dh-sidebar" aria-label="${esc(isVi ? 'Bộ lọc và cây tài liệu' : 'Document filters and tree')}">
                     <div class="dh-filter-grid">
-                        <select id="dhFilterScope" aria-label="Filter by scope">
-                            <option value="">All Scopes</option>
+                        <select id="dhFilterScope" aria-label="${esc(isVi ? 'Lọc theo phạm vi' : 'Filter by scope')}">
+                            <option value="">${esc(tr('filterAllScopes'))}</option>
                             <option value="project_shared"${state.filters.scope === 'project_shared' ? ' selected' : ''}>project_shared</option>
                             <option value="source"${state.filters.scope === 'source' ? ' selected' : ''}>source</option>
                         </select>
-                        <select id="dhFilterRole" aria-label="Filter by doc role">${roleOptions}</select>
-                        <select id="dhFilterStatus" aria-label="Filter by status" ${state.viewMode === 'approvals' || state.viewMode === 'trash' ? 'disabled' : ''}>
-                            <option value="all"${state.filters.status === 'all' ? ' selected' : ''}>Active &amp; Pending</option>
-                            <option value="active"${state.filters.status === 'active' ? ' selected' : ''}>active</option>
-                            <option value="draft"${state.filters.status === 'draft' ? ' selected' : ''}>draft</option>
-                            <option value="in_review"${state.filters.status === 'in_review' ? ' selected' : ''}>in_review</option>
-                            <option value="approved"${state.filters.status === 'approved' ? ' selected' : ''}>approved</option>
-                            <option value="deprecated"${state.filters.status === 'deprecated' ? ' selected' : ''}>deprecated</option>
-                            <option value="archived"${state.filters.status === 'archived' ? ' selected' : ''}>archived</option>
+                        <select id="dhFilterRole" aria-label="${esc(isVi ? 'Lọc theo loại tài liệu' : 'Filter by doc role')}">${roleOptions}</select>
+                        <select id="dhFilterStatus" aria-label="${esc(isVi ? 'Lọc theo trạng thái' : 'Filter by status')}" ${state.viewMode === 'approvals' || state.viewMode === 'trash' ? 'disabled' : ''}>
+                            <option value="all"${state.filters.status === 'all' ? ' selected' : ''}>${esc(tr('filterStatusAll'))} (${esc(nonArchivedDocs.length)})</option>
+                            <option value="active"${state.filters.status === 'active' ? ' selected' : ''}>${isVi ? 'Đang hoạt động' : 'Active'} (${esc(activeCount)})</option>
+                            <option value="draft"${state.filters.status === 'draft' ? ' selected' : ''}>${isVi ? 'Nháp' : 'Draft'} (${esc(draftCount)})</option>
+                            <option value="in_review"${state.filters.status === 'in_review' ? ' selected' : ''}>${isVi ? 'Chờ duyệt' : 'In Review'} (${esc(inReviewCount)})</option>
+                            <option value="approved"${state.filters.status === 'approved' ? ' selected' : ''}>${isVi ? 'Đã duyệt' : 'Approved'} (${esc(approvedCount)})</option>
+                            <option value="deprecated"${state.filters.status === 'deprecated' ? ' selected' : ''}>${isVi ? 'Ngừng dùng' : 'Deprecated'} (${esc(deprecatedCount)})</option>
+                            <option value="archived"${state.filters.status === 'archived' ? ' selected' : ''}>${isVi ? 'Đã lưu trữ' : 'Archived'} (${esc(archivedCount)})</option>
                         </select>
-                        <select id="dhFilterSource" aria-label="Filter by source">${sourceOptions}</select>
-                        <select id="dhFilterLanguage" aria-label="Filter by language">${langOptions}</select>
+                        <select id="dhFilterSource" aria-label="${esc(isVi ? 'Lọc theo nguồn' : 'Filter by source')}">${sourceOptions}</select>
+                        <select id="dhFilterLanguage" aria-label="${esc(isVi ? 'Lọc theo ngôn ngữ' : 'Filter by language')}">${langOptions}</select>
                     </div>
+
+                    ${state.viewMode === 'explorer' && !isPortal ? `
+                        <div class="dh-status-chips" role="group" aria-label="${esc(isVi ? 'Lọc nhanh theo trạng thái' : 'Quick status filters')}">
+                            <button type="button" class="dh-status-chip${state.filters.status === 'all' ? ' is-active' : ''}" data-dh-action="quick-status" data-status="all">${esc(tr('quickAll'))} <span class="mono-num">${esc(nonArchivedDocs.length)}</span></button>
+                            <button type="button" class="dh-status-chip${state.filters.status === 'active' ? ' is-active' : ''}" data-dh-action="quick-status" data-status="active">${esc(tr('quickActive'))} <span class="mono-num">${esc(activeCount)}</span></button>
+                            <button type="button" class="dh-status-chip${state.filters.status === 'draft' ? ' is-active' : ''}" data-dh-action="quick-status" data-status="draft">${esc(tr('quickDraft'))} <span class="mono-num">${esc(draftCount)}</span></button>
+                            ${inReviewCount > 0 ? `<button type="button" class="dh-status-chip${state.filters.status === 'in_review' ? ' is-active' : ''}" data-dh-action="quick-status" data-status="in_review">${esc(tr('quickInReview'))} <span class="mono-num">${esc(inReviewCount)}</span></button>` : ''}
+                        </div>
+                        ${draftCount > 0 && state.filters.status === 'active' && filteredDocs.length > 0 ? `
+                            <div class="dh-draft-hint-banner">
+                                <span><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> <strong>${esc(draftCount)}</strong> ${isVi ? 'tài liệu Nháp bị ẩn bởi bộ lọc Đang hoạt động.' : 'Draft doc(s) hidden by Active filter.'}</span>
+                                <button type="button" class="btn btn-secondary btn-xs" data-dh-action="quick-status" data-status="all">${isVi ? 'Xem tất cả' : 'Show All'}</button>
+                            </div>
+                        ` : ''}
+                    ` : ''}
 
                     <div class="dh-tree-container">
                         ${renderSidebarListHtml(filteredDocs)}
@@ -1452,12 +2096,14 @@ function renderMainView() {
 // =========================================================================
 
 async function loadWorkspaceMetadata() {
-    const proj = encodeURIComponent(state.projectId || 'default');
+    const targetProject = state.projectId || 'default';
+    const proj = encodeURIComponent(targetProject);
     const [sourcesRes, topoRes, bindingsRes] = await Promise.allSettled([
         PBWorkbench.apiJson(`/master/sources?project_id=${proj}`),
         PBWorkbench.apiJson(`/master/topology?project_id=${proj}`),
         PBWorkbench.apiJson(`/sources/shared-bindings?project_id=${proj}&include_wildcard=true`)
     ]);
+    if ((state.projectId || 'default') !== targetProject) return;
 
     if (sourcesRes.status === 'fulfilled') {
         state.sources = Array.isArray(sourcesRes.value?.sources) ? sourcesRes.value.sources : [];
@@ -1472,14 +2118,15 @@ async function loadWorkspaceMetadata() {
 }
 
 async function loadDocuments({ preserveSelection = true } = {}) {
-    const seq = ++activeFetchSeq;
+    const seq = (state.docFetchSeq = (state.docFetchSeq || 0) + 1);
+    const requestedProject = state.projectId || 'default';
     state.loadingList = true;
     state.listError = '';
     renderMainView();
 
     try {
         const params = new URLSearchParams({
-            project_id: state.projectId || 'default',
+            project_id: requestedProject,
             status: 'all',
             include_shared: 'true'
         });
@@ -1488,7 +2135,7 @@ async function loadDocuments({ preserveSelection = true } = {}) {
         else if (state.sourceId) params.set('source_id', state.sourceId);
 
         const data = await PBWorkbench.apiJson(`/sources/documents?${params.toString()}`);
-        if (seq !== activeFetchSeq) return;
+        if (seq !== state.docFetchSeq || requestedProject !== (state.projectId || 'default')) return;
 
         state.documents = Array.isArray(data?.documents) ? data.documents : [];
         const visible = getFilteredDocuments();
@@ -1507,10 +2154,10 @@ async function loadDocuments({ preserveSelection = true } = {}) {
             if (match) state.selectedDocMeta = match;
         }
     } catch (err) {
-        if (seq !== activeFetchSeq) return;
+        if (seq !== state.docFetchSeq || requestedProject !== (state.projectId || 'default')) return;
         state.listError = err?.message || 'Failed to load documents.';
     } finally {
-        if (seq === activeFetchSeq) {
+        if (seq === state.docFetchSeq && requestedProject === (state.projectId || 'default')) {
             state.loadingList = false;
             renderMainView();
             if (state.selectedDocKey && state.viewMode !== 'baselines') {
@@ -1681,6 +2328,71 @@ function getActionDialog() {
         });
     }
     return dialog;
+}
+
+function openKnowledgeIntakeModal() {
+    injectDocHubStyles();
+    const dialog = getActionDialog();
+    const projectId = state.projectId || 'default';
+    const repoLabel = state.sourceId || '<repo>';
+    const cliCommand = `projectbrain graphify-sync --project ${projectId} --source-id ${repoLabel} --no-docs <path>`;
+
+    dialog.innerHTML = `
+        <div class="doc-diff-header">
+            <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <h3><i class="fa-solid fa-circle-plus" aria-hidden="true"></i> ${esc(tr('intakeTitle'))}</h3>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="dhIntakeCloseBtn">${esc(tr('intakeClose'))}</button>
+        </div>
+        <p class="field-hint">${esc(tr('intakeSubtitle'))}</p>
+        <div class="dh-intake-grid">
+            <section class="dh-intake-card">
+                <h4><i class="fa-solid fa-file-lines" aria-hidden="true"></i> ${esc(tr('intakeDocTitle'))}</h4>
+                <p class="description-text">${esc(tr('intakeDocDesc'))}</p>
+                <div class="dh-intake-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="dhIntakeUploadBtn">
+                        <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> ${esc(tr('intakeUpload'))}
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhIntakeRagBtn">
+                        <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> ${esc(tr('intakeRag'))}
+                    </button>
+                </div>
+            </section>
+            <section class="dh-intake-card">
+                <h4><i class="fa-solid fa-code" aria-hidden="true"></i> ${esc(tr('intakeCodeTitle'))}</h4>
+                <p class="description-text">${esc(tr('intakeCodeDesc'))}</p>
+                <pre id="dhIntakeCliCmd" class="dh-intake-cli" tabindex="0"><code>${esc(cliCommand)}</code></pre>
+                <div class="dh-intake-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhIntakeCopyCliBtn">
+                        <i class="fa-regular fa-copy" aria-hidden="true"></i> ${esc(tr('intakeCopyCli'))}
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm" id="dhIntakeSourcesBtn">
+                        <i class="fa-solid fa-sitemap" aria-hidden="true"></i> ${esc(tr('intakeGoSources'))}
+                    </button>
+                </div>
+            </section>
+        </div>
+    `;
+
+    dialog.querySelector('#dhIntakeCloseBtn')?.addEventListener('click', () => dialog.close());
+    dialog.querySelector('#dhIntakeUploadBtn')?.addEventListener('click', () => {
+        dialog.close();
+        openUploadModal({ isNewVersion: false });
+    });
+    dialog.querySelector('#dhIntakeRagBtn')?.addEventListener('click', () => {
+        dialog.close();
+        openBatchUploadModal();
+    });
+    dialog.querySelector('#dhIntakeCopyCliBtn')?.addEventListener('click', async () => {
+        const ok = await copyDocTextSafe(cliCommand, dialog);
+        PBWorkbench.showToast(ok ? tr('intakeCopied') : tr('intakeCopyFailed'), ok ? 'success' : 'error', ok ? 2200 : 4200);
+    });
+    dialog.querySelector('#dhIntakeSourcesBtn')?.addEventListener('click', () => {
+        dialog.close();
+        navigateToKnowledgeLayer('sources');
+    });
+
+    dialog.showModal();
 }
 
 function openUploadModal({ isNewVersion = false } = {}) {
@@ -3053,6 +3765,15 @@ function bindContainerEvents(container) {
             } else {
                 await loadDocuments({ preserveSelection: false });
             }
+        } else if (action === 'quick-status') {
+            const nextStatus = btn.getAttribute('data-status') || 'all';
+            state.viewMode = 'explorer';
+            state.filters.status = nextStatus;
+            renderMainView();
+        } else if (action === 'quick-source') {
+            state.filters.sourceId = btn.getAttribute('data-source-id') || '';
+            state.historyHits = [];
+            await loadDocuments({ preserveSelection: false });
         } else if (action === 'toggle-folder') {
             const fp = btn.getAttribute('data-folder-path');
             if (fp) {
@@ -3115,6 +3836,10 @@ function bindContainerEvents(container) {
                 branches: state.branches,
                 sources: state.sources
             });
+        } else if (action === 'open-knowledge-intake') {
+            openKnowledgeIntakeModal();
+        } else if (action === 'switch-to-codebase') {
+            navigateToKnowledgeLayer('codebase');
         } else if (action === 'open-upload-new') {
             openUploadModal({ isNewVersion: false });
         } else if (action === 'open-upload-version') {
@@ -3347,7 +4072,8 @@ async function onActivate(payload = {}) {
     }
 
     const ctx = payload.context || PBWorkbench.getContext();
-    const nextProj = ctx.projectId || 'default';
+    const searchParams = payload.searchParams || new URLSearchParams(window.location.search);
+    const nextProj = resolveDocHubProjectId(ctx, searchParams);
     const nextSrc = ctx.sourceId || '';
     const nextBr = ctx.branch || 'main';
     const ctxChanged = (
@@ -3360,7 +4086,6 @@ async function onActivate(payload = {}) {
     state.sourceId = nextSrc;
     state.branch = nextBr;
 
-    const searchParams = payload.searchParams || new URLSearchParams(window.location.search);
     const viewParam = searchParams.get('view');
     const docKeyParam = searchParams.get('doc_key');
     const verParam = searchParams.get('version');
@@ -3399,13 +4124,15 @@ export async function init({ container } = {}) {
             bindContainerEvents(hostContainer);
         }
     }
+    const initialProj = resolveDocHubProjectId({}, null);
+    if (initialProj) state.projectId = initialProj;
 }
 
 PBWorkbench.registerTabHooks('docHubTab', onActivate);
 
 PBWorkbench.subscribeContext((nextCtx) => {
     const tabEl = hostContainer || document.getElementById('docHubTab');
-    const nextProj = nextCtx?.projectId || 'default';
+    const nextProj = resolveDocHubProjectId(nextCtx, null);
     const nextSrc = nextCtx?.sourceId || '';
     const nextBr = nextCtx?.branch || 'main';
 
@@ -3436,6 +4163,12 @@ PBWorkbench.subscribeAccount(() => {
         renderMainView();
     }
 });
+
+if (typeof window !== 'undefined') {
+    window.addEventListener('pb:locale-changed', () => {
+        if (hostContainer) renderMainView();
+    });
+}
 
 window.PBDocHub = Object.assign(window.PBDocHub || {}, {
     openRagIngestModal: (options) => openBatchUploadModal(options || {})

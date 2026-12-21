@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,12 +7,268 @@
     <script>
         try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("pb-color-scheme") ?? "light dark"; } catch (_) {}
     </script>
-    <title>ProjectBrain v3.2 — AI Workspace &amp; Document Hub</title>
+    <title>ProjectBrain — Không gian Tri thức &amp; AI Nội bộ</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Cpath d='M9 11h14v3H9zm0 7h10v3H9z' fill='%23fff'/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css?v=3.2.5">
+    <link rel="stylesheet" href="/static/style.css?v=3.3.6">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style id="fixPermShellStyles">
+        /* Header Quick Connect Pill (never raw purple underlined link) */
+        .ges-topbar-clean .ges-quick-connect-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 32px;
+            padding: 0 11px;
+            border: 1px solid var(--ges-border);
+            border-radius: 999px;
+            background: var(--ges-subtle);
+            color: var(--ges-text);
+            font-family: var(--font-sans);
+            font-size: 0.78rem;
+            font-weight: 600;
+            line-height: 1;
+            text-decoration: none;
+            white-space: nowrap;
+            flex: 0 0 auto;
+            transition: background-color var(--transition), border-color var(--transition), color var(--transition);
+        }
+        .ges-topbar-clean .ges-quick-connect-pill[hidden] {
+            display: none !important;
+        }
+        .ges-topbar-clean .ges-quick-connect-pill:hover {
+            background: var(--ges-accent-soft);
+            border-color: var(--ges-accent);
+            color: var(--ges-accent);
+            text-decoration: none;
+        }
+        .ges-topbar-clean .ges-quick-connect-pill i {
+            font-size: 0.78rem;
+            color: var(--ges-accent);
+        }
+
+        /* Avatar pill button — initials circle + caret side-by-side, zero overlap */
+        .ges-avatar-wrap .ges-avatar-pill-btn {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            gap: 6px !important;
+            width: auto !important;
+            min-width: 52px !important;
+            height: 34px !important;
+            padding: 0 8px 0 3px !important;
+            border: 1px solid var(--ges-border) !important;
+            border-radius: 999px !important;
+            background: var(--ges-surface) !important;
+            color: var(--ges-text) !important;
+            white-space: nowrap !important;
+        }
+        .ges-avatar-wrap .ges-avatar-pill-btn:hover {
+            background: var(--ges-subtle) !important;
+            border-color: var(--ges-accent) !important;
+            box-shadow: 0 0 0 3px var(--ges-accent-soft) !important;
+        }
+        .ges-avatar-wrap .ges-avatar-circle {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 26px;
+            height: 26px;
+            border-radius: 999px;
+            background: var(--ges-accent);
+            color: var(--ges-accent-on);
+            font-family: var(--font-sans);
+            font-size: 0.7rem;
+            font-weight: 700;
+            line-height: 1;
+            flex: 0 0 26px;
+        }
+        .ges-avatar-wrap .ges-avatar-caret {
+            position: static !important;
+            font-size: 0.65rem;
+            color: var(--ges-muted);
+            line-height: 1;
+            flex: 0 0 auto;
+        }
+
+        /* Topbar Search Pill — keep concise label visible even at 968px */
+        .ges-topbar-clean .ges-topbar-center {
+            flex: 1 1 auto;
+            min-width: 112px;
+            display: flex;
+            justify-content: center;
+        }
+        .ges-topbar-clean #btnOpenCommandPalette #globalSearchLabel {
+            display: inline-block;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 220px;
+        }
+
+        /* Utility cluster alignment */
+        .ges-topbar-clean .ges-utility-cluster {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex: 0 0 auto;
+        }
+
+        /* Sidebar Role Context Badge & Clean More Toggle */
+        .ges-sidebar-clean {
+            display: flex;
+            flex-direction: column;
+        }
+        .ges-sidebar-clean .ges-nav-menu {
+            flex: 1 1 auto;
+        }
+        .ges-sidebar-clean .ges-nav-more-btn .nav-label {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .ges-sidebar-role-badge {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: auto 10px 12px;
+            padding: 7px 10px;
+            border: 1px solid var(--ges-border);
+            border-radius: 8px;
+            background: var(--ges-subtle);
+            color: var(--ges-muted);
+            font-family: var(--font-sans);
+            font-size: 0.74rem;
+            font-weight: 600;
+            line-height: 1.25;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .ges-sidebar-role-badge[hidden] {
+            display: none !important;
+        }
+        .ges-sidebar-role-badge i {
+            color: var(--ges-accent);
+            font-size: 0.76rem;
+            flex: 0 0 auto;
+        }
+        .dashboard-container.sidebar-collapsed .ges-sidebar-role-badge {
+            justify-content: center;
+            padding: 7px 4px;
+            margin: auto 6px 12px;
+        }
+        .dashboard-container.sidebar-collapsed .ges-sidebar-role-badge span {
+            display: none;
+        }
+
+        /* Admin Role Preview Compact Banner */
+        .ges-admin-preview-banner {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            padding: 6px 14px;
+            background: var(--ges-accent-soft);
+            border-bottom: 1px solid var(--ges-border);
+            color: var(--ges-text);
+            font-family: var(--font-sans);
+            font-size: 0.79rem;
+            font-weight: 600;
+        }
+        .ges-admin-preview-banner[hidden] {
+            display: none !important;
+        }
+        .ges-admin-preview-banner .ges-preview-exit-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            height: 26px;
+            padding: 0 10px;
+            border: 1px solid var(--ges-accent);
+            border-radius: 999px;
+            background: var(--ges-surface);
+            color: var(--ges-accent);
+            font-size: 0.75rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color var(--transition), color var(--transition);
+        }
+        .ges-admin-preview-banner .ges-preview-exit-btn:hover {
+            background: var(--ges-accent);
+            color: var(--ges-accent-on);
+        }
+
+        /* Copilot Above-the-Fold Calm Chrome */
+        #copilotTab .pcop-shell {
+            gap: 0.6rem !important;
+        }
+        #copilotTab .pcop-header-card {
+            padding: 0.45rem 0.85rem !important;
+            gap: 0.35rem !important;
+            box-shadow: none !important;
+        }
+        #copilotTab .pcop-header-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.65rem;
+            flex-wrap: nowrap;
+        }
+        #copilotTab .pcop-title {
+            font-size: 0.96rem !important;
+            margin: 0 !important;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        #copilotTab .pcop-header-top .description-text,
+        #copilotTab #pcopUnifiedSearchForm,
+        #copilotTab .pcop-pinned-bar.is-empty,
+        #copilotTab #pcopActiveAiPill,
+        #copilotTab #pcopSilentRagPill {
+            display: none !important;
+        }
+        html:not([data-pb-role="admin"]) #copilotTab #pcopTopPillsSlot a[href="/app/settings/ai"] {
+            display: none !important;
+        }
+        #copilotTab .pcop-top-pills {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+            flex-wrap: nowrap;
+            flex: 0 0 auto;
+        }
+        #copilotTab .pcop-subnav {
+            padding: 0.2rem !important;
+            gap: 0.25rem !important;
+            margin: 0 !important;
+        }
+        #copilotTab .pcop-subnav-btn {
+            padding: 0.42rem 0.8rem !important;
+            font-size: 0.82rem !important;
+        }
+        #copilotTab .pcop-panel-card {
+            padding: 0.75rem 0.95rem !important;
+        }
+        #copilotTab .pcop-starter-card {
+            padding: 0.55rem 0.8rem !important;
+        }
+
+        /* Responsive compact header at <= 1024px */
+        @media (max-width: 1024px) {
+            .ges-topbar-clean .ges-quick-connect-pill {
+                padding: 0 9px;
+                font-size: 0.74rem;
+            }
+            .ges-topbar-clean #btnOpenCommandPalette #globalSearchLabel {
+                max-width: 120px;
+            }
+        }
+    </style>
     <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
 </head>
 <body>
@@ -21,78 +277,78 @@
     <!-- Enterprise Auth Gate -->
     <div id="loginScreen" class="login-overlay">
         <div class="login-shell">
-            <aside class="login-telemetry-aside" aria-label="Workbench Architecture">
+            <aside class="login-telemetry-aside" aria-label="Tổng quan ProjectBrain">
                 <div class="brand-lockup">
                     <span class="brand-glyph" aria-hidden="true">
                         <i class="fa-solid fa-diagram-project"></i>
                     </span>
                     <div class="brand-copy">
                         <span class="brand-name">ProjectBrain</span>
-                        <span class="brand-version">v3.2 Workbench</span>
+                        <span class="brand-version">KHÔNG GIAN TRI THỨC &amp; AI NỘI BỘ</span>
                     </div>
                 </div>
                 <p class="login-aside-lead">
-                    Precision cognitive storage, unified code-to-doc knowledge graphs, and deterministic v3.2 verification telemetry.
+                    Nền tảng hợp nhất tài liệu dự án, mã nguồn và AI Gateway nội bộ — thiết kế riêng cho PM, BA, Dev và QC trong môi trường ODC bảo mật.
                 </p>
                 <dl class="login-spec-list">
                     <div class="login-spec-row">
-                        <dt>Microkernel</dt>
-                        <dd class="mono-num">31 Plugins</dd>
+                        <dt>Tri thức dự án</dt>
+                        <dd>Tài liệu &amp; Mã nguồn có dẫn chứng</dd>
                     </div>
                     <div class="login-spec-row">
-                        <dt>Storage Engine</dt>
-                        <dd class="mono-num">PostgreSQL / SQLite</dd>
+                        <dt>Kết nối IDE</dt>
+                        <dd>CodeVista &amp; MCP theo 10 Vai trò</dd>
                     </div>
                     <div class="login-spec-row">
-                        <dt>Auth Boundary</dt>
-                        <dd class="mono-num">RBAC + PAT + Session</dd>
+                        <dt>Bảo mật ODC</dt>
+                        <dd>100% nội bộ · Kiểm soát truy cập</dd>
                     </div>
                 </dl>
             </aside>
 
             <section class="login-card" aria-labelledby="loginCardTitle">
                 <div class="login-header">
-                    <h2 id="loginCardTitle">Authenticate Session</h2>
-                    <p class="login-subtitle">Select a credential method to unlock the workspace</p>
+                    <h2 id="loginCardTitle">Đăng nhập hệ thống</h2>
+                    <p class="login-subtitle">Chọn phương thức xác thực để vào không gian làm việc của dự án</p>
                 </div>
 
-                <div class="auth-mode-tabs" role="tablist" aria-label="Sign-in methods">
-                    <button type="button" role="tab" id="tabAuthPassword" aria-selected="true" class="auth-mode-tab">Password</button>
+                <div class="auth-mode-tabs" role="tablist" aria-label="Phương thức đăng nhập">
+                    <button type="button" role="tab" id="tabAuthPassword" aria-selected="true" class="auth-mode-tab">Mật khẩu</button>
                     <button type="button" role="tab" id="tabAuthToken" aria-selected="false" class="auth-mode-tab">Token / API Key</button>
-                    <button type="button" role="tab" id="tabAuthRegister" aria-selected="false" class="auth-mode-tab" hidden>Create Account</button>
+                    <button type="button" role="tab" id="tabAuthRegister" aria-selected="false" class="auth-mode-tab" hidden>Tạo tài khoản</button>
                 </div>
 
                 <div id="loginError" class="login-error" role="alert">
                     <i class="fa-solid fa-circle-xmark" aria-hidden="true"></i>
-                    <span id="loginErrorMsg">Invalid credentials. Please try again.</span>
+                    <span id="loginErrorMsg">Thông tin đăng nhập không hợp lệ. Vui lòng thử lại.</span>
                 </div>
 
                 <!-- Mode 1: Password Sign In (default) -->
                 <div id="authModePasswordPane" role="tabpanel" aria-labelledby="tabAuthPassword" class="auth-mode-pane">
                     <form id="passwordLoginForm" class="login-form">
                         <div class="form-group">
-                            <label for="loginIdentifier">Username or Email</label>
+                            <label for="loginIdentifier">Tên đăng nhập hoặc Email</label>
                             <div class="input-with-icon">
                                 <i class="fa-solid fa-user-check" aria-hidden="true"></i>
-                                <input type="text" id="loginIdentifier" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" required placeholder="admin or you@company.com">
+                                <input type="text" id="loginIdentifier" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" required placeholder="vd: admin hoặc ten@congty.com">
                             </div>
                         </div>
                         <div class="form-group">
-                            <label for="loginPassword">Password</label>
+                            <label for="loginPassword">Mật khẩu</label>
                             <div class="input-with-icon password-field-wrap">
                                 <i class="fa-solid fa-lock" aria-hidden="true"></i>
-                                <input type="password" id="loginPassword" name="password" autocomplete="current-password" enterkeyhint="done" required placeholder="Enter your password">
-                                <button type="button" id="btnToggleLoginPassword" class="btn-password-toggle" aria-label="Show password" aria-pressed="false">
+                                <input type="password" id="loginPassword" name="password" autocomplete="current-password" enterkeyhint="done" required placeholder="Nhập mật khẩu của bạn">
+                                <button type="button" id="btnToggleLoginPassword" class="btn-password-toggle" aria-label="Hiện mật khẩu" aria-pressed="false">
                                     <i class="fa-regular fa-eye" aria-hidden="true"></i>
                                 </button>
                             </div>
                         </div>
                         <label class="checkbox-row" for="loginRememberMe">
                             <input type="checkbox" id="loginRememberMe">
-                            <span>Keep me signed in for 30 days</span>
+                            <span>Ghi nhớ đăng nhập 30 ngày</span>
                         </label>
                         <button type="submit" id="btnPasswordLoginSubmit" class="btn btn-primary btn-block">
-                            <span>Sign In</span>
+                            <span>Đăng nhập</span>
                             <i class="fa-solid fa-right-to-bracket" aria-hidden="true"></i>
                         </button>
                     </form>
@@ -102,18 +358,18 @@
                 <div id="authModeTokenPane" role="tabpanel" aria-labelledby="tabAuthToken" class="auth-mode-pane" hidden>
                     <form id="loginForm" class="login-form">
                         <div class="form-group">
-                            <label for="loginToken">Authorization Token</label>
+                            <label for="loginToken">Token / API Key</label>
                             <div class="input-with-icon password-field-wrap">
                                 <i class="fa-solid fa-key" aria-hidden="true"></i>
-                                <input type="password" id="loginToken" name="token" autocomplete="current-password" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="done" placeholder="pb_tok_... or pb_pat_..." required>
-                                <button type="button" id="btnToggleTokenInput" class="btn-password-toggle" aria-label="Show token" aria-pressed="false">
+                                <input type="password" id="loginToken" name="token" autocomplete="current-password" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="done" placeholder="pb_tok_... hoặc pb_pat_..." required>
+                                <button type="button" id="btnToggleTokenInput" class="btn-password-toggle" aria-label="Hiện token" aria-pressed="false">
                                     <i class="fa-regular fa-eye" aria-hidden="true"></i>
                                 </button>
                             </div>
-                            <p class="field-hint">First-time local setup seed token: <code class="code-font">pb_tok_admin</code></p>
+                            <p class="field-hint">Nhập khóa truy cập cá nhân (PAT) hoặc API Key do Quản trị viên cấp.</p>
                         </div>
                         <button type="submit" id="btnLoginSubmit" class="btn btn-primary btn-block">
-                            <span>Sign In with Token</span>
+                            <span>Đăng nhập bằng Token</span>
                             <i class="fa-solid fa-key" aria-hidden="true"></i>
                         </button>
                     </form>
@@ -123,42 +379,42 @@
                 <div id="authModeRegisterPane" role="tabpanel" aria-labelledby="tabAuthRegister" class="auth-mode-pane" hidden>
                     <form id="registerForm" class="login-form">
                         <div class="form-group field">
-                            <label for="regUsername">Username</label>
-                            <span id="regUsernameHint" class="hint">3–48 characters: letters, numbers, <code>_</code>, <code>.</code>, or <code>-</code></span>
-                            <input type="text" id="regUsername" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" pattern="[a-zA-Z0-9_.\-]{3,48}" required placeholder="e.g. alex.engineer" aria-describedby="regUsernameHint" data-error="regUsernameError">
+                            <label for="regUsername">Tên đăng nhập</label>
+                            <span id="regUsernameHint" class="hint">3–48 ký tự: chữ, số, <code>_</code>, <code>.</code> hoặc <code>-</code></span>
+                            <input type="text" id="regUsername" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" pattern="[a-zA-Z0-9_.\-]{3,48}" required placeholder="vd: nguyen.van.a" aria-describedby="regUsernameHint" data-error="regUsernameError">
                             <div id="regUsernameError" class="error-msg">
-                                <span role="img" aria-label="Error">!</span> Use 3–48 letters, numbers, dots, underscores, or hyphens.
+                                <span role="img" aria-label="Lỗi">!</span> Vui lòng nhập 3–48 ký tự gồm chữ, số, dấu chấm, gạch dưới hoặc gạch ngang.
                             </div>
                         </div>
                         <div class="form-group field">
-                            <label for="regDisplayName">Full Name</label>
-                            <input type="text" id="regDisplayName" name="name" autocomplete="name" enterkeyhint="next" placeholder="Alex Rivera">
+                            <label for="regDisplayName">Họ và tên</label>
+                            <input type="text" id="regDisplayName" name="name" autocomplete="name" enterkeyhint="next" placeholder="Nguyễn Văn A">
                         </div>
                         <div class="form-group field">
-                            <label for="regEmail">Email Address</label>
-                            <span id="regEmailHint" class="hint">Format: you@company.com</span>
-                            <input type="email" id="regEmail" name="email" autocomplete="email" spellcheck="false" enterkeyhint="next" placeholder="alex@company.com" aria-describedby="regEmailHint" data-error="regEmailError">
+                            <label for="regEmail">Địa chỉ Email</label>
+                            <span id="regEmailHint" class="hint">Định dạng: ten@congty.com</span>
+                            <input type="email" id="regEmail" name="email" autocomplete="email" spellcheck="false" enterkeyhint="next" placeholder="ten@congty.com" aria-describedby="regEmailHint" data-error="regEmailError">
                             <div id="regEmailError" class="error-msg">
-                                <span role="img" aria-label="Error">!</span> Enter a valid email address in the format you@company.com.
+                                <span role="img" aria-label="Lỗi">!</span> Vui lòng nhập email hợp lệ theo định dạng ten@congty.com.
                             </div>
                         </div>
                         <div class="form-group field">
-                            <label for="regPassword">Password</label>
+                            <label for="regPassword">Mật khẩu</label>
                             <ul id="regPasswordRules" class="rules-list">
-                                <li>At least 8 characters</li>
+                                <li>Tối thiểu 8 ký tự</li>
                             </ul>
                             <div class="password-field-wrap">
-                                <input type="password" id="regPassword" name="new-password" autocomplete="new-password" enterkeyhint="done" minlength="8" required placeholder="Choose a strong password" aria-describedby="regPasswordRules" data-error="regPasswordError">
-                                <button type="button" id="btnToggleRegPassword" class="btn-password-toggle" aria-label="Show password" aria-pressed="false">
+                                <input type="password" id="regPassword" name="new-password" autocomplete="new-password" enterkeyhint="done" minlength="8" required placeholder="Chọn mật khẩu an toàn" aria-describedby="regPasswordRules" data-error="regPasswordError">
+                                <button type="button" id="btnToggleRegPassword" class="btn-password-toggle" aria-label="Hiện mật khẩu" aria-pressed="false">
                                     <i class="fa-regular fa-eye" aria-hidden="true"></i>
                                 </button>
                             </div>
                             <div id="regPasswordError" class="error-msg">
-                                <span role="img" aria-label="Error">!</span> Password must be at least 8 characters long.
+                                <span role="img" aria-label="Lỗi">!</span> Mật khẩu phải có tối thiểu 8 ký tự.
                             </div>
                         </div>
                         <button type="submit" id="btnRegisterSubmit" class="btn btn-primary btn-block">
-                            <span>Create Account</span>
+                            <span>Tạo tài khoản</span>
                             <i class="fa-solid fa-user-plus" aria-hidden="true"></i>
                         </button>
                     </form>
@@ -167,133 +423,158 @@
         </div>
     </div>
 
-    <!-- Sticky Top Workbench Bar -->
-    <header class="app-header">
-        <div class="header-left">
-            <button type="button" id="btnToggleSidebar" class="btn-icon-only" aria-label="Toggle navigation sidebar" aria-expanded="true" title="Toggle Sidebar">
-                <i class="fa-solid fa-bars-staggered" aria-hidden="true"></i>
+    <!-- Clean 56px Top Workbench Bar (5 Controls) -->
+    <header class="app-header topbar ges-topbar-clean">
+        <!-- 1. Left: Sidebar toggle + Project Switcher -->
+        <div class="header-left ges-topbar-left">
+            <button type="button" id="btnToggleSidebar" class="btn-icon-only" aria-label="Thu gọn / mở rộng thanh điều hướng" aria-expanded="true" title="Thu gọn / mở rộng thanh điều hướng">
+                <i class="fa-solid fa-bars" aria-hidden="true"></i>
             </button>
-            <div class="header-route-stack">
-                <nav class="breadcrumb" aria-label="Breadcrumbs">
-                    <ol id="headerBreadcrumbList">
-                        <li><a href="/app/overview" data-route="/app/overview" data-route-link>Workbench</a></li>
-                        <li><a href="/app/overview" id="breadcrumbDomainLink" data-route="/app/overview" data-route-link>Workspace</a></li>
-                        <li><a href="/app/overview" id="breadcrumbPageLink" aria-current="page" data-route="/app/overview" data-route-link>Overview</a></li>
-                    </ol>
-                </nav>
-                <div class="route-url-bar" hidden>
-                    <code id="activeRoutePathBadge" class="route-path-chip code-font">/app/overview</code>
-                    <button type="button" id="btnCopyRouteUrl" class="btn-route-copy" title="Copy shareable route URL" aria-label="Copy shareable route URL">
-                        <i class="fa-regular fa-copy" aria-hidden="true"></i>
-                    </button>
-                </div>
-            </div>
-        </div>
-
-        <div class="project-selector-wrapper workspace-context-pill" role="group" aria-label="Workspace context">
-            <div class="context-segment">
-                <label for="currentProject" title="Project"><i class="fa-solid fa-folder-tree" aria-hidden="true"></i> <span class="context-label-text">Project</span></label>
-                <select id="currentProject" class="project-select">
+            <div class="ges-project-switcher" role="group" aria-label="Chọn dự án">
+                <i class="fa-solid fa-folder-tree ges-project-icon" aria-hidden="true"></i>
+                <label id="gesProjectLabel" for="currentProject" class="visually-hidden">Dự án đang chọn</label>
+                <select id="currentProject" class="project-select ges-project-select">
                     <option value="default">default</option>
                 </select>
-            </div>
-            <div id="sourceSelectorContainer" class="context-segment context-segment-divider">
-                <label for="currentSource" title="Source"><i class="fa-solid fa-cubes-stacked" aria-hidden="true"></i> <span class="context-label-text">Source</span></label>
-                <select id="currentSource" class="project-select project-select-source">
-                    <option value="">All Sources (*)</option>
-                    <option value="__shared__">Shared Docs Hub (__shared__)</option>
-                </select>
-            </div>
-            <div id="branchSelectorContainer" class="context-segment context-segment-divider">
-                <label for="currentBranch" title="Branch"><i class="fa-solid fa-code-branch" aria-hidden="true"></i> <span class="context-label-text">Branch</span></label>
-                <select id="currentBranch" class="project-select project-select-branch">
-                    <option value="%">All Branches</option>
-                </select>
-            </div>
-            <div class="context-segment context-segment-divider">
-                <button type="button" id="btnAddProject" class="btn-context-add" command="show-modal" commandfor="newProjectDialog" title="Create New Project">
+                <button type="button" id="btnAddProject" class="btn-context-add ges-new-project-btn" command="show-modal" commandfor="newProjectDialog" title="Tạo dự án mới" aria-label="Tạo dự án mới">
                     <i class="fa-solid fa-plus" aria-hidden="true"></i>
-                    <span class="btn-add-proj-word">New</span><span class="btn-add-proj-suffix"> Project</span>
+                    <span class="btn-add-proj-word">Mới</span>
                 </button>
             </div>
         </div>
 
-        <div class="header-right">
-            <button type="button" id="btnOpenCommandPalette" class="btn-cmd-palette" command="show-modal" commandfor="commandPaletteDialog" title="Open Command Palette (Cmd+K)">
-                <i class="fa-solid fa-terminal" aria-hidden="true"></i>
-                <span class="cmd-label">Search</span>
+        <!-- 2. Center: Quick Search / Command Palette (⌘K) -->
+        <div class="ges-topbar-center">
+            <button type="button" id="btnOpenCommandPalette" class="btn-cmd-palette ges-search-trigger" command="show-modal" commandfor="commandPaletteDialog" title="Tìm nhanh (⌘K)">
+                <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                <span id="globalSearchLabel" class="cmd-label">Tìm nhanh...</span>
                 <kbd class="kbd-chip">⌘K</kbd>
             </button>
+        </div>
 
-            <span id="headerHardwareBadge" class="compute-pill" title="Active compute acceleration" hidden>
-                <i class="fa-solid fa-microchip" aria-hidden="true"></i>
-                <span>CPU / MPS Ready</span>
-            </span>
+        <!-- 3–5. Right: Quick Action Pill, Locale + Theme Toggle, Subtle Bell, Avatar Menu -->
+        <div class="header-right ges-topbar-right">
+            <a href="/app/onboarding" id="gesQuickConnectBtn" class="ges-quick-connect-btn ges-quick-connect-pill" data-route="/app/onboarding" data-route-link title="Kết nối CodeVista IDE">
+                <i class="fa-solid fa-plug" aria-hidden="true"></i>
+                <span class="ges-quick-connect-label">CodeVista</span>
+            </a>
 
-            <div class="connection-status" title="Server health">
-                <span class="status-dot online" aria-hidden="true"></span>
-                <span id="backendStatus">Connected</span>
-            </div>
-
-            <button type="button" id="btnThemeToggle" class="btn-icon-only theme-toggle-btn" aria-label="Switch color theme" title="Toggle System / Light / Dark Theme">
-                <i class="fa-solid fa-sun theme-icon-light" aria-hidden="true"></i>
-                <i class="fa-solid fa-moon theme-icon-dark" aria-hidden="true"></i>
-            </button>
-
-            <button type="button" id="btnOpenHelpGuide" class="btn-help-guide" aria-label="Mở Hướng dẫn sử dụng (Phím ?)" title="Hướng dẫn sử dụng &amp; Quy trình theo vai trò (Phím ?)">
-                <i class="fa-regular fa-circle-question" aria-hidden="true"></i>
-                <span>Hướng dẫn</span>
-            </button>
-
-            <div id="docScopePickerSlot" class="doc-scope-slot"></div>
-            <div id="personaSwitcherSlot" class="persona-switcher-slot" hidden></div>
-            <div id="notificationBellSlot" class="notification-bell-slot" hidden></div>
-
-            <div class="user-profile-widget" id="userProfileWidget">
-                <span class="avatar-initials" id="userAvatarInitials" aria-hidden="true">PB</span>
-                <div class="widget-details">
-                    <span class="widget-username" id="userProfileName"></span>
-                    <span class="widget-role" id="userProfileRole"></span>
+            <div class="ges-utility-cluster">
+                <div id="globalLocaleSwitch" class="ges-locale-pill" role="group" aria-label="Chọn ngôn ngữ">
+                    <button type="button" class="ges-locale-btn is-active" data-set-locale="vi" aria-pressed="true">VI</button>
+                    <button type="button" class="ges-locale-btn" data-set-locale="en" aria-pressed="false">EN</button>
                 </div>
-                <input type="text" id="currentUser" class="visually-hidden" aria-label="Current user identifier">
-                <a href="/app/settings/profile" id="btnQuickProfile" class="btn-icon-only" data-route="/app/settings/profile" data-route-link title="My Profile &amp; Keys" aria-label="My Profile and Keys">
-                    <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
-                </a>
-                <button type="button" id="btnLogout" title="Sign Out" aria-label="Sign Out">
-                    <i class="fa-solid fa-right-from-bracket" aria-hidden="true"></i>
+
+                <button type="button" id="btnThemeToggle" class="btn-icon-only theme-toggle-btn" aria-label="Chuyển giao diện sáng / tối" title="Chuyển giao diện sáng / tối">
+                    <i id="themeToggleIcon" class="fa-solid fa-moon" aria-hidden="true"></i>
                 </button>
+
+                <div id="notificationBellSlot" class="notification-bell-slot ges-bell-subtle" hidden></div>
             </div>
+
+            <div class="user-profile-widget ges-avatar-wrap" id="userProfileWidget">
+                <button type="button" id="gesAvatarMenuBtn" class="ges-avatar-btn ges-avatar-pill-btn" aria-haspopup="true" aria-expanded="false" aria-controls="gesAvatarMenu" aria-label="Menu tài khoản">
+                    <span class="ges-avatar-circle" id="userAvatarInitials" aria-hidden="true">PB</span>
+                    <span class="widget-details ges-avatar-meta visually-hidden">
+                        <span class="widget-username" id="userProfileName"></span>
+                        <span class="widget-role" id="userProfileRole"></span>
+                    </span>
+                    <i class="fa-solid fa-chevron-down ges-avatar-caret" aria-hidden="true"></i>
+                </button>
+
+                <div id="gesAvatarMenu" class="ges-avatar-menu" role="region" aria-label="Menu tài khoản" hidden>
+                    <div class="ges-avatar-menu-head">
+                        <strong id="gesAvatarDisplayName"></strong>
+                        <span id="gesAvatarRoleBadge" class="ges-avatar-role-badge"></span>
+                    </div>
+
+                    <div id="gesAvatarPreviewRow" class="ges-avatar-menu-section" hidden>
+                        <span id="gesAvatarPreviewLabel" class="ges-avatar-section-label">Xem thử theo Vai trò</span>
+                        <div id="personaSwitcherSlot" class="persona-switcher-slot" hidden></div>
+                    </div>
+
+                    <hr class="ges-avatar-sep" aria-hidden="true">
+
+                    <a href="/app/settings/profile" id="btnQuickProfile" class="ges-avatar-menu-item" data-route="/app/settings/profile" data-route-link>
+                        <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
+                        <span id="gesAvatarProfileLabel">Tài khoản &amp; API Keys</span>
+                    </a>
+
+                    <button type="button" id="btnOpenHelpGuide" class="ges-avatar-menu-item" data-open-help-guide="true">
+                        <i class="fa-regular fa-circle-question" aria-hidden="true"></i>
+                        <span id="gesAvatarGuideLabel">Hướng dẫn nhanh</span>
+                    </button>
+
+                    <hr class="ges-avatar-sep" aria-hidden="true">
+
+                    <button type="button" id="btnLogout" class="ges-avatar-menu-item ges-avatar-menu-danger">
+                        <i class="fa-solid fa-right-from-bracket" aria-hidden="true"></i>
+                        <span id="gesAvatarLogoutLabel">Đăng xuất</span>
+                    </button>
+                </div>
+
+                <input type="text" id="currentUser" class="visually-hidden" aria-label="Current user identifier">
+            </div>
+        </div>
+
+        <!-- Hidden DOM refs preserved for legacy JS updaters without cluttering the 56px top bar -->
+        <div class="ges-topbar-hidden-refs" hidden aria-hidden="true">
+            <nav class="breadcrumb" aria-label="Breadcrumbs">
+                <ol id="headerBreadcrumbList">
+                    <li><a href="/app/overview" data-route="/app/overview" data-route-link>Workbench</a></li>
+                    <li><a href="/app/overview" id="breadcrumbDomainLink" data-route="/app/overview" data-route-link>Workspace</a></li>
+                    <li><a href="/app/overview" id="breadcrumbPageLink" aria-current="page" data-route="/app/overview" data-route-link>Overview</a></li>
+                </ol>
+            </nav>
+            <code id="activeRoutePathBadge" class="route-path-chip code-font">/app/overview</code>
+            <button type="button" id="btnCopyRouteUrl" class="btn-route-copy" aria-label="Copy shareable route URL"></button>
+            <span id="backendStatus">Connected</span>
         </div>
     </header>
 
     <!-- Main Workbench Shell -->
     <main class="dashboard-container">
-        <!-- Unified Left-Rail Sidebar -->
-        <aside class="sidebar-panel navigation-sidebar" aria-label="Primary workbench navigation">
+        <!-- Role-First Left-Rail Sidebar (1–6 Core Items per Role) -->
+        <aside class="sidebar sidebar-panel navigation-sidebar ges-sidebar-clean" aria-label="Điều hướng chính">
             <a href="/app/overview" class="sidebar-logo" data-route="/app/overview" data-route-link>
                 <span class="brand-glyph brand-glyph-sm" aria-hidden="true">
                     <i class="fa-solid fa-diagram-project"></i>
                 </span>
                 <div class="sidebar-brand-text">
                     <span class="sidebar-brand-name">ProjectBrain</span>
-                    <span class="sidebar-brand-tag">v3.2 Studio</span>
+                    <span class="sidebar-brand-tag">AI Workspace</span>
                 </div>
             </a>
 
-            <nav class="nav-menu" aria-label="Workbench domains">
-                <div class="nav-domain-group" data-domain-slug="workspace">
-                    <span class="nav-domain-label">Workspace &amp; Copilot</span>
+            <nav class="nav-menu ges-nav-menu" aria-label="Điều hướng theo vai trò">
+                <div id="gesCoreNavList" class="ges-nav-core-list"></div>
+
+                <div id="gesMoreNavWrap" class="ges-nav-more-wrap" hidden>
+                    <button id="gesMoreNavToggle" type="button" class="ges-nav-more-btn" aria-expanded="false" aria-controls="gesMoreNavList">
+                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        <span id="gesMoreNavToggleLabel" class="nav-label">Mở rộng</span>
+                        <i class="fa-solid fa-chevron-down ges-nav-more-chevron" aria-hidden="true"></i>
+                    </button>
+                    <div id="gesMoreNavList" class="ges-nav-more-list" hidden></div>
+                </div>
+
+                <!-- Original nav link nodes preserved with exact IDs; sorted into core/more by persona_nav.js -->
+                <div id="gesHiddenNavPool" hidden aria-hidden="true">
                     <a href="/app/copilot" class="menu-link" id="btnTabCopilot" data-tab="copilotTab" data-route="/app/copilot" data-domain="Workspace" data-route-link>
                         <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
-                        <span class="nav-label">Workspace Copilot</span>
+                        <span class="nav-label">Hỏi đáp AI</span>
                     </a>
                     <a href="/app/docs" class="menu-link" id="btnTabDocHub" data-tab="docHubTab" data-route="/app/docs" data-domain="Workspace" data-route-link>
                         <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
-                        <span class="nav-label">Document Hub</span>
+                        <span class="nav-label">Kho Tri thức</span>
                     </a>
-                    <a href="/app/overview" class="menu-link active" aria-current="page" id="btnTabDashboard" data-tab="dashboardTab" data-route="/app/overview" data-domain="Workspace" data-route-link>
+                    <a href="/app/overview" class="menu-link" id="btnTabDashboard" data-tab="dashboardTab" data-route="/app/overview" data-domain="Workspace" data-route-link>
                         <i class="fa-solid fa-gauge-high" aria-hidden="true"></i>
-                        <span class="nav-label">Overview</span>
+                        <span class="nav-label">Trung tâm Điều hành</span>
+                    </a>
+                    <a href="/app/onboarding" class="menu-link" id="btnTabOnboarding" data-tab="onboardingHubTab" data-route="/app/onboarding" data-domain="Workspace" data-route-link>
+                        <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i>
+                        <span class="nav-label">Kết nối CodeVista</span>
                     </a>
                     <a href="/app/workspace/memories" class="menu-link" id="btnTabMemories" data-tab="memoriesTab" data-route="/app/workspace/memories" data-domain="Workspace" data-redundant-hidden="true" hidden data-route-link>
                         <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
@@ -303,144 +584,172 @@
                         <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
                         <span class="nav-label">Semantic Search</span>
                     </a>
-                </div>
-
-                <div class="nav-domain-group" data-domain-slug="delivery">
-                    <span class="nav-domain-label">PM &amp; Delivery</span>
                     <a href="/app/pm/release-hub" class="menu-link" id="btnTabPmReleaseHub" data-tab="pmReleaseHubTab" data-route="/app/pm/release-hub" data-domain="Delivery &amp; AI Learning" data-route-link>
                         <i class="fa-solid fa-rocket" aria-hidden="true"></i>
                         <span class="nav-label">PM Release Hub</span>
+                    </a>
+                    <a href="/app/pm/team" class="menu-link" id="btnTabPmTeam" data-tab="pmTeamWorkbenchTab" data-route="/app/pm/team" data-domain="Delivery &amp; AI Learning" hidden data-route-link>
+                        <i class="fa-solid fa-users-gear" aria-hidden="true"></i>
+                        <span class="nav-label">Đội ngũ &amp; Phân quyền</span>
                     </a>
                     <a href="/app/learning" class="menu-link" id="btnTabLearningHub" data-tab="learningHubTab" data-route="/app/learning" data-domain="Delivery &amp; AI Learning" data-route-link>
                         <i class="fa-solid fa-brain" aria-hidden="true"></i>
                         <span class="nav-label">AI Learning Hub</span>
                     </a>
-                </div>
-
-                <div class="nav-domain-group" data-domain-slug="ba">
-                    <span class="nav-domain-label">BA &amp; Specs</span>
                     <a href="/app/ba/workspace" class="menu-link" id="btnTabBaWorkspace" data-tab="baWorkspaceTab" data-route="/app/ba/workspace" data-domain="BA &amp; Specs" data-route-link>
                         <i class="fa-solid fa-list-check" aria-hidden="true"></i>
-                        <span class="nav-label">BA Workspace</span>
+                        <span class="nav-label">Không gian BA &amp; Spec</span>
                     </a>
                     <a href="/app/ba/rtm" class="menu-link" id="btnTabBaRtm" data-tab="baRtmTab" data-route="/app/ba/rtm" data-domain="BA &amp; Specs" data-route-link>
                         <i class="fa-solid fa-table-cells" aria-hidden="true"></i>
-                        <span class="nav-label">RTM Matrix</span>
+                        <span class="nav-label">Ma trận RTM</span>
                     </a>
                     <a href="/app/ba/spec-studio" class="menu-link" id="btnTabBaSpecStudio" data-tab="baSpecStudioTab" data-route="/app/ba/spec-studio" data-domain="BA &amp; Specs" data-route-link>
                         <i class="fa-solid fa-compass-drafting" aria-hidden="true"></i>
                         <span class="nav-label">Spec Studio</span>
                     </a>
-                </div>
-
-                <div class="nav-domain-group" data-domain-slug="qa">
-                    <span class="nav-domain-label">QC &amp; UAT</span>
                     <a href="/app/qa/uat" class="menu-link" id="btnTabQcUat" data-tab="qcUatTab" data-route="/app/qa/uat" data-domain="Platform &amp; QA" data-route-link>
                         <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
-                        <span class="nav-label">UAT Cycles</span>
+                        <span class="nav-label">Chu kỳ UAT</span>
                     </a>
                     <a href="/app/qa/workbench" class="menu-link" id="btnTabQcWorkbench" data-tab="qcWorkbenchTab" data-route="/app/qa/workbench" data-domain="Platform &amp; QA" data-route-link>
                         <i class="fa-solid fa-flask-vial" aria-hidden="true"></i>
-                        <span class="nav-label">QC Workbench</span>
+                        <span class="nav-label">Kiểm thử &amp; UAT</span>
                     </a>
                     <a href="/app/qa/rca" class="menu-link" id="btnTabQcRca" data-tab="qcRcaTab" data-route="/app/qa/rca" data-domain="Platform &amp; QA" data-route-link>
                         <i class="fa-solid fa-bug-slash" aria-hidden="true"></i>
-                        <span class="nav-label">RCA Triage</span>
+                        <span class="nav-label">Phân loại RCA</span>
                     </a>
                     <a href="/app/platform/qa" class="menu-link" id="btnTabV3" data-tab="v3TestingTab" data-route="/app/platform/qa" data-domain="Platform &amp; QA" data-redundant-hidden="true" hidden data-route-link>
                         <i class="fa-solid fa-vial-circle-check" aria-hidden="true"></i>
                         <span class="nav-label">v3.0 QA Layer 1</span>
                     </a>
-                </div>
-
-                <div class="nav-domain-group" data-domain-slug="portal">
-                    <span class="nav-domain-label">Client Portal</span>
                     <a href="/app/portal" class="menu-link" id="btnTabClientPortal" data-tab="clientPortalTab" data-route="/app/portal" data-domain="Client Portal" data-portal-allowed="true" data-route-link>
                         <i class="fa-solid fa-building-user" aria-hidden="true"></i>
-                        <span class="nav-label">Client Portal</span>
+                        <span class="nav-label">Cổng Khách hàng</span>
+                    </a>
+                    <a href="/app/workspace/sources" class="menu-link" data-tab="sourcesHubTab" id="btnTabSources" data-route="/app/workspace/sources" data-domain="Workspace" data-route-link>
+                        <i class="fa-solid fa-sitemap" aria-hidden="true"></i>
+                        <span class="nav-label">Nguồn &amp; Liên kết</span>
+                    </a>
+                    <a href="/app/graph/explorer" class="menu-link" id="btnTabCodeGraph" data-tab="codeGraphTab" data-route="/app/graph/explorer" data-domain="Code &amp; Knowledge" data-route-link>
+                        <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
+                        <span class="nav-label">Mã nguồn (Codebase)</span>
+                    </a>
+                    <a href="/app/graph/diff" class="menu-link" id="btnTabCompare" data-tab="compareTab" data-route="/app/graph/diff" data-domain="Code &amp; Knowledge" data-route-link>
+                        <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
+                        <span class="nav-label">So sánh Nhánh (Diff)</span>
+                    </a>
+                    <a href="/app/kb" class="menu-link" id="btnTabKb" data-tab="kbTab" data-route="/app/kb" data-domain="Code &amp; Knowledge" data-route-link>
+                        <i class="fa-solid fa-book-atlas" aria-hidden="true"></i>
+                        <span class="nav-label">Unified KB &amp; Trace</span>
+                    </a>
+                    <a href="/app/workspace/projects" class="menu-link" id="btnTabProjectRegistry" data-tab="projectRegistryTab" data-route="/app/workspace/projects" data-domain="Workspace" data-route-link>
+                        <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
+                        <span class="nav-label">Dự án &amp; Cơ sở dữ liệu</span>
+                    </a>
+                    <a href="/app/platform/plugins" class="menu-link" id="btnTabPlugins" data-tab="pluginsTab" data-route="/app/platform/plugins" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-cubes" aria-hidden="true"></i>
+                        <span class="nav-label">Plugins &amp; Phần cứng</span>
+                        <span class="nav-badge mono-num">31</span>
+                    </a>
+                    <a href="/app/platform/mcp" class="menu-link" id="btnTabMcp" data-tab="mcpTab" data-route="/app/platform/mcp" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-network-wired" aria-hidden="true"></i>
+                        <span class="nav-label">MCP Clients (cũ)</span>
+                    </a>
+                    <a href="/app/settings/ai" class="menu-link" id="btnTabAiSettings" data-tab="aiSettingsTab" data-route="/app/settings/ai" data-domain="Settings &amp; IAM" data-route-link>
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                        <span class="nav-label">AI Settings (cũ)</span>
+                    </a>
+                    <a href="/app/settings/profile" class="menu-link" id="btnTabProfile" data-tab="profileTab" data-route="/app/settings/profile" data-domain="Settings &amp; IAM" data-route-link>
+                        <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
+                        <span class="nav-label">Tài khoản &amp; API Keys</span>
+                    </a>
+                    <a href="/app/settings/iam" class="menu-link" id="btnTabAuth" data-tab="authAdminTab" data-route="/app/settings/iam" data-domain="Settings &amp; IAM" data-route-link>
+                        <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
+                        <span class="nav-label">Identity RBAC (cũ)</span>
+                    </a>
+                    <a href="/app/admin/gateway" class="menu-link" id="btnTabAdminGateway" data-tab="adminGatewayConsoleTab" data-route="/app/admin/gateway" data-domain="Settings &amp; IAM" hidden data-route-link>
+                        <i class="fa-solid fa-server" aria-hidden="true"></i>
+                        <span class="nav-label">AI Gateway &amp; 10 Role MCP</span>
+                    </a>
+                    <a href="/app/admin/audit" class="menu-link" id="btnTabAuditConsole" data-tab="auditConsoleTab" data-route="/app/admin/audit" data-domain="Settings &amp; IAM" hidden data-route-link>
+                        <i class="fa-solid fa-file-shield" aria-hidden="true"></i>
+                        <span class="nav-label">Bảo mật &amp; Audit</span>
                     </a>
                 </div>
-
-                <details class="nav-advanced-details" id="navAdvancedGroup">
-                    <summary class="nav-advanced-summary">
-                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
-                        <span class="nav-label">Engineering &amp; Admin</span>
-                        <i class="fa-solid fa-chevron-right nav-advanced-chevron" aria-hidden="true"></i>
-                    </summary>
-                    <div class="nav-advanced-body">
-                        <a href="/app/workspace/sources" class="menu-link" data-tab="sourcesHubTab" id="btnTabSources" data-route="/app/workspace/sources" data-domain="Workspace" data-route-link>
-                            <i class="fa-solid fa-sitemap" aria-hidden="true"></i>
-                            <span class="nav-label">Sources &amp; Relations</span>
-                        </a>
-                        <a href="/app/graph/explorer" class="menu-link" id="btnTabCodeGraph" data-tab="codeGraphTab" data-route="/app/graph/explorer" data-domain="Code &amp; Knowledge" data-route-link>
-                            <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
-                            <span class="nav-label">Graph Explorer</span>
-                        </a>
-                        <a href="/app/graph/diff" class="menu-link" id="btnTabCompare" data-tab="compareTab" data-route="/app/graph/diff" data-domain="Code &amp; Knowledge" data-route-link>
-                            <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
-                            <span class="nav-label">Branch Diff</span>
-                        </a>
-                        <a href="/app/kb" class="menu-link" id="btnTabKb" data-tab="kbTab" data-route="/app/kb" data-domain="Code &amp; Knowledge" data-route-link>
-                            <i class="fa-solid fa-book-atlas" aria-hidden="true"></i>
-                            <span class="nav-label">Unified KB &amp; Trace</span>
-                        </a>
-                        <a href="/app/workspace/projects" class="menu-link" id="btnTabProjectRegistry" data-tab="projectRegistryTab" data-route="/app/workspace/projects" data-domain="Workspace" data-route-link>
-                            <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
-                            <span class="nav-label">Projects &amp; Databases</span>
-                        </a>
-                        <a href="/app/platform/plugins" class="menu-link" id="btnTabPlugins" data-tab="pluginsTab" data-route="/app/platform/plugins" data-domain="Platform &amp; QA" data-route-link>
-                            <i class="fa-solid fa-cubes" aria-hidden="true"></i>
-                            <span class="nav-label">Plugins &amp; Hardware</span>
-                            <span class="nav-badge mono-num">31</span>
-                        </a>
-                        <a href="/app/platform/mcp" class="menu-link" id="btnTabMcp" data-tab="mcpTab" data-route="/app/platform/mcp" data-domain="Platform &amp; QA" data-route-link>
-                            <i class="fa-solid fa-network-wired" aria-hidden="true"></i>
-                            <span class="nav-label">MCP Clients</span>
-                        </a>
-                        <a href="/app/settings/ai" class="menu-link" id="btnTabAiSettings" data-tab="aiSettingsTab" data-route="/app/settings/ai" data-domain="Settings &amp; IAM" data-route-link>
-                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
-                            <span class="nav-label">AI &amp; LLM Settings</span>
-                        </a>
-                        <a href="/app/settings/profile" class="menu-link" id="btnTabProfile" data-tab="profileTab" data-route="/app/settings/profile" data-domain="Settings &amp; IAM" data-route-link>
-                            <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
-                            <span class="nav-label">My Profile &amp; Keys</span>
-                        </a>
-                        <a href="/app/settings/iam" class="menu-link" id="btnTabAuth" data-tab="authAdminTab" data-route="/app/settings/iam" data-domain="Settings &amp; IAM" data-route-link>
-                            <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
-                            <span class="nav-label">Identity &amp; RBAC</span>
-                        </a>
-                    </div>
-                </details>
             </nav>
+
+            <div id="gesSidebarRoleBadge" class="ges-sidebar-role-badge" hidden aria-live="polite">
+                <i id="gesSidebarRoleBadgeIcon" class="fa-solid fa-user-tag" aria-hidden="true"></i>
+                <span id="gesSidebarRoleBadgeText"></span>
+            </div>
         </aside>
 
         <!-- Main Content Area -->
-        <section class="main-content workspace-panel" aria-label="Active workbench panel">
-            <nav id="domainSubnavBar" class="domain-subnav-bar" aria-label="Section routes">
+        <section id="mainContent" class="main-content workspace-panel" aria-label="Active workbench panel">
+            <!-- Admin UI Role Preview Banner (visible only when Admin previews a non-admin role) -->
+            <div id="gesAdminPreviewBanner" class="ges-admin-preview-banner" role="status" hidden>
+                <i class="fa-solid fa-eye" aria-hidden="true"></i>
+                <span id="gesAdminPreviewBannerText">Đang xem thử vai trò</span>
+                <button type="button" id="btnExitAdminPreview" class="ges-preview-exit-btn">Quay lại Quản trị</button>
+            </div>
+            <!-- Contextual Source / Branch / Doc Scope Bar (visible ONLY on graph, sources, diff, kb) -->
+            <div id="gesContextBar" class="ges-context-bar" role="region" aria-label="Ngữ cảnh Nguồn, Nhánh &amp; Phạm vi tài liệu" hidden>
+                <div id="sourceSelectorContainer" class="context-segment ges-context-segment">
+                    <label for="currentSource" title="Nguồn dữ liệu"><i class="fa-solid fa-cubes-stacked" aria-hidden="true"></i> <span class="context-label-text">Nguồn</span></label>
+                    <select id="currentSource" class="project-select project-select-source">
+                        <option value="">All Sources (*)</option>
+                        <option value="__shared__">Shared Docs Hub (__shared__)</option>
+                    </select>
+                </div>
+                <div id="branchSelectorContainer" class="context-segment ges-context-segment">
+                    <label for="currentBranch" title="Nhánh"><i class="fa-solid fa-code-branch" aria-hidden="true"></i> <span class="context-label-text">Nhánh</span></label>
+                    <select id="currentBranch" class="project-select project-select-branch">
+                        <option value="%">All Branches</option>
+                    </select>
+                </div>
+                <div id="docScopePickerSlot" class="doc-scope-slot ges-context-scope"></div>
+            </div>
+
+            <nav id="domainSubnavBar" class="domain-subnav-bar" aria-label="Section routes" hidden>
                 <ul id="domainSubnavList" class="domain-subnav-list"></ul>
             </nav>
-            <!-- Tab 0: Overview (System Dashboard) -->
+            <!-- Tab 0: Overview (Clean Role-Aware Home & Command Center) -->
             <div class="tab-content active" id="dashboardTab">
-                <div class="view-header">
-                    <div>
-                        <h2>Tổng quan Hệ thống (System Overview)</h2>
-                        <p class="description-text">Toàn cảnh dữ liệu của dự án đang chọn: tài liệu phân mảnh (Silent RAG), liên kết đồ thị code-tài liệu, tiện ích mở rộng và trạng thái tăng tốc AI cục bộ.</p>
-                    </div>
-                </div>
-
                 <div id="securitySeedBanner" class="alert-banner alert-warning" role="status" hidden>
                     <div class="alert-banner-body">
                         <i class="fa-solid fa-shield-exclamation" aria-hidden="true"></i>
                         <div>
-                            <strong>Security Recommendation:</strong> Your account is using a default seed token or has no password configured. Set a password and rotate your seed token before deploying.
+                            <strong>Khuyến nghị bảo mật:</strong> Tài khoản đang dùng seed token mặc định hoặc chưa đặt mật khẩu. Hãy đặt mật khẩu và đổi token trước khi triển khai.
                         </div>
                     </div>
                     <button type="button" id="btnBannerSetPassword" class="btn btn-amber btn-sm">
-                        <i class="fa-solid fa-key" aria-hidden="true"></i> Set Password &amp; Rotate Seed Token
+                        <i class="fa-solid fa-key" aria-hidden="true"></i> Đặt mật khẩu &amp; Đổi Token
                     </button>
                 </div>
 
-                <details id="pbQuickStartCard" class="card pb-quickstart-card" open>
+                <section id="gesHomePanel" class="ges-home-panel" aria-live="polite"></section>
+
+                <details class="ges-legacy-overview card">
+                    <summary class="ges-legacy-overview-summary">
+                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        <span id="gesLegacyOverviewSummaryText">Thông tin kỹ thuật hệ thống (CLI, Phần cứng &amp; Memory Sectors)</span>
+                        <span id="headerHardwareBadge" class="compute-pill" title="Active compute acceleration">
+                            <i class="fa-solid fa-microchip" aria-hidden="true"></i>
+                            <span>CPU / MPS Ready</span>
+                        </span>
+                        <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                    </summary>
+                    <div class="ges-legacy-overview-body">
+                        <div class="view-header">
+                            <div>
+                                <h2>Tổng quan Hệ thống (System Overview)</h2>
+                                <p class="description-text">Toàn cảnh dữ liệu của dự án đang chọn: tài liệu phân mảnh (Silent RAG), liên kết đồ thị code-tài liệu, tiện ích mở rộng và trạng thái tăng tốc AI cục bộ.</p>
+                            </div>
+                        </div>
+
+                        <details id="pbQuickStartCard" class="card pb-quickstart-card">
                     <summary class="pb-quickstart-summary">
                         <div class="pb-quickstart-title-wrap">
                             <span class="status-tag info mono-num">v3.2 Quick Start</span>
@@ -637,6 +946,8 @@
                         </details>
                     </div>
                 </div>
+                    </div>
+                </details>
             </div>
 
             <!-- Tab 1: Memory & Docs -->
@@ -1434,15 +1745,19 @@
                             </div>
                             <ol class="ai-routing-chain">
                                 <li>
-                                    <strong>1. Cloud API Provider (when configured)</strong>
+                                    <strong>1. Local LLM Gateway (Mac Mini M5 / Internal)</strong>
+                                    <span>Routes internal AI chat, Copilot, and synthesis through the centralized GES Gateway model alias (<code>PB_GATEWAY_INTERNAL_MODEL</code>) with full ODC audit logging and zero external egress.</span>
+                                </li>
+                                <li>
+                                    <strong>2. Cloud API Provider (when configured)</strong>
                                     <span>Uses Google Gemini, OpenAI-compatible, or MiniMax keys for high-depth synthesis.</span>
                                 </li>
                                 <li>
-                                    <strong>2. Local Inference Server (Ollama / vLLM)</strong>
+                                    <strong>3. Local Inference Server (Ollama / vLLM)</strong>
                                     <span>Routes on-premise to <code>localhost:11434</code> or OpenAI-compatible local endpoints with zero external egress.</span>
                                 </li>
                                 <li>
-                                    <strong>3. Built-in Offline Local RAG</strong>
+                                    <strong>4. Built-in Offline Local RAG</strong>
                                     <span>Always-on deterministic keyword + vector + graph synthesis requiring zero API keys or GPU servers.</span>
                                 </li>
                             </ol>
@@ -1465,7 +1780,8 @@
                                 <div class="form-group">
                                     <label for="aiPageProviderSelect">Active AI Chat / RAG Provider</label>
                                     <select id="aiPageProviderSelect">
-                                        <option value="auto">Auto (Cloud Key &rarr; Local Ollama/vLLM &rarr; Offline Local RAG)</option>
+                                        <option value="auto">Auto (Gateway / Cloud Key &rarr; Local Ollama/vLLM &rarr; Offline Local RAG)</option>
+                                        <option value="gateway">Local LLM Gateway (Mac Mini M5 / Internal)</option>
                                         <option value="local_rag">Built-in Offline Local RAG (No API Key Required)</option>
                                         <option value="gemini">Google Gemini / AI Studio / OpenRouter</option>
                                         <option value="openai">OpenAI / vLLM / LM Studio Compatible</option>
@@ -1487,8 +1803,17 @@
 
                             <label class="checkbox-row" for="aiPageFallbackLocalRag">
                                 <input type="checkbox" id="aiPageFallbackLocalRag" checked>
-                                <span>Auto-fallback to Offline Local RAG when Cloud/Ollama is unreachable or unconfigured</span>
+                                <span>Auto-fallback to Offline Local RAG when Gateway/Cloud/Ollama is unreachable or unconfigured</span>
                             </label>
+
+                            <fieldset class="ai-provider-fieldset">
+                                <legend><i class="fa-solid fa-server" aria-hidden="true"></i> Local LLM Gateway (Mac Mini M5 / Internal)</legend>
+                                <div class="form-group">
+                                    <label for="aiPageGatewayModel">Gateway Model Alias (<code>PB_GATEWAY_INTERNAL_MODEL</code>)</label>
+                                    <input type="text" id="aiPageGatewayModel" spellcheck="false" value="ges-coder-fast" placeholder="ges-coder-fast">
+                                    <span class="field-hint">Uses the active model alias registered in <a href="/app/admin/gateway" data-route="/app/admin/gateway" data-route-link>Gateway Console</a> (e.g. <code>ges-coder-fast</code> on Mac Mini M5).</span>
+                                </div>
+                            </fieldset>
 
                             <fieldset class="ai-provider-fieldset">
                                 <legend><i class="fa-solid fa-sparkles" aria-hidden="true"></i> Google Gemini / OpenRouter</legend>
@@ -2300,11 +2625,52 @@
                 </div>
                 <div class="card"><div class="placeholder-item">Client Portal module mounts here when enabled.</div></div>
             </section>
+
+            <!-- GES v3.3 ODC Gateway, Team Management, Audit & Onboarding Modules -->
+            <section id="adminGatewayConsoleTab" class="tab-content" data-module="./modules/admin_gateway_console.js" aria-label="Admin Gateway Console">
+                <div class="view-header">
+                    <div>
+                        <h2>Gateway Console</h2>
+                        <p class="description-text">Local LM Studio upstream registry, public model aliases, project policy ceilings, and ODC air-gap controls.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Gateway Console module...</div></div>
+            </section>
+
+            <section id="pmTeamWorkbenchTab" class="tab-content" data-module="./modules/pm_team_workbench.js" aria-label="PM Team Management Workbench">
+                <div class="view-header">
+                    <div>
+                        <h2>PM Team Management</h2>
+                        <p class="description-text">Delegated ODC role presets, team quota ceilings, scoped key provisioning, and 1-click offboarding.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing PM Team Management module...</div></div>
+            </section>
+
+            <section id="auditConsoleTab" class="tab-content" data-module="./modules/audit_console.js" aria-label="Security &amp; Audit Console">
+                <div class="view-header">
+                    <div>
+                        <h2>Security &amp; Audit Console</h2>
+                        <p class="description-text">Read-only gateway audit logs, DLP secret alerts, effective access matrix, and token usage telemetry.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Security &amp; Audit Console module...</div></div>
+            </section>
+
+            <section id="onboardingHubTab" class="tab-content" data-module="./modules/onboarding_hub.js" aria-label="Onboarding &amp; Client Kit">
+                <div class="view-header">
+                    <div>
+                        <h2>Onboarding &amp; Client Kit</h2>
+                        <p class="description-text">Role-tailored handover checklists, approved project docs, and CodeVista + MCP configuration kits.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Onboarding &amp; Client Kit module...</div></div>
+            </section>
         </section>
     </main>
 
     <footer class="app-footer">
-        <p>ProjectBrain v3.2 Engineering Workbench &middot; Precision Telemetry Slate</p>
+        <p>ProjectBrain GES · Không gian Tri thức &amp; AI Nội bộ ODC</p>
     </footer>
 
     <!-- Native Modal Dialogs -->
@@ -2471,7 +2837,8 @@
                 <div class="form-group">
                     <label for="aiProviderSelect">Active AI Chat / RAG Provider</label>
                     <select id="aiProviderSelect" autofocus>
-                        <option value="auto">Auto (Cloud Key &rarr; Local Ollama/vLLM &rarr; Offline Local RAG)</option>
+                        <option value="auto">Auto (Gateway / Cloud Key &rarr; Local Ollama/vLLM &rarr; Offline Local RAG)</option>
+                        <option value="gateway">Local LLM Gateway (Mac Mini M5 / Internal)</option>
                         <option value="local_rag">Built-in Offline Local RAG (No API Key Required)</option>
                         <option value="gemini">Google Gemini / AI Studio / OpenRouter</option>
                         <option value="openai">OpenAI / vLLM / LM Studio Compatible</option>
@@ -2493,8 +2860,17 @@
 
             <label class="checkbox-row" for="aiFallbackLocalRag">
                 <input type="checkbox" id="aiFallbackLocalRag" checked>
-                <span>Auto-fallback to Offline Local RAG when Cloud/Ollama is unreachable or unconfigured</span>
+                <span>Auto-fallback to Offline Local RAG when Gateway/Cloud/Ollama is unreachable or unconfigured</span>
             </label>
+
+            <fieldset class="ai-provider-fieldset">
+                <legend><i class="fa-solid fa-server" aria-hidden="true"></i> Local LLM Gateway (Mac Mini M5 / Internal)</legend>
+                <div class="form-group">
+                    <label for="aiGatewayModel">Gateway Model Alias (<code>PB_GATEWAY_INTERNAL_MODEL</code>)</label>
+                    <input type="text" id="aiGatewayModel" spellcheck="false" value="ges-coder-fast" placeholder="ges-coder-fast">
+                    <span class="field-hint">Routes internal AI requests to the Mac Mini M5 Gateway alias configured in Gateway Console.</span>
+                </div>
+            </fieldset>
 
             <fieldset class="ai-provider-fieldset">
                 <legend><i class="fa-solid fa-sparkles" aria-hidden="true"></i> Google Gemini / OpenRouter</legend>
@@ -2643,8 +3019,8 @@
     <div id="srAnnouncer" aria-live="polite" class="visually-hidden"></div>
 
     <script type="module" src="/static/vendor/dompurify.min.js"></script>
-    <script type="module" src="/static/app.js?v=3.2.6"></script>
-    <script type="module" src="/static/modules/help_guide.js?v=3.2.5"></script>
-    <script type="module" src="/static/modules/kb_blind_spots.js?v=3.2.5"></script>
+    <script type="module" src="/static/app.js?v=3.3.5"></script>
+    <script type="module" src="/static/modules/help_guide.js?v=3.3.3"></script>
+    <script type="module" src="/static/modules/kb_blind_spots.js?v=3.3.3"></script>
 </body>
 </html>

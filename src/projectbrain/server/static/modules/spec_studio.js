@@ -31,6 +31,42 @@ const FALLBACK_TEMPLATES = [
 
 const esc = (v) => PBWorkbench.escapeHTML(v);
 
+async function safeCopyText(text, containerEl = null) {
+    if (typeof window.PBWorkbench?.copyText === 'function') {
+        return window.PBWorkbench.copyText(text, containerEl);
+    }
+    const str = String(text ?? '');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(ta);
+    const prevFocus = document.activeElement;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        return document.execCommand('copy');
+    } catch (_) {
+        return false;
+    } finally {
+        ta.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+}
+
 let hostContainer = null;
 let initialized = false;
 let contextDirty = false;
@@ -603,11 +639,11 @@ function bindContainerEvents(container) {
             renderMainView();
         } else if (action === 'copy-md') {
             const md = state.lastResult?.document || '';
-            try {
-                await navigator.clipboard.writeText(md);
+            const ok = await safeCopyText(md, btn.closest('dialog') || null);
+            if (ok) {
                 PBWorkbench.showToast('Markdown copied to clipboard.', 'success', 2400);
-            } catch (err) {
-                PBWorkbench.showToast(err?.message || 'Clipboard copy failed.', 'error');
+            } else {
+                PBWorkbench.showToast('Clipboard copy failed.', 'error');
             }
         } else if (action === 'open-in-dochub') {
             const dk = btn.getAttribute('data-doc-key');

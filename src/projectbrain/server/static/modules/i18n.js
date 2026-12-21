@@ -1,10 +1,11 @@
 /**
  * ProjectBrain v3.1 — Lightweight Offline i18n Dictionary (`i18n.js`)
  *
- * Supports `en`, `vi`, and `ja` keyed off `account.ui_preferences_json.locale`
- * (or `account.ui_preferences.locale`), defaulting to `'en'`, with live locale
- * switching via `setLocale(lang)` and translation lookup via `t(key, fallback)`.
- * Covers Portal, PM Hub, DMS, BA, QC, and AI Learning labels cleanly.
+ * Supports `vi` (default), `en`, and `ja` keyed off `localStorage.getItem('pb_locale')`
+ * (or `account.ui_preferences_json.locale`), with live locale switching via
+ * `setLocale(lang)`, `document.documentElement.lang` syncing, and `pb:locale-changed`
+ * window custom event dispatch. Covers shell nav, top bar, Portal, PM Hub, DMS, BA, QC,
+ * and AI Learning labels cleanly.
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
@@ -16,7 +17,7 @@ export const SUPPORTED_LOCALES = [
 ];
 
 const VALID_LOCALE_CODES = new Set(SUPPORTED_LOCALES.map(item => item.code));
-const LOCALE_STORAGE_KEY = 'pb_ui_locale';
+const LOCALE_STORAGE_KEY = 'pb_locale';
 
 export const DICTIONARY = {
     en: {
@@ -178,7 +179,26 @@ export const DICTIONARY = {
         'learning.reviewQueue': 'Review Queue',
         'learning.rulesRegistry': 'Learned Rules Registry',
         'learning.attributionLedger': 'Attribution Ledger',
-        'learning.reportIssue': 'Report Issue / Suggest Correction'
+        'learning.reportIssue': 'Report Issue / Suggest Correction',
+
+        // Shell, Topbar & Home (UX-SHELL-NAV)
+        'shell.searchPlaceholder': 'Search docs, code, actions...',
+        'shell.quickConnect': 'Connect CodeVista',
+        'shell.quickGateway': 'AI Gateway · Mac Mini',
+        'shell.newProject': 'New',
+        'shell.moreNav': 'More (Advanced tools)',
+        'shell.previewRole': 'Preview by Role',
+        'shell.profileKeys': 'Account & API Keys',
+        'shell.quickGuide': 'Quick Guide',
+        'shell.signOut': 'Sign Out',
+        'shell.contextLabel': 'Source, Branch & Document Scope',
+        'shell.source': 'Source',
+        'shell.branch': 'Branch',
+        'shell.legacyOverviewSummary': 'System technical details (CLI, Hardware & Memory Sectors)',
+        'shell.toggleSidebar': 'Toggle navigation sidebar',
+        'shell.themeToggle': 'Switch color theme',
+        'shell.notifications': 'Notifications',
+        'shell.selectedProject': 'Active project'
     },
 
     vi: {
@@ -340,7 +360,26 @@ export const DICTIONARY = {
         'learning.reviewQueue': 'Hàng đợi Kiểm duyệt',
         'learning.rulesRegistry': 'Sổ Quy tắc Đã học',
         'learning.attributionLedger': 'Sổ Truy vết Trách nhiệm',
-        'learning.reportIssue': 'Góp ý / Báo sai'
+        'learning.reportIssue': 'Góp ý / Báo sai',
+
+        // Shell, Topbar & Home (UX-SHELL-NAV)
+        'shell.searchPlaceholder': 'Tìm tài liệu, mã nguồn, chức năng...',
+        'shell.quickConnect': 'Kết nối CodeVista',
+        'shell.quickGateway': 'AI Gateway · Mac Mini',
+        'shell.newProject': 'Mới',
+        'shell.moreNav': 'Mở rộng (Công cụ chuyên sâu)',
+        'shell.previewRole': 'Xem thử theo Vai trò',
+        'shell.profileKeys': 'Tài khoản & API Keys',
+        'shell.quickGuide': 'Hướng dẫn nhanh',
+        'shell.signOut': 'Đăng xuất',
+        'shell.contextLabel': 'Ngữ cảnh Nguồn, Nhánh & Phạm vi tài liệu',
+        'shell.source': 'Nguồn',
+        'shell.branch': 'Nhánh',
+        'shell.legacyOverviewSummary': 'Thông tin kỹ thuật hệ thống (CLI, Phần cứng & Memory Sectors)',
+        'shell.toggleSidebar': 'Thu gọn / mở rộng thanh điều hướng',
+        'shell.themeToggle': 'Chuyển giao diện sáng / tối',
+        'shell.notifications': 'Thông báo',
+        'shell.selectedProject': 'Dự án đang chọn'
     },
 
     ja: {
@@ -502,17 +541,36 @@ export const DICTIONARY = {
         'learning.reviewQueue': 'レビューキュー',
         'learning.rulesRegistry': '学習ルール台帳',
         'learning.attributionLedger': '帰属・説明責任台帳',
-        'learning.reportIssue': '誤りの報告・フィードバック'
+        'learning.reportIssue': '誤りの報告・フィードバック',
+
+        // Shell, Topbar & Home (UX-SHELL-NAV)
+        'shell.searchPlaceholder': 'ドキュメント・コード・機能を検索...',
+        'shell.quickConnect': 'CodeVista 接続',
+        'shell.quickGateway': 'AI Gateway · Mac Mini',
+        'shell.newProject': '新規',
+        'shell.moreNav': '詳細ツールを表示',
+        'shell.previewRole': 'ロール別プレビュー',
+        'shell.profileKeys': 'アカウント & API キー',
+        'shell.quickGuide': 'クイックガイド',
+        'shell.signOut': 'ログアウト',
+        'shell.contextLabel': 'ソース・ブランチ・ドキュメント範囲',
+        'shell.source': 'ソース',
+        'shell.branch': 'ブランチ',
+        'shell.legacyOverviewSummary': 'システム技術情報 (CLI・ハードウェア・Memory Sectors)',
+        'shell.toggleSidebar': 'サイドバーを切り替え',
+        'shell.themeToggle': 'カラーテーマ切り替え',
+        'shell.notifications': '通知',
+        'shell.selectedProject': '選択中のプロジェクト'
     }
 };
 
-let currentLocale = 'en';
+let currentLocale = 'vi';
 let manualLocaleOverride = false;
 const localeListeners = new Set();
 
 export function normalizeLocale(rawLocale) {
     const code = String(rawLocale || '').trim().toLowerCase().split(/[-_]/)[0];
-    return VALID_LOCALE_CODES.has(code) ? code : 'en';
+    return VALID_LOCALE_CODES.has(code) ? code : 'vi';
 }
 
 function readStoredLocale() {
@@ -551,26 +609,45 @@ export function extractLocaleFromAccount(account) {
     return '';
 }
 
+function applyDocumentLang(locale) {
+    if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.lang = locale;
+    }
+}
+
 export function syncLocaleFromAccount(account = null, { force = false } = {}) {
+    if (!manualLocaleOverride) {
+        const stored = readStoredLocale();
+        if (stored) {
+            const changed = currentLocale !== stored;
+            currentLocale = stored;
+            applyDocumentLang(currentLocale);
+            if (changed) notifyLocaleChanged();
+            return currentLocale;
+        }
+    }
     const resolvedAccount = account || PBWorkbench.getAccount();
     const acctLocale = extractLocaleFromAccount(resolvedAccount);
     if (acctLocale && (force || !manualLocaleOverride)) {
         const changed = currentLocale !== acctLocale;
         currentLocale = acctLocale;
+        applyDocumentLang(currentLocale);
         if (changed) notifyLocaleChanged();
         return currentLocale;
     }
-    if (!manualLocaleOverride) {
-        const stored = readStoredLocale();
-        if (stored && stored !== currentLocale) {
-            currentLocale = stored;
-            notifyLocaleChanged();
-        }
-    }
+    applyDocumentLang(currentLocale);
     return currentLocale;
 }
 
 function notifyLocaleChanged() {
+    applyDocumentLang(currentLocale);
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        try {
+            window.dispatchEvent(new CustomEvent('pb:locale-changed', { detail: { locale: currentLocale } }));
+        } catch (_) {
+            // Ignore CustomEvent dispatch issues in non-browser runtimes
+        }
+    }
     localeListeners.forEach((fn) => {
         try {
             fn(currentLocale);
@@ -582,10 +659,10 @@ function notifyLocaleChanged() {
 
 export function getLocale() {
     if (!manualLocaleOverride) {
-        const acctLocale = extractLocaleFromAccount(PBWorkbench.getAccount());
-        if (acctLocale) return acctLocale;
         const stored = readStoredLocale();
         if (stored) return stored;
+        const acctLocale = extractLocaleFromAccount(PBWorkbench.getAccount());
+        if (acctLocale) return acctLocale;
     }
     return currentLocale;
 }
@@ -596,8 +673,15 @@ export function setLocale(lang) {
     const changed = currentLocale !== next;
     currentLocale = next;
     writeStoredLocale(next);
+    applyDocumentLang(next);
     if (changed) {
         notifyLocaleChanged();
+    } else if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        try {
+            window.dispatchEvent(new CustomEvent('pb:locale-changed', { detail: { locale: next } }));
+        } catch (_) {
+            // Ignore
+        }
     }
     return currentLocale;
 }

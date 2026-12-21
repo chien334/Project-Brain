@@ -157,10 +157,46 @@ function openNewProjectDialogSafe() {
     if (addBtn) addBtn.click();
 }
 
+async function fallbackCopyText(text, containerEl = null) {
+    const str = String(text ?? '');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(ta);
+    const prevFocus = document.activeElement;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        return document.execCommand('copy');
+    } catch (_) {
+        return false;
+    } finally {
+        ta.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+}
+
 async function copyTextWithFeedback(text, btnEl) {
     if (!text) return;
-    try {
-        await navigator.clipboard.writeText(text);
+    const containerEl = btnEl?.closest?.('dialog') || null;
+    const ok = typeof window.PBWorkbench?.copyText === 'function'
+        ? await window.PBWorkbench.copyText(text, containerEl)
+        : await fallbackCopyText(text, containerEl);
+    if (ok) {
         if (btnEl) {
             const labelSpan = btnEl.querySelector('span');
             const prevText = labelSpan ? labelSpan.textContent : '';
@@ -170,8 +206,8 @@ async function copyTextWithFeedback(text, btnEl) {
             }, 1500);
         }
         PBWorkbench.showToast('Đã sao chép lệnh CLI vào clipboard.', 'success', 2200);
-    } catch (err) {
-        PBWorkbench.showToast(`Không thể sao chép tự động: ${err?.message || 'Clipboard bị chặn'}`, 'warning');
+    } else {
+        PBWorkbench.showToast('Không thể sao chép tự động: Clipboard bị chặn', 'warning');
     }
 }
 

@@ -1,8 +1,58 @@
 import DOMPurify from './vendor/dompurify.min.js';
 import { PBWorkbench } from './modules/workbench_bridge.js';
-import { initPersonaNav, syncPersonaNav, enforcePortalRouteGuard } from './modules/persona_nav.js?v=3.2.5';
+import {
+    initPersonaNav,
+    syncPersonaNav,
+    enforcePortalRouteGuard,
+    resolveEffectiveRole,
+    getPersonaDefaultRoute,
+    getPersonaLabel,
+    expandMoreNavIfContainsActive
+} from './modules/persona_nav.js?v=3.3.3';
+import { getLocale, setLocale } from './modules/i18n.js';
 
-const PB_MODULE_VERSION = '3.2.6';
+const PB_MODULE_VERSION = '3.3.5';
+
+async function copyTextToClipboard(text, containerEl = null) {
+    const str = String(text ?? '');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (_) { /* fall through to execCommand */ }
+    }
+    // Top-layer dialog safe fallback: append inside open <dialog> if any!
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    host.appendChild(ta);
+    const prevFocus = document.activeElement;
+    let ok = false;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        ok = document.execCommand('copy');
+    } catch (_) {
+        ok = false;
+    } finally {
+        ta.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+    return ok;
+}
+
+PBWorkbench.copyText = copyTextToClipboard;
 
 export { PBWorkbench, DOMPurify };
 export const getContext = () => PBWorkbench.getContext();
@@ -276,6 +326,8 @@ function bootWorkbenchApp() {
     const btnCopyRouteUrl = document.getElementById('btnCopyRouteUrl');
     const domainSubnavBar = document.getElementById('domainSubnavBar');
     const domainSubnavList = document.getElementById('domainSubnavList');
+    const gesContextBar = document.getElementById('gesContextBar');
+    const globalLocaleSwitch = document.getElementById('globalLocaleSwitch');
     const backendStatus = document.getElementById('backendStatus');
     const headerHardwareBadge = document.getElementById('headerHardwareBadge');
     const btnThemeToggle = document.getElementById('btnThemeToggle');
@@ -289,8 +341,12 @@ function bootWorkbenchApp() {
     const btnAddProject = document.getElementById('btnAddProject');
     const btnOpenCommandPalette = document.getElementById('btnOpenCommandPalette');
 
-    // User profile header widget
+    // User profile header widget & avatar dropdown
     const userProfileWidget = document.getElementById('userProfileWidget');
+    const gesAvatarMenuBtn = document.getElementById('gesAvatarMenuBtn');
+    const gesAvatarMenu = document.getElementById('gesAvatarMenu');
+    const gesAvatarDisplayName = document.getElementById('gesAvatarDisplayName');
+    const gesAvatarRoleBadge = document.getElementById('gesAvatarRoleBadge');
     const userAvatarInitials = document.getElementById('userAvatarInitials');
     const userProfileName = document.getElementById('userProfileName');
     const userProfileRole = document.getElementById('userProfileRole');
@@ -330,9 +386,14 @@ function bootWorkbenchApp() {
     const tabLinks = document.querySelectorAll('.menu-link');
     const tabContents = document.querySelectorAll('.tab-content');
     const btnTabAuth = document.getElementById('btnTabAuth');
+    const btnTabAdminGateway = document.getElementById('btnTabAdminGateway');
+    const btnTabPmTeam = document.getElementById('btnTabPmTeam');
+    const btnTabAuditConsole = document.getElementById('btnTabAuditConsole');
+    const btnTabOnboarding = document.getElementById('btnTabOnboarding');
     const btnTabProfile = document.getElementById('btnTabProfile');
 
     // Overview Dashboard
+    const gesHomePanel = document.getElementById('gesHomePanel');
     const securitySeedBanner = document.getElementById('securitySeedBanner');
     const btnBannerSetPassword = document.getElementById('btnBannerSetPassword');
     const totalMemories = document.getElementById('totalMemories');
@@ -682,6 +743,7 @@ function bootWorkbenchApp() {
 
     const ROUTES = [
         { path: '/app/overview', tabId: 'dashboardTab', title: 'Overview', icon: 'fa-gauge-high', domainSlug: 'workspace', domainLabel: 'Workspace' },
+        { path: '/app/onboarding', tabId: 'onboardingHubTab', title: 'Onboarding & Client Kit', icon: 'fa-graduation-cap', domainSlug: 'workspace', domainLabel: 'Workspace', requiredCapabilities: ['onboarding:read'], denyPersonas: ['auditor'], allowEmptyCapsPersonas: ['developer', 'ba', 'pm', 'qc', 'tech_lead', 'trainee'], modulePath: './modules/onboarding_hub.js' },
         { path: '/app/copilot', tabId: 'copilotTab', title: 'Workspace Copilot', icon: 'fa-sparkles', domainSlug: 'workspace', domainLabel: 'Workspace', modulePath: './modules/pm_copilot.js' },
         { path: '/app/docs', tabId: 'docHubTab', title: 'Document Hub', icon: 'fa-file-lines', domainSlug: 'workspace', domainLabel: 'Workspace', modulePath: './modules/doc_hub.js' },
         { path: '/app/workspace/projects', tabId: 'projectRegistryTab', title: 'Projects & Databases', icon: 'fa-folder-tree', domainSlug: 'workspace', domainLabel: 'Workspace' },
@@ -694,6 +756,7 @@ function bootWorkbenchApp() {
         { path: '/app/ba/spec-studio', tabId: 'baSpecStudioTab', title: 'Spec Studio', icon: 'fa-compass-drafting', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/spec_studio.js' },
 
         { path: '/app/pm/release-hub', tabId: 'pmReleaseHubTab', title: 'PM Release Hub', icon: 'fa-rocket', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/pm_release_hub.js' },
+        { path: '/app/pm/team', tabId: 'pmTeamWorkbenchTab', title: 'PM Team Management', icon: 'fa-users-gear', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', requiredCapabilities: ['iam:manage_team'], modulePath: './modules/pm_team_workbench.js' },
         { path: '/app/learning', tabId: 'learningHubTab', title: 'AI Learning Hub', icon: 'fa-brain', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/learning_hub.js' },
 
         { path: '/app/graph/explorer', tabId: 'codeGraphTab', title: 'Graph Explorer', icon: 'fa-circle-nodes', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
@@ -710,6 +773,8 @@ function bootWorkbenchApp() {
         { path: '/app/settings/ai', tabId: 'aiSettingsTab', title: 'AI & LLM Settings', icon: 'fa-wand-magic-sparkles', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
         { path: '/app/settings/profile', tabId: 'profileTab', title: 'My Profile & Keys', icon: 'fa-id-badge', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
         { path: '/app/settings/iam', tabId: 'authAdminTab', title: 'Identity & RBAC', icon: 'fa-user-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true },
+        { path: '/app/admin/gateway', tabId: 'adminGatewayConsoleTab', title: 'Gateway Console', icon: 'fa-server', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true, modulePath: './modules/admin_gateway_console.js' },
+        { path: '/app/admin/audit', tabId: 'auditConsoleTab', title: 'Security & Audit Console', icon: 'fa-file-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', requiredCapabilities: ['audit:read', 'audit:read_global', 'audit:read_project'], modulePath: './modules/audit_console.js' },
 
         { path: '/app/portal', tabId: 'clientPortalTab', title: 'Client Portal', icon: 'fa-building-user', domainSlug: 'portal', domainLabel: 'Client Portal', portalAllowed: true, modulePath: './modules/client_portal.js' }
     ];
@@ -784,6 +849,9 @@ function bootWorkbenchApp() {
                 domainLabel,
                 adminOnly: Boolean(def.adminOnly),
                 portalAllowed: Boolean(def.portalAllowed),
+                requiredCapabilities: Array.isArray(def.requiredCapabilities) ? def.requiredCapabilities : [],
+                denyPersonas: Array.isArray(def.denyPersonas) ? def.denyPersonas : [],
+                allowEmptyCapsPersonas: Array.isArray(def.allowEmptyCapsPersonas) ? def.allowEmptyCapsPersonas : [],
                 modulePath: def.modulePath || ''
             };
             if (existingIdx >= 0) {
@@ -1121,10 +1189,47 @@ function bootWorkbenchApp() {
         });
     }
 
-    function showSecretReveal({ title = 'Credential Created', subtitle, secret }) {
+    let secretRevealCopyTimer = null;
+    let secretRevealCopyLabelDefault = 'Copy';
+
+    function legacyCopySecretText(text) {
+        const previousFocus = document.activeElement;
+        const field = document.createElement('textarea');
+        field.value = text;
+        field.setAttribute('readonly', '');
+        field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+        const host = document.querySelector('dialog[open]') || document.body;
+        host.append(field);
+        field.select();
+        try {
+            return document.execCommand('copy');
+        } catch (_) {
+            return false;
+        } finally {
+            field.remove();
+            if (previousFocus && typeof previousFocus.focus === 'function') {
+                previousFocus.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    function showSecretReveal({ title = 'Credential Created', subtitle, secret, copyLabel = 'Copy', doneLabel = 'Done' }) {
         if (!secretRevealDialog || !secretRevealValue) return;
         if (secretRevealTitle) secretRevealTitle.textContent = title;
-        if (secretRevealSubtitle && subtitle) secretRevealSubtitle.textContent = subtitle;
+        if (secretRevealSubtitle) {
+            secretRevealSubtitle.textContent = subtitle
+                || 'Copy this credential now. For your security, the full secret value will not be shown again.';
+        }
+        secretRevealCopyLabelDefault = String(copyLabel || 'Copy');
+        if (btnCopySecretReveal) {
+            if (secretRevealCopyTimer) {
+                clearTimeout(secretRevealCopyTimer);
+                secretRevealCopyTimer = null;
+            }
+            btnCopySecretReveal.innerHTML = `<i class="fa-solid fa-copy" aria-hidden="true"></i> ${escapeHTML(secretRevealCopyLabelDefault)}`;
+        }
+        const doneBtn = secretRevealDialog.querySelector('form.dialog-actions button[type="submit"]');
+        if (doneBtn) doneBtn.textContent = String(doneLabel || 'Done');
         secretRevealValue.textContent = secret || '';
         secretRevealDialog.returnValue = '';
         secretRevealDialog.showModal();
@@ -1134,17 +1239,20 @@ function bootWorkbenchApp() {
         btnCopySecretReveal.addEventListener('click', async () => {
             const val = secretRevealValue ? secretRevealValue.textContent : '';
             if (!val) return;
-            try {
-                await navigator.clipboard.writeText(val);
-                const orig = btnCopySecretReveal.innerHTML;
-                btnCopySecretReveal.innerHTML = '<i class="fa-solid fa-check" aria-hidden="true"></i> Copied';
-                setTimeout(() => {
-                    btnCopySecretReveal.innerHTML = orig;
-                }, 1800);
-                announceSr('Secret copied to clipboard');
-            } catch (err) {
-                showToast('Clipboard copy failed: ' + err.message, 'error');
+            const copy = getSeedTokenCopy();
+            const okLabel = isEnglishLocale() ? 'Copied' : copy.copiedLabel;
+            const ok = await copyTextToClipboard(val, secretRevealDialog);
+            if (!ok) {
+                showToast('Clipboard copy failed: unavailable or blocked', 'error');
+                return;
             }
+            if (secretRevealCopyTimer) clearTimeout(secretRevealCopyTimer);
+            btnCopySecretReveal.innerHTML = `<i class="fa-solid fa-check" aria-hidden="true"></i> ${escapeHTML(okLabel)}`;
+            secretRevealCopyTimer = setTimeout(() => {
+                btnCopySecretReveal.innerHTML = `<i class="fa-solid fa-copy" aria-hidden="true"></i> ${escapeHTML(secretRevealCopyLabelDefault)}`;
+                secretRevealCopyTimer = null;
+            }, 1800);
+            announceSr('Secret copied to clipboard');
         });
     }
 
@@ -1176,6 +1284,10 @@ function bootWorkbenchApp() {
             const nextLabel = activeScheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
             btnThemeToggle.setAttribute('aria-label', nextLabel);
             btnThemeToggle.setAttribute('aria-pressed', activeScheme === 'dark' ? 'true' : 'false');
+        }
+        const themeToggleIcon = document.getElementById('themeToggleIcon');
+        if (themeToggleIcon) {
+            themeToggleIcon.className = activeScheme === 'dark' ? 'fa-solid fa-sun' : 'fa-solid fa-moon';
         }
     }
 
@@ -1496,18 +1608,68 @@ function bootWorkbenchApp() {
     // Command Palette
     let paletteActiveIndex = 0;
 
+    const ROUTE_VI_KEYWORDS = {
+        '/app/overview': 'tổng quan trung tâm điều hành trang chủ bảng điều khiển dashboard home',
+        '/app/onboarding': 'kết nối codevista hướng dẫn cài đặt onboarding mcp client kit',
+        '/app/copilot': 'hỏi đáp ai trợ lý copilot chat tra cứu tri thức',
+        '/app/docs': 'tài liệu kho tri thức document hub văn bản đặc tả tải lên upload',
+        '/app/workspace/projects': 'dự án cơ sở dữ liệu project database kho dự án',
+        '/app/workspace/sources': 'nguồn liên kết sub-source shared docs tài liệu dùng chung quan hệ',
+        '/app/workspace/memories': 'bộ nhớ tri thức memories tài liệu',
+        '/app/workspace/search': 'tìm kiếm ngữ nghĩa semantic search tra cứu',
+        '/app/ba/workspace': 'không gian ba spec nghiệp vụ yêu cầu requirement',
+        '/app/ba/rtm': 'ma trận rtm truy vết yêu cầu',
+        '/app/ba/spec-studio': 'spec studio thiết kế đặc tả kỹ thuật',
+        '/app/pm/release-hub': 'phát hành release hub tiến độ pm ghi chú phát hành',
+        '/app/pm/team': 'đội ngũ phân quyền nhân sự thành viên team quản lý nhóm pm',
+        '/app/learning': 'học tập ai learning hub phản hồi quy tắc rút kinh nghiệm',
+        '/app/graph/explorer': 'mã nguồn codebase đồ thị codegraph graph explorer kiến trúc',
+        '/app/graph/diff': 'so sánh nhánh branch diff thay đổi mã nguồn',
+        '/app/kb': 'tri thức hợp nhất unified kb trace đồ thị kiến thức',
+        '/app/platform/plugins': 'plugin phần cứng gpu mở rộng',
+        '/app/platform/qa': 'kiểm thử qa layer 1',
+        '/app/qa/workbench': 'kiểm thử uat test case qc workbench',
+        '/app/qa/uat': 'chu kỳ uat nghiệm thu',
+        '/app/qa/rca': 'phân loại rca nguyên nhân lỗi bug triage',
+        '/app/platform/mcp': 'mcp client kết nối codevista công cụ',
+        '/app/settings/ai': 'cài đặt ai llm model provider api key',
+        '/app/settings/profile': 'tài khoản hồ sơ cá nhân api key mật khẩu profile',
+        '/app/settings/iam': 'vai trò phân quyền danh tính identity rbac người dùng',
+        '/app/admin/gateway': 'ai gateway vai trò role mcp codevista mô hình llm upstream phiên live',
+        '/app/admin/audit': 'bảo mật kiểm toán audit dlp nhật ký an toàn',
+        '/app/portal': 'cổng khách hàng client portal'
+    };
+
+    function normalizePaletteSearch(text) {
+        return String(text || '')
+            .toLowerCase()
+            .replace(/đ/g, 'd')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim();
+    }
+
     function getCommandPaletteItems() {
         const portalOnly = PBWorkbench.isPortalOnly();
+        const isEn = isEnglishLocale();
         const viewCommands = ROUTES
-            .filter(route => (!route.adminOnly || userRole === 'admin') && (!portalOnly || route.portalAllowed))
-            .map(route => ({
-                id: `view:${route.tabId}`,
-                title: `${route.title} — ${route.path}`,
-                subtitle: route.domainLabel,
-                keywords: `${route.title} ${route.domainLabel} ${route.path} ${route.tabId}`.toLowerCase(),
-                icon: route.icon || 'fa-arrow-right',
-                run: () => navigateTo(buildContextualHref(route.path))
-            }));
+            .filter(route => canAccessRoute(route))
+            .map(route => {
+                const navEl = (route.btnId ? document.getElementById(route.btnId) : null)
+                    || document.querySelector(`.menu-link[data-tab="${route.tabId}"]`)
+                    || document.querySelector(`.menu-link[data-route="${route.path}"]`);
+                const liveLabel = navEl?.querySelector('.nav-label')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+                const viKeywords = ROUTE_VI_KEYWORDS[route.path] || '';
+                const displayTitle = (!isEn && liveLabel) ? liveLabel : route.title;
+                return {
+                    id: `view:${route.tabId}`,
+                    title: `${displayTitle} — ${route.path}`,
+                    subtitle: route.domainLabel,
+                    keywords: `${route.title} ${liveLabel} ${viKeywords} ${route.domainLabel} ${route.path} ${route.tabId}`.toLowerCase(),
+                    icon: route.icon || 'fa-arrow-right',
+                    run: () => navigateTo(buildContextualHref(route.path))
+                };
+            });
 
         if (portalOnly) {
             return viewCommands;
@@ -1516,41 +1678,41 @@ function bootWorkbenchApp() {
         const actionCommands = [
             {
                 id: 'action:ai-settings-modal',
-                title: 'Quick Modal: AI & LLM Provider Settings',
+                title: isEn ? 'Quick Modal: AI & LLM Provider Settings' : 'Mở nhanh: Cài đặt AI & Nhà cung cấp LLM',
                 subtitle: '/app/settings/ai',
-                keywords: 'ai llm settings gemini openai ollama minimax local rag provider api key model modal',
+                keywords: 'ai llm settings gemini openai ollama minimax local rag provider api key model modal cài đặt ai mô hình',
                 icon: 'fa-sliders',
                 run: () => openAiSettingsModal()
             },
             {
                 id: 'action:sources-hub',
-                title: 'Manage Sub-Sources, Shared Docs & Cross-Source Relations',
+                title: isEn ? 'Manage Sub-Sources, Shared Docs & Cross-Source Relations' : 'Quản lý Nguồn phụ, Tài liệu dùng chung & Liên kết',
                 subtitle: '/app/workspace/sources',
-                keywords: 'sources relations shared docs bindings drift auto link cross source hub',
+                keywords: 'sources relations shared docs bindings drift auto link cross source hub nguồn tài liệu liên kết',
                 icon: 'fa-sitemap',
                 run: () => navigateTo(buildContextualHref('/app/workspace/sources'))
             },
             {
                 id: 'action:copy-route',
-                title: 'Copy Shareable Route URL',
+                title: isEn ? 'Copy Shareable Route URL' : 'Sao chép liên kết trang hiện tại',
                 subtitle: 'Router',
-                keywords: 'copy url route share link deep link',
+                keywords: 'copy url route share link deep link sao chép liên kết đường dẫn',
                 icon: 'fa-link',
                 run: () => copyActiveRouteUrl()
             },
             {
                 id: 'action:theme',
-                title: 'Toggle Color Theme (Light / Dark)',
+                title: isEn ? 'Toggle Color Theme (Light / Dark)' : 'Đổi giao diện Sáng / Tối',
                 subtitle: 'Appearance',
-                keywords: 'theme dark light mode toggle appearance',
+                keywords: 'theme dark light mode toggle appearance giao diện sáng tối',
                 icon: 'fa-circle-half-stroke',
                 run: () => toggleColorTheme()
             },
             {
                 id: 'action:refresh-hw',
-                title: 'Refresh Hardware & Local AI Telemetry',
+                title: isEn ? 'Refresh Hardware & Local AI Telemetry' : 'Làm mới thông số Phần cứng & AI nội bộ',
                 subtitle: 'Platform & QA',
-                keywords: 'hardware gpu mps cuda ocr ollama refresh telemetry',
+                keywords: 'hardware gpu mps cuda ocr ollama refresh telemetry phần cứng làm mới',
                 icon: 'fa-microchip',
                 run: async () => {
                     await loadHardwareStatus();
@@ -1562,9 +1724,9 @@ function bootWorkbenchApp() {
         if (userRole !== 'reader') {
             actionCommands.unshift({
                 id: 'action:new-project',
-                title: 'Create New Project Space',
+                title: isEn ? 'Create New Project Space' : 'Tạo không gian Dự án mới',
                 subtitle: 'Workspace Action',
-                keywords: 'new project add create workspace',
+                keywords: 'new project add create workspace tạo dự án mới',
                 icon: 'fa-folder-plus',
                 run: () => openNewProjectModal()
             });
@@ -1576,9 +1738,12 @@ function bootWorkbenchApp() {
     function renderCommandPaletteResults(filterText = '') {
         if (!commandPaletteResults) return;
         const q = filterText.trim().toLowerCase();
-        const items = getCommandPaletteItems().filter(item =>
-            !q || item.title.toLowerCase().includes(q) || item.keywords.includes(q)
-        );
+        const normQ = normalizePaletteSearch(q);
+        const items = getCommandPaletteItems().filter(item => {
+            if (!q) return true;
+            const hay = `${item.title} ${item.subtitle || ''} ${item.keywords || ''}`.toLowerCase();
+            return hay.includes(q) || (normQ && normalizePaletteSearch(hay).includes(normQ));
+        });
 
         commandPaletteResults.innerHTML = '';
         if (items.length === 0) {
@@ -1886,6 +2051,7 @@ function bootWorkbenchApp() {
         if (loginScreen) loginScreen.style.display = 'flex';
         if (userProfileWidget) userProfileWidget.style.display = 'none';
         if (securitySeedBanner) securitySeedBanner.hidden = true;
+        updateGesSeedTokenBanner(null);
 
         const normPath = normalizePathname(window.location.pathname);
         if (!preserveAuthUrl && normPath.startsWith('/app/')) {
@@ -1912,10 +2078,696 @@ function bootWorkbenchApp() {
         return src.slice(0, 2).toUpperCase();
     }
 
+    const DEFAULT_SEED_TOKEN = 'pb_admin_default_token';
+    const GES_SEED_TOKEN_BANNER_ID = 'gesSeedTokenBanner';
+    const GES_SEED_TOKEN_BANNER_STYLE_ID = 'ges-seed-token-banner-styles';
+    let rotateSeedInFlight = null;
+
+    function isEnglishLocale() {
+        try {
+            return String(getLocale() || 'vi').toLowerCase().startsWith('en');
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function getSeedTokenCopy() {
+        if (isEnglishLocale()) {
+            return {
+                title: 'Admin account is using the Day-0 default seed token',
+                body: 'ODC security mode temporarily locks AI Gateway, 10 Roles & MCP, and Team Management until you rotate to a new secure token.',
+                cta: 'Rotate Admin Token & Unlock Now',
+                busy: 'Rotating token...',
+                dialogTitle: 'Admin Token Rotated & ODC Unlocked',
+                dialogSubtitle: 'Admin token rotated and AI Gateway, 10 Roles & MCP, and Team Management are now unlocked. Save this new token if you use MCP/CLI.',
+                copyLabel: 'Copy New Token',
+                doneLabel: 'Done',
+                copiedLabel: 'Copied',
+                successToast: 'Admin token rotated and ODC modules unlocked.',
+                rotateFailed: 'Failed to rotate the default admin token.'
+            };
+        }
+        return {
+            title: 'Tài khoản Admin đang dùng token mặc định khởi tạo (Day-0)',
+            body: 'Chế độ bảo mật ODC đang tạm khóa AI Gateway, 10 Vai trò & MCP và Quản lý Đội ngũ cho đến khi xoay sang token bảo mật mới.',
+            cta: 'Xoay Token Admin & Mở khóa ngay',
+            busy: 'Đang xoay token...',
+            dialogTitle: 'Đã xoay Token Admin & Mở khóa ODC',
+            dialogSubtitle: 'Đã xoay Token Admin và mở khóa toàn bộ AI Gateway, 10 Vai trò MCP và Quản lý Đội ngũ. Lưu token mới này nếu bạn dùng MCP/CLI.',
+            copyLabel: 'Sao chép Token mới',
+            doneLabel: 'Đóng',
+            copiedLabel: 'Đã sao chép',
+            successToast: 'Đã xoay Token Admin và mở khóa các module quản trị ODC.',
+            rotateFailed: 'Không thể xoay token Admin mặc định.'
+        };
+    }
+
+    function ensureGesSeedTokenBannerStyles() {
+        if (document.getElementById(GES_SEED_TOKEN_BANNER_STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = GES_SEED_TOKEN_BANNER_STYLE_ID;
+        style.textContent = `
+            .ges-seed-token-banner {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.9rem;
+                flex-wrap: wrap;
+                margin: 0 0 0.9rem 0;
+                padding: 0.85rem 1rem;
+                border-radius: var(--radius-md, 10px);
+                border: 1px solid color-mix(in oklab, var(--amber, #d97706) 55%, var(--border-subtle, #cbd5e1));
+                background: color-mix(in oklab, var(--amber-tint, #fef3c7) 85%, var(--bg-surface, #ffffff));
+                color: var(--text-primary, #0f172a);
+                box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+            }
+            .ges-seed-token-banner[hidden] {
+                display: none !important;
+            }
+            .ges-seed-token-banner-body {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.7rem;
+                flex: 1 1 320px;
+                min-width: 0;
+            }
+            .ges-seed-token-banner-icon {
+                color: var(--amber, #d97706);
+                font-size: 1.15rem;
+                margin-top: 0.1rem;
+                flex-shrink: 0;
+            }
+            .ges-seed-token-banner-text {
+                display: flex;
+                flex-direction: column;
+                gap: 0.2rem;
+                min-width: 0;
+            }
+            .ges-seed-token-banner-title {
+                margin: 0;
+                font-size: 0.9rem;
+                font-weight: 700;
+                line-height: 1.3;
+                color: var(--text-primary, #0f172a);
+            }
+            .ges-seed-token-banner-desc {
+                margin: 0;
+                font-size: 0.81rem;
+                line-height: 1.4;
+                color: var(--text-muted, #475569);
+            }
+            .ges-seed-token-banner-cta {
+                flex-shrink: 0;
+                white-space: nowrap;
+                display: inline-flex;
+                align-items: center;
+                gap: 0.45rem;
+                font-weight: 600;
+            }
+            .ges-seed-token-banner-cta:disabled {
+                opacity: 0.7;
+                cursor: wait;
+            }
+            @media (max-width: 720px) {
+                .ges-seed-token-banner-cta {
+                    width: 100%;
+                    justify-content: center;
+                }
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    function ensureGesSeedTokenBanner() {
+        let banner = document.getElementById(GES_SEED_TOKEN_BANNER_ID);
+        if (banner) return banner;
+        const mainContent = document.getElementById('mainContent') || document.querySelector('.main-content');
+        if (!mainContent) return null;
+        ensureGesSeedTokenBannerStyles();
+        banner = document.createElement('div');
+        banner.id = GES_SEED_TOKEN_BANNER_ID;
+        banner.className = 'ges-seed-token-banner';
+        banner.setAttribute('role', 'status');
+        banner.hidden = true;
+
+        const body = document.createElement('div');
+        body.className = 'ges-seed-token-banner-body';
+
+        const icon = document.createElement('i');
+        icon.className = 'fa-solid fa-shield-halved ges-seed-token-banner-icon';
+        icon.setAttribute('aria-hidden', 'true');
+
+        const textWrap = document.createElement('div');
+        textWrap.className = 'ges-seed-token-banner-text';
+
+        const titleEl = document.createElement('strong');
+        titleEl.id = 'gesSeedTokenBannerTitle';
+        titleEl.className = 'ges-seed-token-banner-title';
+
+        const descEl = document.createElement('p');
+        descEl.id = 'gesSeedTokenBannerBody';
+        descEl.className = 'ges-seed-token-banner-desc';
+
+        textWrap.appendChild(titleEl);
+        textWrap.appendChild(descEl);
+        body.appendChild(icon);
+        body.appendChild(textWrap);
+
+        const ctaBtn = document.createElement('button');
+        ctaBtn.type = 'button';
+        ctaBtn.id = 'btnGesRotateSeedToken';
+        ctaBtn.className = 'btn btn-primary btn-sm ges-seed-token-banner-cta';
+        ctaBtn.addEventListener('click', () => {
+            rotateDefaultAdminToken();
+        });
+
+        banner.appendChild(body);
+        banner.appendChild(ctaBtn);
+        mainContent.prepend(banner);
+        return banner;
+    }
+
+    function setRotateBannerBusy(isBusy) {
+        const btn = document.getElementById('btnGesRotateSeedToken');
+        if (!btn) return;
+        const copy = getSeedTokenCopy();
+        btn.disabled = Boolean(isBusy);
+        btn.innerHTML = isBusy
+            ? `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${escapeHTML(copy.busy)}`
+            : `<i class="fa-solid fa-rotate" aria-hidden="true"></i> ${escapeHTML(copy.cta)}`;
+    }
+
+    function updateGesSeedTokenBanner(account) {
+        const shouldShow = Boolean(
+            account &&
+            String(account.role || '').trim().toLowerCase() === 'admin' &&
+            account.has_default_token === true
+        );
+        const existing = document.getElementById(GES_SEED_TOKEN_BANNER_ID);
+        if (!shouldShow) {
+            if (existing) existing.hidden = true;
+            return;
+        }
+        const banner = existing || ensureGesSeedTokenBanner();
+        if (!banner) return;
+        const copy = getSeedTokenCopy();
+        const titleEl = document.getElementById('gesSeedTokenBannerTitle');
+        const descEl = document.getElementById('gesSeedTokenBannerBody');
+        if (titleEl) titleEl.textContent = copy.title;
+        if (descEl) descEl.textContent = copy.body;
+        setRotateBannerBusy(Boolean(rotateSeedInFlight));
+        banner.hidden = false;
+    }
+
+    function isLegacyAccountTokenSession(account) {
+        const authMethod = String(account?.auth_method || '').trim().toLowerCase();
+        const currentStored = getStoredToken();
+        return authMethod === 'account_token'
+            || authMethod === 'token'
+            || Boolean(currentStored && currentStored === DEFAULT_SEED_TOKEN);
+    }
+
+    async function rotateDefaultAdminToken() {
+        if (rotateSeedInFlight) return rotateSeedInFlight;
+        const copy = getSeedTokenCopy();
+        const account = currentAccount || PBWorkbench.getAccount();
+        const username = String(account?.username || '').trim();
+        if (!username) {
+            showToast(copy.rotateFailed, 'error');
+            return null;
+        }
+
+        const task = (async () => {
+            setRotateBannerBusy(true);
+            try {
+                const res = await PBWorkbench.apiFetch(
+                    `/auth/accounts/${encodeURIComponent(username)}/rotate-token`,
+                    { method: 'POST' }
+                );
+                if (!res.ok) {
+                    const msg = await PBWorkbench.extractApiError(res, copy.rotateFailed);
+                    showToast(msg, 'error');
+                    return null;
+                }
+                const data = await res.json();
+                const newTok = String(data?.token || '').trim();
+                if (!newTok) {
+                    showToast(copy.rotateFailed, 'error');
+                    return null;
+                }
+
+                // Preserve active legacy account-token auth in memory only (app.js never persists bearer tokens to localStorage/sessionStorage).
+                if (isLegacyAccountTokenSession(account)) {
+                    setStoredToken(newTok, { cookieSessionActive: false });
+                }
+
+                if (currentAccount && currentAccount.username === username) {
+                    currentAccount.has_default_token = false;
+                    updateSeedSecurityBanner(currentAccount);
+                }
+
+                await refreshCurrentAccount();
+
+                showSecretReveal({
+                    title: copy.dialogTitle,
+                    subtitle: copy.dialogSubtitle,
+                    secret: newTok,
+                    copyLabel: copy.copyLabel,
+                    doneLabel: copy.doneLabel
+                });
+
+                showToast(copy.successToast, 'success', 4500);
+                window.dispatchEvent(new CustomEvent('pb:admin-unlocked', {
+                    detail: { username, account: PBWorkbench.getAccount() }
+                }));
+                await applyRouteFromLocation({
+                    replaceHistory: true,
+                    skipTransition: true,
+                    skipFocus: true,
+                    autoRunQuery: true
+                });
+                return { status: 'success', username, token: newTok };
+            } catch (err) {
+                showToast((err && err.message) || copy.rotateFailed, 'error');
+                return null;
+            } finally {
+                rotateSeedInFlight = null;
+                setRotateBannerBusy(false);
+            }
+        })();
+
+        rotateSeedInFlight = task;
+        return task;
+    }
+
     function updateSeedSecurityBanner(account) {
-        if (!securitySeedBanner) return;
-        const needsHardening = Boolean(account && (account.has_default_token || !account.has_password));
-        securitySeedBanner.hidden = !needsHardening;
+        if (securitySeedBanner) {
+            const needsHardening = Boolean(account && (account.has_default_token || !account.has_password));
+            securitySeedBanner.hidden = !needsHardening;
+        }
+        updateGesSeedTokenBanner(account);
+    }
+
+    const CONTEXT_BAR_TAB_IDS = new Set([
+        'codeGraphTab',
+        'sourcesHubTab',
+        'compareTab',
+        'kbTab'
+    ]);
+
+    function getAllowedProjectsForAccount(acct = currentAccount) {
+        if (!acct) return null;
+        const role = String(acct.role || '').trim().toLowerCase();
+        if (role === 'admin') return null;
+        const rawAllowed = Array.isArray(acct.allowed_projects)
+            ? acct.allowed_projects.join(',')
+            : String(acct.allowed_projects || '').trim();
+        if (!rawAllowed || rawAllowed === '*') return null;
+        if (rawAllowed === '__none__') return [];
+        const parsed = rawAllowed.split(',').map(s => s.trim()).filter(Boolean);
+        if (parsed.includes('*')) return null;
+        const unique = Array.from(new Set(parsed));
+        const primary = String(acct.primary_project_id || '').trim();
+        if (primary && unique.includes(primary)) {
+            return [primary, ...unique.filter(p => p !== primary)];
+        }
+        if (primary && unique.length === 0) {
+            return [primary];
+        }
+        return unique;
+    }
+
+    function isProjectAllowedForAccount(projectId, acct = currentAccount) {
+        const clean = String(projectId || '').trim();
+        if (!clean) return false;
+        const allowedList = getAllowedProjectsForAccount(acct);
+        if (allowedList === null) return true;
+        return allowedList.includes(clean);
+    }
+
+    function enforceAllowedProjectSelection(acct = currentAccount) {
+        const allowedList = getAllowedProjectsForAccount(acct);
+        if (!allowedList || allowedList.length === 0) {
+            return;
+        }
+        const storedProj = (localStorage.getItem('activeProject') || '').trim();
+        const selectVal = (currentProjectSelect?.value || '').trim();
+        let targetProj = allowedList[0];
+        if (selectVal && allowedList.includes(selectVal)) {
+            targetProj = selectVal;
+        } else if (storedProj && allowedList.includes(storedProj)) {
+            targetProj = storedProj;
+        }
+        if (currentProjectSelect) {
+            const existing = new Set(Array.from(currentProjectSelect.options).map(o => o.value));
+            allowedList.forEach(pid => {
+                if (!existing.has(pid)) {
+                    const opt = document.createElement('option');
+                    opt.value = pid;
+                    opt.textContent = pid;
+                    currentProjectSelect.appendChild(opt);
+                    existing.add(pid);
+                }
+            });
+            Array.from(currentProjectSelect.options).forEach(opt => {
+                if (!allowedList.includes(opt.value)) {
+                    opt.remove();
+                }
+            });
+            currentProjectSelect.value = targetProj;
+        }
+        localStorage.setItem('activeProject', targetProj);
+        recalculateActiveUser({ skipHistorySync: true });
+    }
+
+    let copilotPolishObserver = null;
+    function applyCopilotCompactPolish() {
+        const root = document.getElementById('pmCopilotRoot');
+        if (!root) return;
+        const isEn = String(getLocale() || 'vi').toLowerCase() === 'en';
+        const titleEl = root.querySelector('.pcop-title');
+        if (titleEl && /Workspace Copilot|Trợ lý Dự án/i.test(titleEl.textContent || '')) {
+            titleEl.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true" style="color:var(--brand);"></i> ${isEn ? 'AI Knowledge Chat' : 'Hỏi đáp Tri thức'}`;
+        }
+        const tabLabels = isEn
+            ? { qa: 'Q&A', doc: 'Write Docs', qc: 'Test Cases' }
+            : { qa: 'Hỏi đáp', doc: 'Viết Tài liệu', qc: 'Sinh Test Case' };
+        root.querySelectorAll('.pcop-subnav-btn[data-pcop-tab]').forEach(btn => {
+            const tabKey = btn.getAttribute('data-pcop-tab');
+            const label = tabLabels[tabKey];
+            if (!label) return;
+            const icon = btn.querySelector('i');
+            const currentText = (btn.textContent || '').trim();
+            if (currentText !== label) {
+                if (icon) {
+                    const iconClone = icon.cloneNode(true);
+                    btn.innerHTML = '';
+                    btn.appendChild(iconClone);
+                    btn.appendChild(document.createTextNode(' ' + label));
+                } else {
+                    btn.textContent = label;
+                }
+            }
+        });
+    }
+
+    function ensureCopilotPolishObserver() {
+        if (copilotPolishObserver || typeof MutationObserver !== 'function') return;
+        const root = document.getElementById('pmCopilotRoot');
+        if (!root) return;
+        copilotPolishObserver = new MutationObserver(() => {
+            applyCopilotCompactPolish();
+        });
+        copilotPolishObserver.observe(root, { childList: true, subtree: true });
+        applyCopilotCompactPolish();
+    }
+
+    const gesHomeState = {
+        memoriesCount: null,
+        factsCount: null,
+        rolesCount: null,
+        membersCount: null,
+        upstreamsTotal: null,
+        upstreamsOnline: null,
+        gatewayReady: null
+    };
+
+    let avatarMenuOpen = false;
+    let gesHomeLoading = false;
+
+    function getDefaultHomePath(account = currentAccount) {
+        if (PBWorkbench.isPortalOnly()) return '/app/portal';
+        return getPersonaDefaultRoute(account || 'developer');
+    }
+
+    function closeAvatarMenu({ restoreFocus = false } = {}) {
+        avatarMenuOpen = false;
+        if (gesAvatarMenu) gesAvatarMenu.hidden = true;
+        if (gesAvatarMenuBtn) {
+            gesAvatarMenuBtn.setAttribute('aria-expanded', 'false');
+            if (restoreFocus) gesAvatarMenuBtn.focus();
+        }
+    }
+
+    function updateAvatarIdentity(account) {
+        const displayName = toDisplayText(account?.display_name || account?.username, 'unknown');
+        const effectiveRole = resolveEffectiveRole(account);
+        const roleLabel = getPersonaLabel(effectiveRole);
+        if (userAvatarInitials) userAvatarInitials.textContent = computeInitials(account);
+        if (userProfileName) userProfileName.textContent = displayName;
+        if (userProfileRole) userProfileRole.textContent = roleLabel;
+        if (gesAvatarDisplayName) gesAvatarDisplayName.textContent = displayName;
+        if (gesAvatarRoleBadge) gesAvatarRoleBadge.textContent = roleLabel;
+    }
+
+    function renderGesHomePanel() {
+        if (!gesHomePanel) return;
+        const isEn = String(getLocale() || 'vi').toLowerCase() === 'en';
+        const effectiveRole = resolveEffectiveRole(currentAccount);
+        const { baseProject } = getProjectContext();
+        const displayName = toDisplayText(currentAccount?.display_name || currentAccount?.username, isEn ? 'Workspace User' : 'Thành viên');
+        const projectLabel = baseProject || 'default';
+        const roleLabel = getPersonaLabel(effectiveRole);
+        const memVal = gesHomeState.memoriesCount !== null ? String(gesHomeState.memoriesCount) : '—';
+        const factVal = gesHomeState.factsCount !== null ? String(gesHomeState.factsCount) : '—';
+        const rolesVal = gesHomeState.rolesCount !== null ? `${gesHomeState.rolesCount}` : '10';
+        const membersVal = gesHomeState.membersCount !== null ? `${gesHomeState.membersCount}` : '—';
+        const gwLabel = gesHomeState.gatewayReady === true
+            ? (isEn ? `Online (${gesHomeState.upstreamsOnline}/${gesHomeState.upstreamsTotal})` : `Sẵn sàng (${gesHomeState.upstreamsOnline}/${gesHomeState.upstreamsTotal})`)
+            : (gesHomeState.gatewayReady === false
+                ? (isEn ? 'Not connected' : 'Chưa kết nối')
+                : (isEn ? 'Ready to configure' : 'Chưa kiểm tra'));
+        const gwStateClass = gesHomeState.gatewayReady === true ? 'is-done' : '';
+        const docsStateClass = Number(gesHomeState.memoriesCount || 0) > 0 ? 'is-done' : '';
+        const rolesStateClass = Number(gesHomeState.rolesCount || 0) > 0 ? 'is-done' : '';
+        const membersStateClass = Number(gesHomeState.membersCount || 0) > 0 ? 'is-done' : '';
+
+        const heroHtml = `
+            <div class="ges-home-hero">
+                <div class="ges-home-hero-copy">
+                    <span class="ges-home-role-chip">${escapeHTML(roleLabel)}</span>
+                    <h2 class="ges-home-greeting">${isEn ? `Welcome back, ${escapeHTML(displayName)}` : `Xin chào, ${escapeHTML(displayName)}`}</h2>
+                    <p class="ges-home-subtitle">${
+                        effectiveRole === 'admin'
+                            ? (isEn ? 'Configure your internal AI Gateway, knowledge base, 10 MCP role profiles, and live sessions from one calm command center.' : 'Thiết lập AI Gateway nội bộ, kho tri thức, 10 vai trò MCP và giám sát đội ngũ từ một trung tâm điều hành gọn gàng.')
+                            : (effectiveRole === 'pm'
+                                ? (isEn ? 'Manage your project knowledge, invite team members, and export CodeVista kits in seconds.' : 'Theo dõi kho tri thức, thêm thành viên vào dự án và xuất bộ kết nối CodeVista nhanh chóng.')
+                                : (isEn ? 'Jump straight into AI chat, project documentation, or connecting CodeVista IDE.' : 'Truy cập nhanh Hỏi đáp AI, tài liệu dự án hoặc kết nối CodeVista IDE.'))
+                    }</p>
+                </div>
+                <div class="ges-home-project-badge">
+                    <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
+                    <span>${isEn ? 'Active project' : 'Dự án đang chọn'}: <strong>${escapeHTML(projectLabel)}</strong></span>
+                </div>
+            </div>
+        `;
+
+        if (effectiveRole === 'admin') {
+            gesHomePanel.innerHTML = `
+                ${heroHtml}
+                <div class="ges-home-kpis" aria-label="${isEn ? 'Summary metrics' : 'Chỉ số tổng quan'}">
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Documents & Knowledge' : 'Tài liệu'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(memVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Indexed chunks & docs' : 'Đoạn tri thức & tài liệu'}</span>
+                    </article>
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Source Code Nodes' : 'Source Code Nodes'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(factVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Code-to-doc links & facts' : 'Liên kết code & tài liệu'}</span>
+                    </article>
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Members / Roles' : 'Thành viên / Roles'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(membersVal)} / ${escapeHTML(rolesVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Active users & role profiles' : 'Nhân sự & vai trò MCP'}</span>
+                    </article>
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Gateway Status' : 'Trạng thái Gateway'}</span>
+                        <strong class="ges-kpi-value ges-kpi-value-sm">${escapeHTML(gwLabel)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Mac Mini / Local LLM' : 'Mac Mini / LLM nội bộ'}</span>
+                    </article>
+                </div>
+
+                <section class="ges-home-checklist-wrap card" aria-labelledby="gesChecklistHeading">
+                    <div class="ges-home-section-head">
+                        <h3 id="gesChecklistHeading"><i class="fa-solid fa-list-check" aria-hidden="true"></i> ${isEn ? '4-Step ODC Setup Checklist' : 'Lộ trình 4 bước thiết lập ODC'}</h3>
+                        <span class="ges-home-section-hint">${isEn ? 'Click any step to open directly' : 'Nhấn từng bước để mở trực tiếp'}</span>
+                    </div>
+                    <div class="ges-home-checklist">
+                        <a href="/app/admin/gateway" data-route="/app/admin/gateway" data-route-link class="ges-checklist-item ${gwStateClass}">
+                            <span class="ges-checklist-num mono-num">1</span>
+                            <span class="ges-checklist-copy">
+                                <strong>${isEn ? 'Connect internal LLM (Mac Mini)' : '1. Kết nối LLM nội bộ (Mac Mini)'}</strong>
+                                <span>${isEn ? 'Add upstream endpoints, test connectivity, and sync available models.' : 'Thêm upstream Mac Mini / vLLM, kiểm tra kết nối và đồng bộ model.'}</span>
+                            </span>
+                            <span class="ges-checklist-status">${escapeHTML(gwLabel)}</span>
+                        </a>
+                        <a href="/app/docs" data-route="/app/docs" data-route-link class="ges-checklist-item ${docsStateClass}">
+                            <span class="ges-checklist-num mono-num">2</span>
+                            <span class="ges-checklist-copy">
+                                <strong>${isEn ? 'Manage Projects & Ingest Knowledge' : '2. Quản lý Dự án & Nạp tri thức'}</strong>
+                                <span>${isEn ? 'Upload PRD, specs, and architecture docs for grounded AI answers.' : 'Tải lên tài liệu nghiệp vụ, kiến trúc và đồng bộ mã nguồn dự án.'}</span>
+                            </span>
+                            <span class="ges-checklist-status">${escapeHTML(memVal)} ${isEn ? 'items' : 'mục'}</span>
+                        </a>
+                        <a href="/app/admin/gateway?tab=roles" class="ges-checklist-item ${rolesStateClass}">
+                            <span class="ges-checklist-num mono-num">3</span>
+                            <span class="ges-checklist-copy">
+                                <strong>${isEn ? 'Configure 10 Roles & MCP for CodeVista' : '3. Cấu hình 10 Vai trò & MCP cho CodeVista'}</strong>
+                                <span>${isEn ? 'Tune tool scopes, model aliases, and MCP bindings per team role.' : 'Thiết lập quyền công cụ, model và liên kết MCP cho từng vai trò.'}</span>
+                            </span>
+                            <span class="ges-checklist-status">${escapeHTML(rolesVal)} ${isEn ? 'roles' : 'vai trò'}</span>
+                        </a>
+                        <a href="/app/pm/team" data-route="/app/pm/team" data-route-link class="ges-checklist-item ${membersStateClass}">
+                            <span class="ges-checklist-num mono-num">4</span>
+                            <span class="ges-checklist-copy">
+                                <strong>${isEn ? 'Invite PM / Dev & Monitor Live Sessions' : '4. Mời PM / Dev & Giám sát Phiên Live'}</strong>
+                                <span>${isEn ? 'Provision member accounts, issue CodeVista kits, and track live traffic.' : 'Tạo tài khoản thành viên, cấp kit CodeVista và theo dõi phiên live.'}</span>
+                            </span>
+                            <span class="ges-checklist-status">${membersVal !== '—' ? `${escapeHTML(membersVal)} ${isEn ? 'users' : 'thành viên'}` : (isEn ? 'Open Team' : 'Mở Đội ngũ')}</span>
+                        </a>
+                    </div>
+                </section>
+
+                <div class="ges-quick-actions" aria-label="${isEn ? 'Quick actions' : 'Thao tác nhanh'}">
+                    <a href="/app/copilot" data-route="/app/copilot" data-route-link class="ges-quick-action-card card">
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                        <strong>${isEn ? 'AI Knowledge Chat' : 'Hỏi đáp tri thức AI'}</strong>
+                        <span>${isEn ? 'Ask grounded questions with citations.' : 'Tra cứu nhanh kèm trích dẫn tài liệu.'}</span>
+                    </a>
+                    <a href="/app/admin/gateway?tab=live" class="ges-quick-action-card card">
+                        <i class="fa-solid fa-signal" aria-hidden="true"></i>
+                        <strong>${isEn ? 'Live Sessions & Queue' : 'Phiên Live & Hàng đợi'}</strong>
+                        <span>${isEn ? 'Monitor active LLM calls across teams.' : 'Giám sát yêu cầu AI đang chạy.'}</span>
+                    </a>
+                    <a href="/app/admin/audit" data-route="/app/admin/audit" data-route-link class="ges-quick-action-card card">
+                        <i class="fa-solid fa-file-shield" aria-hidden="true"></i>
+                        <strong>${isEn ? 'Security & Audit Logs' : 'Bảo mật & Audit'}</strong>
+                        <span>${isEn ? 'Inspect DLP events and access logs.' : 'Xem nhật ký truy cập và DLP.'}</span>
+                    </a>
+                </div>
+            `;
+            return;
+        }
+
+        if (effectiveRole === 'pm') {
+            gesHomePanel.innerHTML = `
+                ${heroHtml}
+                <div class="ges-home-kpis" aria-label="${isEn ? 'Project summary' : 'Thống kê dự án'}">
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Documents' : 'Tài liệu'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(memVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Indexed project knowledge' : 'Tài liệu đã lập chỉ mục'}</span>
+                    </article>
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Code & Doc Links' : 'Liên kết Code & Tài liệu'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(factVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Traceability graph nodes' : 'Nút đồ thị truy vết'}</span>
+                    </article>
+                    <article class="ges-home-kpi-card card">
+                        <span class="ges-kpi-label">${isEn ? 'Team Members' : 'Thành viên đội ngũ'}</span>
+                        <strong class="ges-kpi-value mono-num">${escapeHTML(membersVal)}</strong>
+                        <span class="ges-kpi-meta">${isEn ? 'Managed in Team & MCP' : 'Quản lý tại Đội ngũ & MCP'}</span>
+                    </article>
+                </div>
+
+                <div class="ges-quick-actions ges-quick-actions-3" aria-label="${isEn ? 'PM Quick Actions' : 'Thao tác nhanh cho PM'}">
+                    <a href="/app/copilot" data-route="/app/copilot" data-route-link class="ges-quick-action-card card">
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                        <strong>${isEn ? 'AI Knowledge Chat' : 'Hỏi đáp tri thức AI'}</strong>
+                        <span>${isEn ? 'Query project docs, specs, and status with citations.' : 'Tra cứu nhanh PRD, thiết kế và tiến độ dự án kèm trích dẫn.'}</span>
+                    </a>
+                    <a href="/app/pm/team" data-route="/app/pm/team" data-route-link class="ges-quick-action-card card">
+                        <i class="fa-solid fa-users-gear" aria-hidden="true"></i>
+                        <strong>${isEn ? 'Add Members & Export CodeVista Kit' : 'Thêm thành viên & Xuất kit CodeVista'}</strong>
+                        <span>${isEn ? 'Assign roles, issue keys, and share setup packs.' : 'Phân vai trò, cấp khóa truy cập và gửi gói cài đặt IDE.'}</span>
+                    </a>
+                    <a href="/app/docs" data-route="/app/docs" data-route-link class="ges-quick-action-card card">
+                        <i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i>
+                        <strong>${isEn ? 'Ingest Documents / Source Code' : 'Nạp Tài liệu / Source Code'}</strong>
+                        <span>${isEn ? 'Upload PDFs, specs, or connect repository sources.' : 'Tải lên tài liệu nghiệp vụ, kiến trúc hoặc kết nối mã nguồn.'}</span>
+                    </a>
+                </div>
+            `;
+            return;
+        }
+
+        gesHomePanel.innerHTML = `
+            ${heroHtml}
+            <div class="ges-quick-actions ges-quick-actions-3" aria-label="${isEn ? 'Quick Actions' : 'Thao tác nhanh'}">
+                <a href="/app/copilot" data-route="/app/copilot" data-route-link class="ges-quick-action-card card">
+                    <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                    <strong>${isEn ? 'AI Knowledge Chat' : 'Hỏi đáp AI'}</strong>
+                    <span>${isEn ? 'Ask about code, specs, and docs.' : 'Hỏi đáp nhanh theo code và tài liệu dự án.'}</span>
+                </a>
+                <a href="/app/docs" data-route="/app/docs" data-route-link class="ges-quick-action-card card">
+                    <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
+                    <strong>${isEn ? 'Project Documentation' : 'Tài liệu dự án'}</strong>
+                    <span>${isEn ? 'Browse approved specifications and guides.' : 'Đọc và tra cứu tài liệu chính thức.'}</span>
+                </a>
+                <a href="/app/onboarding" data-route="/app/onboarding" data-route-link class="ges-quick-action-card card">
+                    <i class="fa-solid fa-plug" aria-hidden="true"></i>
+                    <strong>${isEn ? 'Connect CodeVista' : 'Kết nối CodeVista'}</strong>
+                    <span>${isEn ? 'Download your IDE MCP configuration kit.' : 'Cài đặt kết nối AI Gateway cho IDE của bạn.'}</span>
+                </a>
+            </div>
+        `;
+    }
+
+    async function loadGesHomeSummary() {
+        if (gesHomeLoading || !currentAccount || PBWorkbench.isPortalOnly()) return;
+        gesHomeLoading = true;
+        const isAdmin = userRole === 'admin';
+        const canManageTeam = isAdmin || PBWorkbench.hasCapability('iam:manage_team');
+
+        try {
+            const tasks = [];
+            if (isAdmin) {
+                tasks.push(
+                    PBWorkbench.apiFetch('/admin/gateway/upstreams', { silentAuth: true })
+                        .then(async (res) => {
+                            if (!res.ok) return;
+                            const data = await res.json();
+                            const list = Array.isArray(data?.upstreams) ? data.upstreams : (Array.isArray(data) ? data : []);
+                            gesHomeState.upstreamsTotal = list.length;
+                            const online = list.filter(u => {
+                                const st = String(u?.status || u?.health_status || u?.last_test_status || '').toLowerCase();
+                                const isExplicitDown = st === 'down' || st === 'offline' || st === 'error' || st === 'unhealthy' || st === 'unreachable' || u?.healthy === false;
+                                return !isExplicitDown && (st === 'healthy' || st === 'online' || st === 'ok' || st === 'reachable' || u?.healthy === true || (st === '' && u?.enabled !== false));
+                            }).length;
+                            gesHomeState.upstreamsOnline = online;
+                            gesHomeState.gatewayReady = list.length > 0 && online > 0;
+                        })
+                        .catch(() => {})
+                );
+                tasks.push(
+                    PBWorkbench.apiFetch('/admin/gateway/roles', { silentAuth: true })
+                        .then(async (res) => {
+                            if (!res.ok) return;
+                            const data = await res.json();
+                            const list = Array.isArray(data?.roles) ? data.roles : (Array.isArray(data) ? data : []);
+                            gesHomeState.rolesCount = list.length;
+                        })
+                        .catch(() => {})
+                );
+            }
+            if (canManageTeam) {
+                tasks.push(
+                    PBWorkbench.apiFetch('/pm/team/users', { silentAuth: true })
+                        .then(async (res) => {
+                            if (!res.ok) return;
+                            const data = await res.json();
+                            const list = Array.isArray(data?.users) ? data.users : (Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []));
+                            gesHomeState.membersCount = list.length;
+                        })
+                        .catch(() => {})
+                );
+            }
+            await Promise.all(tasks);
+        } finally {
+            gesHomeLoading = false;
+            renderGesHomePanel();
+        }
     }
 
     async function refreshCurrentAccount() {
@@ -1927,11 +2779,13 @@ function bootWorkbenchApp() {
             if (acct && typeof acct === 'object') {
                 currentAccount = acct;
                 userRole = (acct.role || 'reader').toLowerCase();
-                if (userAvatarInitials) userAvatarInitials.textContent = computeInitials(acct);
-                if (userProfileName) userProfileName.textContent = toDisplayText(acct.display_name || acct.username, 'unknown');
-                if (userProfileRole) userProfileRole.textContent = toDisplayText(acct.active_persona || acct.primary_persona || userRole, 'reader');
+                document.documentElement.setAttribute('data-pb-role', userRole);
+                enforceAllowedProjectSelection(currentAccount);
+                updateAvatarIdentity(acct);
                 applyRoleRestrictions();
+                updateSeedSecurityBanner(currentAccount);
                 PBWorkbench.notifyAccountChanged(currentAccount);
+                renderGesHomePanel();
             }
             return PBWorkbench.getAccount();
         } catch (_) {
@@ -1943,6 +2797,7 @@ function bootWorkbenchApp() {
         const account = userData.account || {};
         currentAccount = account;
         userRole = (account.role || 'reader').toLowerCase();
+        document.documentElement.setAttribute('data-pb-role', userRole);
 
         // Keep HttpOnly cookie sessions out of localStorage; hold manual PAT/API key in memory only if needed
         const isCookieSession = account.auth_method === 'session' || (!manualTokenLogin && !tokenOverride);
@@ -1952,10 +2807,12 @@ function bootWorkbenchApp() {
             setStoredToken(tokenOverride, { cookieSessionActive: false });
         }
 
-        if (userAvatarInitials) userAvatarInitials.textContent = computeInitials(account);
-        if (userProfileName) userProfileName.textContent = toDisplayText(account.display_name || account.username, 'unknown');
-        if (userProfileRole) userProfileRole.textContent = toDisplayText(account.active_persona || account.primary_persona || userRole, 'reader');
+        // CRITICAL: Enforce allowed project BEFORE notifying subscribers (prevents /notifications/feed 403 storm)
+        enforceAllowedProjectSelection(account);
+
+        updateAvatarIdentity(account);
         if (userProfileWidget) userProfileWidget.style.display = 'flex';
+        closeAvatarMenu();
 
         if (currentUser) {
             currentUser.value = account.username || '';
@@ -1966,6 +2823,39 @@ function bootWorkbenchApp() {
         const resolvedNext = getPendingNextFromUrl();
         pendingNextUrl = '';
 
+        const portalOnly = PBWorkbench.isPortalOnly();
+        const defaultHomePath = getDefaultHomePath(account);
+
+        if (!fromInitialVerify) {
+            let safeNext = '';
+            if (resolvedNext && !portalOnly) {
+                try {
+                    const nextUrl = new URL(resolvedNext, window.location.origin);
+                    const nextRoute = getRouteByPath(normalizePathname(nextUrl.pathname));
+                    if (canAccessRoute(nextRoute)) {
+                        safeNext = resolvedNext;
+                    }
+                } catch (_) {
+                    safeNext = '';
+                }
+            }
+            const candidateDest = safeNext || buildContextualHref(defaultHomePath);
+            const targetDestination = portalOnly ? buildContextualHref('/app/portal') : candidateDest;
+            window.history.replaceState({}, '', targetDestination);
+            try {
+                const destUrl = new URL(targetDestination, window.location.origin);
+                const urlProj = (destUrl.searchParams.get('project') || '').trim();
+                const urlBr = (destUrl.searchParams.get('branch') || '').trim();
+                if (urlProj && isProjectAllowedForAccount(urlProj, account)) {
+                    localStorage.setItem('activeProject', urlProj);
+                    if (urlBr) localStorage.setItem(`branch_${urlProj}`, urlBr === 'all' ? '%' : urlBr);
+                }
+            } catch (_) {
+                // ignore
+            }
+            enforceAllowedProjectSelection(account);
+        }
+
         applyRoleRestrictions();
         updateSeedSecurityBanner(account);
         PBWorkbench.notifyAccountChanged(currentAccount);
@@ -1975,32 +2865,43 @@ function bootWorkbenchApp() {
 
         updateLocalProjectConfig();
 
-        const portalOnly = PBWorkbench.isPortalOnly();
-        const defaultHomePath = portalOnly ? '/app/portal' : '/app/overview';
-
-        if (!fromInitialVerify) {
-            const candidateDest = resolvedNext || buildContextualHref(defaultHomePath);
-            const targetDestination = portalOnly ? buildContextualHref('/app/portal') : candidateDest;
-            window.history.replaceState({}, '', targetDestination);
-            try {
-                const destUrl = new URL(targetDestination, window.location.origin);
-                const urlProj = (destUrl.searchParams.get('project') || '').trim();
-                const urlBr = (destUrl.searchParams.get('branch') || '').trim();
-                if (urlProj) {
-                    localStorage.setItem('activeProject', urlProj);
-                    if (urlBr) localStorage.setItem(`branch_${urlProj}`, urlBr === 'all' ? '%' : urlBr);
-                }
-            } catch (_) {
-                // ignore
-            }
-        }
-
         if (!isInitialized) {
             isInitialized = true;
             await initWorkbench();
         } else {
-            await applyRouteFromLocation({ replaceHistory: true, skipTransition: true, autoRunQuery: true });
+            await applyRouteFromLocation({ replaceHistory: true, skipTransition: true, skipFocus: true, autoRunQuery: true });
         }
+    }
+
+    function canAccessRoute(route) {
+        if (!route) return false;
+        const isAdmin = userRole === 'admin';
+        if (PBWorkbench.isPortalOnly()) {
+            return Boolean(route.portalAllowed);
+        }
+        if (route.adminOnly) {
+            return isAdmin;
+        }
+        if (isAdmin) {
+            return true;
+        }
+        const acct = PBWorkbench.getAccount();
+        const activePersona = String(acct?.active_persona || acct?.primary_persona || '').trim().toLowerCase();
+        const primaryPersona = String(acct?.primary_persona || activePersona).trim().toLowerCase();
+        if (Array.isArray(route.denyPersonas) && (route.denyPersonas.includes(activePersona) || route.denyPersonas.includes(primaryPersona))) {
+            return false;
+        }
+        if (Array.isArray(route.requiredCapabilities) && route.requiredCapabilities.length > 0) {
+            if (route.requiredCapabilities.some(cap => PBWorkbench.hasCapability(cap))) {
+                return true;
+            }
+            const caps = Array.isArray(acct?.capabilities) ? acct.capabilities : [];
+            if (caps.length === 0 && Array.isArray(route.allowEmptyCapsPersonas) && route.allowEmptyCapsPersonas.includes(activePersona)) {
+                return true;
+            }
+            return false;
+        }
+        return true;
     }
 
     function applyRoleRestrictions() {
@@ -2010,6 +2911,26 @@ function bootWorkbenchApp() {
         if (btnTabAuth) {
             btnTabAuth.hidden = !isAdmin;
             btnTabAuth.style.display = isAdmin ? 'flex' : 'none';
+        }
+        if (btnTabAdminGateway) {
+            const allowGateway = canAccessRoute(getRouteByPath('/app/admin/gateway'));
+            btnTabAdminGateway.hidden = !allowGateway;
+            btnTabAdminGateway.style.display = allowGateway ? 'flex' : 'none';
+        }
+        if (btnTabPmTeam) {
+            const allowPmTeam = canAccessRoute(getRouteByPath('/app/pm/team'));
+            btnTabPmTeam.hidden = !allowPmTeam;
+            btnTabPmTeam.style.display = allowPmTeam ? 'flex' : 'none';
+        }
+        if (btnTabAuditConsole) {
+            const allowAudit = canAccessRoute(getRouteByPath('/app/admin/audit'));
+            btnTabAuditConsole.hidden = !allowAudit;
+            btnTabAuditConsole.style.display = allowAudit ? 'flex' : 'none';
+        }
+        if (btnTabOnboarding) {
+            const allowOnboarding = canAccessRoute(getRouteByPath('/app/onboarding'));
+            btnTabOnboarding.hidden = !allowOnboarding;
+            btnTabOnboarding.style.display = allowOnboarding ? 'flex' : 'none';
         }
         if (btnTabProfile) {
             btnTabProfile.hidden = false;
@@ -2039,9 +2960,12 @@ function bootWorkbenchApp() {
         if (extMcpCard) extMcpCard.style.display = isAdmin ? 'block' : 'none';
         if (btnReloadPlugins) btnReloadPlugins.style.display = isAdmin ? 'inline-flex' : 'none';
 
-        const activeAuthTab = document.getElementById('authAdminTab');
-        if (!isAdmin && activeAuthTab && activeAuthTab.classList.contains('active')) {
-            navigateTo('/app/overview', { replace: true });
+        const activeContentEl = document.querySelector('.tab-content.active');
+        const activeRouteObj = activeContentEl ? getRouteByTabId(activeContentEl.id) : null;
+        if (activeRouteObj && activeRouteObj.tabId === activeContentEl.id && !canAccessRoute(activeRouteObj)) {
+            const fallbackHome = getDefaultHomePath(currentAccount);
+            const safeDest = fallbackHome !== activeRouteObj.path ? fallbackHome : (PBWorkbench.isPortalOnly() ? '/app/portal' : '/app/overview');
+            navigateTo(safeDest, { replace: true });
         } else if (isInitialized) {
             renderDomainSubnav(getRouteByPath(activeRoutePath));
         }
@@ -2058,7 +2982,7 @@ function bootWorkbenchApp() {
             clearLoginError();
             if (btnPasswordLoginSubmit) {
                 btnPasswordLoginSubmit.disabled = true;
-                btnPasswordLoginSubmit.innerHTML = '<span>Signing In...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
+                btnPasswordLoginSubmit.innerHTML = '<span>Đang đăng nhập...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
             }
 
             try {
@@ -2068,18 +2992,18 @@ function bootWorkbenchApp() {
                     body: JSON.stringify({ identifier, password, remember_me })
                 });
                 if (!res.ok) {
-                    throw new Error(await extractErrorMessage(res, 'Invalid username, email, or password.'));
+                    throw new Error(await extractErrorMessage(res, 'Tên đăng nhập, email hoặc mật khẩu không đúng.'));
                 }
                 const data = await res.json();
                 if (loginPassword) loginPassword.value = '';
                 handleSuccessfulLogin(data, '', { manualTokenLogin: false });
-                showToast(`Signed in as ${data.account?.username || identifier}`, 'success');
+                showToast(`Đã đăng nhập: ${data.account?.username || identifier}`, 'success');
             } catch (err) {
                 showLoginError(err.message);
             } finally {
                 if (btnPasswordLoginSubmit) {
                     btnPasswordLoginSubmit.disabled = false;
-                    btnPasswordLoginSubmit.innerHTML = '<span>Sign In</span> <i class="fa-solid fa-right-to-bracket" aria-hidden="true"></i>';
+                    btnPasswordLoginSubmit.innerHTML = '<span>Đăng nhập</span> <i class="fa-solid fa-right-to-bracket" aria-hidden="true"></i>';
                 }
             }
         });
@@ -2094,7 +3018,7 @@ function bootWorkbenchApp() {
             clearLoginError();
             if (btnLoginSubmit) {
                 btnLoginSubmit.disabled = true;
-                btnLoginSubmit.innerHTML = '<span>Signing In...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
+                btnLoginSubmit.innerHTML = '<span>Đang đăng nhập...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
             }
 
             try {
@@ -2104,18 +3028,18 @@ function bootWorkbenchApp() {
                     body: JSON.stringify({ token })
                 });
                 if (!res.ok) {
-                    throw new Error(await extractErrorMessage(res, 'Invalid access token.'));
+                    throw new Error(await extractErrorMessage(res, 'Token truy cập không hợp lệ.'));
                 }
                 const data = await res.json();
                 if (loginToken) loginToken.value = '';
                 handleSuccessfulLogin(data, token, { manualTokenLogin: true });
-                showToast(`Signed in as ${data.account?.username || 'user'}`, 'success');
+                showToast(`Đã đăng nhập: ${data.account?.username || 'user'}`, 'success');
             } catch (err) {
                 showLoginError(err.message);
             } finally {
                 if (btnLoginSubmit) {
                     btnLoginSubmit.disabled = false;
-                    btnLoginSubmit.innerHTML = '<span>Sign In with Token</span> <i class="fa-solid fa-key" aria-hidden="true"></i>';
+                    btnLoginSubmit.innerHTML = '<span>Đăng nhập bằng Token</span> <i class="fa-solid fa-key" aria-hidden="true"></i>';
                 }
             }
         });
@@ -2137,7 +3061,7 @@ function bootWorkbenchApp() {
             clearLoginError();
             if (btnRegisterSubmit) {
                 btnRegisterSubmit.disabled = true;
-                btnRegisterSubmit.innerHTML = '<span>Creating Account...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
+                btnRegisterSubmit.innerHTML = '<span>Đang tạo tài khoản...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
             }
 
             try {
@@ -2147,18 +3071,18 @@ function bootWorkbenchApp() {
                     body: JSON.stringify({ username, display_name, email, password })
                 });
                 if (!res.ok) {
-                    throw new Error(await extractErrorMessage(res, 'Account registration failed.'));
+                    throw new Error(await extractErrorMessage(res, 'Đăng ký tài khoản thất bại.'));
                 }
                 const data = await res.json();
                 registerForm.reset();
                 handleSuccessfulLogin(data, '', { manualTokenLogin: false });
-                showToast(`Welcome, ${data.account?.username || username}!`, 'success');
+                showToast(`Chào mừng, ${data.account?.username || username}!`, 'success');
             } catch (err) {
                 showLoginError(err.message);
             } finally {
                 if (btnRegisterSubmit) {
                     btnRegisterSubmit.disabled = false;
-                    btnRegisterSubmit.innerHTML = '<span>Create Account</span> <i class="fa-solid fa-user-plus" aria-hidden="true"></i>';
+                    btnRegisterSubmit.innerHTML = '<span>Tạo tài khoản</span> <i class="fa-solid fa-user-plus" aria-hidden="true"></i>';
                 }
             }
         });
@@ -2172,17 +3096,22 @@ function bootWorkbenchApp() {
                 console.warn('Logout request error:', err);
             }
             setStoredToken('');
+            localStorage.removeItem('pb_admin_preview_persona');
+            safeSessionStorage.removeItem('pb_admin_preview_persona');
             currentAccount = null;
             userRole = 'reader';
+            document.documentElement.removeAttribute('data-pb-role');
             isInitialized = false;
             pendingNextUrl = '';
+            updateGesSeedTokenBanner(null);
             PBWorkbench.notifyAccountChanged(null);
+            closeAvatarMenu();
             if (loginToken) loginToken.value = '';
             if (loginPassword) loginPassword.value = '';
-            await loadAuthConfig();
             window.history.pushState({ auth: true }, '', '/login');
             showLoginGate({ preserveAuthUrl: true });
             showToast('Signed out cleanly.', 'info', 2500);
+            loadAuthConfig().catch(() => {});
         });
     }
 
@@ -2199,13 +3128,23 @@ function bootWorkbenchApp() {
     // 9. Workspace Context, URL Router (History API), Breadcrumbs & Sub-Nav
     // =========================================================================
     function getProjectContext() {
-        const baseProject = (currentProjectSelect?.value || '').trim() || 'default';
+        const allowedList = getAllowedProjectsForAccount(currentAccount);
+        const fallbackProj = (allowedList && allowedList.length > 0) ? allowedList[0] : 'default';
+        let baseProject = (currentProjectSelect?.value || '').trim() || fallbackProj;
+        if (allowedList && allowedList.length > 0 && !allowedList.includes(baseProject)) {
+            baseProject = allowedList[0];
+        }
         const rawSource = currentSourceSelect ? currentSourceSelect.value : activeSource;
         const cleanSource = (rawSource || '').trim();
         const sourceId = cleanSource === '*' ? '' : cleanSource;
         const rawBranch = currentBranchSelect ? currentBranchSelect.value : '';
         const branch = (!rawBranch || rawBranch === '%') ? 'main' : rawBranch;
-        return { baseProject, sourceId, rawBranch, branch, scopedId: activeUser || 'default' };
+        return { baseProject, sourceId, rawBranch, branch, scopedId: activeUser || fallbackProj };
+    }
+
+    function getActiveProjectIdOrFallback() {
+        const ctx = getProjectContext();
+        return (ctx && ctx.baseProject ? String(ctx.baseProject).trim() : '') || 'default';
     }
 
     function parseProjectSourceBranch(rawSpec) {
@@ -2340,12 +3279,10 @@ function bootWorkbenchApp() {
 
     function renderDomainSubnav(activeRoute) {
         if (!domainSubnavList || !activeRoute) return;
-        const portalOnly = PBWorkbench.isPortalOnly();
         const siblings = ROUTES.filter(r =>
             r.domainSlug === activeRoute.domainSlug &&
             (!r.hiddenFromNav || r.path === activeRoute.path) &&
-            (!r.adminOnly || userRole === 'admin') &&
-            (!portalOnly || r.portalAllowed)
+            canAccessRoute(r)
         );
         domainSubnavList.innerHTML = siblings.map(r => {
             const isCurrent = r.path === activeRoute.path;
@@ -2361,6 +3298,7 @@ function bootWorkbenchApp() {
         }).join('');
         if (domainSubnavBar) {
             domainSubnavBar.setAttribute('aria-label', `${activeRoute.domainLabel} routes`);
+            domainSubnavBar.hidden = true;
         }
     }
 
@@ -2392,8 +3330,8 @@ function bootWorkbenchApp() {
 
     async function copyActiveRouteUrl() {
         const shareUrl = window.location.href;
-        try {
-            await navigator.clipboard.writeText(shareUrl);
+        const ok = await copyTextToClipboard(shareUrl);
+        if (ok) {
             if (btnCopyRouteUrl) {
                 const icon = btnCopyRouteUrl.querySelector('i');
                 if (icon) {
@@ -2405,8 +3343,8 @@ function bootWorkbenchApp() {
                 }
             }
             showToast('Shareable route URL copied to clipboard.', 'success', 2400);
-        } catch (err) {
-            showToast('Failed to copy URL: ' + err.message, 'error');
+        } else {
+            showToast('Failed to copy URL: clipboard unavailable or blocked.', 'error');
         }
     }
 
@@ -2541,7 +3479,12 @@ function bootWorkbenchApp() {
     }
 
     function recalculateActiveUser({ skipHistorySync = false } = {}) {
-        const selectedProj = (currentProjectSelect?.value || '').trim() || 'default';
+        const allowedList = getAllowedProjectsForAccount(currentAccount);
+        const fallbackProj = (allowedList && allowedList.length > 0) ? allowedList[0] : 'default';
+        let selectedProj = (currentProjectSelect?.value || '').trim() || fallbackProj;
+        if (allowedList && allowedList.length > 0 && !allowedList.includes(selectedProj)) {
+            selectedProj = allowedList[0];
+        }
         const rawSource = currentSourceSelect ? currentSourceSelect.value : activeSource;
         const cleanSource = (rawSource || '').trim();
         activeSource = cleanSource === '*' ? '' : cleanSource;
@@ -2585,7 +3528,7 @@ function bootWorkbenchApp() {
         const urlBranch = rawUrlBranch === 'all' ? '%' : rawUrlBranch;
 
         let contextChanged = false;
-        if (urlProj && currentProjectSelect) {
+        if (urlProj && currentProjectSelect && isProjectAllowedForAccount(urlProj, currentAccount)) {
             if (!Array.from(currentProjectSelect.options).some(o => o.value === urlProj)) {
                 const opt = document.createElement('option');
                 opt.value = urlProj;
@@ -2660,15 +3603,41 @@ function bootWorkbenchApp() {
         };
     }
 
+    function resetWorkbenchScrollPosition({ blurCopilotInput = false } = {}) {
+        if (blurCopilotInput && document.activeElement && typeof document.activeElement.blur === 'function') {
+            if (document.activeElement.matches('#copilotPrompt, #pcopQaPrompt, #pcopDocPrompt, #pcopQcPrompt')) {
+                document.activeElement.blur();
+            }
+        }
+        try {
+            window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+        } catch (_) {
+            window.scrollTo(0, 0);
+        }
+        if (document.documentElement) {
+            document.documentElement.scrollTop = 0;
+        }
+        if (document.body) {
+            document.body.scrollTop = 0;
+        }
+        const mainContent = document.getElementById('mainContent') || document.querySelector('.main-content');
+        if (mainContent) {
+            mainContent.scrollTop = 0;
+            mainContent.scrollLeft = 0;
+        }
+    }
+
     function activateRoute(route, { skipTransition = false, skipFocus = false, queryContext = null, autoRunQuery = false } = {}) {
         if (!route) return;
         if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
             navigateTo(buildContextualHref('/app/portal'), { replace: true, skipTransition: true });
             return;
         }
-        if (route.adminOnly && userRole !== 'admin') {
-            showToast('Admin privileges required for Identity & RBAC.', 'warning');
-            navigateTo(buildContextualHref('/app/overview'), { replace: true, skipTransition: true });
+        if (!canAccessRoute(route)) {
+            showToast(route.adminOnly ? `Admin privileges required for ${route.title}.` : `Access restricted for ${route.title}.`, 'warning');
+            const fallbackHome = getDefaultHomePath(currentAccount);
+            const safeHome = canAccessRoute(getRouteByPath(fallbackHome)) ? fallbackHome : '/app/overview';
+            navigateTo(buildContextualHref(safeHome), { replace: true, skipTransition: true });
             return;
         }
 
@@ -2688,25 +3657,26 @@ function bootWorkbenchApp() {
         activeRoutePath = route.path;
 
         const runDomSwitch = () => {
-            const navAdvancedGroup = document.getElementById('navAdvancedGroup');
             liveTabLinks.forEach(link => {
                 const isMatch = link.getAttribute('data-tab') === targetTabId;
                 link.classList.toggle('active', isMatch);
                 if (isMatch) {
                     link.setAttribute('aria-current', 'page');
-                    if (navAdvancedGroup && navAdvancedGroup.contains(link)) {
-                        navAdvancedGroup.open = true;
-                    }
                 } else {
                     link.removeAttribute('aria-current');
                 }
             });
+            expandMoreNavIfContainsActive();
             liveTabContents.forEach(content => {
                 content.classList.toggle('active', content === targetContent);
             });
+            if (gesContextBar) {
+                gesContextBar.hidden = PBWorkbench.isPortalOnly() || !CONTEXT_BAR_TAB_IDS.has(targetTabId);
+            }
             updateBreadcrumbsForRoute(route);
             renderDomainSubnav(route);
             refreshAllRouteLinks();
+            resetWorkbenchScrollPosition({ blurCopilotInput: skipFocus });
         };
 
         const involvesCodeGraph = targetTabId === 'codeGraphTab' || prevTabId === 'codeGraphTab';
@@ -2723,17 +3693,25 @@ function bootWorkbenchApp() {
             const vt = document.startViewTransition(runDomSwitch);
             vt.finished.finally(() => {
                 if (!skipFocus) focusActiveRouteHeading(targetContent);
+                resetWorkbenchScrollPosition({ blurCopilotInput: skipFocus });
             });
         } else {
             runDomSwitch();
             if (!skipFocus) focusActiveRouteHeading(targetContent);
+            requestAnimationFrame(() => resetWorkbenchScrollPosition({ blurCopilotInput: skipFocus }));
         }
 
         // Trigger data loaders and apply view-specific query parameters
         if (targetTabId === 'dashboardTab') {
+            renderGesHomePanel();
+            loadGesHomeSummary();
             loadStats();
-            loadPluginSummary();
+            if (userRole === 'admin') {
+                loadPluginSummary();
+            }
             loadHardwareStatus();
+        } else if (targetTabId === 'copilotTab') {
+            ensureCopilotPolishObserver();
         } else if (targetTabId === 'projectRegistryTab') {
             loadProjectsList();
         } else if (targetTabId === 'sourcesHubTab') {
@@ -2855,8 +3833,20 @@ function bootWorkbenchApp() {
         if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
             route = getRouteByPath('/app/portal');
         }
-        if (route.adminOnly && userRole !== 'admin') {
-            showToast('Admin privileges required for Identity & RBAC.', 'warning');
+        if (!canAccessRoute(route)) {
+            showToast(route.adminOnly ? `Admin privileges required for ${route.title}.` : `Access restricted for ${route.title}.`, 'warning');
+            if (currentAccount) {
+                const fallbackHome = getDefaultHomePath(currentAccount);
+                const safeHome = canAccessRoute(getRouteByPath(fallbackHome)) ? fallbackHome : '/app/overview';
+                const safeRoute = getRouteByPath(safeHome);
+                if (canAccessRoute(safeRoute)) {
+                    const safeUrl = buildContextualHref(safeRoute.path);
+                    if (safeUrl !== window.location.pathname + window.location.search) {
+                        window.history.replaceState({ route: safeRoute.path }, '', safeUrl);
+                    }
+                    activateRoute(safeRoute, { skipTransition, skipFocus, queryContext: null, autoRunQuery: false });
+                }
+            }
             return;
         }
 
@@ -2892,16 +3882,26 @@ function bootWorkbenchApp() {
             return;
         }
 
-        let route = getRouteByPath(enforcePortalRouteGuard(normPath));
+        const cleanRawPath = String(rawPath || '/').trim().replace(/\/+$/, '') || '/';
+        const isBareRoot = cleanRawPath === '/' || cleanRawPath === '/app';
+        let route = getRouteByPath(
+            isBareRoot ? getDefaultHomePath(currentAccount) : enforcePortalRouteGuard(normPath)
+        );
+        let redirectedFromUnauthorized = false;
         if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
             route = getRouteByPath('/app/portal');
-        } else if (route.adminOnly && userRole !== 'admin') {
-            showToast('Admin privileges required for Identity & RBAC.', 'warning');
-            route = ROUTES[0];
+            redirectedFromUnauthorized = true;
+        } else if (!canAccessRoute(route)) {
+            showToast(route.adminOnly ? `Admin privileges required for ${route.title}.` : `Access restricted for ${route.title}.`, 'warning');
+            const fallbackHome = getDefaultHomePath(currentAccount);
+            route = getRouteByPath(canAccessRoute(getRouteByPath(fallbackHome)) ? fallbackHome : '/app/overview');
+            redirectedFromUnauthorized = true;
         }
 
         const queryContext = applyQueryStateFromSearch(rawSearch);
-        const mergedParams = buildContextualSearchParams(route.path, { baseSearch: rawSearch });
+        const mergedParams = buildContextualSearchParams(route.path, {
+            baseSearch: redirectedFromUnauthorized ? '' : rawSearch
+        });
         const qs = mergedParams.toString();
         const canonicalUrl = qs ? `${route.path}?${qs}` : route.path;
 
@@ -2916,12 +3916,15 @@ function bootWorkbenchApp() {
         }
 
         activateRoute(route, { skipTransition, skipFocus, queryContext, autoRunQuery });
+        resetWorkbenchScrollPosition({ blurCopilotInput: skipFocus });
+        requestAnimationFrame(() => resetWorkbenchScrollPosition({ blurCopilotInput: skipFocus }));
     }
 
     function switchTab(targetTabId, opts = {}) {
         if (!targetTabId) return;
         const route = getRouteByTabId(targetTabId);
         navigateTo(buildContextualHref(route.path), opts);
+        resetWorkbenchScrollPosition({ blurCopilotInput: Boolean(opts && opts.skipFocus) });
     }
 
     // Intercept normal left-clicks on internal route links while preserving Cmd/Ctrl/Middle/Right-click Open in New Tab
@@ -2951,6 +3954,14 @@ function bootWorkbenchApp() {
             navigateTo(url.pathname + url.search);
         }
     });
+
+    if ('scrollRestoration' in window.history) {
+        try {
+            window.history.scrollRestoration = 'manual';
+        } catch (_) {
+            // ignore
+        }
+    }
 
     window.addEventListener('popstate', () => {
         applyRouteFromLocation({
@@ -2982,6 +3993,62 @@ function bootWorkbenchApp() {
                 localStorage.setItem('pb-sidebar-collapsed', collapsed ? 'true' : 'false');
             });
         }
+
+        // Global Locale Switcher ([VI | EN])
+        if (globalLocaleSwitch) {
+            globalLocaleSwitch.addEventListener('click', (e) => {
+                const btn = e.target.closest('[data-set-locale]');
+                if (!btn) return;
+                const nextLang = String(btn.getAttribute('data-set-locale') || 'vi').trim().toLowerCase();
+                setLocale(nextLang);
+            });
+        }
+
+        // Avatar dropdown menu (Role preview, Profile, Help Guide, Logout)
+        if (gesAvatarMenuBtn && gesAvatarMenu) {
+            gesAvatarMenuBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                avatarMenuOpen = !avatarMenuOpen;
+                gesAvatarMenu.hidden = !avatarMenuOpen;
+                gesAvatarMenuBtn.setAttribute('aria-expanded', avatarMenuOpen ? 'true' : 'false');
+            });
+
+            gesAvatarMenu.addEventListener('click', (e) => {
+                const closeTrigger = e.target.closest('a, #btnOpenHelpGuide, #btnLogout');
+                if (closeTrigger) {
+                    closeAvatarMenu();
+                }
+            });
+
+            document.addEventListener('click', (e) => {
+                if (!avatarMenuOpen) return;
+                if (userProfileWidget && !userProfileWidget.contains(e.target)) {
+                    closeAvatarMenu();
+                }
+            });
+
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && avatarMenuOpen) {
+                    e.preventDefault();
+                    closeAvatarMenu({ restoreFocus: true });
+                }
+            });
+        }
+
+        window.addEventListener('pb:locale-changed', () => {
+            if (currentAccount) {
+                updateAvatarIdentity(currentAccount);
+                updateGesSeedTokenBanner(currentAccount);
+                renderGesHomePanel();
+            }
+            applyCopilotCompactPolish();
+        });
+        window.addEventListener('pb:persona-preview-changed', () => {
+            if (currentAccount) {
+                updateAvatarIdentity(currentAccount);
+                renderGesHomePanel();
+            }
+        });
     }
 
     // =========================================================================
@@ -3007,10 +4074,10 @@ function bootWorkbenchApp() {
             loadStats();
             loadMemories();
             loadIngestedDocuments();
-            loadPluginSummary();
             loadHardwareStatus();
-            loadAiSettings({ probeOllama: false });
             if (userRole === 'admin') {
+                loadPluginSummary();
+                loadAiSettings({ probeOllama: false });
                 loadMcpStatus();
             }
 
@@ -3035,9 +4102,13 @@ function bootWorkbenchApp() {
         }
         syncActiveProjectOnServer();
         loadStats();
+        renderGesHomePanel();
+        loadGesHomeSummary();
         loadMemories();
         loadIngestedDocuments();
-        loadPluginSummary();
+        if (userRole === 'admin') {
+            loadPluginSummary();
+        }
 
         if (cgProjectSelect) {
             cgProjectSelect.value = activeUser === 'default' ? '' : activeUser;
@@ -3205,11 +4276,11 @@ function bootWorkbenchApp() {
             const pre = document.getElementById(id);
             if (!pre) return;
             pre.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(pre.textContent);
+                const ok = await copyTextToClipboard(pre.textContent, pre.closest('dialog'));
+                if (ok) {
                     showToast(`${label} copied to clipboard!`, 'success', 2500);
-                } catch (err) {
-                    showToast('Failed to copy: ' + err.message, 'error');
+                } else {
+                    showToast('Failed to copy: clipboard unavailable or blocked.', 'error');
                 }
             });
         });
@@ -3449,6 +4520,9 @@ function bootWorkbenchApp() {
             if (backendStatus) backendStatus.textContent = 'Connected';
             if (totalMemories) totalMemories.textContent = data.total_memories || 0;
             if (totalFacts) totalFacts.textContent = data.total_temporal_facts || 0;
+            gesHomeState.memoriesCount = data.total_memories ?? 0;
+            gesHomeState.factsCount = data.total_temporal_facts ?? 0;
+            renderGesHomePanel();
 
             if (sectorCounts) {
                 sectorCounts.innerHTML = '';
@@ -4243,7 +5317,7 @@ function bootWorkbenchApp() {
 
     async function loadAiSettings({ probeOllama = false } = {}) {
         try {
-            const res = await fetch(`/pm/ai-settings?probe_ollama=${probeOllama ? 'true' : 'false'}`);
+            const res = await fetch(`/pm/ai-settings?probe_ollama=${probeOllama ? 'true' : 'false'}&project_id=${encodeURIComponent(getActiveProjectIdOrFallback())}`);
             if (!res.ok) return null;
             const data = await res.json();
             currentAiSettings = data;
@@ -4732,8 +5806,8 @@ function bootWorkbenchApp() {
 
     async function copyDocToClipboard() {
         const text = generatedDocContent ? generatedDocContent.innerText : '';
-        try {
-            await navigator.clipboard.writeText(text);
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
             if (btnCopyDoc) {
                 const orig = btnCopyDoc.innerHTML;
                 btnCopyDoc.innerHTML = '<i class="fa-solid fa-check" aria-hidden="true"></i> Copied!';
@@ -4742,8 +5816,8 @@ function bootWorkbenchApp() {
                 }, 2000);
             }
             showToast('Generated Markdown copied to clipboard.', 'success', 2500);
-        } catch (err) {
-            showToast('Copy failed: ' + err.message, 'error');
+        } else {
+            showToast('Copy failed: clipboard unavailable or blocked.', 'error');
         }
     }
 
@@ -5803,21 +6877,21 @@ function bootWorkbenchApp() {
     }
 
     async function loadProjects() {
+        const allowedList = getAllowedProjectsForAccount(currentAccount);
         if (PBWorkbench.isPortalOnly()) {
-            const rawAllowed = String(currentAccount?.allowed_projects || '').trim();
-            const allowedList = rawAllowed && rawAllowed !== '*' && rawAllowed !== '__none__'
-                ? rawAllowed.split(',').map(s => s.trim()).filter(Boolean)
-                : ['default'];
+            const portalAllowed = (allowedList && allowedList.length > 0) ? allowedList : ['default'];
             if (currentProjectSelect) {
                 currentProjectSelect.innerHTML = '';
-                allowedList.forEach(pid => {
+                portalAllowed.forEach(pid => {
                     const opt = document.createElement('option');
                     opt.value = pid;
                     opt.textContent = pid;
                     currentProjectSelect.appendChild(opt);
                 });
                 const savedProj = localStorage.getItem('activeProject');
-                currentProjectSelect.value = allowedList.includes(savedProj) ? savedProj : allowedList[0];
+                const chosen = portalAllowed.includes(savedProj) ? savedProj : portalAllowed[0];
+                currentProjectSelect.value = chosen;
+                localStorage.setItem('activeProject', chosen);
             }
             recalculateActiveUser({ skipHistorySync: true });
             return;
@@ -5828,6 +6902,9 @@ function bootWorkbenchApp() {
 
             projectGroups = {};
             topology.projects.forEach(proj => {
+                if (allowedList !== null && !allowedList.includes(proj.project_id)) {
+                    return;
+                }
                 const branchSet = new Set();
                 proj.branches.forEach(b => {
                     if (b.branch_name) branchSet.add(b.branch_name);
@@ -5879,24 +6956,58 @@ function bootWorkbenchApp() {
 
             if (currentProjectSelect) {
                 const currentGlobalVal = currentProjectSelect.value;
-                currentProjectSelect.innerHTML = '<option value="default">default</option>';
+                currentProjectSelect.innerHTML = '';
+                const addedProjIds = new Set();
+                const includeDefault = allowedList === null || allowedList.includes('default');
+                if (includeDefault) {
+                    const optDefault = document.createElement('option');
+                    optDefault.value = 'default';
+                    optDefault.textContent = 'default';
+                    currentProjectSelect.appendChild(optDefault);
+                    addedProjIds.add('default');
+                }
                 Object.values(projectGroups).forEach(group => {
+                    if (allowedList !== null && !allowedList.includes(group.id)) return;
+                    if (addedProjIds.has(group.id)) return;
                     const optGlobal = document.createElement('option');
                     optGlobal.value = group.id;
                     const authorStr = group.sync_author ? ` by ${group.sync_author}` : '';
                     const ipSuffix = (group.sync_ip || group.sync_author) ? ` (${group.sync_ip || ''}${authorStr})` : '';
                     optGlobal.textContent = `${group.id}${ipSuffix}`;
                     currentProjectSelect.appendChild(optGlobal);
+                    addedProjIds.add(group.id);
                 });
+                // Guarantee every explicitly allowed project ID exists even if /master/topology omitted it
+                if (allowedList !== null) {
+                    allowedList.forEach(pid => {
+                        if (!addedProjIds.has(pid)) {
+                            const optAllowed = document.createElement('option');
+                            optAllowed.value = pid;
+                            optAllowed.textContent = pid;
+                            currentProjectSelect.appendChild(optAllowed);
+                            addedProjIds.add(pid);
+                        }
+                    });
+                }
+                const fallbackProject = (allowedList && allowedList.length > 0) ? allowedList[0] : 'default';
                 const urlParams = new URLSearchParams(window.location.search);
-                const urlProject = (urlParams.get('project') || '').trim();
+                const rawUrlProject = (urlParams.get('project') || '').trim();
+                const urlProject = (rawUrlProject && (allowedList === null || allowedList.includes(rawUrlProject)))
+                    ? rawUrlProject
+                    : '';
                 const hasUrlSource = urlParams.has('source');
                 const rawUrlSource = (urlParams.get('source') || '').trim();
                 const urlSource = rawUrlSource === '*' ? '' : rawUrlSource;
                 const rawUrlBranch = (urlParams.get('branch') || '').trim();
                 const urlBranch = rawUrlBranch === 'all' ? '%' : rawUrlBranch;
-                const savedProject = localStorage.getItem('activeProject');
-                const projectToRestore = urlProject || savedProject || currentGlobalVal || 'default';
+                const rawSavedProject = (localStorage.getItem('activeProject') || '').trim();
+                const savedProject = (rawSavedProject && (allowedList === null || allowedList.includes(rawSavedProject)))
+                    ? rawSavedProject
+                    : '';
+                const safeCurrentVal = (currentGlobalVal && (allowedList === null || allowedList.includes(currentGlobalVal)))
+                    ? currentGlobalVal
+                    : '';
+                const projectToRestore = urlProject || savedProject || safeCurrentVal || fallbackProject;
                 if (urlProject && !Array.from(currentProjectSelect.options).some(o => o.value === urlProject)) {
                     const optUrlProj = document.createElement('option');
                     optUrlProj.value = urlProject;
@@ -5906,7 +7017,10 @@ function bootWorkbenchApp() {
                 if (projectToRestore && Array.from(currentProjectSelect.options).some(o => o.value === projectToRestore)) {
                     currentProjectSelect.value = projectToRestore;
                 } else {
-                    currentProjectSelect.value = 'default';
+                    currentProjectSelect.value = fallbackProject;
+                }
+                if (currentProjectSelect.value) {
+                    localStorage.setItem('activeProject', currentProjectSelect.value);
                 }
                 updateSourceDropdown(currentProjectSelect.value);
                 if (hasUrlSource && currentSourceSelect) {
@@ -5957,10 +7071,13 @@ function bootWorkbenchApp() {
                 const seenDiffIds = new Set();
                 projects.forEach(p => {
                     if (!p?.id || seenDiffIds.has(p.id)) return;
+                    const baseId = parseProjectSourceBranch(p.id).project;
+                    if (allowedList !== null && !allowedList.includes(baseId)) return;
                     seenDiffIds.add(p.id);
                     diffCandidates.push(p);
                 });
                 topology.projects.forEach(proj => {
+                    if (allowedList !== null && !allowedList.includes(proj.project_id)) return;
                     proj.branches.forEach(b => {
                         const scopedId = `${proj.project_id}:${b.branch_name}`;
                         if (!seenDiffIds.has(scopedId)) {
@@ -5996,6 +7113,7 @@ function bootWorkbenchApp() {
             loadMemories();
         } catch (err) {
             console.error('Failed to load projects:', err);
+            enforceAllowedProjectSelection(currentAccount);
         }
     }
 
@@ -6541,11 +7659,11 @@ function bootWorkbenchApp() {
                 card.querySelectorAll('.btn-copy-cmd').forEach(copyBtn => {
                     copyBtn.addEventListener('click', async () => {
                         const cmd = copyBtn.getAttribute('data-cmd') || '';
-                        try {
-                            await navigator.clipboard.writeText(cmd);
+                        const ok = await copyTextToClipboard(cmd, copyBtn.closest('dialog'));
+                        if (ok) {
                             showToast('Sync command copied to clipboard.', 'success', 2500);
-                        } catch (err) {
-                            showToast('Copy failed: ' + err.message, 'error');
+                        } else {
+                            showToast('Copy failed: clipboard unavailable or blocked.', 'error');
                         }
                     });
                 });
@@ -6600,7 +7718,8 @@ function bootWorkbenchApp() {
             if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to drop project database'));
             showToast(`Project database '${projectId}' dropped.`, 'success');
             if (localStorage.getItem('activeProject') === projectId) {
-                localStorage.setItem('activeProject', 'default');
+                const allowedAfterDrop = getAllowedProjectsForAccount(currentAccount);
+                localStorage.setItem('activeProject', (allowedAfterDrop && allowedAfterDrop.length > 0) ? allowedAfterDrop[0] : 'default');
             }
             await loadProjects();
             await loadProjectsList();
@@ -8318,11 +9437,11 @@ function bootWorkbenchApp() {
                 const copyBtn = tr.querySelector('.btn-copy-token');
                 if (copyBtn) {
                     copyBtn.addEventListener('click', async () => {
-                        try {
-                            await navigator.clipboard.writeText(acc.token || '');
+                        const ok = await copyTextToClipboard(acc.token || '', copyBtn.closest('dialog'));
+                        if (ok) {
                             showToast(`Copied token for '${acc.username}'.`, 'success', 2500);
-                        } catch (err) {
-                            showToast('Copy failed: ' + err.message, 'error');
+                        } else {
+                            showToast('Copy failed: clipboard unavailable or blocked.', 'error');
                         }
                     });
                 }
@@ -8451,8 +9570,18 @@ function bootWorkbenchApp() {
             await loadAccounts();
             await loadAuditLogs();
             if (currentAccount && currentAccount.username === username) {
+                const wasDefaultSeedToken = Boolean(currentAccount.has_default_token);
+                if (data.token && isLegacyAccountTokenSession(currentAccount)) {
+                    setStoredToken(String(data.token).trim(), { cookieSessionActive: false });
+                }
                 currentAccount.has_default_token = false;
                 updateSeedSecurityBanner(currentAccount);
+                await refreshCurrentAccount();
+                if (wasDefaultSeedToken) {
+                    window.dispatchEvent(new CustomEvent('pb:admin-unlocked', {
+                        detail: { username, account: PBWorkbench.getAccount() }
+                    }));
+                }
             }
             showSecretReveal({
                 title: `Rotated Token: ${username}`,
@@ -8684,11 +9813,13 @@ function bootWorkbenchApp() {
                 setStoredToken('');
                 currentAccount = null;
                 userRole = 'reader';
+                updateGesSeedTokenBanner(null);
                 PBWorkbench.notifyAccountChanged(null);
                 showLoginGate({ preserveAuthUrl: false });
             }
         }
     });
+    PBWorkbench.rotateDefaultAdminToken = rotateDefaultAdminToken;
 
     initPersonaNav();
     syncPersonaNav(currentAccount);

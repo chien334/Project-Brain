@@ -3,7 +3,7 @@
  *
  * Mounted in `#copilotTab` (`/app/copilot`).
  * Combines:
- * - Top Unified Context & Quick Search Strip (AI Engine pill, M9 Working Set pill,
+ * - Top Unified Context & Quick Search Strip (AI status pill, Document Scope pill,
  *   Unified Docs + Source Code/Symbol Search with inline version picker & Pinning)
  * - Tab 1: Hỏi đáp & Phân tích (Tài liệu + Source) -> `POST /pm/search` + M8 Feedback Widget
  * - Tab 2: Tạo Tài liệu PM / BA -> `POST /pm/generate-doc` (+ Save to Document Hub + M8 Feedback)
@@ -18,6 +18,196 @@ import { PBWorkbench } from './workbench_bridge.js';
 
 const esc = (val) => PBWorkbench.escapeHTML(val);
 const PCOP_STYLE_ID = 'pmCopilotUxStyles';
+
+function getCopilotLocale() {
+    const i18nLoc = (typeof window !== 'undefined' && window.PB_I18N && typeof window.PB_I18N.getLocale === 'function')
+        ? window.PB_I18N.getLocale()
+        : '';
+    const stored = (typeof localStorage !== 'undefined') ? localStorage.getItem('pb_locale') : '';
+    const raw = i18nLoc || stored || 'vi';
+    return String(raw || 'vi').toLowerCase().startsWith('en') ? 'en' : 'vi';
+}
+
+function isAdminAccount() {
+    if (typeof PBWorkbench.getAccount !== 'function') return false;
+    const acct = PBWorkbench.getAccount();
+    if (!acct) return false;
+    const role = String(acct.role || '').trim().toLowerCase();
+    if (role === 'admin') return true;
+    const active = String(acct.active_persona || '').trim().toLowerCase();
+    return active === 'admin';
+}
+
+function renderAiSettingsLinkHtml() {
+    if (!isAdminAccount()) return '';
+    return `
+        <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link title="Cài đặt AI (quản trị)">
+            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
+        </a>
+    `;
+}
+
+const PCOP_LABELS = {
+    tabQa: { vi: 'Hỏi đáp Tri thức', en: 'Knowledge Q&A' },
+    tabDoc: { vi: 'Tạo Tài liệu', en: 'Create Document' },
+    tabQc: { vi: 'Tạo Test Case', en: 'Create Test Case' },
+    qaPlaceholder: { vi: 'Đặt câu hỏi về tài liệu, kiến trúc hoặc nghiệp vụ của dự án...', en: 'Ask a question about project documents, architecture, or business logic...' },
+    send: { vi: 'Gửi câu hỏi', en: 'Send Question' },
+    clearConversation: { vi: 'Xóa hội thoại', en: 'Clear Conversation' },
+    starterAria: { vi: 'Gợi ý câu hỏi bắt đầu', en: 'Starter question suggestions' },
+    starterArch: { vi: 'Tổng quan kiến trúc dự án này', en: 'Overview of this project architecture' },
+    starterModules: { vi: 'Các module chính và luồng xử lý cốt lõi', en: 'Main modules and core processing flows' },
+    starterNewbie: { vi: 'Tài liệu hướng dẫn cho thành viên mới', en: 'Getting-started docs for new team members' },
+    verifiedHeading: { vi: 'Nguồn dẫn chứng đã xác thực', en: 'Verified Citations' },
+    verifiedPill: { vi: 'Đã xác minh nguồn', en: 'Verified Sources' },
+    uploadedBy: { vi: 'Người tải lên', en: 'Uploaded by' },
+    uploadedAt: { vi: 'Thời gian', en: 'Time' },
+    approvedBy: { vi: 'Người duyệt', en: 'Approved by' },
+    version: { vi: 'Phiên bản', en: 'Version' },
+    viewLive: { vi: 'Xem trực tiếp', en: 'View Live Preview' },
+    compareChanges: { vi: 'So sánh', en: 'Compare' },
+    download: { vi: 'Tải về', en: 'Download' },
+    downloadLockedTooltip: { vi: 'Vai trò của bạn không có quyền tải tài liệu này xuống. Bạn chỉ có thể xem trực tiếp.', en: 'Your role is not permitted to download this document. You can only view it live.' },
+    downloadLockedPill: { vi: 'Chỉ xem · Không có quyền tải về', en: 'View only · Download locked by role' },
+    viewLiveTooltip: { vi: 'Xem trước tài liệu ngay trên trang', en: 'Preview this document inline' },
+    compareTooltip: { vi: 'Mở so sánh thay đổi giữa các phiên bản tài liệu', en: 'Open version change comparison' },
+    downloadTooltip: { vi: 'Tải xuống bản tài liệu đã xác minh', en: 'Download verified document' },
+    citedSections: { vi: 'Phần trích dẫn', en: 'Cited sections' },
+    previewTitle: { vi: 'Xem trước tài liệu', en: 'Document Preview' },
+    openInHub: { vi: 'Mở trong Document Hub', en: 'Open in Document Hub' },
+    close: { vi: 'Đóng', en: 'Close' },
+    closeAria: { vi: 'Đóng cửa sổ xem trước', en: 'Close preview modal' },
+    previewLoading: { vi: 'Đang tải nội dung tài liệu...', en: 'Loading document content...' },
+    previewEmpty: { vi: 'Tài liệu chưa có nội dung hiển thị.', en: 'This document has no content to preview.' },
+    previewNoUrl: { vi: 'Không có đường dẫn nội dung tài liệu để xem trước.', en: 'No document content URL available for preview.' },
+    chatPlaceholderTitle: { vi: 'Câu hỏi hoặc yêu cầu phân tích (nhấn Ctrl + Enter để gửi)', en: 'Ask a question or request analysis (press Ctrl + Enter to send)' },
+    threadHeading: { vi: 'Cuộc hội thoại', en: 'Conversation' },
+    threadTurnCount: { vi: '{count} lượt', en: '{count} turns' },
+    newConversation: { vi: 'Hội thoại mới', en: 'New Conversation' },
+    finalizeToLearning: { vi: 'Chốt & Đưa vào Bộ học AI', en: 'Finalize & Save to Learning Hub' },
+    editAnswer: { vi: 'Chỉnh sửa', en: 'Edit' },
+    saveEdit: { vi: 'Lưu chỉnh sửa', en: 'Save Edit' },
+    cancel: { vi: 'Hủy', en: 'Cancel' },
+    editedBadge: { vi: 'Đã chỉnh sửa', en: 'Edited' },
+    editSavedToast: { vi: 'Đã lưu chỉnh sửa — các lượt hỏi tiếp theo sẽ dùng nội dung này.', en: 'Edit saved — follow-up turns will use this answer.' },
+    editEmptyWarn: { vi: 'Nội dung chỉnh sửa không được để trống.', en: 'Edited answer cannot be empty.' },
+    appliedRulesBadge: { vi: 'Đã áp dụng {count} tri thức đã học', en: 'Applied {count} learned rule(s)' },
+    rewriteWithAi: { vi: 'Viết lại với AI', en: 'Rewrite with AI' },
+    rewritePlaceholder: { vi: 'Nhập yêu cầu viết lại hoặc bổ sung cho AI...', en: 'Enter rewrite or refinement instructions for AI...' },
+    rewriteSubmit: { vi: 'Tạo bản mới', en: 'Generate New Version' },
+    rewriteGenerating: { vi: 'Đang viết lại...', en: 'Rewriting...' },
+    rewriteEmptyWarn: { vi: 'Vui lòng nhập yêu cầu viết lại cho AI.', en: 'Please enter a rewrite instruction for AI.' },
+    rewriteDoneToast: { vi: 'Đã tạo phiên bản #{ver} của câu trả lời.', en: 'Generated version #{ver} of the answer.' },
+    rewriteChipConcise: { vi: 'Ngắn gọn hơn', en: 'More concise' },
+    rewriteChipDetailed: { vi: 'Chi tiết hơn kèm ví dụ', en: 'More detailed with examples' },
+    rewriteChipPmBa: { vi: 'Theo góc nhìn PM/BA', en: 'From a PM/BA perspective' },
+    saveToLearning: { vi: 'Đưa vào Bộ học AI', en: 'Save to Learning Hub' },
+    savedToLearning: { vi: 'Đã đưa vào Bộ học AI', en: 'Saved to Learning Hub' },
+    viewInLearningHub: { vi: 'Xem tại Bộ học AI', en: 'View in Learning Hub' },
+    learningDialogTitle: { vi: 'Đưa tri thức vào Bộ học AI', en: 'Save Knowledge to AI Learning Hub' },
+    learningQueryLabel: { vi: 'Câu hỏi / Chủ đề gốc', en: 'Original Question / Topic' },
+    learningAnswerLabel: { vi: 'Kết quả cuối cùng đã chốt (Markdown)', en: 'Final Approved Answer (Markdown)' },
+    learningTypeLabel: { vi: 'Loại tri thức', en: 'Knowledge Type' },
+    learningRationaleLabel: { vi: 'Ghi chú bối cảnh', en: 'Context Note' },
+    learningRationaleDefault: { vi: 'Tổng hợp từ cuộc hội thoại Copilot ({count} lượt)', en: 'Synthesized from Copilot conversation ({count} turns)' },
+    learningSubmitBtn: { vi: 'Xác nhận đưa vào Bộ học AI', en: 'Confirm Save to Learning Hub' },
+    learningSavingBtn: { vi: 'Đang lưu...', en: 'Saving...' },
+    learningSavedToast: { vi: 'Đã đưa tri thức vào Bộ học AI chờ duyệt ({id}).', en: 'Saved to AI Learning Hub for review ({id}).' },
+    learningEmptyWarn: { vi: 'Nội dung kết quả cuối cùng không được để trống.', en: 'Final approved answer cannot be empty.' },
+    learningCloseAria: { vi: 'Đóng hộp thoại lưu tri thức', en: 'Close save to learning dialog' },
+    copyMarkdown: { vi: 'Sao chép Markdown', en: 'Copy Markdown' },
+    copySuccess: { vi: 'Đã sao chép câu trả lời Markdown.', en: 'Copied Markdown answer.' },
+    copyFail: { vi: 'Sao chép thất bại: Clipboard không khả dụng', en: 'Copy failed: Clipboard unavailable' },
+    youLabel: { vi: 'Bạn', en: 'You' },
+    assistantLabel: { vi: 'Trợ lý Copilot', en: 'Copilot Assistant' },
+    prevVersionAria: { vi: 'Phiên bản trước', en: 'Previous version' },
+    nextVersionAria: { vi: 'Phiên bản sau', en: 'Next version' },
+    waitingAi: { vi: '_Đang chờ phản hồi từ mô hình AI..._', en: '_Waiting for AI response..._' },
+    emptyAnswer: { vi: '_Không có nội dung trả lời._', en: '_No answer content._' },
+    stopGenerating: { vi: 'Dừng tạo', en: 'Stop' },
+    streamingStatus: { vi: 'Đang hiển thị dần...', en: 'Streaming...' },
+    includeSourceLabel: { vi: 'Kèm mã nguồn dự án', en: 'Include project source code' },
+    codeDepthLabel: { vi: 'Độ sâu mã nguồn', en: 'Code depth' },
+    codeDepthCompact: { vi: 'Gọn (12)', en: 'Compact (12)' },
+    codeDepthBalanced: { vi: 'Cân bằng (24)', en: 'Balanced (24)' },
+    codeDepthDeep: { vi: 'Chuyên sâu (40)', en: 'Deep (40)' },
+    codeRepoFilterAria: { vi: 'Lọc biểu tượng mã nguồn theo kho mã nguồn', en: 'Filter code symbols by repository' },
+    codeRepoAll: { vi: 'Tất cả', en: 'All' },
+    codeShowAllBtn: { vi: 'Xem tất cả {count} biểu tượng mã nguồn', en: 'Show all {count} code symbols' },
+    codeCollapseBtn: { vi: 'Thu gọn ({limit})', en: 'Collapse ({limit})' },
+    codeEmptyRepo: { vi: 'Không có biểu tượng nào trong kho mã nguồn này.', en: 'No symbols found in this repository.' },
+    codeEmptyAll: { vi: 'Không có symbol source code nào được tham chiếu.', en: 'No source code symbols referenced.' },
+    useWsLabel: { vi: 'Chỉ dùng phạm vi tài liệu đang bật', en: 'Use active document scope only' },
+    streamLabel: { vi: 'Hiện câu trả lời dần', en: 'Stream answer progressively' },
+    sendingLabel: { vi: 'Đang trả lời...', en: 'Responding...' },
+    analyzingLabel: { vi: 'Đang phân tích...', en: 'Analyzing...' },
+    stoppedToast: { vi: 'Đã dừng tạo phản hồi.', en: 'Response generation stopped.' },
+    fbType_domain_rule: { vi: 'Quy tắc nghiệp vụ (domain_rule)', en: 'Domain rule (domain_rule)' },
+    fbType_wrong_fact: { vi: 'Sai sự thật / Logic sai (wrong_fact)', en: 'Wrong fact / logic (wrong_fact)' },
+    fbType_outdated_doc: { vi: 'Tài liệu đã lỗi thời (outdated_doc)', en: 'Outdated document (outdated_doc)' },
+    fbType_missing_context: { vi: 'Thiếu ngữ cảnh nghiệp vụ (missing_context)', en: 'Missing context (missing_context)' },
+    fbType_hallucination: { vi: 'AI suy diễn / bịa đặt (hallucination)', en: 'Hallucination (hallucination)' },
+    fbType_tone_format: { vi: 'Định dạng / Văn phong (tone_format)', en: 'Tone / format (tone_format)' },
+    fbType_stakeholder_decision: { vi: 'Quyết định của Stakeholder (stakeholder_decision)', en: 'Stakeholder decision (stakeholder_decision)' },
+    evidencePaneTitle: { vi: 'Tài liệu & Dẫn chứng', en: 'Sources & Evidence' },
+    docEvidencePaneTitle: { vi: 'Tài liệu & Nguồn tham chiếu', en: 'Sources & References' },
+    evidenceTabAll: { vi: 'Tất cả', en: 'All' },
+    evidenceTabDocs: { vi: 'Tài liệu', en: 'Docs' },
+    evidenceTabCode: { vi: 'Mã nguồn', en: 'Code' },
+    evidenceCollapse: { vi: 'Thu gọn dẫn chứng', en: 'Hide evidence' },
+    evidenceExpand: { vi: 'Xem dẫn chứng', en: 'Show evidence' },
+    evidenceEmptyTitle: { vi: 'Chưa có dẫn chứng nào', en: 'No evidence yet' },
+    evidenceEmptyHint: { vi: 'Đặt câu hỏi ở khung hội thoại bên phải — tài liệu xác thực và biểu tượng mã nguồn sẽ hiển thị song song tại đây để bạn đối chiếu mà không ngắt mạch chat.', en: 'Ask a question in the chat pane on the right — verified documents and source code symbols will appear here side by side without interrupting your conversation.' },
+    evidenceTurnLabel: { vi: 'Lượt #{n}', en: 'Turn #{n}' },
+    evidencePillDocs: { vi: '{n} tài liệu', en: '{n} docs' },
+    evidencePillCode: { vi: '{n} mã nguồn', en: '{n} symbols' },
+    evidencePillInspect: { vi: 'Xem dẫn chứng', en: 'Inspect sources' },
+    evidenceViewing: { vi: 'Đang xem bên trái', en: 'Shown on left' },
+    evidenceLoading: { vi: 'Đang đối chiếu tài liệu & mã nguồn...', en: 'Gathering supporting docs & code symbols...' },
+    evidenceNoTurnCites: { vi: 'Lượt trả lời này chưa có tài liệu hay biểu tượng mã nguồn nào được tham chiếu.', en: 'No verified documents or code symbols were referenced for this turn.' },
+    evidenceFilterNoDocs: { vi: 'Không có tài liệu nào trong lượt này.', en: 'No documents cited in this turn.' },
+    evidenceFilterNoCode: { vi: 'Không có biểu tượng mã nguồn nào trong lượt này.', en: 'No source code symbols cited in this turn.' },
+    evidencePinnedHint: { vi: 'Đang ghim {n} tài liệu ưu tiên', en: '{n} pinned document(s) ready' },
+    evidenceWorkingSetHint: { vi: 'Phạm vi đang lọc: {n} tài liệu', en: 'Active scope: {n} document(s)' },
+    evidenceTurnSelectAria: { vi: 'Chọn lượt trả lời để xem dẫn chứng', en: 'Select answer turn to inspect evidence' },
+    evidenceTabsAria: { vi: 'Lọc loại dẫn chứng', en: 'Filter evidence type' },
+    evidenceShowAllBtn: { vi: 'Xem tất cả', en: 'Show all' }
+};
+
+const VALID_LEARNING_FEEDBACK_TYPES = [
+    'domain_rule',
+    'wrong_fact',
+    'outdated_doc',
+    'missing_context',
+    'hallucination',
+    'tone_format',
+    'stakeholder_decision'
+];
+
+const REWRITE_QUICK_CHIPS = [
+    { labelKey: 'rewriteChipConcise' },
+    { labelKey: 'rewriteChipDetailed' },
+    { labelKey: 'rewriteChipPmBa' }
+];
+
+const CLIENT_MAX_LEARNING_CHARS = 4000;
+const INTERNAL_MAX_LEARNING_CHARS = 16000;
+const MAX_PERSISTED_TURNS = 40;
+const CODE_SYMBOLS_PREVIEW_LIMIT = 12;
+const LEARNING_DIALOG_ID = 'gesCopilotLearningDialog';
+
+function trCop(key, vars = null) {
+    const entry = PCOP_LABELS[key];
+    if (!entry) return key;
+    const locale = getCopilotLocale();
+    let text = locale === 'vi' ? entry.vi : entry.en;
+    if (vars && typeof vars === 'object') {
+        text = text.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, token) => {
+            return Object.prototype.hasOwnProperty.call(vars, token) ? String(vars[token]) : match;
+        });
+    }
+    return text;
+}
 
 function injectCopilotStyles() {
     if (typeof document === 'undefined' || document.getElementById(PCOP_STYLE_ID)) return;
@@ -62,6 +252,99 @@ function injectCopilotStyles() {
             gap: 0.35rem;
             font-weight: 600;
         }
+        .ges-starter-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            margin-top: 0.65rem;
+        }
+        .ges-starter-chip {
+            cursor: pointer;
+        }
+        .pcop-shell {
+            gap: 0.65rem;
+        }
+        .pcop-header-card {
+            padding: 0.62rem 0.85rem;
+            gap: 0.48rem;
+        }
+        .pcop-header-top {
+            align-items: center;
+            gap: 0.55rem;
+        }
+        .pcop-title {
+            font-size: 1.06rem;
+            gap: 0.4rem;
+        }
+        .pcop-header-subtitle {
+            margin: 0.1rem 0 0;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+        .pcop-search-bar {
+            grid-template-columns: minmax(0, 1fr) auto auto;
+            gap: 0.4rem;
+        }
+        .pcop-search-filters-row {
+            grid-column: 1 / -1;
+        }
+        .pcop-search-bar input,
+        .pcop-search-bar select {
+            min-height: 34px;
+            font-size: 0.84rem;
+        }
+        .pcop-subnav {
+            gap: 0.3rem;
+            padding-bottom: 0.35rem;
+        }
+        .pcop-subnav-btn {
+            padding: 0.38rem 0.78rem;
+            font-size: 0.82rem;
+        }
+        .pcop-tab-body {
+            gap: 0.65rem;
+        }
+        .pcop-panel-card {
+            padding: 0.85rem 0.95rem;
+        }
+        .pcop-ask-card {
+            display: flex;
+            flex-direction: column;
+            gap: 0.65rem;
+        }
+        .pcop-ask-card .pcop-ask-field {
+            margin: 0;
+        }
+        .pcop-ask-card textarea {
+            min-height: 84px;
+            resize: vertical;
+        }
+        .pcop-starter-chips {
+            margin-top: 0;
+            gap: 0.45rem;
+        }
+        .pcop-starter-chips .ges-starter-chip {
+            padding: 0.42rem 0.72rem;
+            font-size: 0.8rem;
+            border-radius: 8px;
+            border: 1px solid color-mix(in oklab, var(--brand) 22%, var(--border-subtle));
+            background: var(--bg-elevated);
+        }
+        .pcop-controls-row {
+            margin-top: 0;
+        }
+        .pcop-answer-card {
+            padding: 0.85rem 0.95rem;
+        }
+        .pcop-tab-body .pb-citations-panel {
+            padding: 0.75rem 0.85rem;
+            gap: 0.6rem;
+        }
+        .pcop-tab-body .pb-citation-actions .btn {
+            min-height: 32px;
+            padding: 0.34rem 0.66rem;
+            font-size: 0.78rem;
+        }
     `;
     document.head.appendChild(style);
 }
@@ -71,6 +354,12 @@ const QUICK_PROMPTS = [
     'Tóm tắt rủi ro release và các điểm cần lưu ý',
     'Giải thích luồng nghiệp vụ và API liên quan',
     'So sánh thay đổi quan trọng ở phiên bản tài liệu mới nhất'
+];
+
+const STARTER_PROMPTS = [
+    { labelKey: 'starterArch' },
+    { labelKey: 'starterModules' },
+    { labelKey: 'starterNewbie' }
 ];
 
 const PM_DOC_TEMPLATES = [
@@ -93,6 +382,11 @@ let rootEl = null;
 let mounted = false;
 let subscribersBound = false;
 let lazyFeedbackPromise = null;
+const citationDelegatedRoots = new WeakSet();
+const chatDelegatedRoots = new WeakSet();
+let learningDialogEl = null;
+let learningDialogTargetTurnId = null;
+let turnIdSeq = 0;
 
 const state = {
     projectId: 'default',
@@ -116,6 +410,7 @@ const state = {
         error: '',
         hasSearched: false,
         trayOpen: false,
+        sourceDocs: [], // Verified source_documents returned alongside search payloads
         docs: [], // [{ doc_key, title, folder_path, doc_role, available_versions, selected_version, snippet }]
         symbols: [] // [{ name, kind, file_path, source_id, branch, signature }]
     },
@@ -125,10 +420,11 @@ const state = {
     projectDocs: [],
     docVersionsCache: new Map(), // docKey -> string[]
 
-    // Tab 1: Hỏi đáp & Phân tích
+    // Tab 1: Hỏi đáp & Phân tích (ChatGPT-Style Multi-Turn Thread)
     qa: {
         prompt: '',
         includeSourceCode: true,
+        graphLimit: 24,
         useWorkingSet: true,
         useStreaming: true,
         streamingOverridden: false,
@@ -137,7 +433,20 @@ const state = {
         abortController: null,
         error: '',
         result: null,
-        lastQuery: ''
+        lastQuery: '',
+        thread: [],
+        editingTurnId: null,
+        editingDraft: '',
+        rewritingTurnId: null,
+        rewriteInput: '',
+        rewriteBusyTurnId: null,
+        rewriteError: {},
+        activeStreamTurnId: null,
+        selectedEvidenceTurnId: null,
+        evidenceCollapsed: false,
+        evidenceTab: 'all',
+        expandedCodeTurns: {},
+        codeRepoFilter: {}
     },
 
     // Tab 2: Tạo Tài liệu PM / BA
@@ -197,6 +506,106 @@ function getSafeBranch(rawBranch) {
     const b = String(rawBranch || '').trim();
     if (!b || b === '%' || b === '*') return 'main';
     return b;
+}
+
+function extractProjectIdValue(value) {
+    if (typeof value === 'string') return value.trim();
+    if (value && typeof value === 'object') {
+        const pid = value.projectId ?? value.project_id ?? value.baseProject ?? value.id ?? '';
+        return typeof pid === 'string' ? pid.trim() : '';
+    }
+    return '';
+}
+
+function getActiveProjectIdForCopilot() {
+    const candidates = [];
+    try {
+        if (typeof window !== 'undefined' && window.location) {
+            const urlProj = String(new URLSearchParams(window.location.search).get('project') || '').trim();
+            if (urlProj) candidates.push(urlProj);
+        }
+    } catch (_) {
+        // Ignore malformed query string.
+    }
+    try {
+        if (typeof document !== 'undefined') {
+            const selectEl = document.getElementById('currentProject');
+            const selectVal = selectEl ? String(selectEl.value || '').trim() : '';
+            if (selectVal) candidates.push(selectVal);
+        }
+    } catch (_) {
+        // Ignore DOM availability issues.
+    }
+    try {
+        const wb = typeof window !== 'undefined' ? window.PBWorkbench : null;
+        if (wb && typeof wb.getActiveProject === 'function') {
+            const pid = extractProjectIdValue(wb.getActiveProject());
+            if (pid) candidates.push(pid);
+        }
+    } catch (_) {
+        // Ignore bridge errors.
+    }
+    try {
+        if (PBWorkbench && typeof PBWorkbench.getActiveProject === 'function') {
+            const pid = extractProjectIdValue(PBWorkbench.getActiveProject());
+            if (pid) candidates.push(pid);
+        }
+    } catch (_) {
+        // Ignore bridge errors.
+    }
+    if (state.projectId) candidates.push(String(state.projectId).trim());
+    try {
+        if (PBWorkbench && typeof PBWorkbench.getContext === 'function') {
+            const pid = extractProjectIdValue(PBWorkbench.getContext() || {});
+            if (pid) candidates.push(pid);
+        }
+    } catch (_) {
+        // Ignore context errors.
+    }
+    const cleaned = candidates.filter((pid) => pid && pid !== '*');
+    const nonDefault = cleaned.find((pid) => pid.toLowerCase() !== 'default');
+    return nonDefault || cleaned[0] || '';
+}
+
+async function copyText(text, containerEl = null) {
+    const str = String(text ?? '');
+    try {
+        if (typeof window !== 'undefined' && window.PBWorkbench && typeof window.PBWorkbench.copyText === 'function') {
+            const ok = await window.PBWorkbench.copyText(str, containerEl);
+            if (ok) return true;
+        } else if (PBWorkbench && typeof PBWorkbench.copyText === 'function') {
+            const ok = await PBWorkbench.copyText(str, containerEl);
+            if (ok) return true;
+        }
+    } catch (_) {
+        // Fall through to the local top-layer-safe copy fallback.
+    }
+    if (typeof document === 'undefined') return false;
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const previousFocus = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = str;
+    field.setAttribute('readonly', '');
+    field.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(field);
+    let ok = false;
+    try {
+        field.focus({ preventScroll: true });
+        field.select();
+        field.setSelectionRange(0, str.length);
+        ok = document.execCommand('copy');
+    } catch (_) {
+        ok = false;
+    } finally {
+        field.remove();
+        if (previousFocus && typeof previousFocus.focus === 'function' && previousFocus.isConnected) {
+            try { previousFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+    return Boolean(ok);
 }
 
 function getShortProviderLabel(provider) {
@@ -263,6 +672,845 @@ function normalizeSymbolItem(raw) {
         branch: String(raw.branch || ''),
         signature: String(raw.signature || raw.snippet || raw.docstring || '')
     };
+}
+
+// =========================================================================
+// Verified Source Documents (Citations), Provenance & Inline Preview Modal
+// =========================================================================
+
+let docPreviewModalEl = null;
+let docPreviewRequestId = 0;
+
+function normalizeCitationSections(raw) {
+    if (Array.isArray(raw)) {
+        return raw
+            .map((item) => (typeof item === 'string' ? item : (item && typeof item === 'object' ? (item.heading || item.title || item.section || '') : String(item ?? ''))))
+            .map((s) => String(s || '').trim())
+            .filter(Boolean);
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                return parsed.map((v) => String(v || '').trim()).filter(Boolean);
+            }
+        } catch (_) {
+            // Plain section label string
+        }
+        return [raw.trim()];
+    }
+    return [];
+}
+
+function normalizeSourceDocument(raw, fallbackIndex = 0) {
+    if (!raw || typeof raw !== 'object') return null;
+    const docKey = String(raw.doc_key || raw.key || raw.id || '').trim();
+    const title = String(raw.title || raw.name || raw.filename || docKey || `Document #${fallbackIndex + 1}`).trim();
+    const filename = String(raw.filename || '').trim();
+    if (!docKey && !title && !filename) return null;
+    const versionCountRaw = Number(raw.version_count);
+    const versionCount = Number.isFinite(versionCountRaw) && versionCountRaw >= 0 ? versionCountRaw : 0;
+    const rawHasChanges = raw.has_changes;
+    return {
+        doc_key: docKey,
+        title,
+        filename,
+        folder_path: String(raw.folder_path || raw.folder || '/').trim() || '/',
+        source_id: String(raw.source_id || raw.source || '').trim(),
+        scope: String(raw.scope || '').trim(),
+        doc_role: String(raw.doc_role || raw.role || '').trim(),
+        version: String(raw.version || raw.doc_version || raw.version_label || '').trim(),
+        status: String(raw.status || '').trim(),
+        uploaded_by: String(raw.uploaded_by || raw.created_by || raw.created_by_username || '').trim(),
+        created_at: String(raw.created_at || '').trim(),
+        approved_by: String(raw.approved_by || '').trim(),
+        approved_at: String(raw.approved_at || '').trim(),
+        version_count: versionCount,
+        has_changes: rawHasChanges === true || ((rawHasChanges === undefined || rawHasChanges === null) && versionCount > 1),
+        previous_version: String(raw.previous_version || '').trim(),
+        change_summary: String(raw.change_summary || '').trim(),
+        cited_sections: normalizeCitationSections(raw.cited_sections),
+        can_view: raw.can_view === true,
+        can_download: raw.can_download === true,
+        can_diff: raw.can_diff === true,
+        view_url: String(raw.view_url || '').trim(),
+        content_api: String(raw.content_api || '').trim(),
+        download_api: raw.download_api ? String(raw.download_api).trim() : '',
+        diff_url: raw.diff_url ? String(raw.diff_url).trim() : ''
+    };
+}
+
+function formatCitationTime(rawValue) {
+    const raw = String(rawValue ?? '').trim();
+    if (!raw) return '';
+    let date;
+    if (/^\d+(\.\d+)?$/.test(raw)) {
+        const numeric = Number(raw);
+        if (!Number.isFinite(numeric) || numeric <= 0) return '';
+        date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    } else {
+        date = new Date(raw);
+    }
+    if (Number.isNaN(date.getTime())) return raw;
+    try {
+        return date.toLocaleString('vi-VN', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        });
+    } catch (_) {
+        return raw;
+    }
+}
+
+function getCitationStatusMeta(rawStatus) {
+    const status = String(rawStatus || '').trim();
+    const lower = status.toLowerCase();
+    if (!status || lower === 'active') return { label: status ? 'Active' : 'Active', cls: 'success' };
+    if (lower === 'approved' || lower === 'auto_approved') return { label: 'Approved', cls: 'success' };
+    if (lower === 'draft' || lower === 'in_review' || lower === 'pending') return { label: lower === 'draft' ? 'Draft' : 'In Review', cls: 'warning' };
+    if (lower === 'archived' || lower === 'deprecated') return { label: status, cls: 'muted' };
+    return { label: status, cls: 'info' };
+}
+
+function sanitizeCitationFilename(rawName, fallback = 'document') {
+    const cleaned = String(rawName || '')
+        .replace(/[\\/]+/g, '_')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^\.+/, '')
+        .replace(/_+/g, '_')
+        .slice(0, 160);
+    return cleaned || fallback;
+}
+
+function sanitizeCitationUrl(rawUrl) {
+    const value = String(rawUrl || '').trim();
+    if (!value) return '';
+    if (/[\u0000-\u001f\u007f]/.test(value)) return '';
+    if (/^https?:\/\//i.test(value) || /^\/(?!\/)/.test(value) || /^#/.test(value)) {
+        return value;
+    }
+    return '';
+}
+
+function getCitationAuthHeaders(extra = {}) {
+    const base = (typeof PBWorkbench.getAuthHeaders === 'function')
+        ? (PBWorkbench.getAuthHeaders() || {})
+        : {};
+    return { ...(base || {}), ...(extra || {}) };
+}
+
+function generateTurnId(prefix = 't') {
+    turnIdSeq += 1;
+    return `${prefix}_${Date.now().toString(36)}_${turnIdSeq.toString(36)}`;
+}
+
+function getThreadStorageKey(projectId = state.projectId) {
+    const pid = String(projectId || 'default').trim() || 'default';
+    return `pb_copilot_thread_${pid}`;
+}
+
+function canSubmitLearning() {
+    if (typeof PBWorkbench.hasCapability !== 'function') return false;
+    return Boolean(PBWorkbench.hasCapability('learning:submit_feedback'));
+}
+
+function normalizeThreadTurn(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const role = raw.role === 'user' ? 'user' : (raw.role === 'assistant' ? 'assistant' : '');
+    if (!role) return null;
+    const id = String(raw.id || '').trim() || generateTurnId(role === 'user' ? 'u' : 'a');
+    const ts = Number.isFinite(Number(raw.ts)) ? Number(raw.ts) : Date.now();
+    const content = typeof raw.content === 'string' ? raw.content : String(raw.content ?? '');
+    if (role === 'user') {
+        return { id, role: 'user', content, ts };
+    }
+    const rawVersions = Array.isArray(raw.versions) && raw.versions.length > 0
+        ? raw.versions.map((v) => String(v ?? ''))
+        : [content];
+    const clampedIdx = Math.max(0, Math.min(rawVersions.length - 1, Number.isInteger(Number(raw.activeVersionIdx)) ? Number(raw.activeVersionIdx) : rawVersions.length - 1));
+    const activeContent = rawVersions[clampedIdx] !== undefined ? rawVersions[clampedIdx] : content;
+    return {
+        id,
+        role: 'assistant',
+        content: activeContent,
+        originalContent: typeof raw.originalContent === 'string' ? raw.originalContent : (rawVersions[0] || activeContent),
+        versions: rawVersions,
+        activeVersionIdx: clampedIdx,
+        edited: Boolean(raw.edited),
+        citations: Array.isArray(raw.citations) ? raw.citations : [],
+        refData: (raw.refData && typeof raw.refData === 'object') ? { ...raw.refData } : null,
+        appliedRules: Array.isArray(raw.appliedRules) ? raw.appliedRules : [],
+        providerUsed: String(raw.providerUsed || ''),
+        modelUsed: String(raw.modelUsed || ''),
+        streaming: false,
+        savedToLearning: Boolean(raw.savedToLearning),
+        learningFeedbackId: raw.learningFeedbackId ? String(raw.learningFeedbackId) : null,
+        ts
+    };
+}
+
+function syncLegacyQaResultFromThread() {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    const lastAssistant = [...thread].reverse().find((t) => t && t.role === 'assistant');
+    const lastUser = [...thread].reverse().find((t) => t && t.role === 'user');
+    if (lastUser) {
+        state.qa.lastQuery = lastUser.content || '';
+    }
+    if (lastAssistant) {
+        state.qa.result = {
+            ...(lastAssistant.refData || {}),
+            results: lastAssistant.content || '',
+            source_documents: Array.isArray(lastAssistant.citations) ? lastAssistant.citations : [],
+            applied_learned_rules: Array.isArray(lastAssistant.appliedRules) ? lastAssistant.appliedRules : [],
+            provider_used: lastAssistant.providerUsed || lastAssistant.refData?.provider_used || '',
+            model_used: lastAssistant.modelUsed || lastAssistant.refData?.model_used || ''
+        };
+    } else if (thread.length === 0) {
+        state.qa.result = null;
+        state.qa.lastQuery = '';
+    }
+}
+
+function saveQaThreadToStorage(projectId = state.projectId) {
+    if (typeof sessionStorage === 'undefined') return;
+    try {
+        const key = getThreadStorageKey(projectId);
+        const list = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+        if (list.length === 0) {
+            sessionStorage.removeItem(key);
+            return;
+        }
+        const trimmed = list.slice(-MAX_PERSISTED_TURNS).map((t) => {
+            if (t.role === 'user') {
+                return { id: t.id, role: 'user', content: t.content, ts: t.ts };
+            }
+            return {
+                id: t.id,
+                role: 'assistant',
+                content: t.content,
+                originalContent: t.originalContent,
+                versions: t.versions,
+                activeVersionIdx: t.activeVersionIdx,
+                edited: Boolean(t.edited),
+                citations: Array.isArray(t.citations) ? t.citations : [],
+                refData: t.refData || null,
+                appliedRules: Array.isArray(t.appliedRules) ? t.appliedRules : [],
+                providerUsed: t.providerUsed || '',
+                modelUsed: t.modelUsed || '',
+                streaming: false,
+                savedToLearning: Boolean(t.savedToLearning),
+                learningFeedbackId: t.learningFeedbackId || null,
+                ts: t.ts
+            };
+        });
+        sessionStorage.setItem(key, JSON.stringify(trimmed));
+    } catch (_) {
+        // Ignore sessionStorage quota or privacy mode errors.
+    }
+}
+
+function loadQaThreadFromStorage(projectId = state.projectId) {
+    state.qa.editingTurnId = null;
+    state.qa.editingDraft = '';
+    state.qa.rewritingTurnId = null;
+    state.qa.rewriteInput = '';
+    state.qa.rewriteBusyTurnId = null;
+    state.qa.rewriteError = {};
+    state.qa.activeStreamTurnId = null;
+    state.qa.selectedEvidenceTurnId = null;
+    state.qa.expandedCodeTurns = {};
+    state.qa.codeRepoFilter = {};
+    if (typeof sessionStorage === 'undefined') {
+        state.qa.thread = [];
+        syncLegacyQaResultFromThread();
+        return;
+    }
+    try {
+        const raw = sessionStorage.getItem(getThreadStorageKey(projectId));
+        if (!raw) {
+            state.qa.thread = [];
+            syncLegacyQaResultFromThread();
+            return;
+        }
+        const parsed = JSON.parse(raw);
+        state.qa.thread = Array.isArray(parsed)
+            ? parsed.map(normalizeThreadTurn).filter(Boolean)
+            : [];
+    } catch (_) {
+        state.qa.thread = [];
+    }
+    syncLegacyQaResultFromThread();
+}
+
+function findQaTurn(turnId) {
+    if (!turnId || !Array.isArray(state.qa.thread)) return null;
+    return state.qa.thread.find((t) => t && t.id === turnId) || null;
+}
+
+function getLatestAssistantTurn() {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    for (let i = thread.length - 1; i >= 0; i -= 1) {
+        if (thread[i] && thread[i].role === 'assistant') return thread[i];
+    }
+    return null;
+}
+
+function getLatestCompletedAssistantTurn() {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    for (let i = thread.length - 1; i >= 0; i -= 1) {
+        const t = thread[i];
+        if (t && t.role === 'assistant' && !t.streaming && String(t.content || '').trim()) {
+            return t;
+        }
+    }
+    return null;
+}
+
+function getQaPairCount() {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    return thread.filter((t) => t && t.role === 'user').length;
+}
+
+function getAssistantTurns() {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    const list = [];
+    let turnNumber = 0;
+    for (const turn of thread) {
+        if (turn && turn.role === 'assistant') {
+            turnNumber += 1;
+            list.push({ turn, turnNumber });
+        }
+    }
+    return list;
+}
+
+function getSelectedEvidenceTurn() {
+    const assistantTurns = getAssistantTurns();
+    if (assistantTurns.length === 0) return null;
+    const selectedId = state.qa.selectedEvidenceTurnId;
+    if (selectedId) {
+        const match = assistantTurns.find((entry) => entry.turn.id === selectedId);
+        if (match) return match.turn;
+    }
+    return assistantTurns[assistantTurns.length - 1].turn;
+}
+
+function buildTurnRefPayload(turn) {
+    if (!turn || typeof turn !== 'object') return {};
+    return {
+        ...(turn.refData || {}),
+        results: String(turn.content ?? ''),
+        source_documents: Array.isArray(turn.citations) ? turn.citations : [],
+        applied_learned_rules: Array.isArray(turn.appliedRules) ? turn.appliedRules : []
+    };
+}
+
+function getEvidenceCountsForPayload(sourceDocs, refPayload) {
+    const verifiedCount = Array.isArray(sourceDocs)
+        ? sourceDocs.filter((raw, idx) => Boolean(normalizeSourceDocument(raw, idx))).length
+        : 0;
+    const rawMems = Array.isArray(refPayload?.referenced_docs)
+        ? refPayload.referenced_docs
+        : (Array.isArray(refPayload?.source_memories) ? refPayload.source_memories : []);
+    const silentRag = Boolean(state.aiSettings?.silent_rag || refPayload?.silent_rag);
+    const refDocsCount = silentRag ? 0 : rawMems.length;
+    const docCount = Math.max(verifiedCount, refDocsCount);
+    const graphMatches = Array.isArray(refPayload?.graph_matches)
+        ? refPayload.graph_matches
+        : (Array.isArray(refPayload?.source_symbols) ? refPayload.source_symbols : []);
+    const codeCount = graphMatches.length;
+    const crossCount = Array.isArray(refPayload?.cross_source_relations) ? refPayload.cross_source_relations.length : 0;
+    return {
+        verifiedCount,
+        refDocsCount,
+        docCount,
+        codeCount,
+        crossCount,
+        totalCount: docCount + codeCount
+    };
+}
+
+function formatEvidencePillSummary(counts) {
+    const parts = [];
+    if (counts.docCount > 0) parts.push(trCop('evidencePillDocs', { n: counts.docCount }));
+    if (counts.codeCount > 0) parts.push(trCop('evidencePillCode', { n: counts.codeCount }));
+    if (parts.length > 0) return parts.join(' · ');
+    if (counts.crossCount > 0) return `${counts.crossCount} cross-source`;
+    return trCop('evidencePillInspect');
+}
+
+function scrollChatThreadToBottom(smooth = false) {
+    if (!rootEl) return;
+    const threadEl = rootEl.querySelector('#pcopChatThread');
+    if (!threadEl) return;
+    try {
+        if (smooth && typeof threadEl.scrollTo === 'function') {
+            threadEl.scrollTo({ top: threadEl.scrollHeight, behavior: 'smooth' });
+        } else {
+            threadEl.scrollTop = threadEl.scrollHeight;
+        }
+    } catch (_) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+    }
+}
+
+function buildConversationHistoryBefore(endExclusiveIndex) {
+    const thread = Array.isArray(state.qa.thread) ? state.qa.thread : [];
+    return thread
+        .slice(0, Math.max(0, endExclusiveIndex))
+        .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && String(t.content || '').trim())
+        .map((t) => ({ role: t.role, content: String(t.content) }));
+}
+
+function resolveCitationRawDocs(scope, turnId = '') {
+    if (scope === 'doc') {
+        return Array.isArray(state.doc.result?.source_documents) ? state.doc.result.source_documents : [];
+    }
+    if (scope === 'search') {
+        return Array.isArray(state.search.sourceDocs) ? state.search.sourceDocs : [];
+    }
+    if (turnId) {
+        const turn = findQaTurn(turnId);
+        if (turn && Array.isArray(turn.citations)) return turn.citations;
+    }
+    return Array.isArray(state.qa.result?.source_documents) ? state.qa.result.source_documents : [];
+}
+
+function renderCitationChangesHtml(doc, { alwaysShowSummary = false } = {}) {
+    const versionLabel = doc.version || doc.previous_version || 'latest';
+    if (doc.has_changes) {
+        const prevLabel = doc.previous_version || 'phiên bản trước';
+        const summaryHtml = doc.change_summary
+            ? `<span class="pb-citation-change-summary">${esc(doc.change_summary)}</span>`
+            : '';
+        return `
+            <span class="status-tag warning pb-citation-change-badge">
+                <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
+                Đã cập nhật từ ${esc(prevLabel)} → ${esc(doc.version || versionLabel)}
+            </span>
+            ${summaryHtml}
+        `;
+    }
+    const summaryHtml = (alwaysShowSummary && doc.change_summary)
+        ? `<span class="pb-citation-change-summary">${esc(doc.change_summary)}</span>`
+        : '';
+    return `
+        <span class="status-tag muted pb-citation-original-badge">
+            <i class="fa-regular fa-file" aria-hidden="true"></i> Bản gốc ${esc(doc.version || '—')}
+        </span>
+        ${summaryHtml}
+    `;
+}
+
+function renderCitationProvenanceHtml(doc, { includeApprovedAt = false } = {}) {
+    const uploadedBy = doc.uploaded_by || '—';
+    const createdAt = formatCitationTime(doc.created_at) || '—';
+    const approvedByHtml = doc.approved_by
+        ? `<span class="pb-citation-provenance-item"><i class="fa-solid fa-user-check" aria-hidden="true"></i> ${esc(trCop('approvedBy'))}: <strong>${esc(doc.approved_by)}</strong>${includeApprovedAt && doc.approved_at ? ` <span class="pb-citation-approved-at">(${esc(formatCitationTime(doc.approved_at))})</span>` : ''}</span>`
+        : '';
+    return `
+        <span class="pb-citation-provenance-item"><i class="fa-solid fa-user-pen" aria-hidden="true"></i> ${esc(trCop('uploadedBy'))}: <strong>${esc(uploadedBy)}</strong></span>
+        <span class="pb-citation-provenance-item"><i class="fa-regular fa-clock" aria-hidden="true"></i> ${esc(trCop('uploadedAt'))}: <strong>${esc(createdAt)}</strong></span>
+        ${approvedByHtml}
+    `;
+}
+
+function renderCitationSectionsHtml(doc) {
+    if (!Array.isArray(doc.cited_sections) || doc.cited_sections.length === 0) return '';
+    return `
+        <div class="pb-citation-sections" aria-label="${esc(trCop('citedSections'))}">
+            <span class="pb-citation-sections-label"><i class="fa-solid fa-quote-left" aria-hidden="true"></i> ${esc(trCop('citedSections'))}:</span>
+            <div class="pb-citation-section-pills">
+                ${doc.cited_sections.map((section) => `<span class="pb-citation-section-pill">${esc(section)}</span>`).join('')}
+            </div>
+        </div>
+    `;
+}
+
+function renderSourceDocumentCardHtml(doc, originalIndex, scope, turnId = '') {
+    const statusMeta = getCitationStatusMeta(doc.status);
+    const titleText = doc.title || doc.filename || doc.doc_key || 'Tài liệu';
+    const showFilename = Boolean(doc.filename && doc.filename !== titleText);
+    const canView = doc.can_view === true;
+    const canDiff = doc.can_diff === true && Boolean(doc.diff_url);
+    const canDownload = doc.can_download === true && Boolean(doc.download_api);
+    const viewOnly = !canDownload;
+    const turnAttr = turnId ? ` data-citation-turn-id="${esc(turnId)}"` : '';
+
+    const viewBtnHtml = canView
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-citation-action="view" data-citation-scope="${esc(scope)}"${turnAttr} data-citation-index="${originalIndex}" title="${esc(trCop('viewLiveTooltip'))}">
+                <i class="fa-regular fa-eye" aria-hidden="true"></i> ${esc(trCop('viewLive'))}
+            </button>`
+        : '';
+    const diffBtnHtml = canDiff
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-citation-action="diff" data-citation-scope="${esc(scope)}"${turnAttr} data-citation-index="${originalIndex}" title="${esc(trCop('compareTooltip'))}">
+                <i class="fa-solid fa-code-compare" aria-hidden="true"></i> ${esc(trCop('compareChanges'))}
+            </button>`
+        : '';
+    const downloadBtnHtml = canDownload
+        ? `<button type="button" class="btn btn-primary btn-sm" data-citation-action="download" data-citation-scope="${esc(scope)}"${turnAttr} data-citation-index="${originalIndex}" title="${esc(trCop('downloadTooltip'))}">
+                <i class="fa-solid fa-download" aria-hidden="true"></i> ${esc(trCop('download'))}
+            </button>`
+        : '';
+    const viewOnlyHtml = viewOnly
+        ? `<span class="pb-citation-view-only-pill" title="${esc(trCop('downloadLockedTooltip'))}">
+                <i class="fa-solid fa-lock" aria-hidden="true"></i> ${esc(trCop('downloadLockedPill'))}
+            </span>`
+        : '';
+
+    return `
+        <article class="pb-citation-card" data-citation-card-index="${originalIndex}" data-doc-key="${esc(doc.doc_key)}">
+            <div class="pb-citation-head">
+                <div class="pb-citation-title-wrap">
+                    <div class="pb-citation-title">${esc(titleText)}</div>
+                    ${showFilename ? `<div class="pb-citation-filename code-font">${esc(doc.filename)}</div>` : ''}
+                </div>
+                <div class="pb-citation-badges">
+                    <span class="pb-citation-folder-badge" title="Thư mục tài liệu"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(doc.folder_path || '/')}</span>
+                    ${doc.version ? `<span class="status-tag info pb-citation-version-pill code-font" title="${esc(trCop('version'))}">${esc(trCop('version'))}: ${esc(doc.version)}</span>` : ''}
+                    <span class="status-tag ${statusMeta.cls} pb-citation-status-badge">${esc(statusMeta.label)}</span>
+                </div>
+            </div>
+
+            <div class="pb-citation-provenance">
+                ${renderCitationProvenanceHtml(doc)}
+            </div>
+
+            <div class="pb-citation-changes">
+                ${renderCitationChangesHtml(doc)}
+            </div>
+
+            ${renderCitationSectionsHtml(doc)}
+
+            <div class="pb-citation-actions">
+                ${viewBtnHtml}
+                ${diffBtnHtml}
+                ${downloadBtnHtml}
+                ${viewOnlyHtml}
+            </div>
+        </article>
+    `;
+}
+
+function renderVerifiedSourceDocsHtml(rawDocs, scope = 'qa', turnId = '') {
+    const docs = Array.isArray(rawDocs) ? rawDocs : [];
+    const items = [];
+    docs.forEach((raw, originalIndex) => {
+        const doc = normalizeSourceDocument(raw, originalIndex);
+        if (doc) items.push({ doc, originalIndex });
+    });
+    if (items.length === 0) return '';
+
+    return `
+        <section class="pb-citations-panel" data-citations-scope="${esc(scope)}" aria-label="${esc(trCop('verifiedHeading'))}">
+            <div class="pb-citations-panel-head">
+                <div class="pb-citations-panel-title">
+                    <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                    <span>${esc(trCop('verifiedHeading'))} (${items.length})</span>
+                </div>
+                <span class="status-tag success pb-citations-verified-pill">
+                    <i class="fa-solid fa-circle-check" aria-hidden="true"></i> ${esc(trCop('verifiedPill'))}
+                </span>
+            </div>
+            <div class="pb-citations-grid">
+                ${items.map(({ doc, originalIndex }) => renderSourceDocumentCardHtml(doc, originalIndex, scope, turnId)).join('')}
+            </div>
+        </section>
+    `;
+}
+
+function ensureDocPreviewModal() {
+    if (typeof document === 'undefined') return null;
+    if (docPreviewModalEl && document.body && document.body.contains(docPreviewModalEl)) {
+        return docPreviewModalEl;
+    }
+    const modal = document.createElement('div');
+    modal.id = 'pbDocPreviewModal';
+    modal.className = 'pb-doc-preview-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-hidden', 'true');
+    modal.setAttribute('aria-labelledby', 'pbDocPreviewTitle');
+    modal.hidden = true;
+    modal.innerHTML = `
+        <div class="pb-doc-preview-backdrop" data-preview-close></div>
+        <div class="pb-doc-preview-dialog" role="document">
+            <div class="pb-doc-preview-header">
+                <div class="pb-doc-preview-title-wrap">
+                    <h2 id="pbDocPreviewTitle" class="pb-doc-preview-title">${esc(trCop('previewTitle'))}</h2>
+                    <div id="pbDocPreviewBadges" class="pb-doc-preview-badges"></div>
+                </div>
+                <div class="pb-doc-preview-header-actions">
+                    <a id="pbDocPreviewHubLink" class="btn btn-secondary btn-sm" href="#" target="_self" rel="noopener" data-preview-hub-link hidden>
+                        <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> ${esc(trCop('openInHub'))}
+                    </a>
+                    <button type="button" class="btn btn-secondary btn-sm" data-preview-close aria-label="${esc(trCop('closeAria'))}">
+                        <i class="fa-solid fa-xmark" aria-hidden="true"></i> ${esc(trCop('close'))}
+                    </button>
+                </div>
+            </div>
+            <div id="pbDocPreviewMeta" class="pb-doc-preview-meta"></div>
+            <div id="pbDocPreviewBody" class="pb-doc-preview-body markdown-body"></div>
+        </div>
+    `;
+    modal.addEventListener('click', (event) => {
+        const closeTrigger = event.target && event.target.closest ? event.target.closest('[data-preview-close]') : null;
+        if (closeTrigger) {
+            closeDocPreviewModal();
+            return;
+        }
+        const hubLink = event.target && event.target.closest ? event.target.closest('[data-preview-hub-link]') : null;
+        if (hubLink) {
+            closeDocPreviewModal();
+        }
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && docPreviewModalEl && !docPreviewModalEl.hidden) {
+            closeDocPreviewModal();
+        }
+    });
+    (document.body || document.documentElement).appendChild(modal);
+    docPreviewModalEl = modal;
+    return modal;
+}
+
+function renderDocPreviewViewerMetaHtml(doc) {
+    const badges = [];
+    badges.push(`<span class="pb-citation-folder-badge"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(doc.folder_path || '/')}</span>`);
+    if (doc.version) {
+        badges.push(`<span class="status-tag info pb-citation-version-pill code-font" title="${esc(trCop('version'))}">${esc(trCop('version'))}: ${esc(doc.version)}</span>`);
+    }
+    const statusMeta = getCitationStatusMeta(doc.status);
+    badges.push(`<span class="status-tag ${statusMeta.cls} pb-citation-status-badge">${esc(statusMeta.label)}</span>`);
+    if (doc.doc_key) {
+        badges.push(`<span class="status-tag muted code-font">${esc(doc.doc_key)}</span>`);
+    }
+
+    const versionHistoryHtml = doc.has_changes && doc.previous_version
+        ? `<span class="pb-doc-preview-history">Lịch sử phiên bản: ${esc(doc.previous_version)} → ${esc(doc.version || '')}${doc.version_count > 1 ? ` (${esc(doc.version_count)} phiên bản)` : ''}</span>`
+        : `<span class="pb-doc-preview-history">Lịch sử phiên bản: Bản gốc ${esc(doc.version || '—')}${doc.version_count > 1 ? ` (${esc(doc.version_count)} phiên bản)` : ''}</span>`;
+    const changeSummaryHtml = doc.change_summary
+        ? `<span class="pb-citation-change-summary"><strong>Mô tả thay đổi:</strong> ${esc(doc.change_summary)}</span>`
+        : '<span class="pb-citation-change-summary">Mô tả thay đổi: —</span>';
+
+    return {
+        badgesHtml: badges.join(''),
+        metaHtml: `
+            <div class="pb-citation-provenance pb-doc-preview-provenance">
+                ${renderCitationProvenanceHtml(doc, { includeApprovedAt: true })}
+            </div>
+            <div class="pb-citation-changes pb-doc-preview-changes">
+                ${renderCitationChangesHtml(doc)}
+                ${versionHistoryHtml}
+                ${changeSummaryHtml}
+            </div>
+            ${renderCitationSectionsHtml(doc)}
+        `
+    };
+}
+
+function closeDocPreviewModal() {
+    docPreviewRequestId += 1;
+    if (!docPreviewModalEl) return;
+    docPreviewModalEl.hidden = true;
+    docPreviewModalEl.classList.remove('is-open');
+    docPreviewModalEl.setAttribute('aria-hidden', 'true');
+}
+
+function extractPreviewContent(payload) {
+    if (typeof payload === 'string') {
+        return { markdown: '', text: payload.trim() };
+    }
+    if (!payload || typeof payload !== 'object') {
+        return { markdown: '', text: '' };
+    }
+    let markdown = String(
+        payload.markdown_content
+        || payload.markdown
+        || payload.content_markdown
+        || payload.rendered_markdown
+        || ''
+    ).trim();
+    let text = String(
+        payload.content
+        || payload.text
+        || payload.document
+        || payload.results
+        || payload.body
+        || ''
+    ).trim();
+    if (!markdown && !text && Array.isArray(payload.units)) {
+        const joined = payload.units
+            .map((unit) => (unit && typeof unit === 'object'
+                ? String(unit.markdown_text || unit.text || unit.content || unit.markdown || '').trim()
+                : String(unit || '').trim()))
+            .filter(Boolean)
+            .join('\n\n');
+        if (joined) markdown = joined;
+    }
+    if (!markdown && text && /(^|\n)#{1,6}\s|\*\*|```/.test(text)) {
+        markdown = text;
+        text = '';
+    }
+    return { markdown, text };
+}
+
+async function openDocPreviewModal(doc) {
+    const modal = ensureDocPreviewModal();
+    if (!modal || !doc) return;
+    const reqId = ++docPreviewRequestId;
+    const { badgesHtml, metaHtml } = renderDocPreviewViewerMetaHtml(doc);
+    const titleEl = modal.querySelector('#pbDocPreviewTitle');
+    const badgesEl = modal.querySelector('#pbDocPreviewBadges');
+    const metaEl = modal.querySelector('#pbDocPreviewMeta');
+    const bodyEl = modal.querySelector('#pbDocPreviewBody');
+    const hubLink = modal.querySelector('#pbDocPreviewHubLink');
+
+    if (titleEl) titleEl.textContent = doc.title || doc.filename || doc.doc_key || trCop('previewTitle');
+    if (badgesEl) badgesEl.innerHTML = badgesHtml;
+    if (metaEl) metaEl.innerHTML = metaHtml;
+    if (hubLink) {
+        const safeViewUrl = sanitizeCitationUrl(doc.view_url);
+        if (safeViewUrl) {
+            hubLink.href = safeViewUrl;
+            hubLink.hidden = false;
+        } else {
+            hubLink.href = '#';
+            hubLink.hidden = true;
+        }
+    }
+    if (bodyEl) {
+        bodyEl.innerHTML = `<div class="placeholder-item"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(trCop('previewLoading'))}</div>`;
+    }
+
+    modal.hidden = false;
+    modal.classList.add('is-open');
+    modal.setAttribute('aria-hidden', 'false');
+
+    const contentUrl = sanitizeCitationUrl(doc.content_api);
+    if (!contentUrl) {
+        if (bodyEl && reqId === docPreviewRequestId) {
+            bodyEl.innerHTML = `<div class="status-tag warning">${esc(trCop('previewNoUrl'))}</div>`;
+        }
+        return;
+    }
+
+    try {
+        const res = await PBWorkbench.apiFetch(contentUrl, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: getCitationAuthHeaders({
+                'Accept': 'application/json, text/markdown, text/plain'
+            })
+        });
+        if (reqId !== docPreviewRequestId) return;
+        if (!res.ok) {
+            throw new Error(await PBWorkbench.extractApiError(res, `HTTP ${res.status}`));
+        }
+        const contentType = String(res.headers?.get('content-type') || '').toLowerCase();
+        let payload = null;
+        if (contentType.includes('application/json')) {
+            payload = await res.json();
+        } else {
+            payload = { content: await res.text() };
+        }
+        if (reqId !== docPreviewRequestId) return;
+        const { markdown, text } = extractPreviewContent(payload);
+        if (!bodyEl) return;
+        if (markdown) {
+            bodyEl.innerHTML = PBWorkbench.renderSafeMarkdown(markdown);
+        } else if (text) {
+            bodyEl.innerHTML = `<div class="pb-doc-preview-text">${esc(text).replace(/\n/g, '<br>')}</div>`;
+        } else {
+            bodyEl.innerHTML = `<div class="placeholder-item">${esc(trCop('previewEmpty'))}</div>`;
+        }
+    } catch (err) {
+        if (reqId !== docPreviewRequestId) return;
+        if (bodyEl) {
+            bodyEl.innerHTML = `<div class="status-tag danger"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i> ${esc(err?.message || 'Không thể tải nội dung tài liệu.')}</div>`;
+        }
+    }
+}
+
+async function downloadCitedDocument(doc) {
+    const downloadUrl = sanitizeCitationUrl(doc.download_api);
+    if (!downloadUrl) {
+        PBWorkbench.showToast('Không có đường dẫn tải xuống hợp lệ cho tài liệu này.', 'error');
+        return;
+    }
+    try {
+        const res = await PBWorkbench.apiFetch(downloadUrl, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: getCitationAuthHeaders()
+        });
+        if (!res.ok) {
+            throw new Error(await PBWorkbench.extractApiError(res, `Tải xuống thất bại (${res.status})`));
+        }
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const fallbackName = `${doc.doc_key || 'document'}${doc.version ? `_${doc.version}` : ''}`;
+        const filename = sanitizeCitationFilename(doc.filename || fallbackName, 'document');
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+        PBWorkbench.showToast(`Đã tải xuống ${filename}.`, 'success', 2600);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Không thể tải xuống tài liệu.', 'error');
+    }
+}
+
+function navigateCitationUrl(rawUrl) {
+    const target = sanitizeCitationUrl(rawUrl);
+    if (!target) return;
+    if (typeof PBWorkbench.navigateTo === 'function') {
+        PBWorkbench.navigateTo(target);
+        return;
+    }
+    if (typeof window !== 'undefined' && window.location) {
+        window.location.href = target;
+    }
+}
+
+async function handleCitationActionClick(event) {
+    const target = event.target && event.target.closest ? event.target.closest('[data-citation-action]') : null;
+    if (!target) return;
+    event.preventDefault();
+    const action = target.getAttribute('data-citation-action');
+    const scope = target.getAttribute('data-citation-scope') || 'qa';
+    const turnId = target.getAttribute('data-citation-turn-id') || '';
+    const idx = Number(target.getAttribute('data-citation-index'));
+    const rawDocs = resolveCitationRawDocs(scope, turnId);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= rawDocs.length) return;
+    const doc = normalizeSourceDocument(rawDocs[idx], idx);
+    if (!doc) return;
+
+    if (action === 'view') {
+        if (doc.can_view !== true) {
+            PBWorkbench.showToast('Bạn không có quyền xem tài liệu này.', 'warning');
+            return;
+        }
+        await openDocPreviewModal(doc);
+    } else if (action === 'diff') {
+        if (!(doc.can_diff === true && doc.diff_url)) {
+            PBWorkbench.showToast('Bạn không có quyền so sánh phiên bản tài liệu này.', 'warning');
+            return;
+        }
+        navigateCitationUrl(doc.diff_url);
+    } else if (action === 'download') {
+        if (!(doc.can_download === true && doc.download_api)) {
+            PBWorkbench.showToast('Bạn không có quyền tải xuống tài liệu này.', 'warning');
+            return;
+        }
+        await downloadCitedDocument(doc);
+    }
 }
 
 function normalizeTestcase(raw, idx) {
@@ -383,7 +1631,7 @@ function openWorkingSetModal() {
         headerBtn.click();
         return;
     }
-    PBWorkbench.showToast('Mở bộ chọn Working Set từ thanh điều hướng trên cùng.', 'info', 2500);
+    PBWorkbench.showToast('Mở bộ chọn phạm vi tài liệu từ thanh điều hướng trên cùng.', 'info', 2500);
 }
 
 function syncBranchOptionsFromHeader() {
@@ -616,7 +1864,12 @@ async function consumeSsePost(url, payload, { signal, onMeta, onDelta, onDone, o
 async function loadAiSettings() {
     state.aiSettingsLoading = true;
     try {
-        const data = await PBWorkbench.apiJson('/pm/ai-settings?probe_ollama=true', { silentAuth: true });
+        let aiSettingsUrl = '/pm/ai-settings?probe_ollama=true';
+        const activeProject = getActiveProjectIdForCopilot();
+        if (activeProject) {
+            aiSettingsUrl += `&project_id=${encodeURIComponent(activeProject)}`;
+        }
+        const data = await PBWorkbench.apiJson(aiSettingsUrl, { silentAuth: true });
         state.aiSettings = data || null;
         const defaultStream = getDefaultStreamingEnabled();
         if (!state.qa.streamingOverridden) {
@@ -790,6 +2043,7 @@ async function runUnifiedSearch() {
 
         state.search.docs = rawDocs.map(normalizeDocItem).filter(Boolean);
         state.search.symbols = rawSymbols.map(normalizeSymbolItem).filter(Boolean);
+        state.search.sourceDocs = Array.isArray(data?.source_documents) ? data.source_documents : [];
 
         // Cache known versions from search hits
         state.search.docs.forEach((d) => {
@@ -801,14 +2055,50 @@ async function runUnifiedSearch() {
         state.search.error = err?.message || 'Không thể tìm kiếm tài liệu và source.';
         state.search.docs = [];
         state.search.symbols = [];
+        state.search.sourceDocs = [];
     } finally {
         state.search.loading = false;
         render();
     }
 }
 
+function applyResponseToAssistantTurn(turn, data, fallbackText = '') {
+    if (!turn) return;
+    const finalText = (data?.results !== undefined && data?.results !== null && data?.results !== '')
+        ? String(data.results)
+        : ((data?.answer !== undefined && data?.answer !== null && data?.answer !== '')
+            ? String(data.answer)
+            : fallbackText);
+    turn.content = finalText;
+    turn.originalContent = finalText;
+    turn.versions = [finalText];
+    turn.activeVersionIdx = 0;
+    turn.edited = false;
+    turn.citations = Array.isArray(data?.source_documents) ? data.source_documents : (Array.isArray(turn.citations) ? turn.citations : []);
+    turn.appliedRules = Array.isArray(data?.applied_learned_rules) ? data.applied_learned_rules : (Array.isArray(turn.appliedRules) ? turn.appliedRules : []);
+    turn.providerUsed = String(data?.provider_used || turn.providerUsed || '');
+    turn.modelUsed = String(data?.model_used || turn.modelUsed || '');
+    turn.refData = {
+        ...(turn.refData || {}),
+        ...(data && typeof data === 'object' ? data : {}),
+        results: finalText
+    };
+}
+
+function mergeStreamMetaIntoTurn(turn, meta) {
+    if (!turn || !meta || typeof meta !== 'object') return;
+    if (Array.isArray(meta.source_documents)) turn.citations = meta.source_documents;
+    if (Array.isArray(meta.applied_learned_rules)) turn.appliedRules = meta.applied_learned_rules;
+    if (meta.provider_used) turn.providerUsed = String(meta.provider_used);
+    if (meta.model_used) turn.modelUsed = String(meta.model_used);
+    turn.refData = {
+        ...(turn.refData || {}),
+        ...meta
+    };
+}
+
 async function runQaAnalysis() {
-    if (state.qa.loading) return;
+    if (state.qa.loading || state.qa.rewriteBusyTurnId) return;
     const query = state.qa.prompt.trim();
     if (!query) {
         PBWorkbench.showToast('Vui lòng nhập câu hỏi hoặc yêu cầu phân tích.', 'warning');
@@ -820,58 +2110,93 @@ async function runQaAnalysis() {
     const wsDocKeys = state.qa.useWorkingSet && Array.isArray(wbCtx.selectedDocKeys) ? wbCtx.selectedDocKeys : [];
     const effectiveDocKeys = pinnedKeys.length > 0 ? pinnedKeys : (wsDocKeys.length > 0 ? wsDocKeys : null);
 
+    const userTurn = {
+        id: generateTurnId('u'),
+        role: 'user',
+        content: query,
+        ts: Date.now()
+    };
+    const shouldStream = Boolean(state.qa.useStreaming);
+    const assistantTurn = {
+        id: generateTurnId('a'),
+        role: 'assistant',
+        content: '',
+        originalContent: '',
+        versions: [''],
+        activeVersionIdx: 0,
+        edited: false,
+        citations: [],
+        refData: {
+            results: '',
+            provider_used: shouldStream ? 'streaming' : '',
+            provider_label: shouldStream ? 'Đang kết nối AI...' : '',
+            active_scope: null,
+            silent_rag: Boolean(state.aiSettings?.silent_rag)
+        },
+        appliedRules: [],
+        providerUsed: shouldStream ? 'streaming' : '',
+        modelUsed: '',
+        streaming: shouldStream,
+        savedToLearning: false,
+        learningFeedbackId: null,
+        ts: Date.now()
+    };
+
+    state.qa.thread.push(userTurn, assistantTurn);
+    const conversationHistory = buildConversationHistoryBefore(state.qa.thread.length - 2);
+
     const payload = {
         project_id: state.projectId || 'default',
         branch: getSafeBranch(state.search.branchFilter || state.branch),
         source_id: (state.search.sourceFilter || state.sourceId) || null,
         query,
+        conversation_history: conversationHistory,
         doc_keys: effectiveDocKeys,
         doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
         include_source_code: Boolean(state.qa.includeSourceCode),
+        graph_limit: Number(state.qa.graphLimit) || 24,
         include_shared_docs: true,
         use_active_working_set: Boolean(state.qa.useWorkingSet),
         working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
     };
 
-    const shouldStream = Boolean(state.qa.useStreaming);
     let controller = null;
     let throttle = null;
     let accumulatedText = '';
     let streamDone = false;
 
+    state.qa.prompt = '';
     state.qa.loading = true;
     state.qa.streaming = shouldStream;
     state.qa.error = '';
     state.qa.lastQuery = query;
+    state.qa.editingTurnId = null;
+    state.qa.rewritingTurnId = null;
+    state.qa.activeStreamTurnId = assistantTurn.id;
+    state.qa.selectedEvidenceTurnId = assistantTurn.id;
 
     if (shouldStream) {
         controller = new AbortController();
         state.qa.abortController = controller;
-        state.qa.result = {
-            results: '',
-            provider_used: 'streaming',
-            provider_label: 'Đang kết nối AI...',
-            active_scope: null,
-            silent_rag: Boolean(state.aiSettings?.silent_rag)
-        };
     }
+    syncLegacyQaResultFromThread();
     render();
+    scrollChatThreadToBottom(true);
 
     try {
         if (shouldStream) {
             throttle = createRenderThrottle(() => {
-                updateStreamingMarkdownDom('#pcopQaMarkdownBody', accumulatedText);
+                updateStreamingTurnMarkdownDom(assistantTurn.id, accumulatedText);
+                scrollChatThreadToBottom(false);
             }, 120);
 
             const sseRes = await consumeSsePost('/pm/search/stream', payload, {
                 signal: controller.signal,
                 onMeta: (meta) => {
                     if (!meta || typeof meta !== 'object') return;
-                    state.qa.result = {
-                        ...(state.qa.result || {}),
-                        ...meta,
-                        results: accumulatedText
-                    };
+                    mergeStreamMetaIntoTurn(assistantTurn, meta);
+                    assistantTurn.refData.results = accumulatedText;
+                    syncLegacyQaResultFromThread();
                     updateStreamingMetaDom('qa');
                 },
                 onDelta: (delta) => {
@@ -880,41 +2205,39 @@ async function runQaAnalysis() {
                         : (typeof delta === 'string' ? delta : '');
                     if (!chunk) return;
                     accumulatedText += chunk;
-                    if (state.qa.result) state.qa.result.results = accumulatedText;
+                    assistantTurn.content = accumulatedText;
+                    assistantTurn.originalContent = accumulatedText;
+                    assistantTurn.versions[0] = accumulatedText;
+                    if (assistantTurn.refData) assistantTurn.refData.results = accumulatedText;
+                    syncLegacyQaResultFromThread();
                     throttle.trigger();
                 },
                 onDone: (done) => {
                     streamDone = true;
                     throttle?.cancel();
-                    const finalText = (done?.results !== undefined && done?.results !== null && done?.results !== '')
-                        ? String(done.results)
-                        : accumulatedText;
-                    state.qa.result = {
-                        ...(state.qa.result || {}),
-                        ...(done || {}),
-                        results: finalText
-                    };
+                    applyResponseToAssistantTurn(assistantTurn, done || {}, accumulatedText);
+                    syncLegacyQaResultFromThread();
+                    updateStreamingMetaDom('qa');
                 }
             });
 
             if (sseRes.fallback) {
                 throttle.cancel();
                 state.qa.streaming = false;
+                assistantTurn.streaming = false;
                 state.qa.abortController = null;
-                state.qa.result = null;
                 render();
                 const data = await PBWorkbench.apiJson('/pm/search', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                state.qa.result = data || {};
+                applyResponseToAssistantTurn(assistantTurn, data || {}, '');
+                syncLegacyQaResultFromThread();
             } else if (!streamDone) {
                 throttle.flush();
-                state.qa.result = {
-                    ...(state.qa.result || {}),
-                    results: accumulatedText
-                };
+                applyResponseToAssistantTurn(assistantTurn, {}, accumulatedText);
+                syncLegacyQaResultFromThread();
             }
         } else {
             const data = await PBWorkbench.apiJson('/pm/search', {
@@ -922,32 +2245,453 @@ async function runQaAnalysis() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
-            state.qa.result = data || {};
+            applyResponseToAssistantTurn(assistantTurn, data || {}, '');
+            syncLegacyQaResultFromThread();
         }
     } catch (err) {
         throttle?.cancel();
         if (err?.name === 'AbortError' || controller?.signal?.aborted) {
-            if (state.qa.result) {
-                state.qa.result = {
-                    ...state.qa.result,
-                    results: accumulatedText || state.qa.result.results || '',
-                    stopped_by_user: true
+            const partial = accumulatedText || assistantTurn.content || '';
+            assistantTurn.content = partial;
+            assistantTurn.originalContent = partial;
+            assistantTurn.versions = [partial];
+            assistantTurn.activeVersionIdx = 0;
+            assistantTurn.refData = {
+                ...(assistantTurn.refData || {}),
+                results: partial,
+                stopped_by_user: true
+            };
+            syncLegacyQaResultFromThread();
+            PBWorkbench.showToast(trCop('stoppedToast'), 'info', 2400);
+        } else {
+            if (!accumulatedText) {
+                // Remove empty assistant placeholder so failed turns don't pollute conversation history.
+                state.qa.thread = state.qa.thread.filter((t) => t.id !== assistantTurn.id);
+                state.qa.prompt = query;
+            } else {
+                assistantTurn.content = accumulatedText;
+                assistantTurn.originalContent = accumulatedText;
+                assistantTurn.versions = [accumulatedText];
+                assistantTurn.activeVersionIdx = 0;
+                assistantTurn.refData = {
+                    ...(assistantTurn.refData || {}),
+                    results: accumulatedText,
+                    truncated: true
                 };
             }
-            PBWorkbench.showToast('Đã dừng tạo phản hồi.', 'info', 2400);
-        } else {
-            if (shouldStream && !accumulatedText) {
-                state.qa.result = null;
-            }
+            syncLegacyQaResultFromThread();
             state.qa.error = err?.message || 'Không thể thực hiện phân tích Copilot.';
         }
     } finally {
         throttle?.cancel();
+        assistantTurn.streaming = false;
         state.qa.loading = false;
         state.qa.streaming = false;
         state.qa.abortController = null;
+        state.qa.activeStreamTurnId = null;
+        saveQaThreadToStorage();
+        render();
+        scrollChatThreadToBottom(true);
+    }
+}
+
+async function runTurnRewrite(turnId) {
+    if (state.qa.loading || state.qa.rewriteBusyTurnId) return;
+    const turnIdx = state.qa.thread.findIndex((t) => t && t.id === turnId && t.role === 'assistant');
+    if (turnIdx < 0) return;
+    const turn = state.qa.thread[turnIdx];
+    const instruction = String(state.qa.rewriteInput || '').trim();
+    if (!instruction) {
+        PBWorkbench.showToast(trCop('rewriteEmptyWarn'), 'warning');
+        return;
+    }
+
+    const wbCtx = PBWorkbench.getContext();
+    const { docKeys: pinnedKeys, docVersions } = getPinnedMap();
+    const wsDocKeys = state.qa.useWorkingSet && Array.isArray(wbCtx.selectedDocKeys) ? wbCtx.selectedDocKeys : [];
+    const effectiveDocKeys = pinnedKeys.length > 0 ? pinnedKeys : (wsDocKeys.length > 0 ? wsDocKeys : null);
+    const priorTurns = buildConversationHistoryBefore(turnIdx);
+    const prevDraft = String(turn.content || '');
+    const prevIdx = turn.activeVersionIdx;
+
+    const payload = {
+        project_id: state.projectId || 'default',
+        branch: getSafeBranch(state.search.branchFilter || state.branch),
+        source_id: (state.search.sourceFilter || state.sourceId) || null,
+        query: instruction,
+        conversation_history: priorTurns,
+        rewrite_draft: prevDraft,
+        rewrite_instruction: instruction,
+        doc_keys: effectiveDocKeys,
+        doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
+        include_source_code: Boolean(state.qa.includeSourceCode),
+        graph_limit: Number(state.qa.graphLimit) || 24,
+        include_shared_docs: true,
+        use_active_working_set: Boolean(state.qa.useWorkingSet),
+        working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
+    };
+
+    const shouldStream = Boolean(state.qa.useStreaming);
+    const newVersionIdx = turn.versions.length;
+    turn.versions.push('');
+    turn.activeVersionIdx = newVersionIdx;
+    turn.content = '';
+    turn.streaming = shouldStream;
+
+    let controller = null;
+    let throttle = null;
+    let accumulatedText = '';
+    let streamDone = false;
+
+    state.qa.loading = true;
+    state.qa.streaming = shouldStream;
+    state.qa.rewriteBusyTurnId = turn.id;
+    state.qa.activeStreamTurnId = turn.id;
+    state.qa.selectedEvidenceTurnId = turn.id;
+    state.qa.rewriteError = { ...state.qa.rewriteError, [turn.id]: '' };
+
+    if (shouldStream) {
+        controller = new AbortController();
+        state.qa.abortController = controller;
+    }
+    syncLegacyQaResultFromThread();
+    render();
+
+    const commitRewriteResult = (data, fallbackText) => {
+        const finalText = (data?.results !== undefined && data?.results !== null && data?.results !== '')
+            ? String(data.results)
+            : ((data?.answer !== undefined && data?.answer !== null && data?.answer !== '')
+                ? String(data.answer)
+                : fallbackText);
+        turn.versions[newVersionIdx] = finalText;
+        turn.activeVersionIdx = newVersionIdx;
+        turn.content = finalText;
+        if (Array.isArray(data?.source_documents) && data.source_documents.length > 0) {
+            turn.citations = data.source_documents;
+        }
+        if (Array.isArray(data?.applied_learned_rules) && data.applied_learned_rules.length > 0) {
+            turn.appliedRules = data.applied_learned_rules;
+        }
+        if (data?.provider_used) turn.providerUsed = String(data.provider_used);
+        if (data?.model_used) turn.modelUsed = String(data.model_used);
+        turn.refData = {
+            ...(turn.refData || {}),
+            ...(data && typeof data === 'object' ? data : {}),
+            results: finalText,
+            stopped_by_user: false
+        };
+    };
+
+    try {
+        if (shouldStream) {
+            throttle = createRenderThrottle(() => {
+                updateStreamingTurnMarkdownDom(turn.id, accumulatedText);
+            }, 120);
+
+            const sseRes = await consumeSsePost('/pm/search/stream', payload, {
+                signal: controller.signal,
+                onMeta: (meta) => {
+                    if (!meta || typeof meta !== 'object') return;
+                    mergeStreamMetaIntoTurn(turn, meta);
+                    syncLegacyQaResultFromThread();
+                    updateStreamingMetaDom('qa', turn.id);
+                },
+                onDelta: (delta) => {
+                    const chunk = typeof delta?.text === 'string'
+                        ? delta.text
+                        : (typeof delta === 'string' ? delta : '');
+                    if (!chunk) return;
+                    accumulatedText += chunk;
+                    turn.versions[newVersionIdx] = accumulatedText;
+                    turn.content = accumulatedText;
+                    syncLegacyQaResultFromThread();
+                    throttle.trigger();
+                },
+                onDone: (done) => {
+                    streamDone = true;
+                    throttle?.cancel();
+                    commitRewriteResult(done || {}, accumulatedText);
+                    syncLegacyQaResultFromThread();
+                    updateStreamingMetaDom('qa', turn.id);
+                }
+            });
+
+            if (sseRes.fallback) {
+                throttle.cancel();
+                state.qa.streaming = false;
+                turn.streaming = false;
+                state.qa.abortController = null;
+                render();
+                const data = await PBWorkbench.apiJson('/pm/search', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                commitRewriteResult(data || {}, '');
+                syncLegacyQaResultFromThread();
+            } else if (!streamDone) {
+                throttle.flush();
+                commitRewriteResult({}, accumulatedText);
+                syncLegacyQaResultFromThread();
+            }
+        } else {
+            const data = await PBWorkbench.apiJson('/pm/search', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            commitRewriteResult(data || {}, '');
+            syncLegacyQaResultFromThread();
+        }
+        state.qa.rewritingTurnId = null;
+        state.qa.rewriteInput = '';
+        PBWorkbench.showToast(trCop('rewriteDoneToast', { ver: newVersionIdx + 1 }), 'success', 2800);
+    } catch (err) {
+        throttle?.cancel();
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) {
+            if (accumulatedText.trim()) {
+                turn.versions[newVersionIdx] = accumulatedText;
+                turn.activeVersionIdx = newVersionIdx;
+                turn.content = accumulatedText;
+                turn.refData = { ...(turn.refData || {}), results: accumulatedText, stopped_by_user: true };
+            } else {
+                turn.versions.splice(newVersionIdx, 1);
+                turn.activeVersionIdx = Math.max(0, Math.min(prevIdx, turn.versions.length - 1));
+                turn.content = turn.versions[turn.activeVersionIdx] || '';
+            }
+            PBWorkbench.showToast(trCop('stoppedToast'), 'info', 2400);
+        } else if (!accumulatedText.trim()) {
+            turn.versions.splice(newVersionIdx, 1);
+            turn.activeVersionIdx = Math.max(0, Math.min(prevIdx, turn.versions.length - 1));
+            turn.content = turn.versions[turn.activeVersionIdx] || '';
+            state.qa.rewriteError = {
+                ...state.qa.rewriteError,
+                [turn.id]: err?.message || 'Không thể viết lại câu trả lời.'
+            };
+        } else {
+            turn.versions[newVersionIdx] = accumulatedText;
+            turn.activeVersionIdx = newVersionIdx;
+            turn.content = accumulatedText;
+            turn.refData = { ...(turn.refData || {}), results: accumulatedText, truncated: true };
+        }
+        syncLegacyQaResultFromThread();
+    } finally {
+        throttle?.cancel();
+        turn.streaming = false;
+        state.qa.loading = false;
+        state.qa.streaming = false;
+        state.qa.rewriteBusyTurnId = null;
+        state.qa.activeStreamTurnId = null;
+        state.qa.abortController = null;
+        saveQaThreadToStorage();
         render();
     }
+}
+
+function ensureLearningDialog() {
+    if (typeof document === 'undefined') return null;
+    if (learningDialogEl && document.body && document.body.contains(learningDialogEl)) {
+        return learningDialogEl;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.id = LEARNING_DIALOG_ID;
+    dialog.className = 'ges-learning-dialog';
+    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('aria-labelledby', 'gesLearningDialogTitle');
+
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+        let pressedOutside = false;
+        const isOutside = (e) => {
+            const rect = dialog.getBoundingClientRect();
+            return e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom;
+        };
+        dialog.addEventListener('pointerdown', (e) => {
+            pressedOutside = isOutside(e);
+        });
+        dialog.addEventListener('pointerup', (e) => {
+            if (pressedOutside && isOutside(e)) dialog.close();
+        });
+    }
+    dialog.addEventListener('close', () => {
+        dialog.returnValue = '';
+    });
+
+    (document.body || document.documentElement).appendChild(dialog);
+    learningDialogEl = dialog;
+    return dialog;
+}
+
+function openSaveLearningDialog(turnId) {
+    if (!canSubmitLearning()) {
+        PBWorkbench.showToast('Vai trò của bạn không có quyền đưa tri thức vào Bộ học AI.', 'warning');
+        return;
+    }
+    const turn = findQaTurn(turnId) || getLatestCompletedAssistantTurn();
+    if (!turn || turn.role !== 'assistant' || !String(turn.content || '').trim()) {
+        PBWorkbench.showToast(trCop('learningEmptyWarn'), 'warning');
+        return;
+    }
+    const dialog = ensureLearningDialog();
+    if (!dialog) return;
+
+    learningDialogTargetTurnId = turn.id;
+    const openingUserTurn = state.qa.thread.find((t) => t && t.role === 'user');
+    const defaultQuery = String(openingUserTurn?.content || state.qa.lastQuery || '').trim();
+    const pairCount = Math.max(1, getQaPairCount());
+    const defaultRationale = trCop('learningRationaleDefault', { count: pairCount });
+    const isPortalOnly = Boolean(PBWorkbench.isPortalOnly());
+    const maxChars = isPortalOnly ? CLIENT_MAX_LEARNING_CHARS : INTERNAL_MAX_LEARNING_CHARS;
+
+    const typeOptions = VALID_LEARNING_FEEDBACK_TYPES.map((ft) => {
+        const selected = ft === 'domain_rule' ? ' selected' : '';
+        return `<option value="${esc(ft)}"${selected}>${esc(trCop(`fbType_${ft}`))}</option>`;
+    }).join('');
+
+    dialog.innerHTML = `
+        <div class="ges-learning-dialog-head">
+            <h1 id="gesLearningDialogTitle" class="ges-learning-dialog-title">
+                <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i>
+                ${esc(trCop('learningDialogTitle'))}
+            </h1>
+            <button type="button" class="btn btn-secondary btn-sm" id="gesLearnCloseBtn" aria-label="${esc(trCop('learningCloseAria'))}">
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+        </div>
+        <form id="gesLearnForm" class="ges-learning-dialog-form">
+            <div class="form-group">
+                <label for="gesLearnQueryInput">${esc(trCop('learningQueryLabel'))}</label>
+                <input type="text" id="gesLearnQueryInput" value="${esc(defaultQuery)}" maxlength="2000" autofocus>
+            </div>
+            <div class="form-group">
+                <label for="gesLearnAnswerInput">${esc(trCop('learningAnswerLabel'))} <span class="ges-required-mark">*</span></label>
+                <textarea id="gesLearnAnswerInput" rows="7" required maxlength="${maxChars}">${esc(turn.content)}</textarea>
+            </div>
+            <div class="form-group">
+                <label for="gesLearnTypeSelect">${esc(trCop('learningTypeLabel'))}</label>
+                <select id="gesLearnTypeSelect">${typeOptions}</select>
+            </div>
+            <div class="form-group">
+                <label for="gesLearnRationaleInput">${esc(trCop('learningRationaleLabel'))}</label>
+                <textarea id="gesLearnRationaleInput" rows="2" maxlength="4000">${esc(defaultRationale)}</textarea>
+            </div>
+            <div class="ges-learning-dialog-actions">
+                <button type="button" class="btn btn-secondary" id="gesLearnCancelBtn">${esc(trCop('cancel'))}</button>
+                <button type="submit" class="btn btn-primary" id="gesLearnSubmitBtn">
+                    <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                    ${esc(trCop('learningSubmitBtn'))}
+                </button>
+            </div>
+        </form>
+    `;
+
+    const closeDialog = () => {
+        if (dialog.open) dialog.close();
+    };
+    dialog.querySelector('#gesLearnCloseBtn')?.addEventListener('click', closeDialog);
+    dialog.querySelector('#gesLearnCancelBtn')?.addEventListener('click', closeDialog);
+
+    dialog.querySelector('#gesLearnForm')?.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const targetTurn = findQaTurn(learningDialogTargetTurnId);
+        if (!targetTurn) {
+            closeDialog();
+            return;
+        }
+        const queryText = String(dialog.querySelector('#gesLearnQueryInput')?.value || '').trim();
+        const correctionText = String(dialog.querySelector('#gesLearnAnswerInput')?.value || '').trim();
+        const feedbackType = String(dialog.querySelector('#gesLearnTypeSelect')?.value || 'domain_rule').trim();
+        const rationale = String(dialog.querySelector('#gesLearnRationaleInput')?.value || '').trim();
+
+        if (!correctionText) {
+            PBWorkbench.showToast(trCop('learningEmptyWarn'), 'warning');
+            return;
+        }
+        if (isPortalOnly && correctionText.length > CLIENT_MAX_LEARNING_CHARS) {
+            PBWorkbench.showToast(`Nội dung tối đa ${CLIENT_MAX_LEARNING_CHARS} ký tự.`, 'warning');
+            return;
+        }
+
+        const submitBtn = dialog.querySelector('#gesLearnSubmitBtn');
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = trCop('learningSavingBtn');
+        }
+
+        try {
+            const firstPin = state.pinnedDocs[0];
+            const payload = {
+                project_id: state.projectId || 'default',
+                source_id: (state.search.sourceFilter || state.sourceId) || '__default__',
+                branch: getSafeBranch(state.search.branchFilter || state.branch),
+                source_surface: 'copilot',
+                feedback_type: VALID_LEARNING_FEEDBACK_TYPES.includes(feedbackType) ? feedbackType : 'domain_rule',
+                severity: 'medium',
+                query_text: queryText,
+                ai_original_answer: String(targetTurn.originalContent || ''),
+                ai_provider_used: targetTurn.providerUsed || undefined,
+                ai_model_used: targetTurn.modelUsed || undefined,
+                user_correction_text: correctionText,
+                rationale,
+                visibility: isPortalOnly ? 'client_visible' : 'internal'
+            };
+            if (firstPin?.docKey) {
+                payload.doc_key = firstPin.docKey;
+                if (firstPin.version && firstPin.version !== 'latest') {
+                    payload.doc_version = firstPin.version;
+                }
+            }
+
+            const data = await PBWorkbench.apiJson('/learning/feedback', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const fbId = String(data?.id || data?.feedback?.id || 'pending_review');
+            targetTurn.savedToLearning = true;
+            targetTurn.learningFeedbackId = fbId;
+            saveQaThreadToStorage();
+            closeDialog();
+            render();
+            PBWorkbench.showToast(trCop('learningSavedToast', { id: fbId }), 'success', 4800);
+        } catch (err) {
+            PBWorkbench.showToast(err?.message || 'Không thể lưu vào Bộ học AI.', 'error');
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = trCop('learningSubmitBtn');
+            }
+        }
+    });
+
+    if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute('open', '');
+    }
+}
+
+function clearQaConversation() {
+    abortStream('qa');
+    state.qa.prompt = '';
+    state.qa.thread = [];
+    state.qa.result = null;
+    state.qa.error = '';
+    state.qa.lastQuery = '';
+    state.qa.loading = false;
+    state.qa.streaming = false;
+    state.qa.abortController = null;
+    state.qa.editingTurnId = null;
+    state.qa.editingDraft = '';
+    state.qa.rewritingTurnId = null;
+    state.qa.rewriteInput = '';
+    state.qa.rewriteBusyTurnId = null;
+    state.qa.rewriteError = {};
+    state.qa.activeStreamTurnId = null;
+    state.qa.selectedEvidenceTurnId = null;
+    state.qa.expandedCodeTurns = {};
+    state.qa.codeRepoFilter = {};
+    saveQaThreadToStorage();
+    render();
 }
 
 async function runGeneratePmDoc(options = {}) {
@@ -1060,6 +2804,7 @@ async function runGeneratePmDoc(options = {}) {
                         ...(done || {}),
                         document: finalDoc
                     };
+                    updateStreamingMetaDom('doc');
                 }
             });
 
@@ -1416,11 +3161,11 @@ async function copyTestcasesMarkdownGherkin() {
     });
     lines.push('```');
 
-    try {
-        await navigator.clipboard.writeText(lines.join('\n'));
+    const ok = await copyText(lines.join('\n'));
+    if (ok) {
         PBWorkbench.showToast(`Đã sao chép ${list.length} testcase (Markdown + Gherkin).`, 'success', 2800);
-    } catch (err) {
-        PBWorkbench.showToast(`Sao chép thất bại: ${err?.message || 'Clipboard không khả dụng'}`, 'error');
+    } else {
+        PBWorkbench.showToast('Sao chép thất bại: Clipboard không khả dụng', 'error');
     }
 }
 
@@ -1431,30 +3176,29 @@ async function copyTestcasesMarkdownGherkin() {
 function renderAiPillHtml() {
     const s = state.aiSettings;
     if (!s) {
-        return `<span class="status-tag info" id="pcopActiveAiPill" title="Đang kiểm tra trạng thái mô hình AI"><i class="fa-solid fa-microchip" aria-hidden="true"></i> Engine: Đang kiểm tra</span>`;
+        return `<span class="status-tag info" id="pcopActiveAiPill" title="Trạng thái trợ lý AI nội bộ"><i class="fa-solid fa-microchip" aria-hidden="true"></i> AI nội bộ sẵn sàng</span>`;
     }
     const resolved = s.resolved_provider || 'local_rag';
     const mode = s.provider || 'auto';
     if ((resolved === 'ollama' || mode === 'ollama') && s.ollama_reachable === false) {
         const offlineText = s.fallback_to_local_rag !== false
-            ? 'Ollama Offline (Dự phòng Local RAG)'
-            : 'Ollama Offline';
-        const tip = `Không thể kết nối tới máy chủ Ollama (${s.ollama_url || 'localhost:11434'}). Hệ thống tự động dự phòng bằng Local RAG trên tài liệu dự án.`;
+            ? 'AI nội bộ tạm gián đoạn (vẫn trả lời từ tài liệu dự án)'
+            : 'AI nội bộ tạm gián đoạn';
+        const tip = `Không thể kết nối tới máy chủ AI nội bộ (${s.ollama_url || 'localhost:11434'}). Hệ thống tự động dự phòng bằng tài liệu dự án.`;
         return `<span class="status-tag warning" id="pcopActiveAiPill" title="${esc(tip)}"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ${esc(offlineText)}</span>`;
     }
     const shortResolved = getShortProviderLabel(resolved);
-    const text = mode === 'auto' ? `Engine: Auto (${shortResolved})` : `Engine: ${shortResolved}`;
     const cls = resolved === 'local_rag' ? 'info' : 'success';
-    const title = s.resolved_label || shortResolved;
-    return `<span class="status-tag ${cls}" id="pcopActiveAiPill" title="${esc(title)}"><i class="fa-solid fa-microchip" aria-hidden="true"></i> ${esc(text)}</span>`;
+    const title = `${s.resolved_label || shortResolved}${mode === 'auto' ? ' · Tự động' : ''}`;
+    return `<span class="status-tag ${cls}" id="pcopActiveAiPill" title="${esc(title)}"><i class="fa-solid fa-microchip" aria-hidden="true"></i> AI nội bộ sẵn sàng</span>`;
 }
 
 function renderSilentRagPillHtml() {
     if (!state.aiSettings?.silent_rag) return '';
-    const tip = 'Chế độ bảo mật & tinh gọn: hệ thống tự động đối chiếu tài liệu và mã nguồn trong nền để trả lời chính xác, không hiển thị đoạn trích thô hay điểm số kỹ thuật.';
+    const tip = 'Hệ thống tự động đối chiếu tài liệu và mã nguồn trong nền để trả lời chính xác, không hiển thị đoạn trích thô hay điểm số kỹ thuật.';
     return `
         <span class="status-tag info pcop-silent-rag-pill" id="pcopSilentRagPill" title="${esc(tip)}">
-            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Phân tích tài liệu ngầm (Silent RAG)
+            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Tra cứu tài liệu tự động
         </span>
     `;
 }
@@ -1465,11 +3209,11 @@ function renderWorkingSetPillHtml() {
     const authCount = Number(ctx.authorizedDocsCount || 0);
     const isScoped = Boolean(ctx.workingSetId) || selectedCount > 0;
     const label = isScoped
-        ? `Working Set: ${ctx.workingSetName || 'Tập trung tạm thời'} (${selectedCount}/${authCount || selectedCount})`
-        : `Working Set: Tất cả (${authCount} tài liệu)`;
+        ? `Phạm vi tài liệu: ${ctx.workingSetName || 'Tạm thời'} (${selectedCount}/${authCount || selectedCount})`
+        : `Phạm vi tài liệu: Tất cả (${authCount} tài liệu)`;
 
     return `
-        <button type="button" id="pcopWorkingSetPill" class="pcop-ws-pill ${isScoped ? 'is-scoped' : ''}" title="Nhấn để chọn phạm vi tài liệu (Working Set)">
+        <button type="button" id="pcopWorkingSetPill" class="pcop-ws-pill ${isScoped ? 'is-scoped' : ''}" title="Nhấn để chọn phạm vi tài liệu cho câu trả lời">
             <i class="fa-solid ${isScoped ? 'fa-bullseye' : 'fa-layer-group'}" aria-hidden="true"></i>
             <span>${esc(label)}</span>
         </button>
@@ -1484,9 +3228,7 @@ function renderTopMetaOnly() {
         ${renderAiPillHtml()}
         ${renderSilentRagPillHtml()}
         ${renderWorkingSetPillHtml()}
-        <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
-        </a>
+        ${renderAiSettingsLinkHtml()}
     `;
     pillWrap.querySelector('#pcopWorkingSetPill')?.addEventListener('click', openWorkingSetModal);
 }
@@ -1498,7 +3240,7 @@ function renderSearchTrayHtml() {
     if (s.loading) {
         return `
             <div class="pcop-search-tray">
-                <div class="placeholder-item"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang tìm tài liệu, phiên bản và symbol trong source...</div>
+                <div class="placeholder-item"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang tìm tài liệu, phiên bản và mã nguồn...</div>
             </div>
         `;
     }
@@ -1589,18 +3331,14 @@ function renderSearchTrayHtml() {
                     <div class="pcop-tray-list">${symbolsHtml}</div>
                 </div>
             </div>
+            ${renderVerifiedSourceDocsHtml(s.sourceDocs, 'search')}
         </div>
     `;
 }
 
 function renderPinnedChipsBarHtml() {
     if (state.pinnedDocs.length === 0) {
-        return `
-            <div class="pcop-pinned-bar is-empty">
-                <span class="pcop-pinned-label"><i class="fa-solid fa-thumbtack" aria-hidden="true"></i> Ngữ cảnh đã ghim:</span>
-                <span class="pcop-pinned-empty-hint">Chưa ghim tài liệu cụ thể — Copilot sẽ tự dùng Working Set đang bật hoặc toàn bộ ngữ cảnh dự án.</span>
-            </div>
-        `;
+        return '';
     }
 
     const chips = state.pinnedDocs.map((p) => `
@@ -1627,9 +3365,9 @@ function renderScopeSummaryHtml(activeScope) {
     }
     if (activeScope && typeof activeScope === 'object') {
         if (activeScope.working_set_name) {
-            parts.push(`Working Set: ${activeScope.working_set_name}`);
+            parts.push(`Phạm vi tài liệu: ${activeScope.working_set_name}`);
         } else if (activeScope.mode) {
-            parts.push(`Scope: ${activeScope.mode}`);
+            parts.push(`Phạm vi: ${activeScope.mode}`);
         }
         if (Array.isArray(activeScope.allowed_doc_keys) && activeScope.allowed_doc_keys.length > 0 && state.pinnedDocs.length === 0) {
             parts.push(`${activeScope.allowed_doc_keys.length} tài liệu được lọc`);
@@ -1639,7 +3377,169 @@ function renderScopeSummaryHtml(activeScope) {
     return `<span class="status-tag muted"><i class="fa-solid fa-filter" aria-hidden="true"></i> ${esc(parts.join(' · '))}</span>`;
 }
 
-function renderCitationsHtml(res) {
+function formatSymbolLocation(g) {
+    if (!g || typeof g !== 'object') return '';
+    const rawLoc = String(g.source_location || '').trim();
+    if (rawLoc) {
+        const rangeMatch = rawLoc.match(/^(\d+)\s*[:\-]\s*(\d+)$/);
+        if (rangeMatch) {
+            const start = Number(rangeMatch[1]);
+            const end = Number(rangeMatch[2]);
+            if (start > 0 && end > 0) {
+                return end > start ? `L${start}-L${end}` : `L${start}`;
+            }
+            if (start > 0) return `L${start}`;
+            return '';
+        }
+        if (/^\d+$/.test(rawLoc)) {
+            return Number(rawLoc) > 0 ? `L${rawLoc}` : '';
+        }
+        return rawLoc;
+    }
+    const start = Number(g.start_line || 0);
+    const end = Number(g.end_line || 0);
+    if (start > 0 && end > start) return `L${start}-L${end}`;
+    if (start > 0) return `L${start}`;
+    return '';
+}
+
+function getTurnGraphMatches(turnId) {
+    if (turnId === 'doc_result') {
+        const docRes = state.doc.result;
+        if (!docRes) return [];
+        if (Array.isArray(docRes.graph_matches)) return docRes.graph_matches;
+        if (Array.isArray(docRes.source_symbols)) return docRes.source_symbols;
+        return [];
+    }
+    const turn = turnId ? findQaTurn(turnId) : null;
+    const res = turn?.refData || (turnId ? null : state.qa.result);
+    if (!res) return [];
+    if (Array.isArray(res.graph_matches)) return res.graph_matches;
+    if (Array.isArray(res.source_symbols)) return res.source_symbols;
+    return [];
+}
+
+function renderCodeSymbolsPanelHtml(graphMatches, turnId = '') {
+    const matches = Array.isArray(graphMatches) ? graphMatches : [];
+    if (matches.length === 0) {
+        return `<div class="placeholder-item" style="font-size:0.8rem;">${esc(trCop('codeEmptyAll'))}</div>`;
+    }
+
+    const repoCountMap = new Map();
+    for (const g of matches) {
+        const repoId = String(g?.source_id || '').trim();
+        if (!repoId) continue;
+        repoCountMap.set(repoId, (repoCountMap.get(repoId) || 0) + 1);
+    }
+    const repoEntries = Array.from(repoCountMap.entries()).sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return a[0].localeCompare(b[0]);
+    });
+
+    let activeRepo = turnId && state.qa.codeRepoFilter ? String(state.qa.codeRepoFilter[turnId] || '') : '';
+    if (activeRepo && !repoCountMap.has(activeRepo)) {
+        activeRepo = '';
+    }
+
+    const repoChipsHtml = repoEntries.length >= 2
+        ? `
+            <div class="pcop-code-repo-chips" role="group" aria-label="${esc(trCop('codeRepoFilterAria'))}">
+                <button type="button" class="pcop-code-repo-chip${!activeRepo ? ' is-active' : ''}" data-pcop-action="code-repo-filter" data-turn-id="${esc(turnId)}" data-repo-id="" aria-pressed="${!activeRepo ? 'true' : 'false'}">
+                    <span>${esc(trCop('codeRepoAll'))}</span>
+                    <span class="pcop-code-repo-count mono-num">(${matches.length})</span>
+                </button>
+                ${repoEntries.map(([repo, count]) => `
+                    <button type="button" class="pcop-code-repo-chip${activeRepo === repo ? ' is-active' : ''}" data-pcop-action="code-repo-filter" data-turn-id="${esc(turnId)}" data-repo-id="${esc(repo)}" aria-pressed="${activeRepo === repo ? 'true' : 'false'}">
+                        <span class="code-font">${esc(repo)}</span>
+                        <span class="pcop-code-repo-count mono-num">(${count})</span>
+                    </button>
+                `).join('')}
+            </div>
+        `
+        : '';
+
+    const filteredMatches = activeRepo
+        ? matches.filter((g) => String(g?.source_id || '').trim() === activeRepo)
+        : matches;
+
+    const isExpanded = Boolean(turnId && state.qa.expandedCodeTurns && state.qa.expandedCodeTurns[turnId]);
+    const totalFiltered = filteredMatches.length;
+    const visibleMatches = isExpanded ? filteredMatches : filteredMatches.slice(0, CODE_SYMBOLS_PREVIEW_LIMIT);
+
+    const listHtml = visibleMatches.length === 0
+        ? `<div class="placeholder-item" style="font-size:0.8rem;">${esc(trCop('codeEmptyRepo'))}</div>`
+        : visibleMatches.map((g) => {
+            const name = g.qualified_name || g.label || g.name || g.id || 'Symbol';
+            const filePath = String(g.source_file || g.file_path || '').trim();
+            const loc = formatSymbolLocation(g);
+            const kind = g.kind || g.type || 'symbol';
+            const repoId = String(g.source_id || '').trim();
+            const sigRaw = String(g.signature || '').trim();
+            const sigDisplay = sigRaw ? (sigRaw.length > 180 ? `${sigRaw.slice(0, 180)}…` : sigRaw) : '';
+            const docRaw = String(g.docstring || '').trim();
+            const docDisplay = (docRaw && docRaw !== sigRaw)
+                ? (docRaw.length > 160 ? `${docRaw.slice(0, 160)}…` : docRaw)
+                : '';
+
+            return `
+                <div class="pcop-cite-item">
+                    <div class="pcop-cite-head">
+                        <span class="pcop-cite-name code-font"><strong>${esc(name)}</strong></span>
+                        <div class="pcop-cite-tags">
+                            <span class="status-tag info">${esc(kind)}</span>
+                            ${repoId ? `<span class="status-tag muted code-font">${esc(repoId)}</span>` : ''}
+                        </div>
+                    </div>
+                    ${(filePath || loc) ? `
+                        <div class="pcop-cite-meta code-font">
+                            ${filePath ? `<span class="pcop-cite-file">${esc(filePath)}</span>` : ''}
+                            ${(filePath && loc) ? `<span class="pcop-cite-loc-sep" aria-hidden="true"> · </span>` : ''}
+                            ${loc ? `<span class="pcop-cite-loc">${esc(loc)}</span>` : ''}
+                        </div>
+                    ` : ''}
+                    ${sigDisplay ? `<div class="pcop-cite-text code-font">${esc(sigDisplay)}</div>` : ''}
+                    ${docDisplay ? `<div class="pcop-cite-doc">${esc(docDisplay)}</div>` : ''}
+                </div>
+            `;
+        }).join('');
+
+    const expandRowHtml = totalFiltered > CODE_SYMBOLS_PREVIEW_LIMIT
+        ? `
+            <div class="pcop-code-expand-row">
+                <button type="button" class="pcop-code-expand-btn" data-pcop-action="toggle-code-expand" data-turn-id="${esc(turnId)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+                    <i class="fa-solid ${isExpanded ? 'fa-chevron-up' : 'fa-chevron-down'}" aria-hidden="true"></i>
+                    <span>${esc(isExpanded
+                        ? trCop('codeCollapseBtn', { limit: CODE_SYMBOLS_PREVIEW_LIMIT })
+                        : trCop('codeShowAllBtn', { count: totalFiltered }))}</span>
+                </button>
+            </div>
+        `
+        : '';
+
+    return `
+        ${repoChipsHtml}
+        <div class="pcop-code-symbols-list">${listHtml}</div>
+        ${expandRowHtml}
+    `;
+}
+
+function updateTurnCodeSymbolsPanelDom(turnId) {
+    if (!rootEl || !turnId) return false;
+    const panels = rootEl.querySelectorAll('[data-code-symbols-panel]');
+    let target = null;
+    for (const node of panels) {
+        if (node.getAttribute('data-code-symbols-panel') === turnId) {
+            target = node;
+            break;
+        }
+    }
+    if (!target) return false;
+    const matches = getTurnGraphMatches(turnId);
+    target.innerHTML = renderCodeSymbolsPanelHtml(matches, turnId);
+    return true;
+}
+
+function renderCitationsHtml(res, { turnId = '', isLatest = true, filterTab = 'all', openInEvidencePane = false } = {}) {
     const rawMems = Array.isArray(res?.referenced_docs)
         ? res.referenced_docs
         : (Array.isArray(res?.source_memories) ? res.source_memories : []);
@@ -1647,6 +3547,10 @@ function renderCitationsHtml(res) {
         ? res.graph_matches
         : (Array.isArray(res?.source_symbols) ? res.source_symbols : []);
     const crossRels = Array.isArray(res?.cross_source_relations) ? res.cross_source_relations : [];
+
+    const showDocsTab = filterTab === 'all' || filterTab === 'docs';
+    const showCodeTab = filterTab === 'all' || filterTab === 'code';
+    const showCrossTab = filterTab === 'all' || filterTab === 'code';
 
     const docsBody = rawMems.length === 0
         ? `<div class="placeholder-item" style="font-size:0.8rem;">Không có trích dẫn tài liệu trực tiếp.</div>`
@@ -1672,27 +3576,6 @@ function renderCitationsHtml(res) {
             `;
         }).join('');
 
-    const graphBody = graphMatches.length === 0
-        ? `<div class="placeholder-item" style="font-size:0.8rem;">Không có symbol source code nào được tham chiếu.</div>`
-        : graphMatches.map((g) => {
-            const name = g.qualified_name || g.name || g.label || g.id || 'Symbol';
-            const filePath = g.file_path || g.source_file || '';
-            const kind = g.kind || g.type || 'symbol';
-            return `
-                <div class="pcop-cite-item">
-                    <div class="pcop-cite-head">
-                        <span class="code-font"><strong>${esc(name)}</strong></span>
-                        <div class="pcop-cite-tags">
-                            <span class="status-tag info">${esc(kind)}</span>
-                            ${g.source_id ? `<span class="status-tag muted">${esc(g.source_id)}</span>` : ''}
-                        </div>
-                    </div>
-                    ${filePath ? `<div class="pcop-cite-meta code-font">${esc(filePath)}</div>` : ''}
-                    ${g.signature ? `<div class="pcop-cite-text code-font">${esc(String(g.signature).slice(0, 180))}</div>` : ''}
-                </div>
-            `;
-        }).join('');
-
     const crossBody = crossRels.length === 0
         ? `<div class="placeholder-item" style="font-size:0.8rem;">Không có liên kết cross-source cho truy vấn này.</div>`
         : crossRels.map((r) => {
@@ -1713,10 +3596,11 @@ function renderCitationsHtml(res) {
         }).join('');
 
     const silentRag = Boolean(state.aiSettings?.silent_rag || res?.silent_rag);
-    const docsSectionHtml = silentRag
+    const hideEmptyDocsInPane = openInEvidencePane && rawMems.length === 0;
+    const docsSectionHtml = (!showDocsTab || silentRag || hideEmptyDocsInPane || (!isLatest && rawMems.length === 0))
         ? ''
         : `
-            <details class="pcop-accordion" ${rawMems.length > 0 ? 'open' : ''}>
+            <details class="pcop-accordion" ${((isLatest || openInEvidencePane) && rawMems.length > 0) ? 'open' : ''}>
                 <summary>
                     <span><i class="fa-solid fa-file-lines" aria-hidden="true"></i> Tài liệu &amp; Phiên bản đã tham chiếu</span>
                     <span class="status-tag info mono-num">${rawMems.length}</span>
@@ -1724,24 +3608,51 @@ function renderCitationsHtml(res) {
                 <div class="pcop-accordion-body">${docsBody}</div>
             </details>`;
 
-    return `
-        <div class="pcop-citations-stack">
-            ${docsSectionHtml}
-            <details class="pcop-accordion" ${(!silentRag && graphMatches.length > 0) ? 'open' : ''}>
+    const hasUserCodeInteraction = Boolean(
+        turnId && (
+            (state.qa.codeRepoFilter && state.qa.codeRepoFilter[turnId])
+            || (state.qa.expandedCodeTurns && state.qa.expandedCodeTurns[turnId])
+        )
+    );
+    const openCodeAccordion = (filterTab === 'code' && graphMatches.length > 0)
+        || (openInEvidencePane && graphMatches.length > 0)
+        || (isLatest && graphMatches.length > 0)
+        || (hasUserCodeInteraction && graphMatches.length > 0);
+    const showCodeSection = showCodeTab && (openInEvidencePane ? graphMatches.length > 0 : (isLatest || graphMatches.length > 0));
+
+    const codeSectionHtml = showCodeSection
+        ? `
+            <details class="pcop-accordion pcop-code-accordion" ${openCodeAccordion ? 'open' : ''}>
                 <summary>
                     <span><i class="fa-solid fa-code" aria-hidden="true"></i> Source Code &amp; Graph Symbols</span>
                     <span class="status-tag info mono-num">${graphMatches.length}</span>
                 </summary>
-                <div class="pcop-accordion-body">${graphBody}</div>
-            </details>
-            ${crossRels.length > 0 ? `
-            <details class="pcop-accordion">
+                <div class="pcop-accordion-body">
+                    <div class="pcop-code-symbols-panel" data-code-symbols-panel="${esc(turnId)}">
+                        ${renderCodeSymbolsPanelHtml(graphMatches, turnId)}
+                    </div>
+                </div>
+            </details>`
+        : '';
+
+    const crossSectionHtml = (showCrossTab && crossRels.length > 0)
+        ? `
+            <details class="pcop-accordion" ${openInEvidencePane && filterTab === 'code' && graphMatches.length === 0 ? 'open' : ''}>
                 <summary>
                     <span><i class="fa-solid fa-diagram-project" aria-hidden="true"></i> Liên kết Cross-Source</span>
                     <span class="status-tag muted mono-num">${crossRels.length}</span>
                 </summary>
                 <div class="pcop-accordion-body">${crossBody}</div>
-            </details>` : ''}
+            </details>`
+        : '';
+
+    if (!docsSectionHtml && !codeSectionHtml && !crossSectionHtml) return '';
+
+    return `
+        <div class="pcop-citations-stack">
+            ${docsSectionHtml}
+            ${codeSectionHtml}
+            ${crossSectionHtml}
         </div>
     `;
 }
@@ -1772,20 +3683,283 @@ function updateStreamingMarkdownDom(selector, text) {
     if (!rootEl) return;
     const el = rootEl.querySelector(selector);
     if (!el) return;
-    const display = text ? text : '_Đang chờ phản hồi từ mô hình AI..._';
+    const display = text ? text : trCop('waitingAi');
     el.innerHTML = PBWorkbench.renderSafeMarkdown(display);
 }
 
-function updateStreamingMetaDom(tabKey) {
+function updateStreamingTurnMarkdownDom(turnId, text) {
+    if (!rootEl || !turnId) return;
+    const nodes = rootEl.querySelectorAll('[data-turn-md-id]');
+    let target = null;
+    for (const node of nodes) {
+        if (node.getAttribute('data-turn-md-id') === turnId) {
+            target = node;
+            break;
+        }
+    }
+    if (!target) {
+        updateStreamingMarkdownDom('#pcopQaMarkdownBody', text);
+        return;
+    }
+    const display = text ? text : trCop('waitingAi');
+    target.innerHTML = PBWorkbench.renderSafeMarkdown(display);
+}
+
+function renderEvidenceTurnControlHtml(assistantTurns, selectedTurn) {
+    if (!Array.isArray(assistantTurns) || assistantTurns.length === 0) return '';
+    if (assistantTurns.length === 1) {
+        return `<span class="status-tag muted pcop-evidence-turn-badge mono-num">${esc(trCop('evidenceTurnLabel', { n: 1 }))}</span>`;
+    }
+    return `
+        <select id="pcopEvidenceTurnSelect" class="pcop-evidence-turn-select" aria-label="${esc(trCop('evidenceTurnSelectAria'))}">
+            ${assistantTurns.map(({ turn, turnNumber }) => {
+                const isSel = selectedTurn && turn.id === selectedTurn.id;
+                return `<option value="${esc(turn.id)}"${isSel ? ' selected' : ''}>${esc(trCop('evidenceTurnLabel', { n: turnNumber }))}</option>`;
+            }).join('')}
+        </select>
+    `;
+}
+
+function renderEvidenceTabsHtml(counts, activeTab = 'all') {
+    if (!counts || (counts.totalCount === 0 && counts.crossCount === 0)) return '';
+    const tab = (activeTab === 'docs' || activeTab === 'code') ? activeTab : 'all';
+    const allCount = counts.docCount + counts.codeCount;
+    return `
+        <div class="pcop-evidence-tabs" role="group" aria-label="${esc(trCop('evidenceTabsAria'))}">
+            <button type="button" class="pcop-evidence-tab${tab === 'all' ? ' is-active' : ''}" data-pcop-action="evidence-tab" data-evidence-tab="all" aria-pressed="${tab === 'all' ? 'true' : 'false'}">
+                <span>${esc(trCop('evidenceTabAll'))}</span>
+                <span class="pcop-evidence-tab-count mono-num">(${allCount})</span>
+            </button>
+            <button type="button" class="pcop-evidence-tab${tab === 'docs' ? ' is-active' : ''}" data-pcop-action="evidence-tab" data-evidence-tab="docs" aria-pressed="${tab === 'docs' ? 'true' : 'false'}">
+                <span>${esc(trCop('evidenceTabDocs'))}</span>
+                <span class="pcop-evidence-tab-count mono-num">(${counts.docCount})</span>
+            </button>
+            <button type="button" class="pcop-evidence-tab${tab === 'code' ? ' is-active' : ''}" data-pcop-action="evidence-tab" data-evidence-tab="code" aria-pressed="${tab === 'code' ? 'true' : 'false'}">
+                <span>${esc(trCop('evidenceTabCode'))}</span>
+                <span class="pcop-evidence-tab-count mono-num">(${counts.codeCount})</span>
+            </button>
+        </div>
+    `;
+}
+
+function renderQaEvidenceBodyHtml(turn) {
+    if (!turn) {
+        const pinnedCount = Array.isArray(state.pinnedDocs) ? state.pinnedDocs.length : 0;
+        const ctx = PBWorkbench.getContext();
+        const wsCount = Array.isArray(ctx?.selectedDocKeys) ? ctx.selectedDocKeys.length : 0;
+        const metaChips = [];
+        if (pinnedCount > 0) {
+            metaChips.push(`<span class="status-tag info pcop-evidence-empty-chip"><i class="fa-solid fa-thumbtack" aria-hidden="true"></i> ${esc(trCop('evidencePinnedHint', { n: pinnedCount }))}</span>`);
+        } else if (wsCount > 0) {
+            metaChips.push(`<span class="status-tag muted pcop-evidence-empty-chip"><i class="fa-solid fa-bullseye" aria-hidden="true"></i> ${esc(trCop('evidenceWorkingSetHint', { n: wsCount }))}</span>`);
+        }
+        return `
+            <div class="pcop-evidence-empty">
+                <div class="pcop-evidence-empty-icon" aria-hidden="true">
+                    <i class="fa-solid fa-book-open"></i>
+                </div>
+                <div class="pcop-evidence-empty-title">${esc(trCop('evidenceEmptyTitle'))}</div>
+                <p class="pcop-evidence-empty-hint">${esc(trCop('evidenceEmptyHint'))}</p>
+                ${metaChips.length > 0 ? `<div class="pcop-evidence-empty-meta">${metaChips.join('')}</div>` : ''}
+            </div>
+        `;
+    }
+
+    const refPayload = buildTurnRefPayload(turn);
+    const counts = getEvidenceCountsForPayload(turn.citations, refPayload);
+    const tab = (state.qa.evidenceTab === 'docs' || state.qa.evidenceTab === 'code') ? state.qa.evidenceTab : 'all';
+
+    if (counts.totalCount === 0 && counts.crossCount === 0) {
+        if (turn.streaming) {
+            return `
+                <div class="pcop-evidence-empty is-loading">
+                    <div class="pcop-evidence-empty-icon" aria-hidden="true">
+                        <i class="fa-solid fa-spinner fa-spin"></i>
+                    </div>
+                    <p class="pcop-evidence-empty-hint">${esc(trCop('evidenceLoading'))}</p>
+                </div>
+            `;
+        }
+        return `
+            <div class="pcop-evidence-empty">
+                <div class="pcop-evidence-empty-icon" aria-hidden="true">
+                    <i class="fa-regular fa-folder-open"></i>
+                </div>
+                <p class="pcop-evidence-empty-hint">${esc(trCop('evidenceNoTurnCites'))}</p>
+            </div>
+        `;
+    }
+
+    const verifiedHtml = (tab === 'all' || tab === 'docs')
+        ? renderVerifiedSourceDocsHtml(turn.citations, 'qa', turn.id)
+        : '';
+    const citesHtml = renderCitationsHtml(refPayload, {
+        turnId: turn.id,
+        isLatest: true,
+        filterTab: tab,
+        openInEvidencePane: true
+    });
+
+    if (!verifiedHtml && !citesHtml) {
+        const msgKey = tab === 'docs' ? 'evidenceFilterNoDocs' : (tab === 'code' ? 'evidenceFilterNoCode' : 'evidenceNoTurnCites');
+        return `
+            <div class="pcop-evidence-empty">
+                <p class="pcop-evidence-empty-hint">${esc(trCop(msgKey))}</p>
+                ${tab !== 'all' ? `
+                    <button type="button" class="btn btn-secondary btn-sm" data-pcop-action="evidence-tab" data-evidence-tab="all">
+                        ${esc(trCop('evidenceShowAllBtn'))}
+                    </button>
+                ` : ''}
+            </div>
+        `;
+    }
+
+    return `${verifiedHtml}${citesHtml}`;
+}
+
+function renderDocEvidenceBodyHtml(res, isStreaming = false) {
+    if (!res) return '';
+    const verifiedHtml = renderVerifiedSourceDocsHtml(res.source_documents, 'doc');
+    const hasExtra = (
+        (Array.isArray(res.graph_matches) && res.graph_matches.length > 0)
+        || (Array.isArray(res.source_symbols) && res.source_symbols.length > 0)
+        || (Array.isArray(res.referenced_docs) && res.referenced_docs.length > 0)
+        || (Array.isArray(res.source_memories) && res.source_memories.length > 0)
+        || (Array.isArray(res.cross_source_relations) && res.cross_source_relations.length > 0)
+    );
+    const citesHtml = hasExtra
+        ? renderCitationsHtml(res, { turnId: 'doc_result', isLatest: true, filterTab: 'all', openInEvidencePane: true })
+        : '';
+    if (!verifiedHtml && !citesHtml) {
+        return `
+            <div class="pcop-evidence-empty${isStreaming ? ' is-loading' : ''}">
+                <div class="pcop-evidence-empty-icon" aria-hidden="true">
+                    <i class="${isStreaming ? 'fa-solid fa-spinner fa-spin' : 'fa-regular fa-folder-open'}"></i>
+                </div>
+                <p class="pcop-evidence-empty-hint">${esc(isStreaming ? trCop('evidenceLoading') : trCop('evidenceNoTurnCites'))}</p>
+            </div>
+        `;
+    }
+    return `${verifiedHtml}${citesHtml}`;
+}
+
+function updateEvidencePillDomForTurn(turn, selectedTurnId) {
+    if (!rootEl || !turn) return;
+    const refPayload = buildTurnRefPayload(turn);
+    const counts = getEvidenceCountsForPayload(turn.citations, refPayload);
+    const summaryText = formatEvidencePillSummary(counts);
+    const isSel = Boolean(selectedTurnId && turn.id === selectedTurnId);
+
+    for (const pill of rootEl.querySelectorAll('.ges-chat-evidence-pill')) {
+        if (pill.getAttribute('data-turn-id') !== turn.id) continue;
+        pill.classList.toggle('is-active', isSel);
+        pill.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+        pill.setAttribute('title', isSel ? trCop('evidenceViewing') : trCop('evidencePillInspect'));
+        const textNode = pill.querySelector('[data-evidence-pill-text]');
+        if (textNode) {
+            textNode.textContent = summaryText;
+        }
+    }
+}
+
+function updateShowEvidenceBtnDom(selectedTurn) {
+    if (!rootEl) return;
+    const btn = rootEl.querySelector('#pcopShowEvidenceBtn');
+    if (!btn) return;
+    btn.classList.toggle('is-collapsed-only', !state.qa.evidenceCollapsed);
+    const labelEl = btn.querySelector('[data-show-evidence-label]');
+    if (!labelEl) return;
+    const total = selectedTurn
+        ? getEvidenceCountsForPayload(selectedTurn.citations, buildTurnRefPayload(selectedTurn)).totalCount
+        : 0;
+    labelEl.textContent = total > 0
+        ? `${trCop('evidenceExpand')} (${total})`
+        : trCop('evidenceExpand');
+}
+
+function syncQaEvidencePaneDom() {
+    if (!rootEl) return false;
+    const layoutEl = rootEl.querySelector('.pcop-qa-split-layout');
+    const citesEl = rootEl.querySelector('#pcopQaCitationsSlot');
+    if (!layoutEl || !citesEl) return false;
+
+    const assistantTurns = getAssistantTurns();
+    const selectedTurn = getSelectedEvidenceTurn();
+    const selectedId = selectedTurn ? selectedTurn.id : '';
+    const refPayload = selectedTurn ? buildTurnRefPayload(selectedTurn) : {};
+    const counts = selectedTurn ? getEvidenceCountsForPayload(selectedTurn.citations, refPayload) : null;
+
+    layoutEl.classList.toggle('is-evidence-collapsed', Boolean(state.qa.evidenceCollapsed));
+
+    const turnSlot = rootEl.querySelector('#pcopQaEvidenceTurnSlot');
+    if (turnSlot) {
+        const existingSel = turnSlot.querySelector('#pcopEvidenceTurnSelect');
+        if (existingSel && assistantTurns.length >= 2 && existingSel.options.length === assistantTurns.length) {
+            existingSel.value = selectedId;
+        } else {
+            turnSlot.innerHTML = renderEvidenceTurnControlHtml(assistantTurns, selectedTurn);
+        }
+    }
+
+    const tabsSlot = rootEl.querySelector('#pcopQaEvidenceTabsSlot');
+    if (tabsSlot) {
+        tabsSlot.innerHTML = counts ? renderEvidenceTabsHtml(counts, state.qa.evidenceTab) : '';
+    }
+
+    citesEl.setAttribute('data-citations-turn-id', selectedId);
+    citesEl.innerHTML = renderQaEvidenceBodyHtml(selectedTurn);
+
+    const showSelectionCue = assistantTurns.length >= 2;
+    for (const article of rootEl.querySelectorAll('.ges-chat-msg-assistant')) {
+        const isSel = showSelectionCue && article.getAttribute('data-turn-id') === selectedId;
+        article.classList.toggle('is-evidence-selected', isSel);
+    }
+
+    for (const { turn } of assistantTurns) {
+        updateEvidencePillDomForTurn(turn, selectedId);
+    }
+
+    updateShowEvidenceBtnDom(selectedTurn);
+    return true;
+}
+
+function updateStreamingMetaDom(tabKey, targetTurnId = '') {
     if (!rootEl) return;
     if (tabKey === 'qa' && state.qa.result) {
+        const latestTurn = getLatestAssistantTurn();
+        const activeTurn = (targetTurnId ? findQaTurn(targetTurnId) : null)
+            || (state.qa.activeStreamTurnId ? findQaTurn(state.qa.activeStreamTurnId) : null)
+            || latestTurn;
+        const isLatest = Boolean(!activeTurn || (latestTurn && activeTurn.id === latestTurn.id));
+
         const badgesEl = rootEl.querySelector('#pcopQaAnswerBadges');
-        if (badgesEl) {
-            badgesEl.innerHTML = renderAnswerBadgesHtml(state.qa.result, { streaming: state.qa.streaming });
+        if (badgesEl && isLatest) {
+            badgesEl.innerHTML = latestTurn
+                ? renderTurnBadgesHtml(latestTurn)
+                : renderAnswerBadgesHtml(state.qa.result, { streaming: state.qa.streaming });
         }
-        const citesEl = rootEl.querySelector('#pcopQaCitationsSlot');
-        if (citesEl) {
-            citesEl.innerHTML = renderCitationsHtml(state.qa.result);
+
+        const selectedTurn = getSelectedEvidenceTurn();
+        const selectedId = selectedTurn ? selectedTurn.id : '';
+
+        if (activeTurn) {
+            updateEvidencePillDomForTurn(activeTurn, selectedId);
+        }
+
+        const shouldUpdateLeftPane = Boolean(activeTurn && selectedTurn && activeTurn.id === selectedTurn.id);
+        if (shouldUpdateLeftPane) {
+            const refPayload = buildTurnRefPayload(activeTurn);
+            const counts = getEvidenceCountsForPayload(activeTurn.citations, refPayload);
+            const tabsSlot = rootEl.querySelector('#pcopQaEvidenceTabsSlot');
+            if (tabsSlot) {
+                tabsSlot.innerHTML = renderEvidenceTabsHtml(counts, state.qa.evidenceTab);
+            }
+            const citesEl = rootEl.querySelector('#pcopQaCitationsSlot');
+            if (citesEl) {
+                citesEl.setAttribute('data-citations-turn-id', activeTurn.id);
+                citesEl.innerHTML = renderQaEvidenceBodyHtml(activeTurn);
+            }
+            updateShowEvidenceBtnDom(activeTurn);
         }
     } else if (tabKey === 'doc' && state.doc.result) {
         const badgesEl = rootEl.querySelector('#pcopDocAnswerBadges');
@@ -1795,82 +3969,363 @@ function updateStreamingMetaDom(tabKey) {
                 docType: state.doc.result.doc_type || state.doc.templateKey
             });
         }
+        const docCitesEl = rootEl.querySelector('#pcopDocCitationsSlot');
+        if (docCitesEl) {
+            docCitesEl.innerHTML = renderDocEvidenceBodyHtml(state.doc.result, state.doc.streaming);
+        }
     }
+}
+
+function renderTurnBadgesHtml(turn) {
+    if (!turn) return '';
+    const ref = turn.refData || {};
+    const providerLabel = ref.provider_label
+        || (turn.providerUsed === 'streaming'
+            ? 'Đang kết nối AI...'
+            : (turn.providerUsed || ref.provider_used
+                ? `${turn.providerUsed || ref.provider_used}${(turn.modelUsed || ref.model_used) ? ` / ${turn.modelUsed || ref.model_used}` : ''}`
+                : 'AI'));
+    const providerCls = (turn.providerUsed === 'local_rag' || turn.providerUsed === 'streaming') ? 'info' : 'success';
+    const rulesCount = Array.isArray(turn.appliedRules) ? turn.appliedRules.length : 0;
+
+    return `
+        <span class="status-tag ${providerCls}">
+            <i class="fa-solid fa-robot" aria-hidden="true"></i>
+            ${esc(providerLabel)}
+        </span>
+        ${turn.streaming ? `<span class="pcop-stream-pill"><span class="pcop-stream-dot" aria-hidden="true"></span> ${esc(trCop('streamingStatus'))}</span>` : ''}
+        ${turn.edited ? `<span class="status-tag warning ges-chat-edited-badge"><i class="fa-solid fa-pen" aria-hidden="true"></i> ${esc(trCop('editedBadge'))}</span>` : ''}
+        ${rulesCount > 0 ? `<span class="status-tag info ges-chat-rules-badge"><i class="fa-solid fa-brain" aria-hidden="true"></i> ${esc(trCop('appliedRulesBadge', { count: rulesCount }))}</span>` : ''}
+        ${Number(ref.continuations_used || 0) > 0 ? `<span class="status-tag info mono-num">Nối tiếp x${esc(ref.continuations_used)}</span>` : ''}
+        ${ref.stopped_by_user ? `<span class="status-tag warning">Đã dừng</span>` : ''}
+        ${!turn.streaming && !ref.stopped_by_user && ref.truncated ? `<span class="status-tag warning">Còn dang dở</span>` : ''}
+        ${typeof ref.elapsed_ms === 'number' ? `<span class="status-tag muted mono-num">${esc((ref.elapsed_ms / 1000).toFixed(1))}s</span>` : ''}
+        ${renderScopeSummaryHtml(ref.active_scope)}
+    `;
+}
+
+function renderChatUserTurnHtml(turn) {
+    return `
+        <article class="ges-chat-msg ges-chat-msg-user" data-turn-id="${esc(turn.id)}">
+            <div class="ges-chat-msg-meta">
+                <span class="ges-chat-role-label"><i class="fa-regular fa-user" aria-hidden="true"></i> ${esc(trCop('youLabel'))}</span>
+            </div>
+            <div class="ges-chat-bubble-user">${esc(turn.content).replace(/\n/g, '<br>')}</div>
+        </article>
+    `;
+}
+
+function renderChatAssistantTurnHtml(turn, isLatest, { isSelectedEvidence = false, showSelectionCue = false } = {}) {
+    const qa = state.qa;
+    const isEditing = qa.editingTurnId === turn.id;
+    const isRewriting = qa.rewritingTurnId === turn.id;
+    const isBusyRewriting = qa.rewriteBusyTurnId === turn.id;
+    const rewriteErr = qa.rewriteError?.[turn.id] || '';
+    const versionsCount = Array.isArray(turn.versions) ? turn.versions.length : 1;
+    const activeVerIdx = Math.max(0, Math.min(versionsCount - 1, turn.activeVersionIdx || 0));
+    const answerText = String(turn.content ?? '');
+    const mdDisplay = answerText || (turn.streaming ? trCop('waitingAi') : trCop('emptyAnswer'));
+    const canSaveLearning = canSubmitLearning();
+    const copyBtnId = isLatest ? ' id="pcopCopyQaAnswerBtn"' : '';
+    const copyActionAttr = isLatest ? '' : ` data-pcop-action="copy-turn" data-turn-id="${esc(turn.id)}"`;
+    const refPayload = buildTurnRefPayload(turn);
+    const counts = getEvidenceCountsForPayload(turn.citations, refPayload);
+    const hasEvidence = counts.totalCount > 0 || counts.crossCount > 0;
+    const evidenceSummaryText = formatEvidencePillSummary(counts);
+    const showEvidencePill = hasEvidence || isLatest || turn.streaming;
+    const evidencePillHtml = showEvidencePill
+        ? `
+            <button type="button" class="ges-chat-evidence-pill${isSelectedEvidence ? ' is-active' : ''}" data-pcop-action="select-evidence-turn" data-turn-id="${esc(turn.id)}" title="${esc(isSelectedEvidence ? trCop('evidenceViewing') : trCop('evidencePillInspect'))}" aria-pressed="${isSelectedEvidence ? 'true' : 'false'}">
+                <i class="fa-solid fa-paperclip" aria-hidden="true"></i>
+                <span data-evidence-pill-text="${esc(turn.id)}">${esc(evidenceSummaryText)}</span>
+            </button>
+        `
+        : '';
+
+    const bodyHtml = isEditing
+        ? `
+            <div class="ges-chat-edit-box">
+                <textarea class="ges-chat-edit-area" data-edit-turn-id="${esc(turn.id)}" rows="7" aria-label="${esc(trCop('editAnswer'))}">${esc(qa.editingDraft)}</textarea>
+                <div class="ges-chat-edit-controls">
+                    <button type="button" class="btn btn-primary btn-sm" data-pcop-action="save-edit" data-turn-id="${esc(turn.id)}">
+                        <i class="fa-solid fa-check" aria-hidden="true"></i> ${esc(trCop('saveEdit'))}
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-pcop-action="cancel-edit" data-turn-id="${esc(turn.id)}">
+                        ${esc(trCop('cancel'))}
+                    </button>
+                </div>
+            </div>
+        `
+        : `<div${isLatest ? ' id="pcopQaMarkdownBody"' : ''} data-turn-md-id="${esc(turn.id)}" class="markdown-body pcop-markdown-body${turn.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>`;
+
+    const savedBadgeHtml = turn.savedToLearning
+        ? `
+            <div class="ges-chat-saved-row">
+                <span class="ges-chat-saved-badge">
+                    <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                    ${esc(trCop('savedToLearning'))}${turn.learningFeedbackId ? ` <code class="code-font">${esc(turn.learningFeedbackId)}</code>` : ''}
+                </span>
+                <a href="/app/learning" class="ges-chat-learning-link" data-route="/app/learning" data-route-link>
+                    <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> ${esc(trCop('viewInLearningHub'))}
+                </a>
+            </div>
+        `
+        : '';
+
+    const versionPagerHtml = versionsCount > 1
+        ? `
+            <div class="ges-chat-version-pager" role="group" aria-label="${esc(trCop('version'))}">
+                <button type="button" class="ges-chat-pager-btn" data-pcop-action="prev-version" data-turn-id="${esc(turn.id)}" aria-label="${esc(trCop('prevVersionAria'))}" ${activeVerIdx <= 0 || turn.streaming ? 'disabled' : ''}>
+                    <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+                </button>
+                <span class="ges-chat-pager-label mono-num">${activeVerIdx + 1} / ${versionsCount}</span>
+                <button type="button" class="ges-chat-pager-btn" data-pcop-action="next-version" data-turn-id="${esc(turn.id)}" aria-label="${esc(trCop('nextVersionAria'))}" ${activeVerIdx >= versionsCount - 1 || turn.streaming ? 'disabled' : ''}>
+                    <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+                </button>
+            </div>
+        `
+        : '';
+
+    const actionsHtml = !turn.streaming && !isEditing
+        ? `
+            <div class="ges-chat-actions">
+                ${evidencePillHtml}
+                ${versionPagerHtml}
+                <button type="button" class="btn btn-secondary btn-sm"${copyBtnId}${copyActionAttr}>
+                    <i class="fa-regular fa-copy" aria-hidden="true"></i> ${esc(trCop('copyMarkdown'))}
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" data-pcop-action="edit-turn" data-turn-id="${esc(turn.id)}" ${qa.loading ? 'disabled' : ''}>
+                    <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> ${esc(trCop('editAnswer'))}
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm${isRewriting ? ' is-active' : ''}" data-pcop-action="toggle-rewrite" data-turn-id="${esc(turn.id)}" ${qa.loading && !isBusyRewriting ? 'disabled' : ''}>
+                    <i class="fa-solid fa-wand-sparkles" aria-hidden="true"></i> ${esc(trCop('rewriteWithAi'))}
+                </button>
+                ${canSaveLearning ? `
+                    <button type="button" class="btn btn-secondary btn-sm ges-chat-learn-btn" data-pcop-action="open-save-learning" data-turn-id="${esc(turn.id)}" ${!answerText.trim() ? 'disabled' : ''}>
+                        <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i> ${esc(trCop('saveToLearning'))}
+                    </button>
+                ` : ''}
+            </div>
+        `
+        : (isLatest ? `
+            <div class="ges-chat-actions">
+                ${evidencePillHtml}
+                <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyQaAnswerBtn" disabled>
+                    <i class="fa-regular fa-copy" aria-hidden="true"></i> ${esc(trCop('copyMarkdown'))}
+                </button>
+            </div>
+        ` : '');
+
+    const rewriteBarHtml = isRewriting
+        ? `
+            <div class="ges-chat-rewrite-bar" data-rewrite-bar-turn-id="${esc(turn.id)}">
+                <div class="ges-chat-rewrite-chips">
+                    ${REWRITE_QUICK_CHIPS.map((chip) => {
+                        const chipLabel = trCop(chip.labelKey);
+                        return `<button type="button" class="ges-chat-rewrite-chip" data-pcop-action="rewrite-chip" data-turn-id="${esc(turn.id)}" data-chip-text="${esc(chipLabel)}">${esc(chipLabel)}</button>`;
+                    }).join('')}
+                </div>
+                <div class="ges-chat-rewrite-row">
+                    <input type="text" class="ges-chat-rewrite-input" data-rewrite-turn-id="${esc(turn.id)}" value="${esc(qa.rewriteInput)}" placeholder="${esc(trCop('rewritePlaceholder'))}" ${isBusyRewriting ? 'disabled' : ''}>
+                    <button type="button" class="btn btn-primary btn-sm" data-pcop-action="submit-rewrite" data-turn-id="${esc(turn.id)}" ${qa.loading || isBusyRewriting ? 'disabled' : ''}>
+                        <i class="fa-solid ${isBusyRewriting ? 'fa-spinner fa-spin' : 'fa-rotate'}" aria-hidden="true"></i>
+                        ${esc(isBusyRewriting ? trCop('rewriteGenerating') : trCop('rewriteSubmit'))}
+                    </button>
+                </div>
+                ${rewriteErr ? `<div class="status-tag danger ges-chat-rewrite-error">${esc(rewriteErr)}</div>` : ''}
+            </div>
+        `
+        : '';
+
+    return `
+        <article class="ges-chat-msg ges-chat-msg-assistant${(showSelectionCue && isSelectedEvidence) ? ' is-evidence-selected' : ''}" data-turn-id="${esc(turn.id)}">
+            <div class="pcop-answer-head ges-chat-assistant-head">
+                <div class="pcop-answer-badges"${isLatest ? ' id="pcopQaAnswerBadges"' : ''}>
+                    ${renderTurnBadgesHtml(turn)}
+                </div>
+            </div>
+            ${turn.refData?.fallback_reason ? `
+                <div class="ai-fallback-banner" role="status" style="margin-bottom:0.65rem;">
+                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <span>Chuyển dự phòng sang Local RAG: ${esc(turn.refData.fallback_reason)}</span>
+                </div>
+            ` : ''}
+            ${bodyHtml}
+            ${savedBadgeHtml}
+            ${actionsHtml}
+            ${rewriteBarHtml}
+            ${isLatest ? '<div id="pcopQaFeedbackMount"></div>' : ''}
+        </article>
+    `;
 }
 
 function renderTab1QaHtml() {
     const qa = state.qa;
-    const res = qa.result;
-    const answerText = res ? String(res.results ?? res.answer ?? '') : '';
-    const mdDisplay = answerText || (qa.streaming ? '_Đang chờ phản hồi từ mô hình AI..._' : '_Không có nội dung trả lời._');
+    const thread = Array.isArray(qa.thread) ? qa.thread : [];
+    const hasThread = thread.length > 0;
+    const pairCount = getQaPairCount();
+    const assistantTurns = getAssistantTurns();
+    const latestAssistant = getLatestAssistantTurn();
+    const latestCompleted = getLatestCompletedAssistantTurn();
+    const selectedEvidenceTurn = getSelectedEvidenceTurn();
+    const selectedEvidenceId = selectedEvidenceTurn ? selectedEvidenceTurn.id : '';
+    const selectedEvidenceCounts = selectedEvidenceTurn
+        ? getEvidenceCountsForPayload(selectedEvidenceTurn.citations, buildTurnRefPayload(selectedEvidenceTurn))
+        : null;
+    const showEvidenceCount = selectedEvidenceCounts ? selectedEvidenceCounts.totalCount : 0;
+    const showEvidenceLabel = showEvidenceCount > 0
+        ? `${trCop('evidenceExpand')} (${showEvidenceCount})`
+        : trCop('evidenceExpand');
+    const showSelectionCue = assistantTurns.length >= 2;
+    const showQuickFinalize = thread.length >= 2 && Boolean(latestCompleted) && canSubmitLearning();
 
-    return `
-        <div class="card pcop-panel-card">
-            <div class="pcop-quick-prompts" role="group" aria-label="Gợi ý câu hỏi nhanh">
-                ${QUICK_PROMPTS.map((qText, i) => `
-                    <button type="button" class="pcop-prompt-chip" data-quick-prompt-idx="${i}">
-                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> ${esc(qText)}
-                    </button>
-                `).join('')}
-            </div>
-
-            <div class="form-group" style="margin-top:0.75rem;">
-                <label for="pcopQaPrompt">Câu hỏi hoặc yêu cầu phân tích (nhấn <kbd class="kbd-chip">⌘/Ctrl + Enter</kbd> để gửi)</label>
-                <textarea id="pcopQaPrompt" rows="3" placeholder="VD: So sánh luồng thanh toán giữa tài liệu payment_spec và source backend hiện tại, liệt kê các rủi ro trước release...">${esc(qa.prompt)}</textarea>
-            </div>
-
-            <div class="pcop-controls-row">
-                <div class="pcop-checkboxes">
-                    <label class="pcop-check-label">
-                        <input type="checkbox" id="pcopQaIncludeSource" ${qa.includeSourceCode ? 'checked' : ''}>
-                        <span>Phân tích kèm Source Code / CodeGraph</span>
-                    </label>
-                    <label class="pcop-check-label">
-                        <input type="checkbox" id="pcopQaUseWs" ${qa.useWorkingSet ? 'checked' : ''}>
-                        <span>Áp dụng Working Set đang bật</span>
-                    </label>
-                    <label class="pcop-check-label" title="Hiển thị câu trả lời từng chữ ngay khi AI đang xử lý, giúp giảm thời gian chờ đợi trên AI nội bộ.">
-                        <input type="checkbox" id="pcopQaStream" ${qa.useStreaming ? 'checked' : ''} ${qa.loading ? 'disabled' : ''}>
-                        <span>Hiển thị dần từng chữ (Streaming)</span>
-                    </label>
+    const evidencePaneHtml = `
+        <aside id="pcopQaEvidencePane" class="pcop-evidence-pane card" aria-label="${esc(trCop('evidencePaneTitle'))}">
+            <div class="pcop-evidence-header">
+                <div class="pcop-evidence-title">
+                    <i class="fa-solid fa-book-open" aria-hidden="true"></i>
+                    <span>${esc(trCop('evidencePaneTitle'))}</span>
                 </div>
-                <div class="pcop-action-btns">
-                    ${qa.streaming ? `
-                        <button type="button" id="pcopQaStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng tạo phản hồi ngay để giải phóng tài nguyên AI">
-                            <i class="fa-solid fa-stop" aria-hidden="true"></i> Dừng tạo
+                <div class="pcop-evidence-header-controls">
+                    <div id="pcopQaEvidenceTurnSlot" class="pcop-evidence-turn-slot">
+                        ${renderEvidenceTurnControlHtml(assistantTurns, selectedEvidenceTurn)}
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm pcop-evidence-collapse-btn" data-pcop-action="toggle-evidence-pane" title="${esc(trCop('evidenceCollapse'))}" aria-label="${esc(trCop('evidenceCollapse'))}">
+                        <i class="fa-solid fa-angles-left" aria-hidden="true"></i>
+                    </button>
+                </div>
+            </div>
+            <div id="pcopQaEvidenceTabsSlot">
+                ${selectedEvidenceCounts ? renderEvidenceTabsHtml(selectedEvidenceCounts, qa.evidenceTab) : ''}
+            </div>
+            <div id="pcopQaCitationsSlot" class="pcop-evidence-body"${selectedEvidenceId ? ` data-citations-turn-id="${esc(selectedEvidenceId)}"` : ''}>
+                ${renderQaEvidenceBodyHtml(selectedEvidenceTurn)}
+            </div>
+        </aside>
+    `;
+
+    const showEvidenceBtnHtml = `
+        <button type="button" id="pcopShowEvidenceBtn" class="btn btn-secondary btn-sm pcop-evidence-expand-btn${qa.evidenceCollapsed ? '' : ' is-collapsed-only'}" data-pcop-action="toggle-evidence-pane" title="${esc(trCop('evidenceExpand'))}">
+            <i class="fa-solid fa-book-open" aria-hidden="true"></i>
+            <span data-show-evidence-label>${esc(showEvidenceLabel)}</span>
+        </button>
+    `;
+
+    const threadHeaderHtml = hasThread
+        ? `
+            <div class="ges-chat-thread-header">
+                <div class="ges-chat-thread-title">
+                    <i class="fa-solid fa-comments" aria-hidden="true"></i>
+                    <span>${esc(trCop('threadHeading'))} · ${esc(trCop('threadTurnCount', { count: Math.max(1, pairCount) }))}</span>
+                </div>
+                <div class="ges-chat-thread-header-actions">
+                    ${showEvidenceBtnHtml}
+                    ${showQuickFinalize ? `
+                        <button type="button" class="btn btn-primary btn-sm" data-pcop-action="open-save-learning-latest">
+                            <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i> ${esc(trCop('finalizeToLearning'))}
                         </button>
                     ` : ''}
-                    <button type="button" id="pcopQaSubmitBtn" class="btn btn-primary" ${qa.loading ? 'disabled' : ''}>
-                        <i class="fa-solid ${qa.loading ? 'fa-spinner fa-spin' : 'fa-paper-plane'}" aria-hidden="true"></i>
-                        ${qa.streaming ? 'Đang trả lời...' : (qa.loading ? 'Đang phân tích...' : 'Phân tích & Trả lời')}
+                    <button type="button" class="btn btn-secondary btn-sm" data-pcop-action="new-thread">
+                        <i class="fa-solid fa-plus" aria-hidden="true"></i> ${esc(trCop('newConversation'))}
                     </button>
                 </div>
             </div>
+        `
+        : '';
 
-            ${qa.error ? `<div class="status-tag danger" style="margin-top:0.65rem;">${esc(qa.error)}</div>` : ''}
+    const threadBodyHtml = hasThread
+        ? `
+            <div class="ges-chat-thread-card card">
+                ${threadHeaderHtml}
+                <div id="pcopChatThread" class="ges-chat-thread" role="log" aria-live="polite" aria-label="${esc(trCop('threadHeading'))}">
+                    ${thread.map((turn) => {
+                        if (turn.role === 'user') return renderChatUserTurnHtml(turn);
+                        return renderChatAssistantTurnHtml(
+                            turn,
+                            Boolean(latestAssistant && turn.id === latestAssistant.id),
+                            {
+                                isSelectedEvidence: Boolean(selectedEvidenceId && turn.id === selectedEvidenceId),
+                                showSelectionCue
+                            }
+                        );
+                    }).join('')}
+                </div>
+            </div>
+        `
+        : '';
+
+    const emptyRestoreRowHtml = !hasThread && qa.evidenceCollapsed
+        ? `<div class="pcop-chat-restore-row">${showEvidenceBtnHtml}</div>`
+        : '';
+
+    return `
+        <div class="pcop-qa-split-layout${qa.evidenceCollapsed ? ' is-evidence-collapsed' : ''}">
+            ${evidencePaneHtml}
+            <section id="pcopQaChatPane" class="pcop-chat-pane" aria-label="${esc(trCop('threadHeading'))}">
+                ${emptyRestoreRowHtml}
+                ${threadBodyHtml}
+
+                <div class="card pcop-panel-card pcop-ask-card ges-chat-composer-card">
+                    ${!hasThread && !qa.loading ? `
+                        <div class="ges-starter-chips pcop-starter-chips" role="group" aria-label="${esc(trCop('starterAria'))}">
+                            ${STARTER_PROMPTS.map((starter, idx) => `
+                                <button type="button" class="pcop-prompt-chip ges-starter-chip" data-starter-prompt-idx="${idx}">
+                                    <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> ${esc(trCop(starter.labelKey))}
+                                </button>
+                            `).join('')}
+                        </div>
+                    ` : ''}
+
+                    <div class="form-group pcop-ask-field">
+                        <label for="pcopQaPrompt">${esc(trCop('chatPlaceholderTitle'))}</label>
+                        <textarea id="pcopQaPrompt" rows="3" placeholder="${esc(trCop('qaPlaceholder'))}">${esc(qa.prompt)}</textarea>
+                    </div>
+
+                    <div class="pcop-controls-row">
+                        <div class="pcop-checkboxes">
+                            <div class="pcop-source-depth-group">
+                                <label class="pcop-check-label">
+                                    <input type="checkbox" id="pcopQaIncludeSource" ${qa.includeSourceCode ? 'checked' : ''}>
+                                    <span>${esc(trCop('includeSourceLabel'))}</span>
+                                </label>
+                                <label class="pcop-code-depth-wrap${!qa.includeSourceCode ? ' is-disabled' : ''}" for="pcopQaCodeDepth">
+                                    <span class="pcop-code-depth-label">${esc(trCop('codeDepthLabel'))}</span>
+                                    <select id="pcopQaCodeDepth" class="pcop-code-depth-select" aria-label="${esc(trCop('codeDepthLabel'))}" ${(!qa.includeSourceCode || qa.loading) ? 'disabled' : ''}>
+                                        <option value="12" ${Number(qa.graphLimit) === 12 ? 'selected' : ''}>${esc(trCop('codeDepthCompact'))}</option>
+                                        <option value="24" ${Number(qa.graphLimit) === 24 ? 'selected' : ''}>${esc(trCop('codeDepthBalanced'))}</option>
+                                        <option value="40" ${Number(qa.graphLimit) === 40 ? 'selected' : ''}>${esc(trCop('codeDepthDeep'))}</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <label class="pcop-check-label">
+                                <input type="checkbox" id="pcopQaUseWs" ${qa.useWorkingSet ? 'checked' : ''}>
+                                <span>${esc(trCop('useWsLabel'))}</span>
+                            </label>
+                            <label class="pcop-check-label" title="Hiển thị câu trả lời từng chữ ngay khi AI đang xử lý, giúp giảm thời gian chờ đợi.">
+                                <input type="checkbox" id="pcopQaStream" ${qa.useStreaming ? 'checked' : ''} ${qa.loading ? 'disabled' : ''}>
+                                <span>${esc(trCop('streamLabel'))}</span>
+                            </label>
+                        </div>
+                        <div class="pcop-action-btns">
+                            ${qa.streaming ? `
+                                <button type="button" id="pcopQaStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng tạo phản hồi ngay để giải phóng tài nguyên AI">
+                                    <i class="fa-solid fa-stop" aria-hidden="true"></i> ${esc(trCop('stopGenerating'))}
+                                </button>
+                            ` : ''}
+                            <button type="button" id="pcopQaClearBtn" class="btn btn-secondary" ${(!hasThread && !qa.prompt.trim() && !qa.error) ? 'disabled' : ''}>
+                                <i class="fa-solid fa-eraser" aria-hidden="true"></i> ${esc(trCop('clearConversation'))}
+                            </button>
+                            <button type="button" id="pcopQaSubmitBtn" class="btn btn-primary" ${qa.loading ? 'disabled' : ''}>
+                                <i class="fa-solid ${qa.loading ? 'fa-spinner fa-spin' : 'fa-paper-plane'}" aria-hidden="true"></i>
+                                ${esc(qa.streaming ? trCop('sendingLabel') : (qa.loading ? trCop('analyzingLabel') : trCop('send')))}
+                            </button>
+                        </div>
+                    </div>
+
+                    ${qa.error ? `<div class="status-tag danger" style="margin-top:0.65rem;">${esc(qa.error)}</div>` : ''}
+                </div>
+            </section>
         </div>
-
-        ${res ? `
-            <div class="card pcop-answer-card">
-                <div class="pcop-answer-head">
-                    <div class="pcop-answer-badges" id="pcopQaAnswerBadges">
-                        ${renderAnswerBadgesHtml(res, { streaming: qa.streaming })}
-                    </div>
-                    <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyQaAnswerBtn">
-                        <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
-                    </button>
-                </div>
-                ${res.fallback_reason ? `
-                    <div class="ai-fallback-banner" role="status" style="margin-bottom:0.75rem;">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                        <span>Chuyển dự phòng sang Local RAG: ${esc(res.fallback_reason)}</span>
-                    </div>
-                ` : ''}
-                <div id="pcopQaMarkdownBody" class="markdown-body pcop-markdown-body${qa.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>
-                <div id="pcopQaFeedbackMount"></div>
-            </div>
-            <div id="pcopQaCitationsSlot">${renderCitationsHtml(res)}</div>
-        ` : ''}
     `;
 }
 
@@ -1899,7 +4354,7 @@ function renderTab2DocHtml() {
                     </label>
                     <label class="pcop-check-label">
                         <input type="checkbox" id="pcopDocUseWs" ${d.useWorkingSet ? 'checked' : ''}>
-                        <span>Áp dụng Working Set</span>
+                        <span>Chỉ dùng phạm vi tài liệu</span>
                     </label>
                     <label class="pcop-check-label" title="Hiển thị nội dung từng chữ ngay khi AI đang soạn thảo, giúp giảm thời gian chờ đợi trên AI nội bộ.">
                         <input type="checkbox" id="pcopDocStream" ${d.useStreaming ? 'checked' : ''} ${d.loading ? 'disabled' : ''}>
@@ -1961,41 +4416,56 @@ function renderTab2DocHtml() {
         </div>
 
         ${res ? `
-            <div class="card pcop-answer-card">
-                <div class="pcop-answer-head">
-                    <div class="pcop-answer-badges" id="pcopDocAnswerBadges">
-                        ${renderAnswerBadgesHtml(res, { streaming: d.streaming, docType: res.doc_type || d.templateKey })}
+            <div class="pcop-doc-result-split">
+                <aside class="pcop-evidence-pane card" aria-label="${esc(trCop('docEvidencePaneTitle'))}">
+                    <div class="pcop-evidence-header">
+                        <div class="pcop-evidence-title">
+                            <i class="fa-solid fa-book-open" aria-hidden="true"></i>
+                            <span>${esc(trCop('docEvidencePaneTitle'))}</span>
+                        </div>
                     </div>
-                    <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
-                        ${(!d.streaming && !d.loading && String(res.document || '').trim() && (res.stopped_by_user || res.truncated || d.error)) ? `
-                            <button type="button" class="btn btn-primary btn-sm" id="pcopContinueDocBtn" title="Tiếp tục sinh nối tiếp từ phần đã có">
-                                <i class="fa-solid fa-forward-step" aria-hidden="true"></i> Tiếp tục nối tiếp
-                            </button>
+                    <div id="pcopDocCitationsSlot" class="pcop-evidence-body">
+                        ${renderDocEvidenceBodyHtml(res, d.streaming)}
+                    </div>
+                </aside>
+                <div class="pcop-doc-output-pane">
+                    <div class="card pcop-answer-card">
+                        <div class="pcop-answer-head">
+                            <div class="pcop-answer-badges" id="pcopDocAnswerBadges">
+                                ${renderAnswerBadgesHtml(res, { streaming: d.streaming, docType: res.doc_type || d.templateKey })}
+                            </div>
+                            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+                                ${(!d.streaming && !d.loading && String(res.document || '').trim() && (res.stopped_by_user || res.truncated || d.error)) ? `
+                                    <button type="button" class="btn btn-primary btn-sm" id="pcopContinueDocBtn" title="Tiếp tục sinh nối tiếp từ phần đã có">
+                                        <i class="fa-solid fa-forward-step" aria-hidden="true"></i> Tiếp tục nối tiếp
+                                    </button>
+                                ` : ''}
+                                <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyDocMdBtn">
+                                    <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
+                                </button>
+                                ${savedDocKey ? `
+                                    <a href="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" class="btn btn-primary btn-sm" data-route="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" data-route-link>
+                                        <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Mở trong Document Hub
+                                    </a>
+                                ` : ''}
+                            </div>
+                        </div>
+                        ${res.fallback_reason ? `
+                            <div class="ai-fallback-banner" role="status" style="margin-bottom:0.75rem;">
+                                <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                                <span>Chuyển dự phòng sang Local RAG: ${esc(res.fallback_reason)}</span>
+                            </div>
                         ` : ''}
-                        <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyDocMdBtn">
-                            <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
-                        </button>
-                        ${savedDocKey ? `
-                            <a href="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" class="btn btn-primary btn-sm" data-route="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" data-route-link>
-                                <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Mở trong Document Hub
-                            </a>
+                        ${savedDoc ? `
+                            <div class="pcop-saved-banner">
+                                <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                                <span>Đã lưu thành công vào Document Hub: <code class="code-font">${esc(savedDocKey || 'document')}</code>${savedDocVer ? ` · phiên bản <strong>${esc(savedDocVer)}</strong>` : ''}.</span>
+                            </div>
                         ` : ''}
+                        <div id="pcopDocMarkdownBody" class="markdown-body pcop-markdown-body${d.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>
+                        <div id="pcopDocFeedbackMount"></div>
                     </div>
                 </div>
-                ${res.fallback_reason ? `
-                    <div class="ai-fallback-banner" role="status" style="margin-bottom:0.75rem;">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                        <span>Chuyển dự phòng sang Local RAG: ${esc(res.fallback_reason)}</span>
-                    </div>
-                ` : ''}
-                ${savedDoc ? `
-                    <div class="pcop-saved-banner">
-                        <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
-                        <span>Đã lưu thành công vào Document Hub: <code class="code-font">${esc(savedDocKey || 'document')}</code>${savedDocVer ? ` · phiên bản <strong>${esc(savedDocVer)}</strong>` : ''}.</span>
-                    </div>
-                ` : ''}
-                <div id="pcopDocMarkdownBody" class="markdown-body pcop-markdown-body${d.streaming ? ' is-streaming' : ''}">${PBWorkbench.renderSafeMarkdown(mdDisplay)}</div>
-                <div id="pcopDocFeedbackMount"></div>
             </div>
         ` : ''}
     `;
@@ -2036,7 +4506,7 @@ function renderTab3QcHtml() {
                     <div class="form-group">
                         <label for="pcopQcDocSelect">Tài liệu mục tiêu (doc_key)</label>
                         <select id="pcopQcDocSelect">
-                            <option value="">— Dùng tài liệu đã ghim / Working Set —</option>
+                            <option value="">— Dùng tài liệu đã ghim / Phạm vi tài liệu —</option>
                             ${docOptionsList.map(d => `<option value="${esc(d.doc_key)}"${qc.docKey === d.doc_key ? ' selected' : ''}>${esc(d.title)} (${esc(d.doc_key)})</option>`).join('')}
                         </select>
                     </div>
@@ -2091,7 +4561,7 @@ function renderTab3QcHtml() {
                     </label>
                     <label class="pcop-check-label">
                         <input type="checkbox" id="pcopQcUseWs" ${qc.useWorkingSet ? 'checked' : ''}>
-                        <span>Áp dụng Working Set</span>
+                        <span>Chỉ dùng phạm vi tài liệu</span>
                     </label>
                 </div>
                 <button type="button" id="pcopQcGenerateBtn" class="btn btn-primary" ${qc.loading ? 'disabled' : ''}>
@@ -2229,24 +4699,22 @@ function render() {
                     <div>
                         <h2 class="pcop-title">
                             <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true" style="color:var(--brand);"></i>
-                            Trợ lý Dự án — Workspace Copilot (Tài liệu + Source + QC)
+                            Trợ lý Dự án
                         </h2>
-                        <p class="description-text" style="margin:0.15rem 0 0;">
-                            Tìm kiếm hợp nhất, ghim đúng phiên bản tài liệu, phân tích mã nguồn và sinh testcase QC.
+                        <p class="pcop-header-subtitle">
+                            Hỏi đáp tài liệu, nghiệp vụ và mã nguồn dự án; soạn tài liệu hoặc testcase.
                         </p>
                     </div>
                     <div class="pcop-top-pills" id="pcopTopPillsSlot">
                         ${renderAiPillHtml()}
                         ${renderSilentRagPillHtml()}
                         ${renderWorkingSetPillHtml()}
-                        <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-                            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
-                        </a>
+                        ${renderAiSettingsLinkHtml()}
                     </div>
                 </div>
 
                 <form id="pcopUnifiedSearchForm" class="pcop-search-bar">
-                    <input type="search" id="pcopSearchInput" class="pcop-search-input-main" value="${esc(state.search.query)}" placeholder="Tìm nhanh tài liệu, phiên bản hoặc symbol trong source...">
+                    <input type="search" id="pcopSearchInput" class="pcop-search-input-main" value="${esc(state.search.query)}" placeholder="Tìm tài liệu, phiên bản hoặc mã nguồn dự án...">
                     <button type="button" id="pcopToggleSearchFiltersBtn" class="btn btn-secondary btn-sm pcop-filter-toggle-btn${hasSearchFilter ? ' has-active-filter' : ''}" aria-expanded="${state.search.filtersOpen ? 'true' : 'false'}" title="Mở rộng bộ lọc Source / Branch">
                         <i class="fa-solid fa-sliders" aria-hidden="true"></i>
                         <span>Source / Branch${hasSearchFilter ? ' •' : ''}</span>
@@ -2275,13 +4743,13 @@ function render() {
             <!-- 3 Focused Sub-Tabs -->
             <div class="pcop-subnav" role="tablist" aria-label="Chức năng Workspace Copilot">
                 <button type="button" role="tab" class="pcop-subnav-btn ${state.activeTab === 'qa' ? 'active' : ''}" aria-selected="${state.activeTab === 'qa'}" data-pcop-tab="qa">
-                    <i class="fa-solid fa-comments" aria-hidden="true"></i> Hỏi đáp &amp; Phân tích (Tài liệu + Source)
+                    <i class="fa-solid fa-comments" aria-hidden="true"></i> ${esc(trCop('tabQa'))}
                 </button>
                 <button type="button" role="tab" class="pcop-subnav-btn ${state.activeTab === 'doc' ? 'active' : ''}" aria-selected="${state.activeTab === 'doc'}" data-pcop-tab="doc">
-                    <i class="fa-solid fa-file-pen" aria-hidden="true"></i> Tạo Tài liệu PM / BA
+                    <i class="fa-solid fa-file-pen" aria-hidden="true"></i> ${esc(trCop('tabDoc'))}
                 </button>
                 <button type="button" role="tab" class="pcop-subnav-btn ${state.activeTab === 'qc' ? 'active' : ''}" aria-selected="${state.activeTab === 'qc'}" data-pcop-tab="qc">
-                    <i class="fa-solid fa-flask-vial" aria-hidden="true"></i> Tạo Testcase cho QC
+                    <i class="fa-solid fa-flask-vial" aria-hidden="true"></i> ${esc(trCop('tabQc'))}
                 </button>
             </div>
 
@@ -2294,8 +4762,254 @@ function render() {
     bindEvents();
 }
 
+async function handleChatActionClick(event) {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-pcop-action]') : null;
+    if (!btn || !rootEl || !rootEl.contains(btn)) return;
+    const action = btn.getAttribute('data-pcop-action');
+    const turnId = btn.getAttribute('data-turn-id') || '';
+
+    if (action === 'new-thread') {
+        event.preventDefault();
+        clearQaConversation();
+        return;
+    }
+    if (action === 'open-save-learning-latest') {
+        event.preventDefault();
+        const latest = getLatestCompletedAssistantTurn();
+        if (latest) openSaveLearningDialog(latest.id);
+        return;
+    }
+    if (action === 'open-save-learning') {
+        event.preventDefault();
+        openSaveLearningDialog(turnId);
+        return;
+    }
+    if (action === 'copy-turn') {
+        event.preventDefault();
+        const turn = findQaTurn(turnId);
+        if (!turn) return;
+        const ok = await copyText(String(turn.content || ''));
+        PBWorkbench.showToast(trCop(ok ? 'copySuccess' : 'copyFail'), ok ? 'success' : 'error', ok ? 2200 : 4000);
+        return;
+    }
+    if (action === 'edit-turn') {
+        event.preventDefault();
+        const turn = findQaTurn(turnId);
+        if (!turn || turn.role !== 'assistant' || turn.streaming) return;
+        state.qa.editingTurnId = turn.id;
+        state.qa.editingDraft = String(turn.content || '');
+        state.qa.rewritingTurnId = null;
+        render();
+        requestAnimationFrame(() => {
+            const ta = rootEl?.querySelector('.ges-chat-edit-area');
+            if (ta) {
+                ta.focus();
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+            }
+        });
+        return;
+    }
+    if (action === 'cancel-edit') {
+        event.preventDefault();
+        state.qa.editingTurnId = null;
+        state.qa.editingDraft = '';
+        render();
+        return;
+    }
+    if (action === 'save-edit') {
+        event.preventDefault();
+        const turn = findQaTurn(turnId);
+        if (!turn || turn.role !== 'assistant') return;
+        const ta = Array.from(rootEl?.querySelectorAll('.ges-chat-edit-area') || [])
+            .find((el) => el.getAttribute('data-edit-turn-id') === turn.id);
+        const nextText = String(ta ? ta.value : state.qa.editingDraft).trim();
+        if (!nextText) {
+            PBWorkbench.showToast(trCop('editEmptyWarn'), 'warning');
+            return;
+        }
+        if (nextText !== String(turn.content || '')) {
+            turn.versions.push(nextText);
+            turn.activeVersionIdx = turn.versions.length - 1;
+        }
+        turn.content = nextText;
+        turn.edited = true;
+        state.qa.editingTurnId = null;
+        state.qa.editingDraft = '';
+        syncLegacyQaResultFromThread();
+        saveQaThreadToStorage();
+        render();
+        PBWorkbench.showToast(trCop('editSavedToast'), 'success', 3200);
+        return;
+    }
+    if (action === 'toggle-rewrite') {
+        event.preventDefault();
+        const turn = findQaTurn(turnId);
+        if (!turn || turn.role !== 'assistant' || turn.streaming) return;
+        if (state.qa.rewritingTurnId === turn.id) {
+            state.qa.rewritingTurnId = null;
+            state.qa.rewriteInput = '';
+        } else {
+            state.qa.rewritingTurnId = turn.id;
+            state.qa.rewriteInput = '';
+            state.qa.editingTurnId = null;
+            state.qa.rewriteError = { ...state.qa.rewriteError, [turn.id]: '' };
+        }
+        render();
+        if (state.qa.rewritingTurnId === turn.id) {
+            requestAnimationFrame(() => {
+                const inp = Array.from(rootEl?.querySelectorAll('.ges-chat-rewrite-input') || [])
+                    .find((el) => el.getAttribute('data-rewrite-turn-id') === turn.id);
+                if (inp) inp.focus();
+            });
+        }
+        return;
+    }
+    if (action === 'rewrite-chip') {
+        event.preventDefault();
+        const chipText = btn.getAttribute('data-chip-text') || '';
+        if (!chipText) return;
+        state.qa.rewritingTurnId = turnId;
+        state.qa.rewriteInput = chipText;
+        const inp = Array.from(rootEl?.querySelectorAll('.ges-chat-rewrite-input') || [])
+            .find((el) => el.getAttribute('data-rewrite-turn-id') === turnId);
+        if (inp) {
+            inp.value = chipText;
+            inp.focus();
+        }
+        return;
+    }
+    if (action === 'submit-rewrite') {
+        event.preventDefault();
+        await runTurnRewrite(turnId);
+        return;
+    }
+    if (action === 'select-evidence-turn') {
+        event.preventDefault();
+        if (!turnId || !findQaTurn(turnId)) return;
+        state.qa.selectedEvidenceTurnId = turnId;
+        state.qa.evidenceCollapsed = false;
+        if (!syncQaEvidencePaneDom()) {
+            render();
+        }
+        if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 1079px)').matches) {
+            rootEl.querySelector('#pcopQaEvidencePane')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        return;
+    }
+    if (action === 'toggle-evidence-pane') {
+        event.preventDefault();
+        const isCompact = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 1079px)').matches;
+        if (isCompact && btn.id === 'pcopShowEvidenceBtn' && !state.qa.evidenceCollapsed) {
+            rootEl.querySelector('#pcopQaEvidencePane')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            return;
+        }
+        state.qa.evidenceCollapsed = !state.qa.evidenceCollapsed;
+        if (!syncQaEvidencePaneDom()) {
+            render();
+        }
+        return;
+    }
+    if (action === 'evidence-tab') {
+        event.preventDefault();
+        const nextTab = String(btn.getAttribute('data-evidence-tab') || 'all').trim();
+        state.qa.evidenceTab = (nextTab === 'docs' || nextTab === 'code') ? nextTab : 'all';
+        if (!syncQaEvidencePaneDom()) {
+            render();
+        }
+        return;
+    }
+    if (action === 'code-repo-filter') {
+        event.preventDefault();
+        if (!turnId) return;
+        const repoId = String(btn.getAttribute('data-repo-id') || '').trim();
+        const nextFilters = { ...(state.qa.codeRepoFilter || {}) };
+        if (repoId) {
+            nextFilters[turnId] = repoId;
+        } else {
+            delete nextFilters[turnId];
+        }
+        state.qa.codeRepoFilter = nextFilters;
+        if (!updateTurnCodeSymbolsPanelDom(turnId)) {
+            render();
+        }
+        return;
+    }
+    if (action === 'toggle-code-expand') {
+        event.preventDefault();
+        if (!turnId) return;
+        const nextExpanded = { ...(state.qa.expandedCodeTurns || {}) };
+        if (nextExpanded[turnId]) {
+            delete nextExpanded[turnId];
+        } else {
+            nextExpanded[turnId] = true;
+        }
+        state.qa.expandedCodeTurns = nextExpanded;
+        if (!updateTurnCodeSymbolsPanelDom(turnId)) {
+            render();
+        }
+        return;
+    }
+    if (action === 'prev-version' || action === 'next-version') {
+        event.preventDefault();
+        const turn = findQaTurn(turnId);
+        if (!turn || !Array.isArray(turn.versions) || turn.versions.length <= 1 || turn.streaming) return;
+        const delta = action === 'prev-version' ? -1 : 1;
+        const nextIdx = Math.max(0, Math.min(turn.versions.length - 1, (turn.activeVersionIdx || 0) + delta));
+        if (nextIdx === turn.activeVersionIdx) return;
+        turn.activeVersionIdx = nextIdx;
+        turn.content = turn.versions[nextIdx];
+        syncLegacyQaResultFromThread();
+        saveQaThreadToStorage();
+        render();
+    }
+}
+
+function handleChatInput(event) {
+    const target = event.target;
+    if (!target || !target.matches) return;
+    if (target.matches('.ges-chat-edit-area')) {
+        state.qa.editingDraft = target.value;
+    } else if (target.matches('.ges-chat-rewrite-input')) {
+        state.qa.rewriteInput = target.value;
+    }
+}
+
+function handleChatKeydown(event) {
+    const target = event.target;
+    if (!target || !target.matches) return;
+    if (target.matches('.ges-chat-rewrite-input') && event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        const turnId = target.getAttribute('data-rewrite-turn-id') || '';
+        if (turnId) runTurnRewrite(turnId);
+    }
+}
+
+function handleChatChange(event) {
+    const target = event.target;
+    if (!target || target.id !== 'pcopEvidenceTurnSelect') return;
+    const turnId = String(target.value || '').trim();
+    if (!turnId || !findQaTurn(turnId)) return;
+    state.qa.selectedEvidenceTurnId = turnId;
+    state.qa.evidenceCollapsed = false;
+    if (!syncQaEvidencePaneDom()) {
+        render();
+    }
+}
+
 function bindEvents() {
     if (!rootEl) return;
+
+    if (!citationDelegatedRoots.has(rootEl)) {
+        citationDelegatedRoots.add(rootEl);
+        rootEl.addEventListener('click', handleCitationActionClick);
+    }
+    if (!chatDelegatedRoots.has(rootEl)) {
+        chatDelegatedRoots.add(rootEl);
+        rootEl.addEventListener('click', handleChatActionClick);
+        rootEl.addEventListener('input', handleChatInput);
+        rootEl.addEventListener('keydown', handleChatKeydown);
+        rootEl.addEventListener('change', handleChatChange);
+    }
 
     // Top pills
     rootEl.querySelector('#pcopWorkingSetPill')?.addEventListener('click', openWorkingSetModal);
@@ -2415,24 +5129,47 @@ function bindEvents() {
                 runQaAnalysis();
             }
         });
-        rootEl.querySelector('#pcopQaIncludeSource')?.addEventListener('change', (e) => { state.qa.includeSourceCode = e.target.checked; });
+        rootEl.querySelector('#pcopQaIncludeSource')?.addEventListener('change', (e) => {
+            state.qa.includeSourceCode = e.target.checked;
+            const depthSel = rootEl.querySelector('#pcopQaCodeDepth');
+            if (depthSel) depthSel.disabled = !e.target.checked || state.qa.loading;
+            const depthWrap = rootEl.querySelector('.pcop-code-depth-wrap');
+            if (depthWrap) depthWrap.classList.toggle('is-disabled', !e.target.checked);
+        });
+        rootEl.querySelector('#pcopQaCodeDepth')?.addEventListener('change', (e) => {
+            const val = Number(e.target.value);
+            state.qa.graphLimit = [12, 24, 40].includes(val) ? val : 24;
+        });
         rootEl.querySelector('#pcopQaUseWs')?.addEventListener('change', (e) => { state.qa.useWorkingSet = e.target.checked; });
         rootEl.querySelector('#pcopQaStream')?.addEventListener('change', (e) => {
             state.qa.useStreaming = e.target.checked;
             state.qa.streamingOverridden = true;
         });
+        rootEl.querySelectorAll('[data-starter-prompt-idx]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const idx = Number(btn.getAttribute('data-starter-prompt-idx'));
+                const starter = STARTER_PROMPTS[idx];
+                if (!starter) return;
+                state.qa.prompt = trCop(starter.labelKey);
+                runQaAnalysis();
+            });
+        });
+        rootEl.querySelector('#pcopQaClearBtn')?.addEventListener('click', clearQaConversation);
         rootEl.querySelector('#pcopQaStopBtn')?.addEventListener('click', () => abortStream('qa'));
         rootEl.querySelector('#pcopQaSubmitBtn')?.addEventListener('click', runQaAnalysis);
         rootEl.querySelector('#pcopCopyQaAnswerBtn')?.addEventListener('click', async () => {
-            try {
-                await navigator.clipboard.writeText(String(state.qa.result?.results || state.qa.result?.answer || ''));
-                PBWorkbench.showToast('Đã sao chép câu trả lời Markdown.', 'success', 2200);
-            } catch (err) {
-                PBWorkbench.showToast(`Sao chép thất bại: ${err?.message || ''}`, 'error');
+            const latest = getLatestAssistantTurn();
+            const textToCopy = latest ? String(latest.content || '') : String(state.qa.result?.results || state.qa.result?.answer || '');
+            const ok = await copyText(textToCopy);
+            if (ok) {
+                PBWorkbench.showToast(trCop('copySuccess'), 'success', 2200);
+            } else {
+                PBWorkbench.showToast(trCop('copyFail'), 'error');
             }
         });
         const qaFbMount = rootEl.querySelector('#pcopQaFeedbackMount');
-        if (qaFbMount && state.qa.result && !state.qa.streaming) {
+        const latestTurn = getLatestCompletedAssistantTurn();
+        if (qaFbMount && latestTurn && !state.qa.streaming) {
             const firstPin = state.pinnedDocs[0];
             mountM8Feedback(qaFbMount, {
                 sourceSurface: 'pm_search',
@@ -2442,10 +5179,10 @@ function bindEvents() {
                 docKey: firstPin?.docKey || undefined,
                 docVersion: firstPin?.version && firstPin.version !== 'latest' ? firstPin.version : undefined,
                 queryText: state.qa.lastQuery,
-                aiAnswer: String(state.qa.result.results || state.qa.result.answer || ''),
-                providerUsed: state.qa.result.provider_used || '',
-                modelUsed: state.qa.result.model_used || '',
-                appliedLearnedRules: state.qa.result.applied_learned_rules || []
+                aiAnswer: String(latestTurn.content || ''),
+                providerUsed: latestTurn.providerUsed || '',
+                modelUsed: latestTurn.modelUsed || '',
+                appliedLearnedRules: latestTurn.appliedRules || []
             });
         }
     }
@@ -2484,11 +5221,11 @@ function bindEvents() {
             }
         });
         rootEl.querySelector('#pcopCopyDocMdBtn')?.addEventListener('click', async () => {
-            try {
-                await navigator.clipboard.writeText(String(state.doc.result?.document || ''));
+            const ok = await copyText(String(state.doc.result?.document || ''));
+            if (ok) {
                 PBWorkbench.showToast('Đã sao chép Markdown tài liệu.', 'success', 2200);
-            } catch (err) {
-                PBWorkbench.showToast(`Sao chép thất bại: ${err?.message || ''}`, 'error');
+            } else {
+                PBWorkbench.showToast('Sao chép thất bại: Clipboard không khả dụng', 'error');
             }
         });
         const docFbMount = rootEl.querySelector('#pcopDocFeedbackMount');
@@ -2633,6 +5370,7 @@ function ensureSubscribersBound() {
             state.docVersionsCache.clear();
             state.qc.uatCycles = [];
             state.qc.selectedCycleId = '';
+            loadQaThreadFromStorage(nextProj);
         }
 
         const tabEl = hostTabEl || document.getElementById('copilotTab');
@@ -2647,6 +5385,9 @@ function ensureSubscribersBound() {
     if (typeof window !== 'undefined') {
         window.addEventListener('pb:doc-scope-changed', () => {
             if (mounted) renderTopMetaOnly();
+        });
+        window.addEventListener('pb:locale-changed', () => {
+            if (rootEl) render();
         });
     }
 }
@@ -2663,6 +5404,9 @@ function applyContextSnapshot(ctxInput = null) {
         state.search.branchFilter = state.branch;
     }
     syncBranchOptionsFromHeader();
+    if (projChanged) {
+        loadQaThreadFromStorage(nextProj);
+    }
     return projChanged;
 }
 
@@ -2672,7 +5416,10 @@ export async function mount(container, ctx = {}) {
     if (!rootEl) return;
 
     ensureSubscribersBound();
-    applyContextSnapshot(ctx);
+    const projChanged = applyContextSnapshot(ctx);
+    if (!projChanged && state.qa.thread.length === 0) {
+        loadQaThreadFromStorage(state.projectId);
+    }
     mounted = true;
     render();
 }
