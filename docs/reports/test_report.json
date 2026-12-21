@@ -1,768 +1,144 @@
 {
-  "report_id": "TEST-REPORT-MULTI-DB-3TIER-05",
-  "generated_at": "2026-11-22T04:49:00Z",
-  "test_framework": "pytest-9.0.3",
-  "python_version": "3.14.4",
-  "platform": "darwin",
-  "command": "pytest -q",
-  "command_summary": "316 passed, 5 skipped, 115 warnings in 41.19s",
-  "summary": {
-    "total_tests": 321,
-    "passed": 316,
-    "failed": 0,
-    "skipped": 5,
-    "pass_rate_percentage": 100.0,
-    "duration_seconds": 41.19
-  },
-  "rtk_audit": {
-    "command": "rg -i '\\brtk\\b' --hidden -g '!.git' /Users/macbbook/SourceCodes/Project-Brain",
-    "matches": 0,
-    "status": "PASSED"
-  },
-  "ui_api_contract_check": {
-    "status": "ALIGNED",
-    "checked_endpoints": [
-      "GET /master/topology",
-      "GET /codegraph/projects"
-    ],
-    "checked_ui_functions": [
-      "fetchMergedTopology",
-      "renderTopologySummary",
-      "loadProjectsList",
-      "openNewBranchSchemaDialog",
-      "sanitizeProjectDbName",
-      "sanitizeBranchSchemaName",
-      "formatEpochTimestamp"
-    ],
-    "findings": [
-      "All structural JSON keys match 100% between master_topology.py and app.js (status, multi_db_enabled, backend_type, master_database.{descriptor,project_count,branch_schema_count}, projects[].{project_id,name,description,db_name,backend_type,root_branch,root_schema,branches[]}, branches[].{branch_name,schema_name,base_branch,is_root,has_graph_schema,has_doc_schema,node_count,doc_count,memory_count}).",
-      "Timestamp normalization resolved: app.js formatEpochTimestamp() detects epoch seconds vs epoch milliseconds (raw > 1e11) before constructing Date()."
+  "feature_id": "m8-v2-hindsight-self-learning",
+  "branch": "feat/m8-v2-hindsight-self-learning",
+  "timestamp": "2026-12-21T02:04:00Z",
+  "status": "PASSED",
+  "node_check_learning_hub_js": "PASSED",
+  "consecutive_runs": {
+    "runs_executed": 3,
+    "tests_per_run": 121,
+    "total_executions": 363,
+    "total_passed_executions": 363,
+    "total_failed_executions": 0,
+    "flaky_tests": 0,
+    "runs": [
+      { "run": 1, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 99.63 },
+      { "run": 2, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 45.57 },
+      { "run": 3, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 65.14 }
     ]
   },
-  "open_defects_escalated": [],
-  "contract_fixes_applied": [
-    {
-      "files": [
-        "src/projectbrain/core/tenant_manager.py",
-        "src/projectbrain/plugins/builtins/brain_consumer_plugins.py",
-        "src/projectbrain/server/static/app.js"
-      ],
-      "issue": "TASK-31E: Missing sqlite3.Row row_factory in _query_branch_counts, direct graph_plugin.create_store() bypassing MultiProjectGraphStore in ImpactTestDAGPlannerPlugin & OracleKnowledgeJudgePlugin, and epoch-ms multiplication by 1000 in app.js.",
-      "resolution": "Set gconn.row_factory = sqlite3.Row in tenant_manager.py; routed default SQLite/Postgres graph store resolution through get_graph_store() in brain_consumer_plugins.py while preserving custom graph plugins; added formatEpochTimestamp() in app.js."
-    },
-    {
-      "files": [
-        "src/projectbrain/server/routes/plugins_v3.py",
-        "src/projectbrain/ai/mcp.py"
-      ],
-      "issue": "Partial GraphStore sync in v3 ETL ingestion passed synced_files=[explicit_source_key], which dropped StateFlowGraphPlugin edges (source_file='state_flow') and subdirectory ETL outputs whose node/edge source_file was basename-normalized.",
-      "resolution": "Normalized StateFlowGraphPlugin delta source_file to effective_name and computed synced_files from the union of explicit_source_key and all node/edge source_file values present in the merged GraphDelta."
-    },
-    {
-      "files": [
-        "src/projectbrain/server/api.py",
-        "src/projectbrain/server/routes/plugins_v3.py",
-        "src/projectbrain/ai/mcp.py",
-        "src/projectbrain/plugins/registry.py",
-        "src/projectbrain/graphify_engine/store.py",
-        "src/projectbrain/plugins/builtins/cache_and_artifact_plugins.py",
-        "src/projectbrain/plugins/builtins/brain_consumer_plugins.py",
-        "tests/test_v3_security_remediation.py",
-        "tests/test_v3_plugin_integration.py"
-      ],
-      "issue": "Audit findings V3-SEC-01..V3-SEC-07 and HIGH-01..HIGH-03 covering plugin control-plane RBAC, reload/entrypoint confinement, secret redaction, MCP ETL path traversal, fail-closed webhook signatures, cross-project cache/artifact tenant isolation, Edge.metadata persistence, and ReDoS/ClickHouse hardening.",
-      "resolution": "Remediated across TASK-19A and TASK-19B and verified with 7 new security regression tests in tests/test_v3_security_remediation.py and 275/275 non-skipped tests passing across 28 suites."
-    }
-  ],
-  "per_suite_breakdown": {
-    "tests/test_acceptance_e2e.py": {
-      "total": 3,
-      "passed": 2,
-      "failed": 0,
-      "skipped": 1,
-      "description": "End-to-End Acceptance Tests across all 4 Hybrid Graphify pillars (PostgreSQL live test skipped without PG server)",
-      "tests": [
-        "test_e2e_remote_document_upload_and_server_push",
-        "test_e2e_partial_local_graphify_and_hybrid_diff_query",
-        "test_e2e_postgres_multi_schema_store_execution"
-      ]
-    },
-    "tests/test_audit_remediation.py": {
-      "total": 29,
-      "passed": 29,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Security, RBAC, SSRF, SimHash, Valkey, CrewAI, and SQLite GraphStore lifecycle remediation suite"
-    },
-    "tests/test_brain_consumer_plugins.py": {
-      "total": 9,
-      "passed": 9,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Layer 2 Brain Consumer (ImpactTestDAGPlannerPlugin, OracleKnowledgeJudgePlugin, RCATriageMemoryPlugin) & Layer 0 WebhookEventIngestPlugin tests",
-      "tests": [
-        "test_get_and_register_plugins",
-        "test_planner_blast_radius_preconditions_cache_and_toposort",
-        "test_planner_detects_cyclic_intent_dependencies",
-        "test_oracle_pass_when_criteria_transitions_and_power_ok",
-        "test_oracle_fail_on_uart_error_hardfault_power_and_http_5xx",
-        "test_oracle_inconclusive_on_empty_telemetry",
-        "test_rca_deterministic_hashing_dedup_ticket_linking",
-        "test_rca_fault_domain_classification_and_flaky_cache_invalidation",
-        "test_webhook_signature_verification_and_multi_source_normalization"
-      ]
-    },
-    "tests/test_branch_delta_and_doc_versioning.py": {
-      "total": 13,
-      "passed": 13,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Multi-level branch delta overlay, HSG branch inheritance, and pre-OCR document unit versioning tests"
-    },
-    "tests/test_branch_search.py": {
-      "total": 1,
-      "passed": 1,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_cache_and_artifact_plugins.py": {
-      "total": 7,
-      "passed": 7,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Verified UDCP Script Cache (SQLite/PG, Redis) & Synchronized Telemetry Artifact Store (Local SQLite, MinIO/ClickHouse) tests",
-      "tests": [
-        "test_plugin_exports_aliases_and_registration",
-        "test_sqlite_pg_store_lookup_and_upsert",
-        "test_sqlite_pg_auto_invalidation_and_self_heal",
-        "test_ansi_on_conflict_sql_with_db_wrapper",
-        "test_redis_script_cache_ttl_and_mock_client",
-        "test_local_sqlite_artifact_types_window_and_ttl_purge",
-        "test_minio_clickhouse_mock_http_and_offline_fallback"
-      ]
-    },
-    "tests/test_compat.py": {
-      "total": 9,
-      "passed": 9,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_doc_synthesizer.py": {
-      "total": 10,
-      "passed": 10,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Wiki synthesis, community markdown generation, DOCX/XLSX/PPTX export pipelines, and AST introspection"
-    },
-    "tests/test_etl_and_flow_plugins.py": {
-      "total": 9,
-      "passed": 9,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Canonical Legacy Testcase, Hardware Datasheet, OpenAPI 3.1, C++/Qt/ELF ETL, State/Screen Flow Graph, and LocalAIOCRParserPlugin tests",
-      "tests": [
-        "test_get_and_register_all_13_plugins",
-        "test_graphify_ast_and_multimodal_doc_wrappers",
-        "test_code_doc_linker_and_exporters_wrappers",
-        "test_legacy_testcase_csv_and_xlsx",
-        "test_legacy_testcase_testrail_json_and_xml",
-        "test_hardware_datasheet_etl",
-        "test_openapi31_etl_yaml_and_validation",
-        "test_cpp_embedded_source_qt_ui_and_linker",
-        "test_state_flow_graph_linking_and_version_diff"
-      ]
-    },
-    "tests/test_fallback_mcp.py": {
-      "total": 16,
-      "passed": 16,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_full_auth_system.py": {
-      "total": 9,
-      "passed": 9,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Full IAM Auth System: /auth/config, /auth/register, /auth/login (username/email/token), /auth/verify (Bearer & cookie), brute-force lockout & admin unlock, /auth/me, /auth/change-password, /auth/sessions, /auth/api-keys (privilege ceiling, project scope, revocation), admin governance/settings/audit-logs, and static /dashboard/ assets",
-      "tests": [
-        "test_public_auth_config_returns_policy_flags",
-        "test_self_service_register_success_cookie_hash_and_validations",
-        "test_login_all_modes_and_verify_bearer_and_cookie",
-        "test_bruteforce_lockout_and_admin_unlock",
-        "test_self_service_profile_and_change_password_lifecycle",
-        "test_session_listing_revocation_and_logout",
-        "test_personal_api_keys_ceiling_project_scope_and_revocation",
-        "test_admin_governance_settings_and_audit_logs",
-        "test_static_workbench_assets_integrity"
-      ]
-    },
-    "tests/test_gpu_cpu_and_local_ai.py": {
-      "total": 27,
-      "passed": 27,
-      "failed": 0,
-      "skipped": 0,
-      "description": "GPU/CPU ComputeDeviceManager, Local AI Vision/OCR, GraphGPUAccelerator, /graphify/hardware REST, projectbrain_hardware_status FastMCP & RBAC, hardware-status CLI, and strict GPU/MPS guards",
-      "tests": [
-        "TestComputeDeviceManager::test_detect_hardware_structure",
-        "TestComputeDeviceManager::test_resolve_device_cpu_and_gpu_fallback",
-        "TestComputeDeviceManager::test_smart_enable_mkldnn_by_architecture",
-        "TestComputeDeviceManager::test_probe_local_ai_endpoints_handles_unreachable_and_parses_models",
-        "TestOCRAndLocalVision::test_paddle_gpu_oom_falls_back_to_cpu_when_enabled",
-        "TestOCRAndLocalVision::test_ollama_adapter_vision_chat_formats_base64_images",
-        "TestOCRAndLocalVision::test_keyless_local_vision_parser_openai_compatible[vllm-http://localhost:8000/v1/chat/completions]",
-        "TestOCRAndLocalVision::test_keyless_local_vision_parser_openai_compatible[lmstudio-http://localhost:1234/v1/chat/completions]",
-        "TestOCRAndLocalVision::test_keyless_local_vision_parser_openai_compatible[llamacpp-http://localhost:8081/v1/chat/completions]",
-        "TestOCRAndLocalVision::test_hybrid_local_combines_fast_ocr_and_local_llm_refinement",
-        "TestOCRAndLocalVision::test_extract_batch_preserves_exact_order_under_out_of_order_delays",
-        "TestOCRAndLocalVision::test_docx_embedded_media_image_ocr_integration",
-        "TestOCRAndLocalVision::test_local_ai_ocr_parser_plugin_registration_and_execution",
-        "TestGraphAcceleratorAndSemanticLinking::test_resolve_compute_backend_modes_and_fallbacks",
-        "TestGraphAcceleratorAndSemanticLinking::test_cosine_similarity_topk_accuracy_and_gpu_oom_fallback",
-        "TestGraphAcceleratorAndSemanticLinking::test_embed_texts_tfidf_and_mocked_local_and_st_backends",
-        "TestGraphAcceleratorAndSemanticLinking::test_accelerated_pagerank_and_clustering_on_networkx_graph",
-        "TestGraphAcceleratorAndSemanticLinking::test_parallel_graphify_extractor_cache_and_semantic_edges",
-        "TestGraphAcceleratorAndSemanticLinking::test_code_doc_linker_accelerated_semantic_cross_links",
-        "TestGraphAcceleratorAndSemanticLinking::test_memory_embed_dispatch_supports_local_ai_and_local_gpu[vllm]",
-        "TestGraphAcceleratorAndSemanticLinking::test_memory_embed_dispatch_supports_local_ai_and_local_gpu[lmstudio]",
-        "TestGraphAcceleratorAndSemanticLinking::test_memory_embed_dispatch_supports_local_ai_and_local_gpu[llamacpp]",
-        "TestGraphAcceleratorAndSemanticLinking::test_memory_embed_dispatch_supports_local_ai_and_local_gpu[local_gpu]",
-        "TestHardwareStatusAndGPURemediation::test_graphify_hardware_rest_endpoint",
-        "TestHardwareStatusAndGPURemediation::test_mcp_projectbrain_hardware_status_and_rbac",
-        "TestHardwareStatusAndGPURemediation::test_cli_hardware_status_run_and_subprocess",
-        "TestHardwareStatusAndGPURemediation::test_gpu_strict_fallback_disabled_raises_and_mps_skips_sparse_coo"
-      ]
-    },
-    "tests/test_graphify_extractor.py": {
-      "total": 12,
-      "passed": 12,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Tree-sitter AST Extractor, SHA256 Caching, Leiden Clustering, Doc Pipeline"
-    },
-    "tests/test_graphify_integration.py": {
-      "total": 6,
-      "passed": 6,
-      "failed": 0,
-      "skipped": 0,
-      "description": "REST API Endpoints, FastMCP Tool Invocations, Vis.js Backward Compatibility, CLI Subcommands"
-    },
-    "tests/test_graphify_store.py": {
-      "total": 19,
-      "passed": 18,
-      "failed": 0,
-      "skipped": 1,
-      "description": "PostgreSQL Multi-Schema & SQLite Overlay GraphStore Core, O(Delta) Branch Diff, Atomic Promotion"
-    },
-    "tests/test_hybrid_resolver.py": {
-      "total": 16,
-      "passed": 16,
-      "failed": 0,
-      "skipped": 0,
-      "description": "3-Tier Hybrid KB Resolver, Tombstone Suppression, Traversal Algorithms"
-    },
-    "tests/test_kb_linker.py": {
-      "total": 11,
-      "passed": 11,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Hierarchical markdown chunking, symbol indexing, bidirectional code-doc linking, test verification, HSG cognitive memory, drift detection, and coverage"
-    },
-    "tests/test_kb_routes.py": {
-      "total": 9,
-      "passed": 9,
-      "failed": 0,
-      "skipped": 0,
-      "description": "FastAPI REST routes (/kb/build, /kb/trace, /kb/coverage, /kb/export), role-based auth, path traversal security, and FastMCP tool registrations"
-    },
-    "tests/test_live_project_kb.py": {
-      "total": 19,
-      "passed": 19,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Live end-to-end verification of Project-Brain Knowledge Base: artifacts, database integrity, coverage, and traceability"
-    },
-    "tests/test_mcp_auth.py": {
-      "total": 3,
-      "passed": 3,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_mcp_integration.py": {
-      "total": 1,
-      "passed": 1,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_memory_diff.py": {
-      "total": 1,
-      "passed": 1,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_minimax.py": {
-      "total": 27,
-      "passed": 24,
-      "failed": 0,
-      "skipped": 3
-    },
-    "tests/test_multi_db_and_branch_schema.py": {
-      "total": 5,
-      "passed": 5,
-      "failed": 0,
-      "skipped": 0,
-      "description": "3-Tier Multi-DB & Per-Branch Schema Isolation verification (Master DB -> Project DB pb_proj_* -> Branch Schema pb_root / pb_br_*, PG DDL mock, FastMCP & REST RBAC)",
-      "tests": [
-        "test_master_catalog_and_per_project_physical_databases",
-        "test_per_branch_schema_isolation_graphify_and_documents",
-        "test_branch_schema_drop_and_project_database_drop_lifecycle",
-        "test_postgres_ddl_create_database_schema_views_and_search_path",
-        "test_fastmcp_topology_tool_and_rest_rbac"
-      ]
-    },
-    "tests/test_multilingual_dedup.py": {
-      "total": 4,
-      "passed": 4,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_omnibus.py": {
-      "total": 3,
-      "passed": 3,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_plugin_kernel.py": {
-      "total": 12,
-      "passed": 12,
-      "failed": 0,
-      "skipped": 0,
-      "description": "PluginRegistry discovery (25 built-ins, directory, entrypoints), hot-reload, TOML config, and Graph/Vector backend plugins (SQLite, Neo4j, HSG, Qdrant)",
-      "tests": [
-        "test_discover_all_25_builtins_across_all_categories",
-        "test_default_registry_singleton_lifecycle",
-        "test_directory_discovery_manifest_and_reload_directory",
-        "test_discover_entrypoints_mock",
-        "test_per_project_overrides_persistence_and_health_report",
-        "test_load_config_file_toml",
-        "test_sqlite_overlay_graph_plugin_and_flow_query",
-        "test_neo4j_graph_plugin_memory_mode",
-        "test_neo4j_graph_plugin_mock_http_cypher_transport",
-        "test_hsg_memory_plugin_memory_mode",
-        "test_qdrant_vector_plugin_hybrid_bm25_dense_memory_mode",
-        "test_qdrant_vector_plugin_mock_http_rest"
-      ]
-    },
-    "tests/test_security_hardening.py": {
-      "total": 11,
-      "passed": 11,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Security Hardening and Remediation Verification Suite covering SEC-01..07 and CR-MED-01..02"
-    },
-    "tests/test_sync_autoinstall.py": {
-      "total": 5,
-      "passed": 5,
-      "failed": 0,
-      "skipped": 0
-    },
-    "tests/test_v3_plugin_integration.py": {
-      "total": 8,
-      "passed": 8,
-      "failed": 0,
-      "skipped": 0,
-      "description": "End-to-End v3 Plugin Microkernel REST (/plugins/*, /v3/*), RBAC, Closed-Loop Layer 0->1->2, FastMCP v3 Tools, CLI Subcommands, and Registry Delegation",
-      "tests": [
-        "test_plugins_rest_list_toggle_config_and_hot_reload",
-        "test_plugins_and_v3_path_traversal_and_read_only_rejected",
-        "test_plugins_and_v3_rest_auth_rbac_matrix",
-        "test_closed_loop_v3_layer0_to_layer2_lifecycle",
-        "test_fastmcp_v3_tools_rbac_and_execution",
-        "test_cli_v3_subcommands_via_subprocess",
-        "test_get_graph_store_delegates_to_neo4j_memory_plugin",
-        "test_unified_kb_builder_delegates_to_plugin_registry"
-      ]
-    },
-    "tests/test_v3_security_remediation.py": {
-      "total": 7,
-      "passed": 7,
-      "failed": 0,
-      "skipped": 0,
-      "description": "Security & RBAC Remediation Suite verifying V3-SEC-01..V3-SEC-07 and HIGH-01..HIGH-03",
-      "tests": [
-        "test_v3_sec_01_admin_only_plugin_control_plane_rest_and_mcp",
-        "test_v3_sec_01_reload_directory_restriction_and_manifest_entrypoint_rejected",
-        "test_v3_sec_02_secret_redaction_in_rest_and_mcp",
-        "test_v3_sec_03_mcp_ingest_etl_rejects_traversal_and_sensitive_paths",
-        "test_v3_sec_04_webhook_blocks_unverified_payload_project_downgrade",
-        "test_v3_sec_05_cross_project_script_cache_and_artifact_isolation",
-        "test_v3_sec_06_07_and_high_01_edge_metadata_roundtrip"
-      ]
+  "m8_v2_suite": {
+    "file": "tests/test_m8_v2_hindsight_self_learning.py",
+    "collected": 34,
+    "passed": 34,
+    "failed": 0,
+    "failed_tests": []
+  },
+  "stress_and_duplicates_suite": {
+    "file": "tests/test_m8_v2_stress_and_duplicates.py",
+    "collected": 9,
+    "passed": 9,
+    "failed": 0,
+    "failed_tests": [],
+    "bug_class_coverage": {
+      "BUG-01": { "test": "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint", "result": "PASSED" },
+      "BUG-02": { "test": "test_bug02_same_day_repeated_and_duplicate_learning_5_iterations", "result": "PASSED" },
+      "BUG-03": { "test": "test_bug03_no_duplicate_lr002_on_human_approval", "result": "PASSED" },
+      "BUG-04": { "test": "test_bug04_ends_lifecycle_pending_revoke_and_active_revalidation", "result": "PASSED" },
+      "BUG-05": { "test": "test_bug05_vietnamese_unicode_tokenization_simhash_and_rule_matching", "result": "PASSED" },
+      "BUG-06": { "test": "test_bug06_and_bug07_end_markers_false_positives_and_think_json_extraction", "result": "PASSED" },
+      "BUG-07": { "test": "test_bug06_and_bug07_end_markers_false_positives_and_think_json_extraction", "result": "PASSED" },
+      "BUG-08": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
+      "BUG-09": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
+      "L-01": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
+      "L-02": { "test": "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint", "result": "PASSED" },
+      "P1_P2": { "test": "test_p1_p2_custom_root_branch_non_main_tick_atomic_upsert_subsource_and_subject_filter", "result": "PASSED" },
+      "E2E_LIFESPAN_MCP_DOCGEN": { "test": "test_e2e_live_app_lifespan_multi_iteration_mcp_parity_and_doc_gen_metadata", "result": "PASSED" }
     }
   },
-  "acceptance_criteria_verification": {
-    "AC-01": {
-      "title": "Graphify Engine AST Extraction",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_python_ast_extraction",
-        "tests/test_graphify_extractor.py::test_typescript_ast_extraction"
-      ],
-      "evidence": "Tree-sitter extraction across Python, TypeScript, and Go produces AST nodes and call/import edges with confidence EXTRACTED (1.0) without LLM dependencies."
+  "regression_suites": {
+    "total_suites": 12,
+    "total_collected": 78,
+    "total_passed": 78,
+    "total_failed": 0,
+    "suites": [
+      { "file": "tests/test_ges_role_mcp_binding.py", "passed": 5, "failed": 0 },
+      { "file": "tests/test_ges_role_catalog.py", "passed": 5, "failed": 0 },
+      { "file": "tests/test_learning_engine.py", "passed": 11, "failed": 0 },
+      { "file": "tests/test_learning_routes.py", "passed": 3, "failed": 0 },
+      { "file": "tests/test_hsg_doc_scope_filter.py", "passed": 5, "failed": 0 },
+      { "file": "tests/test_client_kit.py", "passed": 7, "failed": 0 },
+      { "file": "tests/test_brain_consumer_plugins.py", "passed": 9, "failed": 0 },
+      { "file": "tests/test_security_hardening.py", "passed": 11, "failed": 0 },
+      { "file": "tests/test_security_dms_v2.py", "passed": 6, "failed": 0 },
+      { "file": "tests/test_v3_security_remediation.py", "passed": 7, "failed": 0 },
+      { "file": "tests/test_multi_db_and_branch_schema.py", "passed": 5, "failed": 0 },
+      { "file": "tests/test_multilingual_dedup.py", "passed": 4, "failed": 0 }
+    ]
+  },
+  "total_collected": 121,
+  "total_passed": 121,
+  "total_failed": 0,
+  "pre_existing_failures": [
+    {
+      "file": "tests/test_security_iam_v31.py",
+      "note": "Known pre-M8v2 baseline failure on develop-ges (not in Section 4.3 M8 v2 regression set)"
     },
-    "AC-02": {
-      "title": "Incremental SHA256 Caching",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_sha256_cache_hits_and_frontmatter"
-      ],
-      "evidence": "Workspace re-run achieves 100% cache hits. Stripping YAML frontmatter prevents AST invalidation when metadata alone changes."
-    },
-    "AC-03": {
-      "title": "Multimodal Document Extraction",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_document_graph_extraction",
-        "tests/test_graphify_extractor.py::test_doc_pipeline_process_file_markdown_and_csv",
-        "tests/test_acceptance_e2e.py::test_e2e_remote_document_upload_and_server_push"
-      ],
-      "evidence": "DOCX, XLSX, Markdown, and PDF ingestion produces document nodes (file_type='document'), section hierarchies, tables, and rationale_for/cites edges."
-    },
-    "AC-04": {
-      "title": "Leiden Community Partitioning",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_clustering_and_god_nodes",
-        "tests/test_hybrid_resolver.py::test_get_god_nodes_and_community"
-      ],
-      "evidence": "NetworkX Leiden community detection clusters entities deterministically, splits oversized clusters (>25% total nodes), and isolates centrality god nodes."
-    },
-    "AC-05": {
-      "title": "MCP Document Upload Tool",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_integration.py::test_sources_push_processed_and_upload",
-        "tests/test_acceptance_e2e.py::test_e2e_remote_document_upload_and_server_push"
-      ],
-      "evidence": "Invoking projectbrain_upload_document in PB_MODE='remote' processes documents locally and streams JSON payloads to POST /sources/push-processed on the server."
-    },
-    "AC-06": {
-      "title": "63-Byte PostgreSQL Schema Isolation",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_sanitize_branch_schema_name_long_branch",
-        "tests/test_acceptance_e2e.py::test_e2e_postgres_multi_schema_store_execution"
-      ],
-      "evidence": "Sanitization formula pb_br_{proj[:16]}_{branch[:28]}_{hash8} guarantees collision-resistant PostgreSQL schema names <= 63 bytes conforming to ^[a-z_][a-z0-9_]{0,62}$."
-    },
-    "AC-07": {
-      "title": "SQL Injection Resistance",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_sanitize_branch_schema_name_sqli_resilience",
-        "tests/test_acceptance_e2e.py::test_e2e_postgres_multi_schema_store_execution"
-      ],
-      "evidence": "Branch names containing quotes and SQL statements are sanitized and interpolated exclusively through psycopg2.sql.Identifier."
-    },
-    "AC-08": {
-      "title": "O(Delta) Branch-to-Root Diff",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_diff_branch_vs_root",
-        "tests/test_graphify_integration.py::test_graphify_rest_endpoints_lifecycle"
-      ],
-      "evidence": "Branch diffing inspects solely overlay tables without full table scans of canonical root."
-    },
-    "AC-09": {
-      "title": "Branch-to-Branch Partial Diff",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_diff_branches_two_feature_branches",
-        "tests/test_graphify_store.py::test_diff_branches_with_root_as_base_or_target",
-        "tests/test_acceptance_e2e.py::test_e2e_postgres_multi_schema_store_execution"
-      ],
-      "evidence": "Diffing branch A against branch B evaluates O(Delta_A union Delta_B) mutations, isolating added, modified, and deleted entities between overlays."
-    },
-    "AC-10": {
-      "title": "Atomic Branch Promotion",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_promote_branch_to_root",
-        "tests/test_graphify_integration.py::test_graphify_rest_endpoints_lifecycle",
-        "tests/test_acceptance_e2e.py::test_e2e_postgres_multi_schema_store_execution"
-      ],
-      "evidence": "promote_branch_to_root executes within a single transaction: applies tombstones, upserts root records, drops branch schema CASCADE, and cleans registry."
-    },
-    "AC-11": {
-      "title": "SQLite Overlay Fallback",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py",
-        "tests/test_acceptance_e2e.py"
-      ],
-      "evidence": "SqliteOverlayGraphStore emulates PostgreSQL schema overlay views via CTEs and prefixed tables offline."
-    },
-    "AC-12": {
-      "title": "Local Partial Graphify Run",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_partial_scoped_paths_extraction",
-        "tests/test_acceptance_e2e.py::test_e2e_partial_local_graphify_and_hybrid_diff_query"
-      ],
-      "evidence": "projectbrain_sync_graphify with scoped_paths and local_only=True generates .projectbrain/local_graph/partial_graph.json."
-    },
-    "AC-13": {
-      "title": "3-Tier Hybrid KB Resolution",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_hybrid_resolver.py::test_3_tier_precedence",
-        "tests/test_acceptance_e2e.py::test_e2e_partial_local_graphify_and_hybrid_diff_query"
-      ],
-      "evidence": "projectbrain_hybrid_query resolves entities with strict precedence: local working overlay > server branch schema > canonical root schema."
-    },
-    "AC-14": {
-      "title": "Tombstone Suppression",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_hybrid_resolver.py::test_tombstone_suppression",
-        "tests/test_graphify_store.py::test_resolved_subgraph_tombstone_suppression"
-      ],
-      "evidence": "Entities marked in node_tombstones or edge_tombstones are suppressed from resolved views and hybrid traversals."
-    },
-    "AC-15": {
-      "title": "Web Dashboard Vis.js Compatibility",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_store.py::test_to_legacy_visjs_formatting",
-        "tests/test_graphify_integration.py::test_legacy_codegraph_routes_over_graphify"
-      ],
-      "evidence": "Legacy endpoint /codegraph/data translates Graphify structures into Vis.js {nodes, edges} payloads."
-    },
-    "AC-KB-01": {
-      "title": "Multi-Format Unified Document Ingestion & Chunking",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_kb_linker.py::test_chunk_markdown_document_hierarchical_breadcrumbs",
-        "tests/test_kb_linker.py::test_chunk_markdown_document_preserves_code_fences_and_tables",
-        "tests/test_kb_linker.py::test_chunk_markdown_document_idempotency_and_subchunking",
-        "tests/test_graphify_extractor.py::test_doc_pipeline_process_file_markdown_and_csv"
-      ],
-      "evidence": "DocumentPipeline and CodeDocLinker chunk Markdown, DOCX, XLSX, PPTX, PDF, and CSV preserving hierarchical heading breadcrumbs and code fences."
-    },
-    "AC-KB-02": {
-      "title": "Grounded AST Community Wiki Generation",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_doc_synthesizer.py::test_synthesize_wiki_creates_all_files",
-        "tests/test_doc_synthesizer.py::test_ast_introspector_on_workspace",
-        "tests/test_live_project_kb.py::test_live_kb_wiki_pages_structure"
-      ],
-      "evidence": "ProjectDocSynthesizer generates grounded wiki pages including index.md, architecture_overview.md, api_and_mcp_reference.md, database_and_schemas.md, and Leiden community breakdowns."
-    },
-    "AC-KB-03": {
-      "title": "Topological Graph Structural & Health Analysis",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_graphify_extractor.py::test_clustering_and_god_nodes",
-        "tests/test_live_project_kb.py::test_live_kb_artifacts_exist_and_non_empty"
-      ],
-      "evidence": "GRAPH_REPORT.md provides deterministic architectural health analysis isolating God nodes, degree distributions, and bridge components."
-    },
-    "AC-KB-04": {
-      "title": "Multi-Sheet Excel Traceability Matrix Export",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_doc_synthesizer.py::test_export_xlsx_with_linker_index",
-        "tests/test_live_project_kb.py::test_live_kb_office_artifacts_integrity"
-      ],
-      "evidence": "ProjectBrain_Traceability_Matrix.xlsx exports 4 sheets: Code_To_Doc_Links, Doc_Chunks_Inventory, API_And_MCP_Endpoints, and Coverage_And_Gaps."
-    },
-    "AC-KB-05": {
-      "title": "Architectural Word Specification Generation",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_doc_synthesizer.py::test_export_docx_specification",
-        "tests/test_live_project_kb.py::test_live_kb_office_artifacts_integrity"
-      ],
-      "evidence": "ProjectBrain_Architecture_Spec.docx exports formatted executive summaries, repository metric tables, subsystem architectures, and API catalog."
-    },
-    "AC-KB-06": {
-      "title": "Executive PowerPoint Architecture Presentation",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_doc_synthesizer.py::test_export_pptx_architecture_deck",
-        "tests/test_live_project_kb.py::test_live_kb_office_artifacts_integrity"
-      ],
-      "evidence": "ProjectBrain_Architecture_Deck.pptx produces an executive deck covering system topology, Leiden modularity, God nodes, API/MCP tools, cognitive memory, and verification metrics."
-    },
-    "AC-KB-07": {
-      "title": "Bidirectional Code-to-Doc-to-Test Cross-Linkage",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_kb_linker.py::test_bidirectional_code_doc_linking",
-        "tests/test_kb_linker.py::test_link_tests_to_code_and_requirements",
-        "tests/test_live_project_kb.py::test_live_kb_trace_architectural_symbols[PostgresSchemaGraphStore]"
-      ],
-      "evidence": "CodeDocLinker establishes bidirectional cross-domain edges across documents_symbol, documented_in, specifies_endpoint, verifies_symbol, and conceptually_related_to relations."
-    },
-    "AC-KB-08": {
-      "title": "Cross-Domain Code-Doc Drift Detection",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_kb_linker.py::test_code_doc_drift_detection"
-      ],
-      "evidence": "CodeDocDrift engine detects source files modified more recently than linked docs, removed symbols lingering in documentation, and stale signature references."
-    },
-    "AC-KB-09": {
-      "title": "Unified Traceability & Cross-Domain Query (kb-trace)",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_kb_linker.py::test_trace_code_and_docs",
-        "tests/test_kb_routes.py::test_get_kb_trace",
-        "tests/test_live_project_kb.py::test_live_kb_trace_architectural_symbols[UnifiedKBBuilder]",
-        "tests/test_live_project_kb.py::test_live_kb_trace_endpoints_and_mcp_tools[/graphify/sync]"
-      ],
-      "evidence": "UnifiedKBBuilder.trace_code_and_docs and CLI kb-trace retrieve a unified composite view linking code AST nodes, doc chunks, test suites, callers, callees, and drift alerts."
-    },
-    "AC-KB-10": {
-      "title": "Live End-to-End Knowledge Base Coverage & Verification",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_live_project_kb.py::test_live_kb_coverage_thresholds",
-        "tests/test_live_project_kb.py::test_live_kb_sqlite_database_state"
-      ],
-      "evidence": "Full live KB verification passes all artifact, SQLite state, coverage threshold, and traceability assertions."
-    },
-    "AC-PLG-01": {
-      "title": "Plugin Microkernel & Multi-Source Discovery",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_plugin_kernel.py::test_discover_all_25_builtins_across_all_categories",
-        "tests/test_plugin_kernel.py::test_directory_discovery_manifest_and_reload_directory",
-        "tests/test_plugin_kernel.py::test_discover_entrypoints_mock",
-        "tests/test_plugin_kernel.py::test_per_project_overrides_persistence_and_health_report",
-        "tests/test_plugin_kernel.py::test_load_config_file_toml",
-        "tests/test_v3_plugin_integration.py::test_plugins_rest_list_toggle_config_and_hot_reload"
-      ],
-      "evidence": "PluginRegistry discovers all 25 built-in plugins across 9 categories, external plugin.json/plugin.py directories, and Python entry_points; supports priority resolution, per-project enable/disable/config, health_report(), and hot reload_directory()."
-    },
-    "AC-PLG-02": {
-      "title": "Zero-Regression Backward Compatibility",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_v3_plugin_integration.py::test_get_graph_store_delegates_to_neo4j_memory_plugin",
-        "tests/test_v3_plugin_integration.py::test_unified_kb_builder_delegates_to_plugin_registry",
-        "tests/test_graphify_store.py",
-        "tests/test_kb_linker.py"
-      ],
-      "evidence": "Full pytest regression passes (268 passed, 5 skipped, 0 failed) with all existing baseline tests intact; get_graph_store() and UnifiedKBBuilder delegate cleanly to PluginRegistry."
-    },
-    "AC-PLG-03": {
-      "title": "Pluggable Graph & Vector Backends",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_plugin_kernel.py::test_sqlite_overlay_graph_plugin_and_flow_query",
-        "tests/test_plugin_kernel.py::test_neo4j_graph_plugin_memory_mode",
-        "tests/test_plugin_kernel.py::test_neo4j_graph_plugin_mock_http_cypher_transport",
-        "tests/test_plugin_kernel.py::test_hsg_memory_plugin_memory_mode",
-        "tests/test_plugin_kernel.py::test_qdrant_vector_plugin_hybrid_bm25_dense_memory_mode",
-        "tests/test_plugin_kernel.py::test_qdrant_vector_plugin_mock_http_rest",
-        "tests/test_v3_plugin_integration.py::test_get_graph_store_delegates_to_neo4j_memory_plugin"
-      ],
-      "evidence": "GraphBackendPlugin (sqlite_overlay, postgres_schema, neo4j) and VectorBackendPlugin (hsg_memory, qdrant hybrid BM25+Dense) pass offline in memory mode and via mockable httpx transports."
-    },
-    "AC-PLG-04": {
-      "title": "Legacy Testcase Canonical ETL",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_etl_and_flow_plugins.py::test_legacy_testcase_csv_and_xlsx",
-        "tests/test_etl_and_flow_plugins.py::test_legacy_testcase_testrail_json_and_xml",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "etl.legacy_testcase parses CSV, .xlsx, TestRail JSON, and TestRail XML into Device-Independent Canonical Test Intent JSON with preconditions, steps, oracle assertions, priority, and target_platforms."
-    },
-    "AC-PLG-05": {
-      "title": "Hardware Datasheet, OpenAPI & C++/Qt/ELF ETL",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_etl_and_flow_plugins.py::test_hardware_datasheet_etl",
-        "tests/test_etl_and_flow_plugins.py::test_openapi31_etl_yaml_and_validation",
-        "tests/test_etl_and_flow_plugins.py::test_cpp_embedded_source_qt_ui_and_linker",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "etl.hardware_datasheet, etl.openapi31, and etl.cpp_embedded extract UART/AT/HardFault error rules, OpenAPI 3.1 endpoints/HTTP rules, C++/Qt signals & slots, and .ld/.map memory regions into GraphDelta nodes/edges."
-    },
-    "AC-PLG-06": {
-      "title": "State/Screen Flow Graph & version_tag",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_etl_and_flow_plugins.py::test_state_flow_graph_linking_and_version_diff",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "linker.state_flow constructs STATE_NODE, SCREEN_NODE, and TRANSITION_EDGE graphs scoped by version_tag (e.g., fw-v1.2) and diffs releases via diff_flow_versions; GET /v3/flow-graph queries by version_tag."
-    },
-    "AC-PLG-07": {
-      "title": "Verified UDCP Script Cache & Auto-Invalidation",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_cache_and_artifact_plugins.py::test_sqlite_pg_store_lookup_and_upsert",
-        "tests/test_cache_and_artifact_plugins.py::test_sqlite_pg_auto_invalidation_and_self_heal",
-        "tests/test_cache_and_artifact_plugins.py::test_redis_script_cache_ttl_and_mock_client",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "ScriptCachePlugin (cache.sqlite_pg, cache.redis) stores UDCP commands, screen_hash, UI fingerprints, and self-heal history; auto-invalidates when fallback_rate > threshold after min_samples."
-    },
-    "AC-PLG-08": {
-      "title": "Synchronized Telemetry & Evidence Index",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_cache_and_artifact_plugins.py::test_local_sqlite_artifact_types_window_and_ttl_purge",
-        "tests/test_cache_and_artifact_plugins.py::test_minio_clickhouse_mock_http_and_offline_fallback",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "ArtifactStorePlugin (artifacts.local_sqlite, artifacts.minio_clickhouse) indexes all 8 evidence types by (run_id, step_id, ntp_timestamp_ms), aligns evidence windows with video_offset_ms, and purges expired TTL rows."
-    },
-    "AC-PLG-09": {
-      "title": "Impact & Multi-Device Test DAG Planner",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_brain_consumer_plugins.py::test_planner_blast_radius_preconditions_cache_and_toposort",
-        "tests/test_brain_consumer_plugins.py::test_planner_detects_cyclic_intent_dependencies",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "brain.planner computes AST + Flow Graph blast radius, injects flash_firmware/install_app/power_cycle precondition nodes, binds cached UDCP scripts, and emits an acyclic Kahn-sorted test DAG."
-    },
-    "AC-PLG-10": {
-      "title": "AI Test Oracle Criteria & Error Rule Judge",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_brain_consumer_plugins.py::test_oracle_pass_when_criteria_transitions_and_power_ok",
-        "tests/test_brain_consumer_plugins.py::test_oracle_fail_on_uart_error_hardfault_power_and_http_5xx",
-        "tests/test_brain_consumer_plugins.py::test_oracle_inconclusive_on_empty_telemetry",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "brain.oracle retrieves SRS criteria, state transitions, UART/AT/HTTP error rules, and power budgets to emit deterministic PASS/FAIL/INCONCLUSIVE verdicts with violated rule references."
-    },
-    "AC-PLG-11": {
-      "title": "RCA Triage, Deduplication & Self-Heal Loop",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_brain_consumer_plugins.py::test_rca_deterministic_hashing_dedup_ticket_linking",
-        "tests/test_brain_consumer_plugins.py::test_rca_fault_domain_classification_and_flaky_cache_invalidation",
-        "tests/test_v3_plugin_integration.py::test_closed_loop_v3_layer0_to_layer2_lifecycle"
-      ],
-      "evidence": "brain.rca normalizes Crashpad/HardFault/UART/HTTP stacktraces into deterministic signature_hash values, deduplicates incidents (occurrence_count == 2), merges Jira/Linear ticket refs, classifies fault_domain, and invalidates FlakyScript cache entries."
-    },
-    "AC-PLG-12": {
-      "title": "REST API, RBAC, FastMCP & CLI Exposure",
-      "status": "VERIFIED",
-      "test_mapping": [
-        "tests/test_v3_plugin_integration.py::test_plugins_rest_list_toggle_config_and_hot_reload",
-        "tests/test_v3_plugin_integration.py::test_plugins_and_v3_path_traversal_and_read_only_rejected",
-        "tests/test_v3_plugin_integration.py::test_plugins_and_v3_rest_auth_rbac_matrix",
-        "tests/test_v3_plugin_integration.py::test_fastmcp_v3_tools_rbac_and_execution",
-        "tests/test_v3_plugin_integration.py::test_cli_v3_subcommands_via_subprocess"
-      ],
-      "evidence": "Exposes /plugins/* and /v3/* REST endpoints with PB_REQUIRE_REST_AUTH RBAC (401/403/200), PB_READ_ONLY enforcement, and _validate_safe_path traversal 400 rejection; registers all 10 FastMCP v3 tools with _is_write_tool & SSEFilter reader blocking; verifies plugins and v3-* CLI subcommands via subprocess."
+    {
+      "file": "tests/test_ges_airgap_dlp_audit.py",
+      "note": "Known pre-M8v2 baseline failure on develop-ges (not in Section 4.3 M8 v2 regression set)"
     }
-  }
+  ],
+  "ac_coverage": {
+    "AC-M8V2-01": { "test": "test_ac01_rag_chat_records_metadata_only_episode", "result": "PASSED" },
+    "AC-M8V2-02": { "test": "test_ac02_fallback_reason_redacted_in_episode", "result": "PASSED" },
+    "AC-M8V2-03": { "test": "test_ac03_quarantine_hides_memory_without_delete", "result": "PASSED" },
+    "AC-M8V2-04": { "test": "test_ac04_restore_quarantined_memory_reverses_state", "result": "PASSED" },
+    "AC-M8V2-05": { "test": "test_ac05_decay_honors_negative_feedback_score", "result": "PASSED" },
+    "AC-M8V2-06": { "test": "test_ac06_strip_memory_echo_blocks", "result": "PASSED" },
+    "AC-M8V2-07": { "test": "test_ac07_observer_captures_submit_feedback_and_resets", "result": "PASSED" },
+    "AC-M8V2-08": { "test": "test_ac08_oracle_and_rca_emit_verified_mistake_signals", "result": "PASSED" },
+    "AC-M8V2-09": { "test": "test_ac09_learning_ingest_report_maps_to_mcp_tool", "result": "PASSED" },
+    "AC-M8V2-10": { "test": "test_ac10_client_kit_ingest_fails_closed_401", "result": "PASSED" },
+    "AC-M8V2-11": { "test": "test_ac11_portal_client_denied_report_ingest_403", "result": "PASSED" },
+    "AC-M8V2-12": { "test": "test_ac12_consolidator_deterministic_repeats_merge", "result": "PASSED" },
+    "AC-M8V2-13": { "test": "test_ac13_backfill_chronology_guard_preserves_newer_state", "result": "PASSED" },
+    "AC-M8V2-14": { "test": "test_ac14_newer_ends_quarantines_obsolete_source_memories", "result": "PASSED" },
+    "AC-M8V2-15": { "test": "test_ac15_auto_proposed_pending_rule_two_person_gate", "result": "PASSED" },
+    "AC-M8V2-16": { "test": "test_ac16_critical_verified_fact_bypasses_proof_threshold", "result": "PASSED" },
+    "AC-M8V2-17": { "test": "test_ac17_visibility_lattice_internal_wins", "result": "PASSED" },
+    "AC-M8V2-18": { "test": "test_ac18_llm_attribution_system_learner_and_busy_skip", "result": "PASSED" },
+    "AC-M8V2-19": { "test": "test_ac19_delta_ops_preserve_unrelated_blocks", "result": "PASSED" },
+    "AC-M8V2-20": { "test": "test_ac20_partition_retracted_removes_ended_claim_block", "result": "PASSED" },
+    "AC-M8V2-21": { "test": "test_ac21_pitfalls_rest_and_mcp_portal_isolation", "result": "PASSED" },
+    "AC-M8V2-22": { "test": "test_ac22_mcp_report_mistake_records_mcp_tool", "result": "PASSED" },
+    "AC-M8V2-23": { "test": "test_ac23_learning_hub_js_tabs_and_escaping", "result": "PASSED" },
+    "AC-M8V2-24": { "test": "test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "result": "PASSED" }
+  },
+  "invariant_coverage": {
+    "INV-01": { "tests": ["test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "test_inv01_fresh_and_upgraded_tenant_db_schema"], "result": "PASSED" },
+    "INV-02": { "tests": ["test_inv02_multi_tenant_project_isolation", "test_inv01_fresh_and_upgraded_tenant_db_schema", "test_p1_p2_custom_root_branch_non_main_tick_atomic_upsert_subsource_and_subject_filter"], "result": "PASSED" },
+    "INV-03": { "tests": ["test_ac12_consolidator_deterministic_repeats_merge"], "result": "PASSED" },
+    "INV-04": { "tests": ["test_ac11_portal_client_denied_report_ingest_403", "test_ac17_visibility_lattice_internal_wins", "test_ac21_pitfalls_rest_and_mcp_portal_isolation", "test_sec01_backfill_visibility_upgrade_hides_pitfalls_block_from_portal", "test_sec03_source_memory_visibility_taint_and_single_db_anonymous_guard", "test_sec06_retracted_internal_obs_id_not_leaked_in_client_visible_block", "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint"], "result": "PASSED" },
+    "INV-05": { "tests": ["test_ac06_strip_memory_echo_blocks", "test_inv05_echo_only_mistake_episode_dropped", "test_sec05_linear_echo_strip_redos_nested_and_injection_delimiters"], "result": "PASSED" },
+    "INV-06": { "tests": ["test_ac01_rag_chat_records_metadata_only_episode", "test_ac02_fallback_reason_redacted_in_episode", "test_e2e_live_app_lifespan_multi_iteration_mcp_parity_and_doc_gen_metadata"], "result": "PASSED" },
+    "INV-07": { "tests": ["test_ac15_auto_proposed_pending_rule_two_person_gate", "test_inv07_reject_pending_auto_rule_marks_revoked", "test_bug03_no_duplicate_lr002_on_human_approval", "test_bug04_ends_lifecycle_pending_revoke_and_active_revalidation"], "result": "PASSED" },
+    "INV-08": { "tests": ["test_ac13_backfill_chronology_guard_preserves_newer_state", "test_sec02_consolidate_auth_timestamp_clamp_agent_claim_and_rule_protection"], "result": "PASSED" },
+    "INV-09": { "tests": ["test_ac10_client_kit_ingest_fails_closed_401", "test_ac18_llm_attribution_system_learner_and_busy_skip", "test_sec04_batch_item_unauthorized_source_id_denied_403"], "result": "PASSED" },
+    "INV-10": { "tests": ["test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "regression_suites(78/78)"], "result": "PASSED" }
+  },
+  "security_regression_coverage": {
+    "SEC-01": { "test": "test_sec01_backfill_visibility_upgrade_hides_pitfalls_block_from_portal", "result": "PASSED" },
+    "SEC-02": { "test": "test_sec02_consolidate_auth_timestamp_clamp_agent_claim_and_rule_protection", "result": "PASSED" },
+    "SEC-03": { "test": "test_sec03_source_memory_visibility_taint_and_single_db_anonymous_guard", "result": "PASSED" },
+    "SEC-04": { "test": "test_sec04_batch_item_unauthorized_source_id_denied_403", "result": "PASSED" },
+    "SEC-05": { "test": "test_sec05_linear_echo_strip_redos_nested_and_injection_delimiters", "result": "PASSED" },
+    "SEC-06": { "test": "test_sec06_retracted_internal_obs_id_not_leaked_in_client_visible_block", "result": "PASSED" }
+  },
+  "resolved_circuit_breaker_bugs": [
+    {
+      "id": "BUG-M8V2-01",
+      "file": "src/projectbrain/graphify_engine/mistake_consolidator.py",
+      "symbol": "SQLMistakeSignalObserver.record_mistake_signal",
+      "fixed_by": "BUILD-03",
+      "resolution": "Monotonic in-place upgrade on same-day dedup_hash hit (claim_type, severity, visibility, evidence, memory IDs)."
+    },
+    {
+      "id": "BUG-L02-SUBMIT",
+      "file": "src/projectbrain/graphify_engine/learning_engine.py",
+      "symbol": "submit_feedback",
+      "fixed_by": "FIX-03",
+      "resolution": "Enforced _tighten_visibility_from_memories() inside submit_feedback() so pending feedback citing internal memories never persists as client_visible."
+    }
+  ]
 }
