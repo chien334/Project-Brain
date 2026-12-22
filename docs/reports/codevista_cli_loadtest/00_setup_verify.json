@@ -1,0 +1,126 @@
+{
+  "task_id": "L-01",
+  "verified_at_utc": "2026-12-22T06:42:00Z",
+  "status": "SUCCESS",
+  "cli_build": {
+    "repo": "/home/andrew/Documents/local-device/code-ges-gen",
+    "commit": "c554ff9e3f884d76ce9ce46b8e8487101d753c85",
+    "commit_subject": "refactor(skills): remove 26 bundled vendor skills and default workflow profile to off",
+    "source_modified": false,
+    "build_command": "CODEVISTA_CHANNEL=prod CODEVISTA_VERSION=2.4.5 bun run script/build.ts --single --skip-install --skip-web-ui --outdir=dist-l01",
+    "channel": "prod",
+    "version": "2.4.5",
+    "target": "cli-linux-x64",
+    "installed_path": "/home/andrew/.local/bin/codevista",
+    "backup_path": "/home/andrew/.local/bin/codevista.bak-dec20",
+    "previous_sha256": "6f490d6acdffe83fb07f73277de3da736af6265c072756bf60c0dc0291b9a549",
+    "previous_size_bytes": 209115312,
+    "installed_sha256": "a8561c6fad61e6e9c647458a2fd247f63ee0a7886ff0c732ab2ef4583b6fbd4b",
+    "installed_size_bytes": 208054448,
+    "size_delta_bytes": -1060864,
+    "installed_mtime_local": "2026-12-22 13:40 +0700",
+    "daemon_restarted": true,
+    "daemon_url": "http://127.0.0.1:13420",
+    "daemon_pid": 27064,
+    "build_note": "Initial build without CODEVISTA_CHANNEL=prod defaulted to branch channel 'codevista-main', which isolated credentials in service-codevista-main.json and codevista-codevista-main.db. Rebuilt with CODEVISTA_CHANNEL=prod CODEVISTA_VERSION=2.4.5 and cleaned stray codevista-main artifacts so the existing dev_pilot session in codevista.db/service-prod.json is preserved seamlessly."
+  },
+  "auth_and_gateway": {
+    "status": "signed_in",
+    "user": "Dev Pilot <dev_pilot@odc.local>",
+    "team": "hospital-suite",
+    "role": "developer",
+    "policy": "locked",
+    "gateway_url": "http://192.168.80.70:8090/v1",
+    "broker_url": "http://192.168.80.70:8090",
+    "auth_method": "oauth_device",
+    "credential_created_utc": "2026-12-20T11:14:43.315000+00:00",
+    "credential_last_refreshed_utc": "2026-12-22T04:15:43.360000+00:00",
+    "token_expires_utc": "2026-12-22T12:15:43.359000+00:00",
+    "auto_refresh_verified": true,
+    "access_key_type": "pb_gw_* (redacted)",
+    "refresh_token_type": "pbrt_* (redacted)",
+    "spend_reported": "$0",
+    "models_available": [
+      "codevista-gateway/ges-coder-fast"
+    ],
+    "exact_model_flag": "codevista-gateway/ges-coder-fast"
+  },
+  "pilot_workspace": {
+    "path": "/home/andrew/Documents/local-device/codevista-pilot-ws",
+    "hospital_suite_touched": false,
+    "installer_url": "http://192.168.80.70:8090/client-kit/install.sh?ide=codevista",
+    "installer_flags_used": "--server-url http://192.168.80.70:8090 --target-dir /home/andrew/Documents/local-device/codevista-pilot-ws --project-id hospital-suite --ide codevista --non-interactive",
+    "installer_observations": [
+      "install.sh accepts --server-url and --target-dir (not --server / --dir).",
+      "Remote bundle.tar.gz still shipped 23 legacy non-pb-* skill directories (51 skill files total including 4 pb-* skills); the 23 legacy dirs were removed from codevista-pilot-ws/.agents/skills/ so only the 4 pb-* skills remain.",
+      "install.sh writes .mcp.json with placeholder YOUR_PB_TOKEN when --token is omitted; CodeVista CLI reads ~/.config/codevista/codevista.json instead (not .mcp.json), which already has authenticated projectbrain MCP headers and X-PB-Project-Id: hospital-suite."
+    ],
+    "remaining_agent_skills": [
+      "pb-code-and-test",
+      "pb-estimate",
+      "pb-investigate",
+      "pb-review-r1"
+    ],
+    "codevista_commands": [
+      "pb-code-and-test.md",
+      "pb-estimate.md",
+      "pb-investigate.md",
+      "pb-review-r1.md"
+    ],
+    "http_skill_feed_url": "http://192.168.80.70:8090/client-kit/skills/",
+    "http_skill_feed_cached": [
+      "pb-code-and-test",
+      "pb-estimate",
+      "pb-investigate",
+      "pb-review-r1"
+    ]
+  },
+  "skills_and_mcp_status": {
+    "bundled_offline_skills_count": 0,
+    "bundled_offline_skills_cli_output": "Bundled offline skills (0) — profile: full (active: 0, auto: 0, manual: 0)",
+    "workflows_profile_config": "off",
+    "old_26_vendor_skills_present": false,
+    "mcp_server_name": "projectbrain",
+    "mcp_server_url": "http://192.168.80.70:8090/mcp-http",
+    "mcp_status": "connected",
+    "mcp_tools_count": 33,
+    "mcp_sample_tools": [
+      "projectbrain_query",
+      "projectbrain_store",
+      "projectbrain_list_sources",
+      "projectbrain_sync_graphify",
+      "projectbrain_cross_source_impact"
+    ]
+  },
+  "smoke_run": {
+    "command": "codevista run --auto --archived --format json --title \"L-01 smoke test\" --model codevista-gateway/ges-coder-fast \"<smoke prompt>\"",
+    "cwd": "/home/andrew/Documents/local-device/codevista-pilot-ws",
+    "exit_code": 0,
+    "duration_seconds": 39,
+    "jsonl_events": 9,
+    "stderr_bytes": 0,
+    "visible_skills_reported_in_session": [
+      "codevista",
+      "pb-code-and-test",
+      "pb-estimate",
+      "pb-investigate",
+      "pb-review-r1",
+      "report"
+    ],
+    "visible_skills_note": "4 Project-Brain pb-* skills plus 2 minimal built-in CodeVista utility skills (codevista, report); 0 legacy bundled vendor skills.",
+    "mcp_tools_reported_in_session": 33,
+    "tokens": {
+      "turn_1": { "input": 6646, "output": 86, "reasoning": 0, "cache_read": 0, "cache_write": 0 },
+      "turn_2": { "input": 39, "output": 70, "reasoning": 0, "cache_read": 6731, "cache_write": 0 },
+      "turn_3": { "input": 324, "output": 101, "reasoning": 0, "cache_read": 6839, "cache_write": 0 }
+    },
+    "files_modified": false
+  },
+  "safety_checks": {
+    "hospital_suite_unmodified": true,
+    "legacy_8080_untouched": true,
+    "projectbrain_db_untouched": true,
+    "passwords_unmodified": true,
+    "raw_secrets_in_report": false
+  }
+}
