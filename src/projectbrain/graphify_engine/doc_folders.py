@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -40,12 +41,16 @@ from .doc_taxonomy import (
 )
 from .workspace_guard import (
     ALL_IGNORED_DIRS,
+    ProjectWorkspaceNotBoundError,
     WorkspacePathError,
     WorkspaceRoot,
     WorkspaceRootUnconfiguredError,
     _is_forbidden_system_path,
+    _validate_and_split_rel_segments,
     get_allowed_workspace_roots,
+    get_project_workspace_binding,
     is_sensitive_filename,
+    resolve_project_safe_dir,
     resolve_safe_dir,
 )
 
@@ -323,18 +328,126 @@ def _validate_physical_segments(rel_path: str, *, allow_empty: bool = False) -> 
     return segments
 
 
-def _resolve_safe_parent_dir(root_id: Optional[str], rel_path: str) -> Tuple[WorkspaceRoot, Path]:
-    """Fail-closed parent directory check via ``workspace_guard.resolve_safe_dir``."""
-    roots = get_allowed_workspace_roots()
-    if not roots:
-        raise WorkspaceRootUnconfiguredError("PB_PROJECT_WORKSPACE_ROOT is not configured")
+def _validate_workspace_subdir_segments(raw_rel: str) -> List[str]:
+    """Validate a root-relative workspace subdir (`workspace_rel_path`, `source_rel_path`, `docs_rel_path`).
 
-    root, parent_dir = resolve_safe_dir(root_id or "", rel_path or "")
+    Rejects empty/'.'/'..', leading slashes, UNC/drive prefixes, BiDi/control/NFKC
+    lookalikes, blocked dotdirs, ignored dirs, and sensitive filenames.
+    """
+    segments, _ = _validate_and_split_rel_segments(
+        raw_rel,
+        allow_empty=False,
+        escape_code="path_outside_root",
+        allow_leading_slash=False,
+    )
+    validated: List[str] = []
+    for seg in segments:
+        seg_nfkc = unicodedata.normalize("NFKC", seg)
+        lower = seg.lower()
+        lower_nfkc = seg_nfkc.lower()
+        if (
+            seg.startswith(".")
+            or seg_nfkc.startswith(".")
+            or lower in _BLOCKED_DOTDIRS
+            or lower_nfkc in _BLOCKED_DOTDIRS
+            or lower.startswith(".env")
+            or lower_nfkc.startswith(".env")
+        ):
+            raise WorkspacePathError(
+                f"Access to restricted directory '{seg}' is not allowed",
+                code="invalid_path",
+            )
+        if lower in _IGNORED_DIRS_LOWER or lower_nfkc in _IGNORED_DIRS_LOWER:
+            raise WorkspacePathError(
+                f"Scaffolding inside ignored directory '{seg}' is not allowed",
+                code="invalid_path",
+            )
+        if is_sensitive_filename(seg) or is_sensitive_filename(seg_nfkc):
+            raise WorkspacePathError(
+                f"Directory segment '{seg}' matches a sensitive pattern",
+                code="invalid_path",
+            )
+        validated.append(seg)
+    if not validated:
+        raise WorkspacePathError("Workspace subdirectory path cannot be empty", code="invalid_path")
+    return validated
+
+
+def _resolve_safe_parent_dir(
+    project_id: str,
+    root_id: Optional[str],
+    rel_path: str,
+    *,
+    is_admin: bool = False,
+    scope_kind: str = "docs",
+) -> Tuple[WorkspaceRoot, Path, str]:
+    """Fail-closed parent directory check via ``workspace_guard.resolve_project_safe_dir``.
+
+    Enforces ``503 workspace_root_unconfigured`` BEFORE ``403 project_workspace_not_bound``
+    (``INV-JAIL-01``, ``INV-JAIL-02``). Non-admin callers are strictly jailed inside their
+    bound project docs directory.
+    """
+    eff_rid = (root_id or "").strip()
+    if not is_admin and not eff_rid:
+        eff_rid = "project"
+
+    root, parent_dir, canon_root_rel = resolve_project_safe_dir(
+        project_id,
+        eff_rid,
+        rel_path or "",
+        is_admin=is_admin,
+        scope_kind=scope_kind,
+    )
     rel_parent = parent_dir.relative_to(root.path).as_posix()
     if rel_parent and rel_parent != ".":
         # Enforce .env / ignored / sensitive segment checks below root.path.
         _validate_physical_segments(rel_parent, allow_empty=False)
-    return root, parent_dir
+    return root, parent_dir, canon_root_rel
+
+
+def _redact_folder_entry_for_caller(
+    entry: Dict[str, Any],
+    project_id: str,
+    *,
+    is_admin: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Strip parent/project workspace prefixes from ``physical_rel_path`` for non-admin reads (`INV-JAIL-05`)."""
+    if is_admin is not False or not entry.get("has_physical"):
+        return entry
+    out = dict(entry)
+    out["physical_root_id"] = "project"
+    raw_rel = str(out.get("physical_rel_path") or "").strip().replace("\\", "/").strip("/")
+    if not raw_rel:
+        out["physical_rel_path"] = ""
+        return out
+
+    binding = get_project_workspace_binding(project_id)
+    prefixes: List[str] = []
+    if binding:
+        for key in ("docs_rel_path", "workspace_rel_path"):
+            val = str(binding.get(key) or "").strip().replace("\\", "/").strip("/")
+            if val and val not in prefixes:
+                prefixes.append(val)
+
+    for pref in prefixes:
+        if raw_rel == pref:
+            out["physical_rel_path"] = ""
+            return out
+        if raw_rel.startswith(pref + "/"):
+            out["physical_rel_path"] = raw_rel[len(pref) + 1 :]
+            return out
+
+    # If the stored physical path already aligns with the virtual folder path
+    # (e.g. `01-requirements` or `01-requirements/sub`), keep it; otherwise fall
+    # back to the virtual folder's relative path so parent prefixes never leak.
+    virt_rel = str(out.get("folder_path") or "").strip().lstrip("/")
+    if raw_rel == virt_rel or (virt_rel and raw_rel.endswith("/" + virt_rel)):
+        out["physical_rel_path"] = virt_rel
+    elif "/" in raw_rel:
+        out["physical_rel_path"] = raw_rel.rsplit("/", 1)[-1]
+    else:
+        out["physical_rel_path"] = raw_rel
+    return out
 
 
 def _preflight_physical_target(root: WorkspaceRoot, parent_dir: Path, folder_path: str) -> List[str]:
@@ -792,6 +905,7 @@ def list_project_folders(
     accessible_docs: Optional[Iterable[Dict[str, Any]]] = None,
     doc_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
     status_filter: Sequence[str] = ("active", "draft"),
+    is_admin: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Merge persisted ``project_doc_folders`` with ``document_versions`` folders.
 
@@ -885,12 +999,16 @@ def list_project_folders(
             )
 
     entries = [
-        _format_folder_entry(
-            fp,
-            row=by_path.get(fp),
-            inferred_group=inferred_groups.get(fp),
-            doc_count=direct_counts.get(fp, 0),
-            subtree_doc_count=subtree_counts.get(fp, 0),
+        _redact_folder_entry_for_caller(
+            _format_folder_entry(
+                fp,
+                row=by_path.get(fp),
+                inferred_group=inferred_groups.get(fp),
+                doc_count=direct_counts.get(fp, 0),
+                subtree_doc_count=subtree_counts.get(fp, 0),
+            ),
+            proj,
+            is_admin=is_admin,
         )
         for fp in sorted(all_paths)
     ]
@@ -906,6 +1024,7 @@ def list_virtual_folders(
     accessible_docs: Optional[Iterable[Dict[str, Any]]] = None,
     doc_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
     status_filter: Sequence[str] = ("active", "draft"),
+    is_admin: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Alias of :func:`list_project_folders` matching plan `D-07` naming."""
     return list_project_folders(
@@ -916,6 +1035,7 @@ def list_virtual_folders(
         accessible_docs=accessible_docs,
         doc_filter=doc_filter,
         status_filter=status_filter,
+        is_admin=is_admin,
     )
 
 
@@ -935,6 +1055,7 @@ def create_project_folder(
     root_id: Optional[str] = None,
     workspace_rel_path: str = "",
     rel_path: Optional[str] = None,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     """Create (or idempotently update) a virtual folder and optional physical dir."""
     norm_path = _normalize_folder_strict(folder_path)
@@ -964,7 +1085,13 @@ def create_project_folder(
 
     ancestors = _ancestor_chain(norm_path)
     if create_physical:
-        phys_root, phys_parent = _resolve_safe_parent_dir(eff_root_id, eff_rel_path)
+        phys_root, phys_parent, _canon_parent_rel = _resolve_safe_parent_dir(
+            proj,
+            eff_root_id,
+            eff_rel_path,
+            is_admin=is_admin,
+            scope_kind="docs",
+        )
         _preflight_physical_target(phys_root, phys_parent, norm_path)
         for anc in ancestors:
             anc_rel, anc_created = _ensure_physical_dir_under(phys_root, phys_parent, anc)
@@ -1008,7 +1135,11 @@ def create_project_folder(
                 leaf_virt_created = created
         db.commit()
 
-    entry = _format_folder_entry(norm_path, row=leaf_row, inferred_group=eff_group)
+    entry = _redact_folder_entry_for_caller(
+        _format_folder_entry(norm_path, row=leaf_row, inferred_group=eff_group),
+        proj,
+        is_admin=is_admin,
+    )
     entry["virtual_created"] = leaf_virt_created
     entry["physical_created"] = leaf_phys_created
     return entry
@@ -1030,6 +1161,7 @@ def create_virtual_folder(
     root_id: Optional[str] = None,
     workspace_rel_path: str = "",
     rel_path: Optional[str] = None,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     """Alias of :func:`create_project_folder` matching plan `D-07` naming."""
     return create_project_folder(
@@ -1047,6 +1179,7 @@ def create_virtual_folder(
         root_id=root_id,
         workspace_rel_path=workspace_rel_path,
         rel_path=rel_path,
+        is_admin=is_admin,
     )
 
 
@@ -1113,6 +1246,7 @@ def scaffold_taxonomy_folders(
     root_id: Optional[str] = None,
     workspace_rel_path: str = "",
     rel_path: Optional[str] = None,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     """Scaffold standard taxonomy virtual folders (and optional physical dirs)."""
     requested_groups = group_ids if group_ids is not None else groups
@@ -1160,7 +1294,13 @@ def scaffold_taxonomy_folders(
 
     # Fail-closed physical preflight + creation BEFORE any DB writes.
     if create_physical:
-        phys_root, phys_parent = _resolve_safe_parent_dir(eff_root_id, eff_rel_path)
+        phys_root, phys_parent, _canon_parent_rel = _resolve_safe_parent_dir(
+            proj,
+            eff_root_id,
+            eff_rel_path,
+            is_admin=is_admin,
+            scope_kind="docs",
+        )
         # Preflight ALL targets so invalid/symlink targets abort with zero partial writes.
         for folder_path, _, _, _ in targets:
             _preflight_physical_target(phys_root, phys_parent, folder_path)
@@ -1196,7 +1336,13 @@ def scaffold_taxonomy_folders(
                 created_virtual.append(folder_path)
             else:
                 existing_virtual.append(folder_path)
-            result_folders.append(_format_folder_entry(folder_path, row=row, inferred_group=gid))
+            result_folders.append(
+                _redact_folder_entry_for_caller(
+                    _format_folder_entry(folder_path, row=row, inferred_group=gid),
+                    proj,
+                    is_admin=is_admin,
+                )
+            )
         db.commit()
 
     return {
@@ -1226,6 +1372,7 @@ def scaffold_standard_folders(
     root_id: Optional[str] = None,
     workspace_rel_path: str = "",
     rel_path: Optional[str] = None,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     """Alias of :func:`scaffold_taxonomy_folders` matching plan `D-07` naming."""
     return scaffold_taxonomy_folders(
@@ -1241,6 +1388,301 @@ def scaffold_standard_folders(
         root_id=root_id,
         workspace_rel_path=workspace_rel_path,
         rel_path=rel_path,
+        is_admin=is_admin,
+    )
+
+
+def scaffold_project_workspace_structure(
+    project_id: str,
+    *,
+    workspace_root_id: Optional[str] = "primary",
+    workspace_rel_path: Optional[str] = None,
+    source_rel_path: Optional[str] = None,
+    docs_rel_path: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    group_ids: Optional[Sequence[str]] = None,
+    groups: Optional[Sequence[str]] = None,
+    sub_modules: Optional[Sequence[str]] = None,
+    created_by: str = "admin",
+    save_doc_target: bool = True,
+    doc_target_display_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Admin 1-click workspace scaffolding: ``<project>/source/`` + ``<project>/document/01..11``.
+
+    Performs fail-closed validation and symlink-safe segment-by-segment creation
+    strictly inside ``PB_PROJECT_WORKSPACE_ROOT`` (never follows symlinks, never
+    deletes or overwrites files), registers virtual rows in ``project_doc_folders``,
+    updates ``master_projects`` binding columns if present, and idempotently saves
+    the default Document Hub build target in ``project_doc_build_targets``.
+    """
+    # Step 1: Enforce 503 workspace_root_unconfigured before any path/binding checks (INV-JAIL-01).
+    roots = get_allowed_workspace_roots()
+    if not roots:
+        raise WorkspaceRootUnconfiguredError("PB_PROJECT_WORKSPACE_ROOT is not configured")
+
+    proj, eff_branch, eff_source = _resolve_target_scope(project_id, branch, source_id)
+    ctx_src = _ctx_source_arg(eff_source)
+    eff_actor = str(created_by or "admin").strip() or "admin"
+
+    # Fall back to existing project binding when caller omits explicit rel paths.
+    existing_binding = get_project_workspace_binding(proj)
+    raw_root_id = (
+        workspace_root_id
+        if (workspace_root_id is not None and str(workspace_root_id).strip())
+        else ((existing_binding or {}).get("workspace_root_id") or "primary")
+    )
+    eff_root_id = str(raw_root_id or "primary").strip() or "primary"
+
+    raw_ws_rel = (
+        workspace_rel_path
+        if (workspace_rel_path is not None and str(workspace_rel_path).strip())
+        else (existing_binding or {}).get("workspace_rel_path")
+    )
+    if not raw_ws_rel or not str(raw_ws_rel).strip():
+        raise WorkspacePathError(
+            "workspace_rel_path is required and must point to a non-empty project subdirectory",
+            code="invalid_path",
+        )
+
+    # Step 2: Validate root & subdirectories strictly inside configured workspace root.
+    ws_root, root_dir = resolve_safe_dir(eff_root_id, "")
+    ws_segs = _validate_workspace_subdir_segments(str(raw_ws_rel))
+    canon_ws_rel = "/".join(ws_segs)
+
+    raw_src_rel = (
+        source_rel_path
+        if (source_rel_path is not None and str(source_rel_path).strip())
+        else (
+            (existing_binding or {}).get("source_rel_path")
+            if workspace_rel_path is None
+            else None
+        )
+    )
+    if raw_src_rel and str(raw_src_rel).strip():
+        src_segs = _validate_workspace_subdir_segments(str(raw_src_rel))
+        if src_segs[: len(ws_segs)] != ws_segs:
+            raise WorkspacePathError(
+                "source_rel_path must reside inside workspace_rel_path",
+                code="path_outside_root",
+            )
+    else:
+        src_segs = ws_segs + ["source"]
+    canon_src_rel = "/".join(src_segs)
+
+    raw_docs_rel = (
+        docs_rel_path
+        if (docs_rel_path is not None and str(docs_rel_path).strip())
+        else (
+            (existing_binding or {}).get("docs_rel_path")
+            if workspace_rel_path is None
+            else None
+        )
+    )
+    if raw_docs_rel and str(raw_docs_rel).strip():
+        docs_segs = _validate_workspace_subdir_segments(str(raw_docs_rel))
+        if docs_segs[: len(ws_segs)] != ws_segs:
+            raise WorkspacePathError(
+                "docs_rel_path must reside inside workspace_rel_path",
+                code="path_outside_root",
+            )
+    else:
+        docs_segs = ws_segs + ["document"]
+    canon_docs_rel = "/".join(docs_segs)
+
+    # Step 3: Validate taxonomy groups & optional sub-module slugs before any mutation.
+    requested_groups = group_ids if group_ids is not None else groups
+    selected_groups: List[Dict[str, Any]] = []
+    if requested_groups:
+        seen_g: Set[str] = set()
+        for raw_gid in requested_groups:
+            gid = _validate_doc_group(raw_gid)
+            if not gid or gid in seen_g:
+                continue
+            seen_g.add(gid)
+            selected_groups.append(_GROUP_BY_ID[gid])
+        selected_groups.sort(key=lambda g: g["sort_order"])
+    else:
+        selected_groups = list(_ORDERED_GROUPS)
+
+    validated_subs: List[str] = []
+    if sub_modules:
+        seen_s: Set[str] = set()
+        for raw_sub in sub_modules:
+            if raw_sub is None or not str(raw_sub).strip():
+                continue
+            slug = validate_sub_module_slug(str(raw_sub))
+            if slug not in seen_s:
+                seen_s.add(slug)
+                validated_subs.append(slug)
+
+    targets: List[Tuple[str, str, str, int]] = []
+    for grp in selected_groups:
+        base_path = grp["folder_path"]
+        targets.append((base_path, grp["label_en"], grp["id"], 1))
+        for sub in validated_subs:
+            targets.append((f"{base_path}/{sub}", sub, grp["id"], 0))
+
+    # Step 4: Preflight ALL physical targets before creating any dir or DB row.
+    _preflight_physical_target(ws_root, root_dir, "/" + canon_ws_rel)
+    _preflight_physical_target(ws_root, root_dir, "/" + canon_src_rel)
+    _preflight_physical_target(ws_root, root_dir, "/" + canon_docs_rel)
+    for folder_path, _, _, _ in targets:
+        _preflight_physical_target(
+            ws_root,
+            root_dir,
+            f"/{canon_docs_rel}/{folder_path.lstrip('/')}",
+        )
+
+    # Step 5: Create directories segment-by-segment safely on disk.
+    ws_phys_rel, ws_created = _ensure_physical_dir_under(ws_root, root_dir, "/" + canon_ws_rel)
+    src_phys_rel, src_created = _ensure_physical_dir_under(ws_root, root_dir, "/" + canon_src_rel)
+    docs_phys_rel, docs_created = _ensure_physical_dir_under(ws_root, root_dir, "/" + canon_docs_rel)
+
+    created_physical: List[str] = []
+    existing_physical: List[str] = []
+    phys_links: Dict[str, Tuple[str, str]] = {}
+
+    for folder_path, _, _, _ in targets:
+        full_rel = f"/{docs_phys_rel}/{folder_path.lstrip('/')}"
+        phys_rel, created = _ensure_physical_dir_under(ws_root, root_dir, full_rel)
+        phys_links[folder_path] = (ws_root.root_id, phys_rel)
+        if created:
+            created_physical.append(phys_rel)
+        else:
+            existing_physical.append(phys_rel)
+
+    # Step 6: Register virtual folders in project_doc_folders.
+    ensure_doc_versioning_tables()
+    created_virtual: List[str] = []
+    existing_virtual: List[str] = []
+    result_folders: List[Dict[str, Any]] = []
+
+    with tenant_context(proj, eff_branch, source_id=ctx_src):
+        for folder_path, lbl, gid, is_std in targets:
+            p_root_id, p_rel_path = phys_links.get(folder_path, (None, None))
+            row, created = _upsert_folder_row(
+                proj,
+                eff_source,
+                eff_branch,
+                folder_path,
+                label=lbl,
+                doc_group=gid,
+                is_standard=is_std,
+                physical_root_id=p_root_id,
+                physical_rel_path=p_rel_path,
+                created_by=eff_actor,
+            )
+            if created:
+                created_virtual.append(folder_path)
+            else:
+                existing_virtual.append(folder_path)
+            result_folders.append(_format_folder_entry(folder_path, row=row, inferred_group=gid))
+        db.commit()
+
+    # Step 7: Sync workspace binding columns on master_projects (if project is registered).
+    updated_binding: Optional[Dict[str, Any]] = None
+    try:
+        updated_binding = tenant_manager.update_project_workspace_binding(
+            proj,
+            workspace_root_id=ws_root.root_id,
+            workspace_rel_path=ws_phys_rel,
+            source_rel_path=src_phys_rel,
+            docs_rel_path=docs_phys_rel,
+        )
+    except Exception:
+        logger.debug(
+            "doc_folders: skipped master_projects binding update during scaffold for %s",
+            proj,
+            exc_info=True,
+        )
+
+    # Step 8: Idempotently persist the default document build target in project_doc_build_targets.
+    saved_doc_target: Optional[Dict[str, Any]] = None
+    if save_doc_target:
+        existing_target_id: Optional[str] = None
+        try:
+            for tgt in tenant_manager.list_doc_build_targets(proj):
+                if (
+                    str(tgt.get("workspace_root_id") or "primary") == ws_root.root_id
+                    and str(tgt.get("workspace_rel_path") or "").strip("/") == docs_phys_rel.strip("/")
+                    and str(tgt.get("branch") or "main") == eff_branch
+                ):
+                    existing_target_id = str(tgt.get("target_id") or "") or None
+                    break
+        except Exception:
+            existing_target_id = None
+
+        target_label = (
+            str(doc_target_display_name).strip()
+            if doc_target_display_name and str(doc_target_display_name).strip()
+            else f"{proj} Documents"
+        )
+        saved_doc_target = tenant_manager.upsert_doc_build_target(
+            proj,
+            target_label,
+            docs_phys_rel,
+            target_id=existing_target_id,
+            workspace_root_id=ws_root.root_id,
+            branch=eff_branch,
+            folder_mode="taxonomy",
+            selected_groups=[g["id"] for g in selected_groups],
+            created_by=eff_actor,
+        )
+
+    return {
+        "status": "ok",
+        "project_id": proj,
+        "source_id": eff_source,
+        "branch": eff_branch,
+        "workspace_root_id": ws_root.root_id,
+        "workspace_rel_path": ws_phys_rel,
+        "source_rel_path": src_phys_rel,
+        "docs_rel_path": docs_phys_rel,
+        "workspace_created": ws_created,
+        "source_dir_created": src_created,
+        "docs_dir_created": docs_created,
+        "created_virtual": created_virtual,
+        "existing_virtual": existing_virtual,
+        "created_physical": created_physical,
+        "existing_physical": existing_physical,
+        "folders": result_folders,
+        "doc_build_target": saved_doc_target,
+        "workspace_binding": updated_binding,
+    }
+
+
+def scaffold_project_workspace(
+    project_id: str,
+    *,
+    workspace_root_id: Optional[str] = "primary",
+    workspace_rel_path: Optional[str] = None,
+    source_rel_path: Optional[str] = None,
+    docs_rel_path: Optional[str] = None,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    group_ids: Optional[Sequence[str]] = None,
+    groups: Optional[Sequence[str]] = None,
+    sub_modules: Optional[Sequence[str]] = None,
+    created_by: str = "admin",
+    save_doc_target: bool = True,
+    doc_target_display_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Alias of :func:`scaffold_project_workspace_structure`."""
+    return scaffold_project_workspace_structure(
+        project_id,
+        workspace_root_id=workspace_root_id,
+        workspace_rel_path=workspace_rel_path,
+        source_rel_path=source_rel_path,
+        docs_rel_path=docs_rel_path,
+        branch=branch,
+        source_id=source_id,
+        group_ids=group_ids,
+        groups=groups,
+        sub_modules=sub_modules,
+        created_by=created_by,
+        save_doc_target=save_doc_target,
+        doc_target_display_name=doc_target_display_name,
     )
 
 
@@ -1357,6 +1799,7 @@ __all__ = [
     "FolderConflictError",
     "FolderNotFoundError",
     "FolderValidationError",
+    "ProjectWorkspaceNotBoundError",
     "WorkspacePathError",
     "WorkspaceRootUnconfiguredError",
     "create_project_folder",
@@ -1367,6 +1810,8 @@ __all__ = [
     "is_folder_in_subtree",
     "list_project_folders",
     "list_virtual_folders",
+    "scaffold_project_workspace",
+    "scaffold_project_workspace_structure",
     "scaffold_standard_folders",
     "scaffold_taxonomy_folders",
     "validate_sub_module_slug",

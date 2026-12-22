@@ -18,6 +18,11 @@ from ...core.config import env
 from ...core.db import db
 from ...core.tenant_manager import is_multi_db_enabled
 from ...gateway.config import apply_odc_auth_locks, is_odc_local_only
+from ...gateway.project_memberships import (
+    build_effective_memberships_map,
+    ensure_project_memberships_schema,
+    resolve_project_auth_context,
+)
 from ...gateway.presets import (
     AUDITOR_ALLOWED_CAPABILITIES,
     COLLABORATOR_FORBIDDEN_CAPABILITIES,
@@ -529,6 +534,7 @@ def ensure_auth_schema() -> None:
                     db.execute(f"ALTER TABLE mcp_accounts ADD COLUMN {col_name} {col_def}")
 
         db.commit()
+        ensure_project_memberships_schema()
         _ensured_conn = db.conn
         _ensured_db_url = current_url
 
@@ -961,6 +967,7 @@ def _build_account_dict(
     }
     if session_id is not None:
         account["session_id"] = session_id
+    account["project_memberships"] = build_effective_memberships_map(account)
     return account
 
 
@@ -1135,18 +1142,32 @@ def require_authenticated_user(request: Request) -> Dict[str, Any]:
     return account
 
 
+def is_admin_account(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True if ``account`` represents a global admin account."""
+    if not isinstance(account, dict):
+        return False
+    return str(account.get("role") or "").strip().lower() == "admin"
+
+
 def _check_admin_auth(request: Optional[Request]) -> bool:
     """Check if the incoming request provides a valid active admin credential."""
     account = get_authenticated_account(request)
-    return bool(account and account.get("role") == "admin")
+    return is_admin_account(account)
 
 
-def _enforce_rest_auth_if_configured(request: Optional[Request]) -> Optional[Dict[str, Any]]:
+def _enforce_rest_auth_if_configured(
+    request: Optional[Request],
+    *,
+    project_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Enforce admin authorization on admin routes.
 
     When PB_REQUIRE_REST_AUTH is enabled, requires valid admin credentials (401/403).
     Even when PB_REQUIRE_REST_AUTH is disabled, rejects authenticated non-admin callers
     with 403 while preserving anonymous backward compatibility for legacy callers/tests.
+    When ``project_id`` is supplied for an authenticated admin actor, attaches
+    ``effective_project_role``, ``effective_project_capabilities``, and
+    ``project_membership_role`` onto a shallow copy of the returned actor dict.
     """
     ensure_auth_schema()
     account = get_authenticated_account(request)
@@ -1161,13 +1182,26 @@ def _enforce_rest_auth_if_configured(request: Optional[Request]) -> Optional[Dic
                 status_code=403,
                 detail="Permission denied: Admin role required.",
             )
-        return account
-
-    if account and account.get("role") != "admin":
+    elif account and account.get("role") != "admin":
         raise HTTPException(
             status_code=403,
             detail="Permission denied: Admin role required.",
         )
+
+    if account and isinstance(project_id, str) and project_id.strip():
+        clean_pid = project_id.strip()
+        eff_role, eff_caps, membership_role = resolve_project_auth_context(
+            account, clean_pid
+        )
+        if membership_role is None:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: Account is not authorized for project '{clean_pid}'.",
+            )
+        account = dict(account)
+        account["effective_project_role"] = eff_role
+        account["effective_project_capabilities"] = sorted(eff_caps)
+        account["project_membership_role"] = membership_role
     return account
 
 
@@ -1282,37 +1316,6 @@ def _require_capability(
         )
         raise HTTPException(status_code=403, detail=detail)
 
-    eff_role = (account.get("role") or "reader").strip().lower()
-    req_min_role = (min_role or "reader").strip().lower()
-    if _ROLE_RANK.get(eff_role, 0) < _ROLE_RANK.get(req_min_role, 1):
-        detail = f"Permission denied: Minimum role '{req_min_role}' required."
-        _record_capability_denial(
-            account,
-            request,
-            project_id=project_id,
-            source_id=source_id,
-            reason="insufficient_role",
-            detail=detail,
-        )
-        raise HTTPException(status_code=403, detail=detail)
-
-    if capability:
-        eff_caps = set(account.get("capabilities") or [])
-        has_cap = (capability in eff_caps) or (
-            eff_role == "admin" and capability != "portal:only"
-        )
-        if not has_cap:
-            detail = f"Permission denied: Missing required capability '{capability}'."
-            _record_capability_denial(
-                account,
-                request,
-                project_id=project_id,
-                source_id=source_id,
-                reason="missing_capability",
-                detail=detail,
-            )
-            raise HTTPException(status_code=403, detail=detail)
-
     allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
     if allowed_projects_str == "__none__":
         detail = "Permission denied: Account has no allowed projects ('__none__')."
@@ -1361,7 +1364,76 @@ def _require_capability(
             )
             raise HTTPException(status_code=403, detail=detail)
 
-    return account
+    resolved_account = dict(account)
+    membership_role: Optional[str] = None
+    if eff_proj_or_composite:
+        eff_role, eff_caps, membership_role = resolve_project_auth_context(
+            account, eff_proj_or_composite
+        )
+        if membership_role is None:
+            detail = f"Permission denied: Account is not authorized for project '{eff_proj_or_composite}'."
+            _record_capability_denial(
+                account,
+                request,
+                project_id=project_id,
+                source_id=source_id,
+                reason="project_not_allowed",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+        resolved_account["effective_project_role"] = eff_role
+        resolved_account["effective_project_capabilities"] = sorted(eff_caps)
+        resolved_account["project_membership_role"] = membership_role
+    else:
+        eff_role = (account.get("role") or "reader").strip().lower()
+        eff_caps = set(account.get("capabilities") or [])
+
+    req_min_role = (min_role or "reader").strip().lower()
+    if _ROLE_RANK.get(eff_role, 0) < _ROLE_RANK.get(req_min_role, 1):
+        if membership_role in ("kb_reader", "doc_reader"):
+            reason = f"{membership_role}_restricted"
+            detail = (
+                f"Permission denied: Project membership '{membership_role}' is read-only "
+                f"(minimum role '{req_min_role}' required)."
+            )
+        else:
+            reason = "insufficient_role"
+            detail = f"Permission denied: Minimum role '{req_min_role}' required."
+        _record_capability_denial(
+            resolved_account,
+            request,
+            project_id=project_id,
+            source_id=source_id,
+            reason=reason,
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    if capability:
+        has_cap = (capability in eff_caps) or (
+            eff_role == "admin" and capability != "portal:only"
+        )
+        if not has_cap:
+            if membership_role in ("kb_reader", "doc_reader"):
+                reason = f"{membership_role}_restricted"
+                detail = (
+                    f"Permission denied: Project membership '{membership_role}' does not grant "
+                    f"capability '{capability}'."
+                )
+            else:
+                reason = "missing_capability"
+                detail = f"Permission denied: Missing required capability '{capability}'."
+            _record_capability_denial(
+                resolved_account,
+                request,
+                project_id=project_id,
+                source_id=source_id,
+                reason=reason,
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+
+    return resolved_account
 
 
 require_capability = _require_capability

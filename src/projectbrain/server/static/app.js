@@ -7,6 +7,7 @@ import {
     resolveEffectiveRole,
     getPersonaDefaultRoute,
     getPersonaLabel,
+    getEffectiveProjectMembershipRole,
     expandMoreNavIfContainsActive
 } from './modules/persona_nav.js?v=3.5.0';
 import { getLocale, setLocale } from './modules/i18n.js';
@@ -1481,6 +1482,17 @@ function bootWorkbenchApp() {
         return effectiveRole === 'reader';
     }
 
+    function getActiveProjectMembershipRole(projectId = '') {
+        const effProj = String(projectId || getActiveProjectIdOrFallback() || '').trim();
+        return getEffectiveProjectMembershipRole(currentAccount, effProj);
+    }
+
+    function isEffectiveProjectReader(projectId = '') {
+        if (isReaderRole()) return true;
+        const mrole = getActiveProjectMembershipRole(projectId);
+        return mrole === 'kb_reader' || mrole === 'doc_reader';
+    }
+
     function updateRegDbPreview() {
         if (!regDbNamePreview) return;
         const raw = (regProjectIdInput?.value || '').trim();
@@ -2481,6 +2493,10 @@ function bootWorkbenchApp() {
 
     function getDefaultHomePath(account = currentAccount) {
         if (PBWorkbench.isPortalOnly()) return '/app/portal';
+        const mrole = getEffectiveProjectMembershipRole(account, getActiveProjectIdOrFallback());
+        if (mrole === 'kb_reader' || mrole === 'doc_reader') {
+            return '/app/docs';
+        }
         return getPersonaDefaultRoute(account || 'developer');
     }
 
@@ -2857,6 +2873,9 @@ function bootWorkbenchApp() {
         }
     }
 
+    const KB_READER_ALLOWED_PATHS = new Set(['/app/docs', '/app/copilot', '/app/graph/explorer', '/app/settings/profile']);
+    const DOC_READER_ALLOWED_PATHS = new Set(['/app/docs', '/app/copilot', '/app/settings/profile']);
+
     function canAccessRoute(route) {
         if (!route) return false;
         const isAdmin = userRole === 'admin';
@@ -2867,6 +2886,16 @@ function bootWorkbenchApp() {
             return isAdmin;
         }
         if (isAdmin) {
+            return true;
+        }
+        const mrole = getActiveProjectMembershipRole();
+        if (mrole === 'doc_reader') {
+            return DOC_READER_ALLOWED_PATHS.has(route.path);
+        }
+        if (mrole === 'kb_reader') {
+            return KB_READER_ALLOWED_PATHS.has(route.path);
+        }
+        if (mrole === 'lead' && route.path === '/app/pm/team') {
             return true;
         }
         const acct = PBWorkbench.getAccount();
@@ -2890,7 +2919,7 @@ function bootWorkbenchApp() {
 
     function applyRoleRestrictions() {
         const isAdmin = userRole === 'admin';
-        const isReader = isReaderRole();
+        const isReader = isEffectiveProjectReader();
 
         if (btnTabAuth) {
             btnTabAuth.hidden = !isAdmin;
@@ -4182,6 +4211,7 @@ function bootWorkbenchApp() {
     }
 
     function onWorkspaceContextChanged() {
+        applyRoleRestrictions();
         syncCurrentRouteUrl({ replace: true });
         PBWorkbench.notifyContextChanged();
         if (PBWorkbench.isPortalOnly()) {
@@ -4547,6 +4577,7 @@ function bootWorkbenchApp() {
                 }
             });
         }
+        bindWsBindDialogEvents();
 
         // Multi-Source Hub & Cross-Source Relations Listeners
         if (btnRefreshSourcesHub) {
@@ -7191,6 +7222,20 @@ function bootWorkbenchApp() {
                     sources: Array.isArray(tp?.sources) ? tp.sources : [],
                     shared_doc_count: Number(tp?.shared_doc_count ?? 0) || 0,
                     relation_count: Number(tp?.relation_count ?? 0) || 0,
+                    parent_program: tp?.parent_program ? toDisplayText(tp.parent_program, '') : null,
+                    workspace_root_id: tp?.workspace_root_id ? toDisplayText(tp.workspace_root_id, 'primary') : null,
+                    workspace_rel_path: tp?.workspace_rel_path ? toDisplayText(tp.workspace_rel_path, '') : null,
+                    source_rel_path: tp?.source_rel_path ? toDisplayText(tp.source_rel_path, '') : null,
+                    docs_rel_path: tp?.docs_rel_path ? toDisplayText(tp.docs_rel_path, '') : null,
+                    strict_fixed_doc_folders: tp?.strict_fixed_doc_folders !== undefined && tp?.strict_fixed_doc_folders !== null
+                        ? (Number(tp.strict_fixed_doc_folders) ? 1 : 0)
+                        : 1,
+                    sync_uploads_to_disk: tp?.sync_uploads_to_disk !== undefined && tp?.sync_uploads_to_disk !== null
+                        ? (Number(tp.sync_uploads_to_disk) ? 1 : 0)
+                        : 1,
+                    workspace_bound: Boolean(tp?.workspace_bound),
+                    has_source_dir: Boolean(tp?.has_source_dir ?? tp?.has_source_subdir),
+                    has_docs_dir: Boolean(tp?.has_docs_dir ?? tp?.has_docs_subdir),
                     sync_ip: toDisplayText(tp?.sync_ip || legacy.sync_ip, ''),
                     sync_author: toDisplayText(tp?.sync_author || legacy.sync_author, ''),
                     project_path: toDisplayText(tp?.project_path || legacy.project_path, ''),
@@ -7234,6 +7279,16 @@ function bootWorkbenchApp() {
                 sources: [],
                 shared_doc_count: 0,
                 relation_count: 0,
+                parent_program: null,
+                workspace_root_id: null,
+                workspace_rel_path: null,
+                source_rel_path: null,
+                docs_rel_path: null,
+                strict_fixed_doc_folders: 1,
+                sync_uploads_to_disk: 1,
+                workspace_bound: false,
+                has_source_dir: false,
+                has_docs_dir: false,
                 sync_ip: legacy.sync_ip || '',
                 sync_author: legacy.sync_author || '',
                 project_path: legacy.project_path || '',
@@ -7877,7 +7932,8 @@ function bootWorkbenchApp() {
             updateActiveTenantStorageHint();
 
             const projects = topology.projects || [];
-            const isReader = isReaderRole();
+            const isAdmin = userRole === 'admin';
+            const isReader = isEffectiveProjectReader();
 
             listContainer.innerHTML = '';
             if (projects.length === 0) {
@@ -7955,7 +8011,7 @@ function bootWorkbenchApp() {
                        </button>`
                     : '';
 
-                const metaGridHtml = (p.project_path || p.sync_author || p.sync_ip || p.updated_at)
+                const metaGridHtml = (isAdmin && (p.project_path || p.sync_author || p.sync_ip || p.updated_at))
                     ? `
                         <div class="hardware-summary-grid project-topo-meta">
                             <div class="telemetry-kv">
@@ -7968,6 +8024,45 @@ function bootWorkbenchApp() {
                             </div>
                         </div>
                     `
+                    : '';
+
+                const isWsBound = Boolean(p.workspace_bound);
+                const strictFixedOn = Number(p.strict_fixed_doc_folders ?? 1) !== 0;
+                const syncDiskOn = Number(p.sync_uploads_to_disk ?? 1) !== 0;
+                const wsStatusBadgeHtml = isWsBound
+                    ? `<span class="ws-binding-badge is-bound"><i class="fa-solid fa-circle-check" aria-hidden="true"></i> ${isAdmin ? 'Đã gắn Workspace' : 'Đã gắn thư mục dự án'}</span>`
+                    : '<span class="ws-binding-badge is-unbound"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Chưa gắn Workspace (Fail-Closed)</span>';
+                const parentProgBadgeHtml = (isAdmin && p.parent_program)
+                    ? `<span class="ws-binding-badge is-info"><i class="fa-solid fa-layer-group" aria-hidden="true"></i> ${escapeHTML(p.parent_program)}</span>`
+                    : '';
+                const strictBadgeHtml = `<span class="ws-binding-badge">${strictFixedOn ? 'Taxonomy 01..11: Bật' : 'Taxonomy 01..11: Tắt'}</span>`;
+                const syncDiskBadgeHtml = `<span class="ws-binding-badge">${syncDiskOn ? 'Đồng bộ đĩa: Bật' : 'Đồng bộ đĩa: Tắt'}</span>`;
+                const adminWsPathsHtml = (isAdmin && isWsBound)
+                    ? `<div class="ws-binding-paths code-font">
+                            <span>root: <strong>${escapeHTML(p.workspace_root_id || 'primary')}</strong></span>
+                            <span>ws: <strong>${escapeHTML(p.workspace_rel_path || '')}</strong></span>
+                            ${p.source_rel_path ? `<span>source: <strong>${escapeHTML(p.source_rel_path)}</strong></span>` : ''}
+                            ${p.docs_rel_path ? `<span>docs: <strong>${escapeHTML(p.docs_rel_path)}</strong></span>` : ''}
+                       </div>`
+                    : '';
+                const wsBindingStripHtml = `
+                    <div class="ws-binding-strip">
+                        ${wsStatusBadgeHtml}
+                        ${parentProgBadgeHtml}
+                        ${strictBadgeHtml}
+                        ${syncDiskBadgeHtml}
+                        ${adminWsPathsHtml}
+                    </div>
+                `;
+                const bindWsBtnHtml = isAdmin
+                    ? `<button type="button" class="btn btn-secondary btn-sm btn-bind-workspace">
+                            <i class="fa-solid fa-folder-open" aria-hidden="true"></i> Gắn Workspace
+                       </button>`
+                    : '';
+                const scaffoldWsBtnHtml = isAdmin
+                    ? `<button type="button" class="btn btn-secondary btn-sm btn-scaffold-workspace">
+                            <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Khởi tạo source/ + document/01..11
+                       </button>`
                     : '';
 
                 const sourcesCount = Array.isArray(p.sources) ? p.sources.length : 0;
@@ -7990,6 +8085,7 @@ function bootWorkbenchApp() {
                         </div>
                     </div>
                     <div class="info-text">${escapeHTML(p.description || 'No description provided.')}</div>
+                    ${wsBindingStripHtml}
                     ${metaGridHtml}
                     <div class="branch-schema-section">
                         <span class="branch-schema-heading">Branch Schemas (${escapeHTML(branches.length)})</span>
@@ -8017,8 +8113,24 @@ function bootWorkbenchApp() {
                             </button>
                         </div>
                     </div>
-                    <div class="project-card-actions">${manageSourcesLinkHtml}${newBranchBtnHtml}${dropProjectBtnHtml}</div>
+                    <div class="project-card-actions">${bindWsBtnHtml}${scaffoldWsBtnHtml}${manageSourcesLinkHtml}${newBranchBtnHtml}${dropProjectBtnHtml}</div>
                 `;
+
+                const bindWsBtn = card.querySelector('.btn-bind-workspace');
+                if (bindWsBtn) {
+                    bindWsBtn.addEventListener('click', () => openWsBindDialog(p));
+                }
+
+                const scaffoldWsBtn = card.querySelector('.btn-scaffold-workspace');
+                if (scaffoldWsBtn) {
+                    scaffoldWsBtn.addEventListener('click', () => {
+                        if (!p.workspace_bound) {
+                            openWsBindDialog(p);
+                            return;
+                        }
+                        runProjectWorkspaceScaffold(p.project_id, { triggerBtn: scaffoldWsBtn });
+                    });
+                }
 
                 card.querySelectorAll('.btn-switch-branch-schema').forEach(btn => {
                     btn.addEventListener('click', () => {
@@ -8064,6 +8176,358 @@ function bootWorkbenchApp() {
         } catch (err) {
             listContainer.innerHTML = `<div class="error-msg is-visible">Error: ${escapeHTML(err.message)}</div>`;
         }
+    }
+
+    // =========================================================================
+    // 16b. Admin Workspace Binding & 1-Click Scaffolding Dialog
+    // =========================================================================
+    const wsBindState = {
+        projectId: '',
+        rootId: 'primary',
+        currentRelPath: '',
+        parentRelPath: null
+    };
+    let wsBindEventsBound = false;
+
+    function normalizeWsChildRelPath(wsRel, rawChild) {
+        const cleanWs = String(wsRel || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const cleanChild = String(rawChild || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!cleanChild) return undefined;
+        if (!cleanWs || cleanChild === cleanWs || cleanChild.startsWith(`${cleanWs}/`)) {
+            return cleanChild;
+        }
+        return `${cleanWs}/${cleanChild}`;
+    }
+
+    function setWsBindError(msg) {
+        const errEl = document.getElementById('wsBindError');
+        if (!errEl) return;
+        const text = String(msg || '').trim();
+        errEl.textContent = text;
+        errEl.classList.toggle('is-visible', Boolean(text));
+    }
+
+    async function loadWsBindRoots(projectId, preferredRootId = 'primary') {
+        const sel = document.getElementById('wsBindRootSelect');
+        if (!sel) return;
+        sel.innerHTML = '<option value="primary">Đang tải workspace roots...</option>';
+        try {
+            const qs = new URLSearchParams({ project_id: projectId });
+            const res = await fetch(`/graphify/workspace-roots?${qs.toString()}`);
+            if (!res.ok) {
+                const msg = res.status === 503
+                    ? 'PB_PROJECT_WORKSPACE_ROOT chưa được cấu hình trên máy chủ (503).'
+                    : await extractErrorMessage(res, 'Không thể tải danh sách workspace root.');
+                sel.innerHTML = '<option value="primary">primary</option>';
+                setWsBindError(msg);
+                return;
+            }
+            const data = await res.json();
+            const roots = Array.isArray(data?.roots) ? data.roots : [];
+            sel.innerHTML = '';
+            if (roots.length === 0) {
+                sel.innerHTML = '<option value="primary">primary</option>';
+                setWsBindError('Không tìm thấy workspace root khả dụng.');
+                return;
+            }
+            roots.forEach(r => {
+                const opt = document.createElement('option');
+                opt.value = String(r.root_id || 'primary');
+                opt.textContent = `${r.label || r.root_id} (${r.root_id})`;
+                sel.appendChild(opt);
+            });
+            const target = roots.some(r => String(r.root_id) === String(preferredRootId))
+                ? preferredRootId
+                : String(roots[0].root_id || 'primary');
+            sel.value = target;
+            wsBindState.rootId = target;
+            await browseWsBindDirectory(target, '');
+        } catch (err) {
+            setWsBindError(err?.message || 'Không thể tải danh sách workspace root.');
+        }
+    }
+
+    async function browseWsBindDirectory(rootId, relPath = '') {
+        const listEl = document.getElementById('wsBindBrowserList');
+        const crumbsEl = document.getElementById('wsBindBrowserCrumbs');
+        if (!listEl) return;
+        listEl.innerHTML = '<div class="placeholder-item"><i class="fa-solid fa-folder-open" aria-hidden="true"></i> Đang tải thư mục...</div>';
+        setWsBindError('');
+        try {
+            const qs = new URLSearchParams({
+                root_id: rootId || 'primary',
+                rel_path: relPath || '',
+                project_id: wsBindState.projectId || 'default'
+            });
+            const res = await fetch(`/graphify/workspace-browse?${qs.toString()}`);
+            if (!res.ok) {
+                const msg = res.status === 503
+                    ? 'PB_PROJECT_WORKSPACE_ROOT chưa được cấu hình trên máy chủ (503).'
+                    : await extractErrorMessage(res, 'Không thể duyệt thư mục trên máy chủ.');
+                listEl.innerHTML = '<div class="placeholder-item">Không thể tải thư mục.</div>';
+                setWsBindError(msg);
+                return;
+            }
+            const data = await res.json();
+            wsBindState.rootId = String(data?.root_id || rootId || 'primary');
+            wsBindState.currentRelPath = String(data?.rel_path || '');
+            wsBindState.parentRelPath = data?.parent_rel_path ?? null;
+
+            if (crumbsEl) {
+                crumbsEl.textContent = '';
+                const crumbs = Array.isArray(data?.breadcrumbs) && data.breadcrumbs.length > 0
+                    ? data.breadcrumbs
+                    : [{ label: data?.root_label || wsBindState.rootId, rel_path: '' }];
+                crumbs.forEach((c, idx) => {
+                    if (idx > 0) {
+                        const sep = document.createElement('span');
+                        sep.textContent = '/';
+                        crumbsEl.appendChild(sep);
+                    }
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'btn btn-secondary btn-sm';
+                    btn.textContent = String(c?.label || 'root');
+                    btn.addEventListener('click', () => {
+                        browseWsBindDirectory(wsBindState.rootId, String(c?.rel_path || ''));
+                    });
+                    crumbsEl.appendChild(btn);
+                });
+            }
+
+            listEl.textContent = '';
+            if (wsBindState.parentRelPath !== null && wsBindState.parentRelPath !== undefined) {
+                const upBtn = document.createElement('button');
+                upBtn.type = 'button';
+                upBtn.className = 'ws-browser-item';
+                upBtn.innerHTML = '<span><i class="fa-solid fa-folder-open" aria-hidden="true"></i> .. (Thư mục cha)</span>';
+                upBtn.addEventListener('click', () => {
+                    browseWsBindDirectory(wsBindState.rootId, String(wsBindState.parentRelPath || ''));
+                });
+                listEl.appendChild(upBtn);
+            }
+            const entries = Array.isArray(data?.entries) ? data.entries : [];
+            if (entries.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'placeholder-item';
+                empty.textContent = 'Không có thư mục con nào tại đây.';
+                listEl.appendChild(empty);
+                return;
+            }
+            entries.forEach(ent => {
+                const rowBtn = document.createElement('button');
+                rowBtn.type = 'button';
+                rowBtn.className = 'ws-browser-item';
+                const gitTag = ent.is_git_repo ? ' <span class="ws-binding-badge is-info">git</span>' : '';
+                rowBtn.innerHTML = `<span><i class="fa-solid fa-folder-open" aria-hidden="true"></i> ${escapeHTML(ent.name)}</span>${gitTag}`;
+                rowBtn.addEventListener('click', () => {
+                    browseWsBindDirectory(wsBindState.rootId, String(ent.rel_path || ''));
+                });
+                listEl.appendChild(rowBtn);
+            });
+        } catch (err) {
+            listEl.innerHTML = '<div class="placeholder-item">Lỗi duyệt thư mục.</div>';
+            setWsBindError(err?.message || 'Không thể duyệt thư mục.');
+        }
+    }
+
+    async function openWsBindDialog(projectTopo) {
+        const dlg = document.getElementById('wsBindDialog');
+        if (!dlg || !projectTopo) return;
+        const pid = toDisplayText(projectTopo.project_id || projectTopo.id, '').trim();
+        if (!pid) return;
+        wsBindState.projectId = pid;
+        wsBindState.rootId = toDisplayText(projectTopo.workspace_root_id, 'primary') || 'primary';
+        wsBindState.currentRelPath = '';
+
+        const pidInput = document.getElementById('wsBindProjectId');
+        const pidLabel = document.getElementById('wsBindProjectLabel');
+        const parentInput = document.getElementById('wsBindParentProgram');
+        const wsInput = document.getElementById('wsBindWorkspaceRelPath');
+        const srcInput = document.getElementById('wsBindSourceRelPath');
+        const docsInput = document.getElementById('wsBindDocsRelPath');
+        const strictChk = document.getElementById('wsBindStrictFixed');
+        const syncChk = document.getElementById('wsBindSyncDisk');
+        const unbindBtn = document.getElementById('btnWsUnbind');
+
+        if (pidInput) pidInput.value = pid;
+        if (pidLabel) pidLabel.textContent = pid;
+        if (parentInput) parentInput.value = projectTopo.parent_program || '';
+        if (wsInput) wsInput.value = projectTopo.workspace_rel_path || '';
+        if (srcInput) srcInput.value = projectTopo.source_rel_path || '';
+        if (docsInput) docsInput.value = projectTopo.docs_rel_path || '';
+        if (strictChk) strictChk.checked = Number(projectTopo.strict_fixed_doc_folders ?? 1) !== 0;
+        if (syncChk) syncChk.checked = Number(projectTopo.sync_uploads_to_disk ?? 1) !== 0;
+        if (unbindBtn) unbindBtn.hidden = !projectTopo.workspace_bound;
+
+        setWsBindError('');
+        if (!dlg.open) dlg.showModal();
+        await loadWsBindRoots(pid, wsBindState.rootId);
+    }
+
+    async function saveWsBindingFromDialog({ scaffoldAfter = false } = {}) {
+        const pid = (document.getElementById('wsBindProjectId')?.value || '').trim();
+        if (!pid) return;
+        const rootId = (document.getElementById('wsBindRootSelect')?.value || 'primary').trim() || 'primary';
+        const parentProg = (document.getElementById('wsBindParentProgram')?.value || '').trim();
+        const wsRel = (document.getElementById('wsBindWorkspaceRelPath')?.value || '').trim();
+        const rawSrc = (document.getElementById('wsBindSourceRelPath')?.value || '').trim();
+        const rawDocs = (document.getElementById('wsBindDocsRelPath')?.value || '').trim();
+        const strictFixed = Boolean(document.getElementById('wsBindStrictFixed')?.checked);
+        const syncDisk = Boolean(document.getElementById('wsBindSyncDisk')?.checked);
+
+        if (!wsRel || wsRel === '.' || wsRel === '..') {
+            setWsBindError('Vui lòng chọn hoặc nhập workspace_rel_path hợp lệ (không rỗng).');
+            return;
+        }
+
+        const payload = {
+            parent_program: parentProg || null,
+            workspace_root_id: rootId,
+            workspace_rel_path: wsRel,
+            strict_fixed_doc_folders: strictFixed,
+            sync_uploads_to_disk: syncDisk
+        };
+        const normSrc = normalizeWsChildRelPath(wsRel, rawSrc || 'source');
+        const normDocs = normalizeWsChildRelPath(wsRel, rawDocs || 'document');
+        if (normSrc) payload.source_rel_path = normSrc;
+        if (normDocs) payload.docs_rel_path = normDocs;
+
+        const saveBtn = document.getElementById('btnWsBindSave');
+        const scafBtn = document.getElementById('btnWsScaffoldInDialog');
+        if (saveBtn) saveBtn.disabled = true;
+        if (scafBtn) scafBtn.disabled = true;
+        setWsBindError('');
+        try {
+            const res = await fetch(`/master/projects/${encodeURIComponent(pid)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+                throw new Error(await extractErrorMessage(res, 'Lưu gắn kết Workspace thất bại.'));
+            }
+            if (scaffoldAfter) {
+                await runProjectWorkspaceScaffold(pid, {
+                    overrideBody: {
+                        workspace_root_id: rootId,
+                        workspace_rel_path: wsRel,
+                        source_rel_path: normSrc,
+                        docs_rel_path: normDocs,
+                        save_doc_target: true
+                    }
+                });
+            } else {
+                showToast(`Đã gắn Workspace cho dự án '${pid}'.`, 'success', 3500);
+            }
+            const dlg = document.getElementById('wsBindDialog');
+            if (dlg && dlg.open) dlg.close();
+            await loadProjectsList();
+        } catch (err) {
+            setWsBindError(err?.message || 'Lỗi lưu gắn kết Workspace.');
+        } finally {
+            if (saveBtn) saveBtn.disabled = false;
+            if (scafBtn) scafBtn.disabled = false;
+        }
+    }
+
+    async function runProjectWorkspaceScaffold(projectId, { triggerBtn = null, overrideBody = null } = {}) {
+        const pid = String(projectId || '').trim();
+        if (!pid) return;
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+            const res = await fetch(`/master/projects/${encodeURIComponent(pid)}/scaffold-workspace`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(overrideBody || { save_doc_target: true })
+            });
+            if (!res.ok) {
+                throw new Error(await extractErrorMessage(res, 'Khởi tạo thư mục Workspace thất bại.'));
+            }
+            const data = await res.json();
+            const createdPhys = Array.isArray(data?.created_physical) ? data.created_physical.length : 0;
+            const createdVirt = Array.isArray(data?.created_virtual) ? data.created_virtual.length : 0;
+            const targetSaved = data?.doc_build_target ? ' · Đã lưu Doc Build Target mặc định' : '';
+            showToast(
+                `Đã khởi tạo source/ + document/01..11 cho '${pid}' (tạo mới: ${createdPhys} thư mục đĩa, ${createdVirt} thư mục ảo${targetSaved}).`,
+                'success',
+                5000
+            );
+            await loadProjectsList();
+        } catch (err) {
+            showToast('Lỗi khởi tạo Workspace: ' + (err?.message || 'Không xác định'), 'error');
+            setWsBindError(err?.message || 'Lỗi khởi tạo Workspace.');
+        } finally {
+            if (triggerBtn) triggerBtn.disabled = false;
+        }
+    }
+
+    function bindWsBindDialogEvents() {
+        if (wsBindEventsBound) return;
+        const dlg = document.getElementById('wsBindDialog');
+        const form = document.getElementById('wsBindForm');
+        if (!dlg || !form) return;
+        wsBindEventsBound = true;
+
+        const closeDlg = () => {
+            if (dlg.open) dlg.close();
+        };
+        document.getElementById('btnCloseWsBindDialog')?.addEventListener('click', closeDlg);
+        document.getElementById('btnCancelWsBind')?.addEventListener('click', closeDlg);
+        document.getElementById('wsBindRootSelect')?.addEventListener('change', (e) => {
+            const nextRoot = String(e.target?.value || 'primary');
+            wsBindState.rootId = nextRoot;
+            browseWsBindDirectory(nextRoot, '');
+        });
+        document.getElementById('btnWsUseCurrentDir')?.addEventListener('click', () => {
+            const rel = String(wsBindState.currentRelPath || '').trim();
+            if (!rel) {
+                setWsBindError('Hãy đi vào một thư mục con của dự án trước khi chọn.');
+                return;
+            }
+            const wsInput = document.getElementById('wsBindWorkspaceRelPath');
+            const srcInput = document.getElementById('wsBindSourceRelPath');
+            const docsInput = document.getElementById('wsBindDocsRelPath');
+            const parentInput = document.getElementById('wsBindParentProgram');
+            if (wsInput) wsInput.value = rel;
+            if (srcInput) srcInput.value = `${rel}/source`;
+            if (docsInput) docsInput.value = `${rel}/document`;
+            if (parentInput && rel.includes('/')) {
+                parentInput.value = rel.split('/')[0];
+            }
+            setWsBindError('');
+        });
+        document.getElementById('btnWsScaffoldInDialog')?.addEventListener('click', () => {
+            saveWsBindingFromDialog({ scaffoldAfter: true });
+        });
+        document.getElementById('btnWsUnbind')?.addEventListener('click', async () => {
+            const pid = (document.getElementById('wsBindProjectId')?.value || '').trim();
+            if (!pid) return;
+            const ok = await confirmAction({
+                title: 'Gỡ gắn kết Workspace',
+                message: `Gỡ gắn kết thư mục Workspace của '${pid}'? Người dùng không phải Admin sẽ bị chặn fail-closed (403) cho tới khi gắn lại.`,
+                confirmLabel: 'Gỡ gắn kết',
+                danger: true
+            });
+            if (!ok) return;
+            try {
+                const res = await fetch(`/master/projects/${encodeURIComponent(pid)}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ workspace_rel_path: null })
+                });
+                if (!res.ok) throw new Error(await extractErrorMessage(res, 'Gỡ gắn kết thất bại.'));
+                showToast(`Đã gỡ gắn kết Workspace của '${pid}'.`, 'success', 3500);
+                closeDlg();
+                await loadProjectsList();
+            } catch (err) {
+                setWsBindError(err?.message || 'Lỗi gỡ gắn kết.');
+            }
+        });
+        form.addEventListener('submit', (e) => {
+            e.preventDefault();
+            saveWsBindingFromDialog({ scaffoldAfter: false });
+        });
     }
 
     async function saveProject(e) {
@@ -9769,11 +10233,19 @@ function bootWorkbenchApp() {
     });
     PBWorkbench.rotateDefaultAdminToken = rotateDefaultAdminToken;
 
+    window.PBApp = {
+        ...(window.PBApp || {}),
+        getActiveProjectMembershipRole: (projectId = '') => getActiveProjectMembershipRole(projectId),
+        getActiveProjectId: () => getActiveProjectIdOrFallback(),
+        isAdminAccount: () => userRole === 'admin'
+    };
+
     window.PBGraphExplorer = {
         applyIncrementalPreview,
         finishLivePreviewAndReload,
         getNetwork: () => cgNetwork,
-        getActiveProjectId: () => getActiveProjectIdOrFallback()
+        getActiveProjectId: () => getActiveProjectIdOrFallback(),
+        getActiveProjectMembershipRole: (projectId = '') => getActiveProjectMembershipRole(projectId)
     };
 
     initPersonaNav();

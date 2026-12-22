@@ -11,6 +11,163 @@
     <link rel="stylesheet" href="/static/modules/graph_builder.css?v=3.5.0">
     <link rel="stylesheet" href="/static/vendor/airgap-icons.css?v=3.5.0">
     <link rel="stylesheet" href="/static/modules/workflow_studio.css?v=3.5.0">
+    <link rel="stylesheet" id="docBuildPanelStyles" href="/static/modules/doc_build_panel.css">
+    <style id="workspaceIsolationStyles">
+        .ges-membership-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            height: 24px;
+            padding: 0 8px;
+            border-radius: 999px;
+            border: 1px solid var(--ges-border);
+            background: var(--ges-subtle);
+            color: var(--ges-text);
+            font-family: var(--font-sans);
+            font-size: 0.7rem;
+            font-weight: 700;
+            line-height: 1;
+            white-space: nowrap;
+            flex: 0 0 auto;
+        }
+        .ges-membership-badge[hidden] { display: none !important; }
+        .ges-membership-badge.is-lead {
+            background: var(--brand-tint);
+            color: var(--brand);
+            border-color: color-mix(in oklab, var(--brand) 40%, transparent);
+        }
+        .ges-membership-badge.is-member {
+            background: var(--ges-subtle);
+            color: var(--ges-muted);
+        }
+        .ges-membership-badge.is-kb-reader {
+            background: var(--info-tint);
+            color: var(--info);
+            border-color: color-mix(in oklab, var(--info) 40%, transparent);
+        }
+        .ges-membership-badge.is-doc-reader {
+            background: var(--amber-tint);
+            color: var(--amber);
+            border-color: color-mix(in oklab, var(--amber) 45%, transparent);
+        }
+        .ws-binding-strip {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+            margin: 6px 0 10px;
+            padding: 8px 10px;
+            border: 1px solid var(--ges-border);
+            border-radius: 8px;
+            background: var(--ges-subtle);
+            font-size: 0.76rem;
+        }
+        .ws-binding-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid var(--ges-border);
+            background: var(--ges-surface);
+            color: var(--ges-text);
+            font-size: 0.72rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .ws-binding-badge.is-bound {
+            background: var(--success-tint);
+            color: var(--success);
+            border-color: color-mix(in oklab, var(--success) 40%, transparent);
+        }
+        .ws-binding-badge.is-unbound {
+            background: var(--amber-tint);
+            color: var(--amber);
+            border-color: color-mix(in oklab, var(--amber) 45%, transparent);
+        }
+        .ws-binding-badge.is-info {
+            background: var(--info-tint);
+            color: var(--info);
+            border-color: color-mix(in oklab, var(--info) 35%, transparent);
+        }
+        .ws-binding-paths {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            width: 100%;
+            font-size: 0.74rem;
+            color: var(--ges-muted);
+        }
+        .ws-bind-dialog {
+            width: min(720px, 95vw);
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        .ws-bind-browser {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 8px;
+            border: 1px solid var(--ges-border);
+            border-radius: 8px;
+            background: var(--ges-subtle);
+        }
+        .ws-browser-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .ws-browser-crumbs {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 4px;
+            font-size: 0.75rem;
+        }
+        .ws-browser-list {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            max-height: 180px;
+            overflow-y: auto;
+            padding: 4px;
+            border: 1px solid var(--ges-border);
+            border-radius: 6px;
+            background: var(--ges-surface);
+        }
+        .ws-browser-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            width: 100%;
+            padding: 6px 8px;
+            border: 1px solid transparent;
+            border-radius: 6px;
+            background: transparent;
+            color: var(--ges-text);
+            font-family: var(--font-sans);
+            font-size: 0.8rem;
+            text-align: left;
+            cursor: pointer;
+        }
+        .ws-browser-item:hover {
+            background: var(--ges-subtle);
+            border-color: var(--ges-border);
+        }
+        .ws-bind-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 10px;
+        }
+        .ws-bind-toggles {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+    </style>
     <style id="fixPermShellStyles">
         /* Header Quick Connect Pill (never raw purple underlined link) */
         .ges-topbar-clean .ges-quick-connect-pill {
@@ -440,6 +597,7 @@
                     <i class="fa-solid fa-plus" aria-hidden="true"></i>
                     <span class="btn-add-proj-word">Mới</span>
                 </button>
+                <span id="gesProjectMembershipBadge" class="ges-membership-badge" hidden aria-live="polite"></span>
             </div>
         </div>
 
@@ -2851,6 +3009,81 @@
         <div id="commandPaletteResults" class="command-palette-results" role="listbox" aria-label="Available commands">
             <div class="placeholder-item">Type to filter views and workbench actions...</div>
         </div>
+    </dialog>
+
+    <dialog id="wsBindDialog" closedby="any" aria-labelledby="wsBindDialogTitle" class="wb-dialog ws-bind-dialog">
+        <form id="wsBindForm" class="stack-form">
+            <div class="dialog-header">
+                <h3 id="wsBindDialogTitle"><i class="fa-solid fa-folder-tree" aria-hidden="true"></i> Gắn Workspace Dự án</h3>
+                <button type="button" id="btnCloseWsBindDialog" class="btn-icon-only" aria-label="Đóng">
+                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+            <p class="info-text">Liên kết dự án <code id="wsBindProjectLabel" class="code-font"></code> với một thư mục con an toàn bên trong <code>PB_PROJECT_WORKSPACE_ROOT</code>. Người dùng không phải Admin sẽ bị giới hạn (jail) strictly bên trong thư mục này.</p>
+            <input type="hidden" id="wsBindProjectId">
+
+            <div class="form-group">
+                <label for="wsBindRootSelect">Workspace Root (Server Alias)</label>
+                <select id="wsBindRootSelect"></select>
+            </div>
+
+            <div class="ws-bind-browser" aria-label="Trình duyệt thư mục trên máy chủ">
+                <div class="ws-browser-bar">
+                    <div id="wsBindBrowserCrumbs" class="ws-browser-crumbs"></div>
+                    <button type="button" id="btnWsUseCurrentDir" class="btn btn-secondary btn-sm">
+                        <i class="fa-solid fa-circle-check" aria-hidden="true"></i> Chọn thư mục này
+                    </button>
+                </div>
+                <div id="wsBindBrowserList" class="ws-browser-list">
+                    <div class="placeholder-item">Chọn workspace root để duyệt thư mục...</div>
+                </div>
+            </div>
+
+            <div class="ws-bind-grid">
+                <div class="form-group">
+                    <label for="wsBindParentProgram">Chương trình cha (parent_program)</label>
+                    <input type="text" id="wsBindParentProgram" class="code-font" placeholder="vd: parent-program" spellcheck="false">
+                </div>
+                <div class="form-group">
+                    <label for="wsBindWorkspaceRelPath">Thư mục gốc dự án (workspace_rel_path)</label>
+                    <input type="text" id="wsBindWorkspaceRelPath" class="code-font" placeholder="vd: child-alpha" spellcheck="false">
+                </div>
+                <div class="form-group">
+                    <label for="wsBindSourceRelPath">Thư mục mã nguồn (source_rel_path)</label>
+                    <input type="text" id="wsBindSourceRelPath" class="code-font" placeholder="source (mặc định)" spellcheck="false">
+                </div>
+                <div class="form-group">
+                    <label for="wsBindDocsRelPath">Thư mục tài liệu (docs_rel_path)</label>
+                    <input type="text" id="wsBindDocsRelPath" class="code-font" placeholder="document (mặc định)" spellcheck="false">
+                </div>
+            </div>
+
+            <div class="ws-bind-toggles">
+                <label class="checkbox-row" for="wsBindStrictFixed">
+                    <input type="checkbox" id="wsBindStrictFixed" checked>
+                    <span>Bắt buộc thư mục tài liệu cố định <code>01-requirements..11-general</code> (<code>strict_fixed_doc_folders</code>)</span>
+                </label>
+                <label class="checkbox-row" for="wsBindSyncDisk">
+                    <input type="checkbox" id="wsBindSyncDisk" checked>
+                    <span>Tự động ghi file upload vào <code>docs_rel_path</code> trên đĩa (<code>sync_uploads_to_disk</code>)</span>
+                </label>
+            </div>
+
+            <div id="wsBindError" class="error-msg" role="alert"></div>
+
+            <div class="dialog-actions">
+                <button type="button" id="btnWsUnbind" class="btn btn-danger btn-sm">
+                    <i class="fa-solid fa-trash-can" aria-hidden="true"></i> Gỡ gắn kết
+                </button>
+                <button type="button" id="btnWsScaffoldInDialog" class="btn btn-secondary">
+                    <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> Khởi tạo source/ + document/01..11
+                </button>
+                <button type="button" id="btnCancelWsBind" class="btn btn-secondary">Hủy</button>
+                <button type="submit" id="btnWsBindSave" class="btn btn-primary">
+                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Lưu gắn kết
+                </button>
+            </div>
+        </form>
     </dialog>
 
     <!-- Accessible Popover Toast Stack & Screen Reader Announcer -->

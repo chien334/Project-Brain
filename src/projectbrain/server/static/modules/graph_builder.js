@@ -24,9 +24,12 @@ const SOURCE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MODAL_ID = 'gbSourcePickerModal';
 const LIVE_HOST_ID = 'gbLiveBuildHost';
 const LIVE_PANEL_ID = 'gbLiveBuildPanel';
+const TARGETS_HOST_ID = 'gbSavedTargetsHost';
+const TARGETS_STYLE_ID = 'gbSavedTargetsStyles';
 const HISTORY_HOST_ID = 'gbBuildHistoryHost';
 const PREVIEW_BADGE_ID = 'gbPreviewBadge';
 const OPEN_PICKER_BTN_ID = 'gbOpenSourcePickerBtn';
+const UNBOUND_ERROR_MSG_VI = 'Dự án chưa được Admin gắn thư mục Workspace trên server (Fail-Closed). Vui lòng liên hệ Admin vào Quản lý Dự án để gắn thư mục.';
 
 const BUILD_STEPS = [
     { key: 'scan', label: 'Quét file', num: '1' },
@@ -100,6 +103,7 @@ const cfg = {
     onBuildComplete: null,
     onToast: null,
     unsubAccount: null,
+    unsubContext: null,
 };
 
 const pickerState = {
@@ -108,6 +112,8 @@ const pickerState = {
     engagementName: '',
     unconfigured: false,
     unconfiguredMessage: '',
+    unbound: false,
+    unboundMessage: '',
     activeRootId: '',
     currentRelPath: '',
     parentRelPath: null,
@@ -170,6 +176,16 @@ const historyState = {
     error: '',
 };
 
+const targetsState = {
+    projectId: '',
+    sources: [],
+    loading: false,
+    error: '',
+    unbound: false,
+    unconfigured: false,
+    submittingKey: '',
+};
+
 // ---------------------------------------------------------------------------
 // Pure Helpers & Escaping
 // ---------------------------------------------------------------------------
@@ -202,15 +218,50 @@ function normalizeCapabilities(raw) {
     return [];
 }
 
+function resolveMembershipRole(account, projectId = '') {
+    const acc = account && typeof account === 'object' ? account : resolveAccount();
+    if (!acc || typeof acc !== 'object') return '';
+    const caps = normalizeCapabilities(acc.capabilities ?? acc.effective_capabilities);
+    const role = String(acc.role || '').trim().toLowerCase();
+    if (role === 'admin' || caps.includes('*')) return 'admin';
+
+    const pid = String(projectId || resolveActiveProjectId() || '').trim();
+    const memberships = acc.project_memberships;
+    if (memberships && typeof memberships === 'object' && pid) {
+        if (Object.prototype.hasOwnProperty.call(memberships, pid)) {
+            return String(memberships[pid] || '').trim().toLowerCase();
+        }
+        const pidLower = pid.toLowerCase();
+        for (const [k, v] of Object.entries(memberships)) {
+            if (String(k || '').trim().toLowerCase() === pidLower) {
+                return String(v || '').trim().toLowerCase();
+            }
+        }
+    }
+    if (typeof window !== 'undefined' && typeof window.getEffectiveProjectMembershipRole === 'function' && pid) {
+        try {
+            const res = window.getEffectiveProjectMembershipRole(pid);
+            if (res) return String(res).trim().toLowerCase();
+        } catch (_) {
+            // ignore bridge error
+        }
+    }
+    return '';
+}
+
 /**
  * RBAC check for Server Source Picker & Build Graph controls.
- * Non-builder roles (developer, ba, qc, dev_fe, dev_be, trainee, auditor)
- * return false and only see live build status & build history read-only.
+ * Scoped `kb_reader` / `doc_reader` memberships and non-builder roles
+ * return false and only see live build status & read-only explorer views.
  */
-export function canBuildGraph(account) {
+export function canBuildGraph(account, projectId = '') {
     if (!account || typeof account !== 'object') return false;
     const caps = normalizeCapabilities(account.capabilities ?? account.effective_capabilities);
     if (caps.includes('portal:only')) return false;
+    const membershipRole = resolveMembershipRole(account, projectId);
+    if (membershipRole === 'admin') return true;
+    if (membershipRole === 'kb_reader' || membershipRole === 'doc_reader') return false;
+    if (membershipRole === 'lead') return true;
     if (caps.includes('graph:build') || caps.includes('*')) return true;
     const roleVal = String(account.role_preset || account.role || '').trim().toLowerCase();
     return ['admin', 'pm', 'tech_lead'].includes(roleVal);
@@ -379,7 +430,9 @@ async function parseErrorResponse(res, fallbackMsg = 'Yêu cầu thất bại') 
 
     if (typeof detail === 'string') {
         message = detail;
-        if (!code && detail === 'workspace_root_unconfigured') code = detail;
+        if (!code && (detail === 'workspace_root_unconfigured' || detail === 'project_workspace_not_bound')) {
+            code = detail;
+        }
     } else if (detail && typeof detail === 'object') {
         code = code || detail.code || detail.error_code || detail.error || '';
         message = detail.message || detail.detail || detail.error || '';
@@ -388,7 +441,20 @@ async function parseErrorResponse(res, fallbackMsg = 'Yêu cầu thất bại') 
     if (!message) {
         message = payload?.message || payload?.error || `${fallbackMsg} (HTTP ${res.status})`;
     }
-    return { status: res.status, code: String(code || ''), message: String(message), activeJobId: String(activeJobId || ''), payload };
+    const codeStr = String(code || '').trim();
+    const hay = `${codeStr} ${message}`.toLowerCase();
+    const isUnconfigured = res.status === 503 || hay.includes('workspace_root_unconfigured');
+    const isUnbound = (res.status === 403 && hay.includes('project_workspace_not_bound')) || codeStr === 'project_workspace_not_bound';
+    return {
+        status: res.status,
+        code: codeStr,
+        message: isUnbound ? UNBOUND_ERROR_MSG_VI : String(message),
+        rawMessage: String(message),
+        activeJobId: String(activeJobId || ''),
+        isUnconfigured,
+        isUnbound,
+        payload,
+    };
 }
 
 function batchKey(rootId, relPath) {
@@ -401,7 +467,7 @@ function batchKey(rootId, relPath) {
 
 function syncRbacVisibility() {
     if (typeof document === 'undefined') return;
-    const allowed = canBuildGraph(resolveAccount());
+    const allowed = canBuildGraph(resolveAccount(), resolveActiveProjectId());
 
     const pickerButtons = document.querySelectorAll(
         `#${OPEN_PICKER_BTN_ID}, #btnOpenGraphSourcePicker, [data-gb-action="open-picker"]`
@@ -416,6 +482,11 @@ function syncRbacVisibility() {
         const isActive = ACTIVE_STATUSES.has(liveState.status);
         cancelBtn.hidden = !(allowed && isActive);
         cancelBtn.disabled = !allowed || !isActive || liveState.cancelling;
+    }
+
+    const targetsHost = document.getElementById(TARGETS_HOST_ID);
+    if (targetsHost) {
+        renderSavedSourceTargets();
     }
 }
 
@@ -522,6 +593,18 @@ function renderUnconfiguredNotice() {
                 và khởi động lại dịch vụ ProjectBrain để bật tính năng duyệt thư mục &amp; Build Graph trực tiếp.
             </p>
             ${pickerState.unconfiguredMessage ? `<div class="gb-preview-path">${esc(pickerState.unconfiguredMessage)}</div>` : ''}
+        </div>
+    `;
+}
+
+function renderUnboundNotice() {
+    return `
+        <div class="gb-empty-state" role="status">
+            <i class="fa-solid fa-lock fa-2x" aria-hidden="true"></i>
+            <strong>Dự án chưa được gắn thư mục Workspace</strong>
+            <p style="margin:0; max-width:540px; line-height:1.5;">
+                ${esc(UNBOUND_ERROR_MSG_VI)}
+            </p>
         </div>
     `;
 }
@@ -837,7 +920,8 @@ function renderSourcePickerModal() {
 
     const projectId = resolveActiveProjectId();
     const batchCount = pickerState.batchSelected.size;
-    const canSubmit = !pickerState.unconfigured
+    const isBlocked = pickerState.unconfigured || pickerState.unbound;
+    const canSubmit = !isBlocked
         && !pickerState.submitting
         && !pickerState.loadingRoots
         && (batchCount > 1 || Boolean(pickerState.selectedTarget && pickerState.previewData));
@@ -863,7 +947,7 @@ function renderSourcePickerModal() {
             ? `<div class="gb-root-selector-wrap"><label>Root:</label><span class="gb-lang-tag">${esc(pickerState.roots[0].label || pickerState.roots[0].root_id)}</span></div>`
             : '');
 
-    const controlsHtml = pickerState.unconfigured ? '' : `
+    const controlsHtml = isBlocked ? '' : `
         <div class="gb-picker-controls">
             <div class="gb-picker-top-row">
                 ${rootSelectorHtml}
@@ -889,7 +973,9 @@ function renderSourcePickerModal() {
 
     const bodyHtml = pickerState.unconfigured
         ? `<div class="gb-modal-body" style="grid-template-columns:1fr;">${renderUnconfiguredNotice()}</div>`
-        : `
+        : (pickerState.unbound
+            ? `<div class="gb-modal-body" style="grid-template-columns:1fr;">${renderUnboundNotice()}</div>`
+            : `
             <div class="gb-modal-body">
                 <div class="gb-picker-pane">
                     <div class="gb-pane-header">
@@ -917,7 +1003,7 @@ function renderSourcePickerModal() {
                     ${renderPreviewAndOptionsHtml()}
                 </div>
             </div>
-        `;
+        `);
 
     dialog.innerHTML = `
         <div class="gb-modal-header">
@@ -964,6 +1050,8 @@ async function loadWorkspaceRoots() {
     pickerState.loadingRoots = true;
     pickerState.unconfigured = false;
     pickerState.unconfiguredMessage = '';
+    pickerState.unbound = false;
+    pickerState.unboundMessage = '';
     pickerState.errorMessage = '';
     renderSourcePickerModal();
 
@@ -971,21 +1059,18 @@ async function loadWorkspaceRoots() {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     try {
         const res = await performApiFetch(`/graphify/workspace-roots${qs}`, { method: 'GET' });
-        if (res.status === 503) {
-            const err = await parseErrorResponse(res, 'Workspace chưa được cấu hình');
-            pickerState.roots = [];
-            pickerState.unconfigured = true;
-            pickerState.unconfiguredMessage = err.message;
-            pickerState.loadingRoots = false;
-            renderSourcePickerModal();
-            return;
-        }
         if (!res.ok) {
             const err = await parseErrorResponse(res, 'Không thể tải danh sách Workspace Root');
-            if (err.code === 'workspace_root_unconfigured') {
+            if (err.isUnconfigured) {
                 pickerState.roots = [];
                 pickerState.unconfigured = true;
                 pickerState.unconfiguredMessage = err.message;
+            } else if (err.isUnbound) {
+                pickerState.roots = [];
+                pickerState.unbound = true;
+                pickerState.unboundMessage = UNBOUND_ERROR_MSG_VI;
+                targetsState.unbound = true;
+                renderSavedSourceTargets();
             } else {
                 pickerState.errorMessage = err.message;
             }
@@ -1035,17 +1120,19 @@ async function browseWorkspaceDir(rootId, relPath = '') {
         const res = await performApiFetch(`/graphify/workspace-browse?${params.toString()}`, {
             method: 'GET',
         });
-        if (res.status === 503) {
-            const err = await parseErrorResponse(res, 'Workspace chưa được cấu hình');
-            pickerState.unconfigured = true;
-            pickerState.unconfiguredMessage = err.message;
-            pickerState.loadingBrowse = false;
-            renderSourcePickerModal();
-            return;
-        }
         if (!res.ok) {
             const err = await parseErrorResponse(res, 'Không thể duyệt thư mục');
-            pickerState.errorMessage = err.message;
+            if (err.isUnconfigured) {
+                pickerState.unconfigured = true;
+                pickerState.unconfiguredMessage = err.message;
+            } else if (err.isUnbound) {
+                pickerState.unbound = true;
+                pickerState.unboundMessage = UNBOUND_ERROR_MSG_VI;
+                targetsState.unbound = true;
+                renderSavedSourceTargets();
+            } else {
+                pickerState.errorMessage = err.message;
+            }
             pickerState.loadingBrowse = false;
             renderSourcePickerModal();
             return;
@@ -1110,7 +1197,17 @@ async function runDirectoryPreview(rootId, relPath, entryMeta = null) {
             const err = await parseErrorResponse(res, 'Dry-Run Preview thất bại');
             pickerState.loadingPreview = false;
             pickerState.previewData = null;
-            pickerState.errorMessage = err.message;
+            if (err.isUnconfigured) {
+                pickerState.unconfigured = true;
+                pickerState.unconfiguredMessage = err.message;
+            } else if (err.isUnbound) {
+                pickerState.unbound = true;
+                pickerState.unboundMessage = UNBOUND_ERROR_MSG_VI;
+                targetsState.unbound = true;
+                renderSavedSourceTargets();
+            } else {
+                pickerState.errorMessage = err.message;
+            }
             renderSourcePickerModal();
             return;
         }
@@ -1138,12 +1235,12 @@ async function runDirectoryPreview(rootId, relPath, entryMeta = null) {
 }
 
 async function submitBuildJob() {
-    if (!canBuildGraph(resolveAccount())) {
+    const projectId = resolveActiveProjectId();
+    if (!canBuildGraph(resolveAccount(), projectId)) {
         notifyToast('Vai trò hiện tại không có quyền khởi tạo Build Graph.', 'warning');
         return;
     }
 
-    const projectId = resolveActiveProjectId();
     if (!projectId) {
         pickerState.errorMessage = 'Vui lòng chọn Active Project trên thanh công cụ trước khi Build Graph.';
         renderSourcePickerModal();
@@ -1191,6 +1288,7 @@ async function submitBuildJob() {
             branch,
             mode: pickerState.options.mode || 'full',
             auto_split_docs: Boolean(pickerState.options.auto_split_docs),
+            target_update: true,
             auto_link_sources: Boolean(pickerState.options.auto_link_sources),
         };
     }
@@ -1222,7 +1320,17 @@ async function submitBuildJob() {
         if (!res.ok) {
             const err = await parseErrorResponse(res, 'Không thể khởi tạo Build Job');
             pickerState.submitting = false;
-            pickerState.errorMessage = err.message;
+            if (err.isUnconfigured) {
+                pickerState.unconfigured = true;
+                pickerState.unconfiguredMessage = err.message;
+            } else if (err.isUnbound) {
+                pickerState.unbound = true;
+                pickerState.unboundMessage = UNBOUND_ERROR_MSG_VI;
+                targetsState.unbound = true;
+                renderSavedSourceTargets();
+            } else {
+                pickerState.errorMessage = err.message;
+            }
             renderSourcePickerModal();
             return;
         }
@@ -1256,6 +1364,7 @@ async function submitBuildJob() {
                 );
             }
             refreshBuildHistory(projectId);
+            refreshSavedSourceTargets(projectId);
             return;
         }
 
@@ -1271,6 +1380,7 @@ async function submitBuildJob() {
             notifyToast(`Đã khởi tạo Build Job cho ${data.source_id || payload.source_id || jobId}.`, 'info');
             attachJobStream(jobId);
             refreshBuildHistory(projectId);
+            refreshSavedSourceTargets(projectId);
         }
     } catch (err) {
         pickerState.submitting = false;
@@ -1436,7 +1546,7 @@ function handleModalInput(e) {
 }
 
 export function openSourcePickerModal() {
-    if (!canBuildGraph(resolveAccount())) {
+    if (!canBuildGraph(resolveAccount(), resolveActiveProjectId())) {
         notifyToast('Vai trò của bạn chỉ có quyền xem, không được duyệt thư mục Server hoặc Build Graph.', 'warning');
         return;
     }
@@ -1444,6 +1554,8 @@ export function openSourcePickerModal() {
     if (!dialog) return;
 
     pickerState.errorMessage = '';
+    pickerState.unbound = false;
+    pickerState.unboundMessage = '';
     pickerState.submitting = false;
     renderSourcePickerModal();
     if (!dialog.open) {
@@ -1710,7 +1822,7 @@ function renderLiveBuildPanel() {
 
     const status = liveState.status;
     const isActive = ACTIVE_STATUSES.has(status);
-    const canCancel = canBuildGraph(resolveAccount()) && isActive;
+    const canCancel = canBuildGraph(resolveAccount(), liveState.projectId || resolveActiveProjectId()) && isActive;
     const dotCls = status === 'done'
         ? ' is-done'
         : (status === 'failed' ? ' is-error' : (status === 'cancelled' || status === 'cancelling' ? ' is-cancelled' : ''));
@@ -1907,7 +2019,7 @@ function removePreviewBadge() {
 }
 
 async function cancelActiveJob() {
-    if (!canBuildGraph(resolveAccount())) {
+    if (!canBuildGraph(resolveAccount(), liveState.projectId || resolveActiveProjectId())) {
         notifyToast('Bạn không có quyền dừng tiến trình Build Graph.', 'warning');
         return;
     }
@@ -2125,6 +2237,7 @@ function handleTerminalEvent(terminalStatus, payload = {}) {
 
     if (projectId) {
         refreshBuildHistory(projectId);
+        refreshSavedSourceTargets(projectId);
     }
 }
 
@@ -2534,6 +2647,445 @@ export async function refreshBuildHistory(projectId) {
 }
 
 // ---------------------------------------------------------------------------
+// Saved Source Build Targets Strip (1-Click Sync Delta / Rebuild Full)
+// ---------------------------------------------------------------------------
+
+function ensureTargetsStyles() {
+    if (typeof document === 'undefined' || !document.head) return;
+    if (document.getElementById(TARGETS_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = TARGETS_STYLE_ID;
+    style.textContent = `
+        .gb-targets-strip {
+            margin: 0.65rem 0;
+            padding: 0.7rem 0.9rem;
+            border: 1px solid var(--gb-border, var(--border-subtle, #d5dfe8));
+            border-radius: var(--gb-radius-md, 10px);
+            background: var(--gb-surface, var(--bg-surface, #ffffff));
+            box-shadow: var(--gb-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.06));
+        }
+        .gb-targets-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+            margin-bottom: 0.55rem;
+        }
+        .gb-targets-title {
+            margin: 0;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            font-size: 0.88rem;
+            font-weight: 700;
+            color: var(--gb-text, var(--text-primary, #0f172a));
+        }
+        .gb-targets-meta {
+            font-size: 0.75rem;
+            color: var(--gb-muted, var(--text-muted, #475569));
+        }
+        .gb-targets-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.55rem;
+        }
+        .gb-target-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            flex: 1 1 300px;
+            max-width: 100%;
+            min-width: 0;
+            padding: 0.52rem 0.72rem;
+            border: 1px solid var(--gb-border, var(--border-subtle, #d5dfe8));
+            border-radius: var(--gb-radius-sm, 6px);
+            background: var(--gb-subtle, var(--bg-elevated, #f1f5f9));
+        }
+        .gb-target-info {
+            display: flex;
+            flex-direction: column;
+            gap: 0.16rem;
+            min-width: 0;
+        }
+        .gb-target-name-row {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+            flex-wrap: wrap;
+        }
+        .gb-target-id {
+            font-family: var(--gb-font-mono, ui-monospace, SFMono-Regular, monospace);
+            font-size: 0.8rem;
+            font-weight: 700;
+            color: var(--gb-text, var(--text-primary, #0f172a));
+        }
+        .gb-target-path {
+            font-family: var(--gb-font-mono, ui-monospace, SFMono-Regular, monospace);
+            font-size: 0.73rem;
+            color: var(--gb-muted, var(--text-muted, #475569));
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .gb-target-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            flex-shrink: 0;
+        }
+        .gb-target-btn {
+            min-height: 28px;
+            padding: 0.25rem 0.58rem;
+            font-size: 0.74rem;
+        }
+        .gb-target-readonly-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.16rem 0.5rem;
+            border-radius: 999px;
+            border: 1px solid var(--gb-border, #d5dfe8);
+            background: var(--gb-surface, #ffffff);
+            color: var(--gb-muted, #475569);
+            font-size: 0.72rem;
+            font-weight: 600;
+        }
+        .gb-unbound-banner {
+            display: flex;
+            align-items: flex-start;
+            gap: 0.55rem;
+            margin-bottom: 0.55rem;
+            padding: 0.55rem 0.75rem;
+            border-radius: var(--gb-radius-sm, 6px);
+            border: 1px solid rgba(180, 83, 9, 0.38);
+            background: var(--gb-warn-soft, rgba(180, 83, 9, 0.12));
+            color: var(--gb-text, #0f172a);
+            font-size: 0.8rem;
+            line-height: 1.45;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function ensureTargetsHost() {
+    if (typeof document === 'undefined') return null;
+    ensureTargetsStyles();
+    let host = document.getElementById(TARGETS_HOST_ID);
+    if (host) {
+        host.classList.add('gb-targets-strip');
+        if (!host.dataset.gbBound) {
+            host.dataset.gbBound = '1';
+            host.addEventListener('click', handleTargetsClick);
+        }
+        return host;
+    }
+    const codeGraphTab = document.getElementById('codeGraphTab');
+    if (!codeGraphTab) return null;
+
+    host = document.createElement('section');
+    host.id = TARGETS_HOST_ID;
+    host.className = 'gb-targets-strip';
+    host.setAttribute('aria-label', 'Saved Source Build Targets');
+    host.dataset.gbBound = '1';
+    host.addEventListener('click', handleTargetsClick);
+
+    const graphLayout = document.getElementById('graphLayout');
+    if (graphLayout && graphLayout.parentNode === codeGraphTab) {
+        codeGraphTab.insertBefore(host, graphLayout);
+    } else {
+        codeGraphTab.appendChild(host);
+    }
+    return host;
+}
+
+function hasSavedBuildBinding(src) {
+    if (!src || typeof src !== 'object') return false;
+    const rootId = String(src.workspace_root_id || '').trim();
+    const relPath = src.workspace_rel_path;
+    return Boolean(rootId && relPath !== null && relPath !== undefined);
+}
+
+function renderSavedSourceTargets() {
+    const host = ensureTargetsHost();
+    if (!host) return;
+
+    const projectId = targetsState.projectId || resolveActiveProjectId();
+    const canBuild = canBuildGraph(resolveAccount(), projectId);
+    const sources = Array.isArray(targetsState.sources) ? targetsState.sources : [];
+
+    const bannerHtml = targetsState.unconfigured
+        ? `<div class="gb-unbound-banner" role="status"><i class="fa-solid fa-server" aria-hidden="true"></i><span>Server chưa cấu hình <code>PB_PROJECT_WORKSPACE_ROOT</code> (503). Vui lòng liên hệ Admin cấu hình biến môi trường.</span></div>`
+        : (targetsState.unbound
+            ? `<div class="gb-unbound-banner" role="status"><i class="fa-solid fa-lock" aria-hidden="true"></i><span>${esc(UNBOUND_ERROR_MSG_VI)}</span></div>`
+            : '');
+
+    let bodyHtml = '';
+    if (targetsState.loading && sources.length === 0) {
+        bodyHtml = `<div class="gb-targets-meta">Đang tải danh sách nguồn mã nguồn đã lưu...</div>`;
+    } else if (targetsState.error) {
+        bodyHtml = `<div class="gb-targets-meta" style="color:var(--gb-danger);">${esc(targetsState.error)}</div>`;
+    } else if (sources.length === 0) {
+        bodyHtml = `<div class="gb-targets-meta">Chưa có source binding nào được lưu cho dự án này.${canBuild ? ' Nhấn "Chọn thư mục Server & Build Graph" để gắn và build nguồn đầu tiên.' : ''}</div>`;
+    } else {
+        bodyHtml = `<div class="gb-targets-list">${sources.map((src) => {
+            const sid = String(src.source_id || '').trim();
+            const dispName = String(src.display_name || sid || 'source');
+            const isBound = hasSavedBuildBinding(src);
+            const relPathLabel = isBound
+                ? (String(src.workspace_rel_path || '').trim() || '.')
+                : 'Chưa gắn thư mục';
+            const branch = String(src.root_branch || 'main').trim() || 'main';
+            const lastBuilt = src.last_built_at ? formatDateTimeShort(src.last_built_at) : 'Chưa build';
+            const isSubmittingDelta = targetsState.submittingKey === `${sid}::delta`;
+            const isSubmittingFull = targetsState.submittingKey === `${sid}::full`;
+            const isBusy = Boolean(targetsState.submittingKey);
+
+            let actionsHtml = '';
+            if (!canBuild) {
+                actionsHtml = `<span class="gb-target-readonly-pill"><i class="fa-regular fa-eye" aria-hidden="true"></i> Chỉ xem</span>`;
+            } else if (isBound) {
+                actionsHtml = `
+                    <button type="button"
+                            class="gb-btn gb-btn-secondary gb-target-btn"
+                            data-gb-target-action="sync-delta"
+                            data-gb-source-id="${esc(sid)}"
+                            ${isBusy ? 'disabled' : ''}>
+                        <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+                        <span>${isSubmittingDelta ? 'Đang gửi...' : 'Sync Delta'}</span>
+                    </button>
+                    <button type="button"
+                            class="gb-btn gb-btn-primary gb-target-btn"
+                            data-gb-target-action="rebuild-full"
+                            data-gb-source-id="${esc(sid)}"
+                            ${isBusy ? 'disabled' : ''}>
+                        <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                        <span>${isSubmittingFull ? 'Đang gửi...' : 'Rebuild Full'}</span>
+                    </button>
+                `;
+            } else {
+                actionsHtml = `
+                    <button type="button"
+                            class="gb-btn gb-btn-secondary gb-target-btn"
+                            data-gb-target-action="bind-source"
+                            data-gb-source-id="${esc(sid)}">
+                        <i class="fa-solid fa-folder-open" aria-hidden="true"></i>
+                        <span>Gắn &amp; Build</span>
+                    </button>
+                `;
+            }
+
+            return `
+                <article class="gb-target-card" data-gb-target-card="${esc(sid)}">
+                    <div class="gb-target-info">
+                        <div class="gb-target-name-row">
+                            <span class="gb-target-id">${esc(sid)}</span>
+                            ${dispName && dispName !== sid ? `<span class="gb-targets-meta">${esc(dispName)}</span>` : ''}
+                            <span class="gb-lang-tag">${esc(branch)}</span>
+                        </div>
+                        <div class="gb-target-path" title="${esc(relPathLabel)}">
+                            ${esc(relPathLabel)} · Build gần nhất: ${esc(lastBuilt)}
+                        </div>
+                    </div>
+                    <div class="gb-target-actions">${actionsHtml}</div>
+                </article>
+            `;
+        }).join('')}</div>`;
+    }
+
+    host.innerHTML = `
+        <div class="gb-targets-header">
+            <div>
+                <h3 class="gb-targets-title">
+                    <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
+                    <span>Saved Source Build Targets</span>
+                </h3>
+                <span class="gb-targets-meta">
+                    ${projectId ? `Dự án: ${esc(projectId)}` : 'Chưa chọn dự án'}
+                    ${canBuild ? ' · 1-Click Sync Delta / Rebuild Full trực tiếp từ binding đã lưu' : ' · Chế độ chỉ xem (Read-Only)'}
+                </span>
+            </div>
+            <div class="gb-target-actions">
+                ${!canBuild ? '<span class="gb-target-readonly-pill"><i class="fa-solid fa-lock" aria-hidden="true"></i> Chỉ xem Graph</span>' : ''}
+                <button type="button" class="gb-btn gb-btn-ghost gb-target-btn" data-gb-target-action="refresh">
+                    <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                    <span>Làm mới</span>
+                </button>
+            </div>
+        </div>
+        ${bannerHtml}
+        ${bodyHtml}
+    `;
+}
+
+export async function refreshSavedSourceTargets(projectId) {
+    const targetProject = String(projectId || resolveActiveProjectId() || '').trim();
+    targetsState.projectId = targetProject;
+    targetsState.error = '';
+    if (!targetProject) {
+        targetsState.sources = [];
+        targetsState.loading = false;
+        targetsState.unbound = false;
+        targetsState.unconfigured = false;
+        renderSavedSourceTargets();
+        return [];
+    }
+
+    targetsState.loading = true;
+    renderSavedSourceTargets();
+
+    try {
+        const params = new URLSearchParams({ project_id: targetProject });
+        const res = await performApiFetch(`/master/sources?${params.toString()}`, { method: 'GET' });
+        if (!res.ok) {
+            const err = await parseErrorResponse(res, 'Không thể tải Saved Source Build Targets');
+            targetsState.loading = false;
+            if (err.isUnbound) {
+                targetsState.unbound = true;
+            } else if (err.isUnconfigured) {
+                targetsState.unconfigured = true;
+            } else if (res.status === 403 || res.status === 401) {
+                targetsState.sources = [];
+                targetsState.error = '';
+            } else {
+                targetsState.error = err.message;
+            }
+            renderSavedSourceTargets();
+            return [];
+        }
+        const data = await res.json();
+        const sources = Array.isArray(data?.sources) ? data.sources : (Array.isArray(data) ? data : []);
+        targetsState.sources = sources;
+        targetsState.loading = false;
+        targetsState.error = '';
+        targetsState.unbound = false;
+        targetsState.unconfigured = false;
+        renderSavedSourceTargets();
+        return sources;
+    } catch (err) {
+        targetsState.loading = false;
+        targetsState.error = `Lỗi tải nguồn mã nguồn đã lưu: ${err?.message || err}`;
+        renderSavedSourceTargets();
+        return [];
+    }
+}
+
+export async function triggerTargetRebuild(sourceId, mode = 'delta') {
+    const projectId = targetsState.projectId || resolveActiveProjectId();
+    if (!canBuildGraph(resolveAccount(), projectId)) {
+        notifyToast('Vai trò hiện tại chỉ có quyền xem Graph, không được phép Rebuild.', 'warning');
+        return null;
+    }
+    const cleanSid = String(sourceId || '').trim();
+    const effMode = mode === 'full' ? 'full' : 'delta';
+    const src = targetsState.sources.find((item) => String(item.source_id || '').trim() === cleanSid);
+    if (!src || !hasSavedBuildBinding(src)) {
+        openSourcePickerModal();
+        return null;
+    }
+
+    const payload = {
+        project_id: projectId,
+        source_id: cleanSid,
+        root_id: String(src.workspace_root_id || 'primary').trim() || 'primary',
+        rel_path: String(src.workspace_rel_path ?? '').trim(),
+        branch: String(src.root_branch || 'main').trim() || 'main',
+        mode: effMode,
+        auto_split_docs: src.auto_split_docs !== false && src.auto_split_docs !== 0,
+        auto_link_sources: src.auto_link_sources !== false && src.auto_link_sources !== 0,
+        target_update: true,
+    };
+
+    targetsState.submittingKey = `${cleanSid}::${effMode}`;
+    renderSavedSourceTargets();
+
+    try {
+        const res = await performApiFetch('/graphify/build-jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+
+        if (res.status === 409) {
+            const err = await parseErrorResponse(res, 'Đã có tiến trình Build đang chạy cho nguồn này');
+            targetsState.submittingKey = '';
+            renderSavedSourceTargets();
+            if (err.activeJobId) {
+                notifyToast(`Nguồn ${cleanSid} đang được build (${err.activeJobId}). Đang gắn Live SSE...`, 'info');
+                attachJobStream(err.activeJobId);
+                return { job_id: err.activeJobId, attached: true };
+            }
+            notifyToast(err.message, 'warning');
+            return null;
+        }
+
+        if (!res.ok) {
+            const err = await parseErrorResponse(res, 'Không thể khởi tạo Rebuild Graph');
+            targetsState.submittingKey = '';
+            if (err.isUnbound) {
+                targetsState.unbound = true;
+                notifyToast(UNBOUND_ERROR_MSG_VI, 'warning');
+            } else if (err.isUnconfigured) {
+                targetsState.unconfigured = true;
+                notifyToast(err.message, 'warning');
+            } else {
+                notifyToast(err.message, 'error');
+            }
+            renderSavedSourceTargets();
+            return null;
+        }
+
+        const data = await res.json();
+        targetsState.submittingKey = '';
+        renderSavedSourceTargets();
+        const jobId = data?.job_id;
+        if (jobId) {
+            seedLiveStateFromJob({
+                job_id: jobId,
+                project_id: data.project_id || projectId,
+                source_id: data.source_id || cleanSid,
+                branch: data.branch || payload.branch,
+                status: data.status || 'queued',
+            });
+            notifyToast(
+                `Đã bắt đầu ${effMode === 'full' ? 'Rebuild Full' : 'Sync Delta'} cho "${cleanSid}".`,
+                'info'
+            );
+            attachJobStream(jobId);
+            refreshBuildHistory(projectId);
+        }
+        return data;
+    } catch (err) {
+        targetsState.submittingKey = '';
+        renderSavedSourceTargets();
+        notifyToast(`Lỗi kết nối khi gửi yêu cầu Rebuild: ${err?.message || err}`, 'error');
+        return null;
+    }
+}
+
+function handleTargetsClick(e) {
+    const btn = e.target.closest('[data-gb-target-action]');
+    if (!btn) return;
+    const action = btn.dataset.gbTargetAction;
+    if (action === 'refresh') {
+        refreshSavedSourceTargets(targetsState.projectId || resolveActiveProjectId());
+        return;
+    }
+    if (action === 'sync-delta') {
+        triggerTargetRebuild(btn.dataset.gbSourceId || '', 'delta');
+        return;
+    }
+    if (action === 'rebuild-full') {
+        triggerTargetRebuild(btn.dataset.gbSourceId || '', 'full');
+        return;
+    }
+    if (action === 'bind-source') {
+        openSourcePickerModal();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Module Initializer
 // ---------------------------------------------------------------------------
 
@@ -2555,6 +3107,7 @@ export function initGraphBuilder({
     cfg.onToast = typeof onToast === 'function' ? onToast : cfg.onToast;
 
     ensureToolbarButton();
+    ensureTargetsHost();
     ensureLiveBuildPanel();
     ensureHistoryHost();
     syncRbacVisibility();
@@ -2567,12 +3120,40 @@ export function initGraphBuilder({
                 if (liveState.jobId) renderLiveBuildPanel();
             });
         }
+        if (typeof window !== 'undefined' && typeof window.PBWorkbench?.subscribeContext === 'function') {
+            cfg.unsubContext = window.PBWorkbench.subscribeContext((nextCtx) => {
+                const nextPid = String(nextCtx?.projectId || resolveActiveProjectId() || '').trim();
+                if (nextPid !== targetsState.projectId) {
+                    targetsState.unbound = false;
+                    targetsState.unconfigured = false;
+                    refreshSavedSourceTargets(nextPid);
+                    refreshBuildHistory(nextPid);
+                    syncRbacVisibility();
+                }
+            });
+        }
+        if (typeof document !== 'undefined') {
+            const projSelect = document.getElementById('cgProjectSelect');
+            if (projSelect && !projSelect.dataset.gbTargetsBound) {
+                projSelect.dataset.gbTargetsBound = '1';
+                projSelect.addEventListener('change', () => {
+                    const nextPid = resolveActiveProjectId();
+                    targetsState.unbound = false;
+                    targetsState.unconfigured = false;
+                    refreshSavedSourceTargets(nextPid);
+                    refreshBuildHistory(nextPid);
+                    syncRbacVisibility();
+                });
+            }
+        }
         if (typeof window !== 'undefined') {
             window.PBGraphBuilder = {
                 initGraphBuilder,
                 openSourcePickerModal,
                 attachJobStream,
                 refreshBuildHistory,
+                refreshSavedSourceTargets,
+                triggerTargetRebuild,
                 canBuildGraph,
             };
         }
@@ -2580,8 +3161,10 @@ export function initGraphBuilder({
 
     const activeProject = resolveActiveProjectId();
     if (activeProject) {
+        refreshSavedSourceTargets(activeProject);
         refreshBuildHistory(activeProject);
     } else {
+        renderSavedSourceTargets();
         renderBuildHistory();
     }
 }

@@ -49,11 +49,18 @@ from .legacy_encoding import decode_legacy_bytes
 from .models import GraphDelta, GraphEdge, GraphHyperedge, GraphNode
 from .store import get_graph_store
 from .workspace_guard import (
+    ProjectWorkspaceNotBoundError,
     WorkspacePathError,
     WorkspaceRootUnconfiguredError,
+    collect_project_safe_files,
     collect_safe_files,
+    get_allowed_workspace_roots,
+    get_project_workspace_binding,
+    resolve_project_safe_dir,
     resolve_safe_dir,
 )
+
+_ORIG_COLLECT_SAFE_FILES = collect_safe_files
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +309,159 @@ def _new_batch_group_id() -> str:
 def _normalize_source_id(source_id: Optional[str]) -> str:
     cleaned = str(source_id or "").strip()
     return cleaned or "__default__"
+
+
+def _collect_redact_paths(*paths: Any) -> List[str]:
+    """Collect host absolute paths (including configured workspace roots) for log/error redaction."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in paths:
+        if item is None:
+            continue
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    try:
+        for root in get_allowed_workspace_roots():
+            s = str(root.path).strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_canonical_root_id(project_id: str, resolved_root_id: str) -> str:
+    """Resolve the underlying configured root_id (`primary`, `extra_1`, ...) for DB persistence."""
+    rid = str(resolved_root_id or "").strip()
+    if rid and rid != "project":
+        return rid
+    binding = get_project_workspace_binding(project_id)
+    if binding:
+        bound_rid = str(binding.get("workspace_root_id") or "").strip()
+        if bound_rid:
+            return bound_rid
+    return "primary"
+
+
+def redact_job_rel_path_for_caller(
+    job: Dict[str, Any],
+    project_id: Optional[str] = None,
+    *,
+    is_admin: bool = False,
+    scope_kind: str = "source",
+) -> Dict[str, Any]:
+    """Strip bound project/scope prefixes from a job dict for non-admin callers (`INV-JAIL-05`).
+
+    Admin callers receive canonical root-relative `(root_id, rel_path)` unchanged.
+    Non-admin callers receive `root_id="project"` and `rel_path` strictly relative
+    to their jailed project scope (never exposing parent program or sibling prefixes).
+    """
+    if not isinstance(job, dict):
+        return job
+    out = dict(job)
+    if is_admin:
+        return out
+
+    proj = str(project_id or out.get("project_id") or "").strip()
+    out["root_id"] = "project"
+    raw_rel = str(out.get("rel_path") or "").strip().replace("\\", "/").strip("/")
+    if not raw_rel:
+        out["rel_path"] = ""
+        return out
+
+    binding = get_project_workspace_binding(proj) if proj else None
+    prefixes: List[str] = []
+    if binding:
+        ordered_keys = (
+            ("source_rel_path", "workspace_rel_path")
+            if scope_kind == "source"
+            else (
+                ("docs_rel_path", "workspace_rel_path")
+                if scope_kind == "docs"
+                else ("workspace_rel_path",)
+            )
+        )
+        for key in ordered_keys:
+            val = str(binding.get(key) or "").strip().replace("\\", "/").strip("/")
+            if val and val not in prefixes:
+                prefixes.append(val)
+
+    for pref in prefixes:
+        if raw_rel == pref:
+            out["rel_path"] = ""
+            return out
+        if raw_rel.startswith(pref + "/"):
+            out["rel_path"] = raw_rel[len(pref) + 1 :]
+            return out
+
+    # Fallback when binding changed or is absent: never expose parent/sibling path segments.
+    if "/" in raw_rel:
+        out["rel_path"] = raw_rel.rsplit("/", 1)[-1]
+    else:
+        out["rel_path"] = raw_rel
+    return out
+
+
+def _persist_source_build_binding(
+    *,
+    project_id: str,
+    source_id: str,
+    branch: str,
+    workspace_root_id: str,
+    workspace_rel_path: str,
+    default_mode: str,
+    auto_split_docs: bool,
+    auto_link_sources: bool,
+    last_job_id: str,
+    last_built_at: Optional[int] = None,
+    mark_synced: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Persist saved CodeGraph build binding metadata in ``master_project_sources`` (`INV-BLD-01`)."""
+    eff_source = _normalize_source_id(source_id)
+    if eff_source in ("__default__", "__shared__"):
+        return None
+
+    eff_root_id = str(workspace_root_id or "primary").strip() or "primary"
+    eff_rel = str(workspace_rel_path or "").strip()
+    eff_subpath = eff_rel or "."
+    eff_mode = str(default_mode or "delta").strip().lower()
+    if eff_mode not in _VALID_MODES:
+        eff_mode = "delta"
+
+    existing = tenant_manager.get_project_source(project_id, eff_source)
+    if existing is None:
+        tenant_manager.register_project_source(
+            project_id,
+            eff_source,
+            display_name=eff_source,
+            workspace_subpath=eff_subpath,
+            root_branch=branch,
+            workspace_root_id=eff_root_id,
+            workspace_rel_path=eff_rel,
+            default_mode=eff_mode,
+            auto_split_docs=bool(auto_split_docs),
+            auto_link_sources=bool(auto_link_sources),
+        )
+
+    update_fields: Dict[str, Any] = {
+        "workspace_subpath": eff_subpath,
+        "workspace_root_id": eff_root_id,
+        "workspace_rel_path": eff_rel,
+        "root_branch": branch,
+        "default_mode": eff_mode,
+        "auto_split_docs": bool(auto_split_docs),
+        "auto_link_sources": bool(auto_link_sources),
+        "last_job_id": last_job_id,
+    }
+    if last_built_at is not None:
+        update_fields["last_built_at"] = int(last_built_at)
+    if mark_synced:
+        update_fields["last_sync_status"] = "synced"
+
+    return tenant_manager.update_project_source(project_id, eff_source, **update_fields)
 
 
 def _format_sse_frame(seq: int, event_type: str, data_json: str) -> str:
@@ -990,6 +1150,8 @@ class GraphBuildRunner:
         actor_username: str,
         actor_role: str,
         actor_persona: str,
+        is_admin: bool = False,
+        target_update: bool = True,
     ) -> Dict[str, Any]:
         """Validate, lock, persist, and enqueue an asynchronous graph build job."""
         eff_project = str(project_id or "").strip()
@@ -1003,14 +1165,23 @@ class GraphBuildRunner:
         eff_root_id = str(root_id or "").strip()
         eff_rel_path = "" if rel_path is None else str(rel_path).strip()
 
-        # Fail fast on invalid/unconfigured workspace path before creating DB row.
-        ws_root, target_dir = await asyncio.to_thread(resolve_safe_dir, eff_root_id, eff_rel_path)
-        canon_rel = ""
+        # Fail fast via per-project jailed workspace guard (503 before 403, INV-JAIL-01..03).
+        ws_root, target_dir, canon_root_rel = await asyncio.to_thread(
+            resolve_project_safe_dir,
+            eff_project,
+            eff_root_id,
+            eff_rel_path,
+            is_admin=bool(is_admin),
+            scope_kind="source",
+        )
         try:
             rel_obj = target_dir.relative_to(ws_root.path)
-            canon_rel = "" if str(rel_obj) == "." else rel_obj.as_posix()
+            jailed_rel = "" if str(rel_obj) == "." else rel_obj.as_posix()
         except ValueError:
-            canon_rel = eff_rel_path
+            jailed_rel = eff_rel_path
+
+        canon_root_id = _resolve_canonical_root_id(eff_project, ws_root.root_id)
+        exec_root_id = ws_root.root_id
 
         loop = asyncio.get_running_loop()
         lock_key = (eff_project, eff_source, eff_branch)
@@ -1024,8 +1195,8 @@ class GraphBuildRunner:
                 project_id=eff_project,
                 source_id=eff_source,
                 branch=eff_branch,
-                root_id=eff_root_id,
-                rel_path=canon_rel,
+                root_id=canon_root_id,
+                rel_path=canon_root_rel,
                 mode=eff_mode,
                 auto_split_docs=bool(auto_split_docs),
                 auto_link_sources=bool(auto_link_sources),
@@ -1036,11 +1207,36 @@ class GraphBuildRunner:
                 actor_persona=str(actor_persona or "system"),
             )
 
+            # Persist saved build binding on submit (best-effort, INV-BLD-01).
+            if target_update and eff_source not in ("__default__", "__shared__"):
+                try:
+                    await asyncio.to_thread(
+                        _persist_source_build_binding,
+                        project_id=eff_project,
+                        source_id=eff_source,
+                        branch=eff_branch,
+                        workspace_root_id=canon_root_id,
+                        workspace_rel_path=canon_root_rel,
+                        default_mode=eff_mode,
+                        auto_split_docs=bool(auto_split_docs),
+                        auto_link_sources=bool(auto_link_sources),
+                        last_job_id=job_id,
+                        last_built_at=None,
+                        mark_synced=False,
+                    )
+                except Exception:
+                    logger.debug(
+                        "build_runner: skipped submit-time source build binding update for %s@%s",
+                        eff_project,
+                        eff_source,
+                        exc_info=True,
+                    )
+
             state = _JobStreamState(
                 job_id=job_id,
                 lock_key=lock_key,
                 loop=loop,
-                redact_paths=[str(target_dir), str(ws_root.path)],
+                redact_paths=_collect_redact_paths(target_dir, ws_root.path),
             )
             with self._state_lock:
                 self._jobs[job_id] = state
@@ -1059,8 +1255,10 @@ class GraphBuildRunner:
                     project_id=eff_project,
                     source_id=eff_source,
                     branch=eff_branch,
-                    root_id=eff_root_id,
-                    rel_path=canon_rel,
+                    root_id=exec_root_id,
+                    rel_path=jailed_rel,
+                    canon_root_id=canon_root_id,
+                    canon_rel_path=canon_root_rel,
                     mode=eff_mode,
                     auto_split_docs=bool(auto_split_docs),
                     auto_link_sources=bool(auto_link_sources),
@@ -1068,13 +1266,57 @@ class GraphBuildRunner:
                     actor_username=str(actor_username or "system"),
                     actor_role=str(actor_role or "system"),
                     actor_persona=str(actor_persona or "system"),
+                    is_admin=bool(is_admin),
+                    target_update=bool(target_update),
                 ),
                 name=f"graph-build-{job_id}",
             )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-        return job_row
+        return redact_job_rel_path_for_caller(
+            job_row,
+            eff_project,
+            is_admin=bool(is_admin),
+        )
+
+    async def start_build_job(
+        self,
+        *,
+        project_id: str,
+        source_id: str,
+        root_id: str,
+        rel_path: str,
+        branch: str = "main",
+        mode: str = "full",
+        auto_split_docs: bool = True,
+        auto_link_sources: bool = True,
+        cluster_communities: bool = False,
+        batch_group_id: Optional[str] = None,
+        actor_username: str,
+        actor_role: str,
+        actor_persona: str,
+        is_admin: bool = False,
+        target_update: bool = True,
+    ) -> Dict[str, Any]:
+        """Alias of :meth:`submit_job` enforcing per-project jailed source resolution."""
+        return await self.submit_job(
+            project_id=project_id,
+            source_id=source_id,
+            root_id=root_id,
+            rel_path=rel_path,
+            branch=branch,
+            mode=mode,
+            auto_split_docs=auto_split_docs,
+            auto_link_sources=auto_link_sources,
+            cluster_communities=cluster_communities,
+            batch_group_id=batch_group_id,
+            actor_username=actor_username,
+            actor_role=actor_role,
+            actor_persona=actor_persona,
+            is_admin=is_admin,
+            target_update=target_update,
+        )
 
     async def submit_batch(
         self,
@@ -1084,6 +1326,8 @@ class GraphBuildRunner:
         actor_username: str,
         actor_role: str,
         actor_persona: str,
+        is_admin: bool = False,
+        target_update: bool = True,
     ) -> Dict[str, Any]:
         """Validate and enqueue 1..20 build jobs sharing a single ``batch_group_id``."""
         if not isinstance(items, list) or len(items) < 1 or len(items) > _MAX_BATCH_ITEMS:
@@ -1122,6 +1366,8 @@ class GraphBuildRunner:
                     actor_username=actor_username,
                     actor_role=actor_role,
                     actor_persona=actor_persona,
+                    is_admin=bool(is_admin),
+                    target_update=bool(item.get("target_update", target_update)),
                 )
                 accepted.append(job)
             except BuildLockConflictError as exc:
@@ -1136,12 +1382,17 @@ class GraphBuildRunner:
                     }
                 )
             except (WorkspaceRootUnconfiguredError, WorkspacePathError, ValueError) as exc:
+                err_code = (
+                    "workspace_root_unconfigured"
+                    if isinstance(exc, WorkspaceRootUnconfiguredError)
+                    else getattr(exc, "code", "invalid_request")
+                )
                 rejected.append(
                     {
                         "index": idx,
                         "source_id": item_source_id,
                         "branch": item_branch,
-                        "error_code": getattr(exc, "code", "invalid_request"),
+                        "error_code": err_code,
                         "error_detail": _mask_str(exc),
                     }
                 )
@@ -1253,11 +1504,13 @@ class GraphBuildRunner:
         source_id: Optional[str] = None,
         status: Optional[str] = None,
         limit: int = 20,
+        is_admin: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """Return recent build job summaries for ``project_id`` (no raw secrets/paths)."""
         eff_limit = max(1, min(int(limit or 20), 100))
+        eff_project = str(project_id or "").strip()
         clauses = ["project_id = ?"]
-        params: List[Any] = [str(project_id or "").strip()]
+        params: List[Any] = [eff_project]
         if source_id and str(source_id).strip():
             clauses.append("source_id = ?")
             params.append(str(source_id).strip())
@@ -1272,9 +1525,20 @@ class GraphBuildRunner:
             f"ORDER BY created_at DESC LIMIT ?"
         )
         rows = fetchall(sql, tuple(params))
-        return [_format_job_row(r, include_preview=False) for r in rows]
+        formatted = [_format_job_row(r, include_preview=False) for r in rows]
+        if is_admin is False:
+            return [
+                redact_job_rel_path_for_caller(item, eff_project, is_admin=False)
+                for item in formatted
+            ]
+        return formatted
 
-    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def get_job(
+        self,
+        job_id: str,
+        *,
+        is_admin: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Return full metadata for a single build job, or ``None`` if absent."""
         row = fetchone(
             f"SELECT {_JOB_COLUMNS_SELECT} FROM graph_build_jobs WHERE job_id = ?",
@@ -1282,7 +1546,14 @@ class GraphBuildRunner:
         )
         if row is None:
             return None
-        return _format_job_row(row, include_preview=True)
+        formatted = _format_job_row(row, include_preview=True)
+        if is_admin is False:
+            return redact_job_rel_path_for_caller(
+                formatted,
+                formatted.get("project_id"),
+                is_admin=False,
+            )
+        return formatted
 
     async def subscribe(
         self,
@@ -1550,6 +1821,10 @@ class GraphBuildRunner:
         actor_username: str,
         actor_role: str,
         actor_persona: str,
+        canon_root_id: Optional[str] = None,
+        canon_rel_path: Optional[str] = None,
+        is_admin: bool = False,
+        target_update: bool = True,
     ) -> None:
         start_mono = time.monotonic()
         total_files = 0
@@ -1603,15 +1878,41 @@ class GraphBuildRunner:
                 # -----------------------------------------------------------
                 self._check_cancel(state)
                 self._emit_phase(state, "scanning", 2)
-                ws_root, dir_path = await asyncio.to_thread(resolve_safe_dir, root_id, rel_path)
-                state.redact_paths = [str(dir_path), str(ws_root.path)]
-
-                scan_res = await asyncio.to_thread(
-                    collect_safe_files,
+                ws_root, dir_path, resolved_canon_rel = await asyncio.to_thread(
+                    resolve_project_safe_dir,
+                    project_id,
                     root_id,
                     rel_path,
-                    include_docs=auto_split_docs,
+                    is_admin=bool(is_admin),
+                    scope_kind="source",
                 )
+                eff_canon_root_id = canon_root_id or _resolve_canonical_root_id(
+                    project_id, ws_root.root_id
+                )
+                eff_canon_rel = (
+                    resolved_canon_rel
+                    if resolved_canon_rel is not None
+                    else (canon_rel_path if canon_rel_path is not None else rel_path)
+                )
+                state.redact_paths = _collect_redact_paths(dir_path, ws_root.path)
+
+                if collect_safe_files is not _ORIG_COLLECT_SAFE_FILES:
+                    scan_res = await asyncio.to_thread(
+                        collect_safe_files,
+                        eff_canon_root_id,
+                        eff_canon_rel,
+                        include_docs=auto_split_docs,
+                    )
+                else:
+                    scan_res = await asyncio.to_thread(
+                        collect_project_safe_files,
+                        project_id,
+                        root_id,
+                        rel_path,
+                        is_admin=bool(is_admin),
+                        scope_kind="source",
+                        include_docs=auto_split_docs,
+                    )
                 code_files: List[Path] = list(scan_res.get("code_files") or [])
                 doc_files: List[Path] = list(scan_res.get("doc_files") or []) if auto_split_docs else []
                 skipped_symlinks = int(scan_res.get("skipped_symlinks") or 0)
@@ -1923,14 +2224,36 @@ class GraphBuildRunner:
                 is_subsource = source_id not in ("__default__", "__shared__")
                 if is_subsource:
                     try:
-                        await asyncio.to_thread(
-                            tenant_manager.register_project_source,
-                            project_id,
-                            source_id,
-                            display_name=source_id,
-                            workspace_subpath=rel_path or ".",
-                            root_branch=branch,
-                        )
+                        if target_update:
+                            await asyncio.to_thread(
+                                _persist_source_build_binding,
+                                project_id=project_id,
+                                source_id=source_id,
+                                branch=branch,
+                                workspace_root_id=eff_canon_root_id,
+                                workspace_rel_path=eff_canon_rel,
+                                default_mode=mode,
+                                auto_split_docs=bool(auto_split_docs),
+                                auto_link_sources=bool(auto_link_sources),
+                                last_job_id=state.job_id,
+                                last_built_at=None,
+                                mark_synced=False,
+                            )
+                        else:
+                            existing_src = await asyncio.to_thread(
+                                tenant_manager.get_project_source,
+                                project_id,
+                                source_id,
+                            )
+                            if existing_src is None:
+                                await asyncio.to_thread(
+                                    tenant_manager.register_project_source,
+                                    project_id,
+                                    source_id,
+                                    display_name=source_id,
+                                    workspace_subpath=eff_canon_rel or ".",
+                                    root_branch=branch,
+                                )
                     except Exception as reg_exc:
                         self._emit_log(
                             state,
@@ -2082,6 +2405,29 @@ class GraphBuildRunner:
                         cross_links_count=cross_links_count,
                     )
 
+                if is_subsource and target_update:
+                    try:
+                        await asyncio.to_thread(
+                            _persist_source_build_binding,
+                            project_id=project_id,
+                            source_id=source_id,
+                            branch=branch,
+                            workspace_root_id=eff_canon_root_id,
+                            workspace_rel_path=eff_canon_rel,
+                            default_mode=mode,
+                            auto_split_docs=bool(auto_split_docs),
+                            auto_link_sources=bool(auto_link_sources),
+                            last_job_id=state.job_id,
+                            last_built_at=int(time.time() * 1000),
+                            mark_synced=True,
+                        )
+                    except Exception as bind_exc:
+                        self._emit_log(
+                            state,
+                            "warning",
+                            f"Source build binding update skipped: {_mask_str(bind_exc, redact_paths=state.redact_paths, max_len=240)}",
+                        )
+
                 await self._finalize_terminal(
                     state,
                     status="done",
@@ -2178,6 +2524,45 @@ def get_build_runner() -> GraphBuildRunner:
     return _DEFAULT_RUNNER
 
 
+async def start_build_job(
+    *,
+    project_id: str,
+    source_id: str,
+    root_id: str,
+    rel_path: str,
+    branch: str = "main",
+    mode: str = "full",
+    auto_split_docs: bool = True,
+    auto_link_sources: bool = True,
+    cluster_communities: bool = False,
+    batch_group_id: Optional[str] = None,
+    actor_username: str,
+    actor_role: str,
+    actor_persona: str,
+    is_admin: bool = False,
+    target_update: bool = True,
+) -> Dict[str, Any]:
+    """Module-level wrapper for :meth:`GraphBuildRunner.submit_job`."""
+    runner = get_build_runner()
+    return await runner.submit_job(
+        project_id=project_id,
+        source_id=source_id,
+        root_id=root_id,
+        rel_path=rel_path,
+        branch=branch,
+        mode=mode,
+        auto_split_docs=auto_split_docs,
+        auto_link_sources=auto_link_sources,
+        cluster_communities=cluster_communities,
+        batch_group_id=batch_group_id,
+        actor_username=actor_username,
+        actor_role=actor_role,
+        actor_persona=actor_persona,
+        is_admin=is_admin,
+        target_update=target_update,
+    )
+
+
 async def run_graph_build_job_internal(
     *,
     project_id: str,
@@ -2193,8 +2578,15 @@ async def run_graph_build_job_internal(
     actor_role: str,
     actor_persona: str,
     wait_for_completion: bool = True,
+    is_admin: Optional[bool] = None,
+    target_update: bool = True,
 ) -> Dict[str, Any]:
     """Reusable entrypoint for Phase 2 Workflow Engine ``server.graphify.build_source``."""
+    eff_is_admin = (
+        str(actor_role or "").strip().lower() == "admin"
+        if is_admin is None
+        else bool(is_admin)
+    )
     runner = get_build_runner()
     submitted = await runner.submit_job(
         project_id=project_id,
@@ -2209,11 +2601,17 @@ async def run_graph_build_job_internal(
         actor_username=actor_username,
         actor_role=actor_role,
         actor_persona=actor_persona,
+        is_admin=eff_is_admin,
+        target_update=target_update,
     )
     if not wait_for_completion:
         return submitted
     final = await runner.wait_for_job(submitted["job_id"])
-    return final or submitted
+    return (
+        redact_job_rel_path_for_caller(final, project_id, is_admin=eff_is_admin)
+        if final is not None
+        else submitted
+    )
 
 
 __all__ = [
@@ -2222,7 +2620,10 @@ __all__ = [
     "BuildJobNotFoundError",
     "BuildLockConflictError",
     "GraphBuildRunner",
+    "ProjectWorkspaceNotBoundError",
     "build_preview_snapshot",
     "get_build_runner",
+    "redact_job_rel_path_for_caller",
     "run_graph_build_job_internal",
+    "start_build_job",
 ]

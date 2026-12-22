@@ -11,12 +11,34 @@
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
+import {
+    ensureDocBuildPanelStyles,
+    canImportServerDocs,
+    openDocBuildModal,
+    attachDocBuildJobStream
+} from './doc_build_panel.js';
 
 const STYLE_LINK_ID = 'docServerPickerStyles';
 const STYLE_HREF = '/static/modules/doc_server_picker.css';
 const PICKER_DIALOG_ID = 'docServerPickerModal';
 const SCAFFOLD_DIALOG_ID = 'docFolderScaffoldModal';
 const SUB_MODULE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const UNBOUND_BANNER_VI = 'Dự án chưa được Admin gắn thư mục Workspace trên server (Fail-Closed). Vui lòng liên hệ Admin vào Quản lý Dự án (/app/workspace/projects) để gắn thư mục.';
+const DOC_LIVE_STEPS = [
+    { key: 'scanning', label_vi: 'Quét file', label_en: 'Scanning', num: '1' },
+    { key: 'classifying', label_vi: 'Phân loại', label_en: 'Classifying', num: '2' },
+    { key: 'parsing', label_vi: 'Phân tích', label_en: 'Parsing', num: '3' },
+    { key: 'indexing', label_vi: 'Lập chỉ mục', label_en: 'Indexing', num: '4' },
+    { key: 'done', label_vi: 'Hoàn tất', label_en: 'Done', num: '5' }
+];
+const DOC_PHASE_INDEX = {
+    queued: 0, scan: 0, scanning: 0,
+    classify: 1, classifying: 1,
+    parse: 2, parsing: 2,
+    index: 3, indexing: 3, persisting: 3,
+    done: 4, completed: 4
+};
+const DOC_ACTIVE_STATUSES = new Set(['queued', 'running', 'cancelling']);
 
 const esc = (val) => PBWorkbench.escapeHTML(val);
 
@@ -384,21 +406,34 @@ function attachClosedByFallback(dialog) {
     });
 }
 
-async function parseApiError(err) {
-    const status = Number(err?.status || err?.response?.status || 0);
+async function parseApiError(errOrRes) {
+    let status = 0;
     let code = '';
-    let message = err?.message ? String(err.message) : '';
+    let message = '';
+    let activeJobId = '';
 
-    if (err?.response && typeof err.response.clone === 'function') {
+    let responseObj = null;
+    if (errOrRes && typeof errOrRes.status === 'number' && typeof errOrRes.json === 'function') {
+        responseObj = errOrRes;
+        status = errOrRes.status;
+    } else {
+        status = Number(errOrRes?.status || errOrRes?.response?.status || 0);
+        message = errOrRes?.message ? String(errOrRes.message) : '';
+        responseObj = errOrRes?.response || null;
+    }
+
+    if (responseObj && typeof responseObj.clone === 'function') {
         try {
-            const payload = await err.response.clone().json();
+            const payload = await responseObj.clone().json();
             if (payload && typeof payload === 'object') {
                 const detail = payload.detail;
+                activeJobId = String(payload.active_job_id || '');
                 if (typeof detail === 'object' && detail !== null) {
                     code = String(detail.error || detail.code || detail.error_code || '');
-                    message = String(detail.message || detail.detail || message);
+                    message = String(detail.message || detail.detail || detail.error || message);
+                    activeJobId = activeJobId || String(detail.active_job_id || '');
                 } else if (typeof detail === 'string') {
-                    if (!code && (detail === 'workspace_root_unconfigured' || detail === 'workspace_root_not_configured')) {
+                    if (!code && (detail === 'workspace_root_unconfigured' || detail === 'workspace_root_not_configured' || detail === 'project_workspace_not_bound')) {
                         code = detail;
                     }
                     message = message || detail;
@@ -415,13 +450,41 @@ async function parseApiError(err) {
     const isUnconfigured = status === 503
         || msgLower.includes('workspace_root_unconfigured')
         || msgLower.includes('workspace_root_not_configured');
+    const isUnbound = (status === 403 && msgLower.includes('project_workspace_not_bound'))
+        || code === 'project_workspace_not_bound';
+    const isConflict = status === 409 || msgLower.includes('build_lock_conflict');
 
     return {
         status,
         code,
-        message: message || `HTTP ${status || 'Error'}`,
-        isUnconfigured
+        activeJobId,
+        message: isUnbound ? t(UNBOUND_BANNER_VI, 'Project workspace is not bound (Fail-Closed). Ask an Admin to bind it in /app/workspace/projects.') : (message || `HTTP ${status || 'Error'}`),
+        isUnconfigured,
+        isUnbound,
+        isConflict
     };
+}
+
+function renderUnboundNoticeHtml(detailMsg = '') {
+    return `
+        <div class="dsp-empty" role="status">
+            <div class="dsp-banner dsp-banner-warn" style="max-width:480px; text-align:left;">
+                <div style="display:flex; align-items:center; gap:0.45rem; font-weight:700;">
+                    ${ICONS.warn}
+                    <span>${esc(t('Dự án chưa được gắn thư mục Workspace (403)', 'Project Workspace Not Bound (403)'))}</span>
+                </div>
+                <p style="margin:0; color:var(--dsp-text); line-height:1.45;">
+                    ${esc(t(
+                        UNBOUND_BANNER_VI,
+                        'Per-project workspace isolation is active (Fail-Closed). Please ask an Administrator to bind a folder for this project in /app/workspace/projects.'
+                    ))}
+                </p>
+                ${detailMsg && detailMsg !== UNBOUND_BANNER_VI && detailMsg !== 'project_workspace_not_bound'
+                    ? `<div class="dsp-hint">${esc(detailMsg)}</div>`
+                    : ''}
+            </div>
+        </div>
+    `;
 }
 
 function renderUnconfiguredNoticeHtml(detailMsg = '') {
@@ -448,9 +511,19 @@ function renderUnconfiguredNoticeHtml(detailMsg = '') {
     `;
 }
 
-function checkCapabilityWarning(capability) {
+function checkCapabilityWarning(capability, projectId = '') {
     const account = typeof PBWorkbench.getAccount === 'function' ? PBWorkbench.getAccount() : null;
     if (!account) return true; // Unauthenticated/open dev mode: let backend enforce
+    if (capability === 'docs:import_server' && !canImportServerDocs(account, projectId)) {
+        PBWorkbench.showToast(
+            t(
+                'Tài khoản hiện tại không có quyền duyệt hoặc đồng bộ tài liệu Server cho dự án này.',
+                'Current account lacks permission to browse or import server documents for this project.'
+            ),
+            'warning'
+        );
+        return false;
+    }
     if (typeof PBWorkbench.hasCapability === 'function' && !PBWorkbench.hasCapability(capability)) {
         PBWorkbench.showToast(
             t(
@@ -481,6 +554,8 @@ const pickerState = {
     activeRootLabel: '',
     unconfigured: false,
     unconfiguredMessage: '',
+    unbound: false,
+    unboundMessage: '',
     rootsError: '',
     loadingRoots: false,
 
@@ -523,7 +598,16 @@ const pickerState = {
 
     importing: false,
     importError: '',
-    importResult: null
+    importResult: null,
+
+    saveTarget: true,
+    targetName: '',
+    dryRunLoading: false,
+    dryRunPreview: null,
+    dryRunError: '',
+    submittingLive: false,
+    liveSnapshot: null,
+    liveError: ''
 };
 
 function resetPickerState(opts, taxonomy) {
@@ -540,6 +624,8 @@ function resetPickerState(opts, taxonomy) {
     pickerState.activeRootLabel = '';
     pickerState.unconfigured = false;
     pickerState.unconfiguredMessage = '';
+    pickerState.unbound = false;
+    pickerState.unboundMessage = '';
     pickerState.rootsError = '';
     pickerState.loadingRoots = false;
 
@@ -583,6 +669,15 @@ function resetPickerState(opts, taxonomy) {
     pickerState.importing = false;
     pickerState.importError = '';
     pickerState.importResult = null;
+
+    pickerState.saveTarget = true;
+    pickerState.targetName = '';
+    pickerState.dryRunLoading = false;
+    pickerState.dryRunPreview = null;
+    pickerState.dryRunError = '';
+    pickerState.submittingLive = false;
+    pickerState.liveSnapshot = null;
+    pickerState.liveError = '';
 }
 
 function normalizeScanFile(raw, idx) {
@@ -693,6 +788,7 @@ function getUniqueSubfolders() {
 function ensurePickerDialog() {
     if (typeof document === 'undefined') return null;
     ensureDocServerPickerStyles();
+    ensureDocBuildPanelStyles();
     let dialog = document.getElementById(PICKER_DIALOG_ID);
     if (!dialog) {
         dialog = document.createElement('dialog');
@@ -779,10 +875,35 @@ function renderPickerShell(dialog) {
 
             <section class="dsp-right-pane" aria-label="${esc(t('Danh sách tài liệu đã quét', 'Scanned Documents'))}">
                 <div class="dsp-pane-heading">
-                    <span>${esc(t('2. Rà soát phân loại & Chọn tài liệu nhập', '2. Review Classification & Pick Documents'))}</span>
+                    <span>${esc(t('2. Rà soát phân loại, Dry-Run 11 nhóm & Live Build', '2. Review Classification, 11-Group Dry-Run & Live Build'))}</span>
+                    <div class="dsp-quick-actions">
+                        <button type="button" id="dspDryRunPreviewBtn" class="dsp-btn dsp-btn-secondary dsp-btn-xs" data-dsp-action="dry-run-preview">
+                            ${esc(t('Dry-Run 11 thư mục cố định', 'Dry-Run 11 Fixed Folders'))}
+                        </button>
+                        <button type="button" class="dsp-btn dsp-btn-ghost dsp-btn-xs" data-dsp-action="open-unified-build">
+                            ${esc(t('Mở Build Panel đầy đủ', 'Open Full Build Panel'))}
+                        </button>
+                    </div>
                 </div>
 
                 <div id="dspScanMetaSlot"></div>
+
+                <div id="dspSaveTargetCard" class="dsp-batch-card">
+                    <div class="dsp-batch-row" style="align-items:center;">
+                        <label class="dsp-check-label" for="dspSaveTargetCheck">
+                            <input type="checkbox" id="dspSaveTargetCheck" class="dsp-checkbox" ${pickerState.saveTarget ? 'checked' : ''}>
+                            <span><strong>${esc(t('Lưu làm Target Sync nhanh', 'Save as Quick Sync Target'))}</strong></span>
+                        </label>
+                        <div class="dsp-field-inline" style="flex:1 1 220px;">
+                            <label for="dspTargetNameInput">${esc(t('Tên Target:', 'Target name:'))}</label>
+                            <input type="text" id="dspTargetNameInput" class="dsp-input dsp-input-mono"
+                                maxlength="120"
+                                value="${esc(pickerState.targetName)}"
+                                placeholder="${esc(t('vd: child-alpha/document', 'e.g. child-alpha/document'))}"
+                                ${pickerState.saveTarget ? '' : 'disabled'}>
+                        </div>
+                    </div>
+                </div>
 
                 <div id="dspFilterControlsSlot" class="dsp-filter-bar" hidden>
                     <div class="dsp-filter-row">
@@ -863,6 +984,8 @@ function renderPickerShell(dialog) {
                     </div>
                 </div>
 
+                <div id="dspDryRunSlot"></div>
+                <div id="dspLiveBuildSlot" hidden></div>
                 <div id="dspResultSlot"></div>
                 <div id="dspTableContainerSlot" class="dsp-table-wrap" tabindex="0" role="region" aria-label="${esc(t('Bảng tài liệu quét được', 'Scanned documents table'))}"></div>
             </section>
@@ -874,8 +997,11 @@ function renderPickerShell(dialog) {
                 <button type="button" class="dsp-btn dsp-btn-secondary" data-dsp-action="close-picker">
                     ${esc(t('Đóng', 'Close'))}
                 </button>
-                <button type="button" id="dspImportSubmitBtn" class="dsp-btn dsp-btn-primary" data-dsp-action="submit-import" disabled>
+                <button type="button" id="dspImportSubmitBtn" class="dsp-btn dsp-btn-secondary" data-dsp-action="submit-import" disabled>
                     ${esc(t('Nhập tài liệu đã chọn', 'Import Selected Documents'))}
+                </button>
+                <button type="button" id="dspStartLiveBuildBtn" class="dsp-btn dsp-btn-primary" data-dsp-action="start-live-build" disabled>
+                    ${esc(t('Build & Sync Live (SSE)', 'Build & Sync Live (SSE)'))}
                 </button>
             </div>
         </div>
@@ -922,20 +1048,27 @@ function renderPickerLeftPane() {
     }
 
     if (scanBtn) {
-        const disabled = pickerState.unconfigured || pickerState.loadingRoots || !pickerState.activeRootId || pickerState.scanning;
+        const disabled = pickerState.unconfigured || pickerState.unbound || pickerState.loadingRoots || !pickerState.activeRootId || pickerState.scanning;
         scanBtn.disabled = disabled;
         scanBtn.innerHTML = pickerState.scanning
-            ? `<span class="dsp-spinner" aria-hidden="true"></span><span>${esc(t('Đang quét tài liệu...', 'Scanning documents...'))}</span>`
+            ? `<span>${esc(t('Đang quét tài liệu...', 'Scanning documents...'))}</span>`
             : `<span>${esc(t('Quét tài liệu trong thư mục này', 'Scan Documents in Current Folder'))}</span>`;
     }
 
+    const dryRunBtn = dialog.querySelector('#dspDryRunPreviewBtn');
+    if (dryRunBtn) {
+        dryRunBtn.disabled = pickerState.unconfigured || pickerState.unbound || pickerState.loadingRoots || !pickerState.activeRootId || pickerState.dryRunLoading;
+    }
+
     if (dirFilterInput) {
-        dirFilterInput.disabled = pickerState.unconfigured || !pickerState.activeRootId;
+        dirFilterInput.disabled = pickerState.unconfigured || pickerState.unbound || !pickerState.activeRootId;
     }
 
     if (breadcrumbEl) {
         if (pickerState.unconfigured) {
             breadcrumbEl.innerHTML = `<span class="dsp-crumb is-current">${esc(t('Chưa cấu hình', 'Unconfigured'))}</span>`;
+        } else if (pickerState.unbound) {
+            breadcrumbEl.innerHTML = `<span class="dsp-crumb is-current">${esc(t('Chưa gắn Workspace', 'Workspace Not Bound'))}</span>`;
         } else {
             const crumbs = pickerState.breadcrumbs.length > 0
                 ? pickerState.breadcrumbs
@@ -955,6 +1088,11 @@ function renderPickerLeftPane() {
 
     if (pickerState.unconfigured) {
         dirListEl.innerHTML = renderUnconfiguredNoticeHtml(pickerState.unconfiguredMessage);
+        return;
+    }
+
+    if (pickerState.unbound) {
+        dirListEl.innerHTML = renderUnboundNoticeHtml(pickerState.unboundMessage);
         return;
     }
 
@@ -1220,6 +1358,171 @@ function renderPickerResultBanner() {
     `;
 }
 
+function renderPickerDryRunSlot() {
+    const dialog = document.getElementById(PICKER_DIALOG_ID);
+    if (!dialog) return;
+    const slot = dialog.querySelector('#dspDryRunSlot');
+    if (!slot) return;
+
+    if (pickerState.dryRunLoading) {
+        slot.innerHTML = `
+            <div class="dsp-banner dsp-banner-neutral" role="status">
+                <span>${esc(t('Đang chạy Dry-Run preview theo 11 thư mục Taxonomy cố định...', 'Running 11-folder fixed taxonomy dry-run preview...'))}</span>
+            </div>
+        `;
+        return;
+    }
+
+    if (pickerState.dryRunError) {
+        slot.innerHTML = `<div class="dsp-banner dsp-banner-error" role="alert">${esc(pickerState.dryRunError)}</div>`;
+        return;
+    }
+
+    const preview = pickerState.dryRunPreview;
+    if (!preview) {
+        slot.innerHTML = '';
+        return;
+    }
+
+    const groups = Array.isArray(preview.groups) ? preview.groups : [];
+    const newTotal = Number(preview.new_count ?? 0);
+    const modTotal = Number(preview.modified_count ?? 0);
+    const sameTotal = Number(preview.unchanged_count ?? 0);
+    const symSkip = Number(preview.skipped_symlinks ?? 0);
+    const sensSkip = Number(preview.skipped_sensitive ?? 0);
+    const isEn = getLocale() === 'en';
+
+    const groupChips = groups.map((grp) => {
+        const gid = String(grp.group_id || grp.id || '');
+        const label = isEn ? (grp.label_en || gid) : (grp.label_vi || grp.label_en || gid);
+        const total = Number(grp.total_count ?? 0);
+        const nCnt = Number(grp.new_count ?? 0);
+        const mCnt = Number(grp.modified_count ?? 0);
+        const uCnt = Number(grp.unchanged_count ?? 0);
+        const samples = Array.isArray(grp.sample_files) ? grp.sample_files.slice(0, 3) : [];
+        const sampleText = samples.map((s) => (typeof s === 'string' ? s : (s.relative_path || s.filename || ''))).filter(Boolean).join(', ');
+        return `
+            <div class="dbp-group-card${total === 0 ? ' is-empty' : ''}" style="padding:0.42rem 0.62rem;">
+                <div class="dbp-group-header" style="padding:0;">
+                    <span class="dbp-group-code">${esc(gid)}</span>
+                    <span class="dbp-group-name" style="font-size:0.78rem;">${esc(label)}</span>
+                    <div class="dbp-group-counts">
+                        <span class="dbp-badge">${total}</span>
+                        ${nCnt > 0 ? `<span class="dbp-badge dbp-badge-new">${esc(t('Mới', 'New'))}: ${nCnt}</span>` : ''}
+                        ${mCnt > 0 ? `<span class="dbp-badge dbp-badge-modified">${esc(t('Sửa', 'Mod'))}: ${mCnt}</span>` : ''}
+                        ${uCnt > 0 ? `<span class="dbp-badge dbp-badge-synced">${esc(t('Giữ nguyên', 'Same'))}: ${uCnt}</span>` : ''}
+                    </div>
+                </div>
+                ${sampleText ? `<div class="dsp-hint" style="margin-top:0.22rem;" title="${esc(sampleText)}">${esc(sampleText)}</div>` : ''}
+            </div>
+        `;
+    }).join('');
+
+    slot.innerHTML = `
+        <div class="dsp-batch-card" role="region" aria-label="${esc(t('Kết quả Dry-Run 11 thư mục cố định', '11 Fixed Folders Dry-Run Preview'))}">
+            <div class="dsp-scan-meta" style="margin-bottom:0.45rem;">
+                <strong>${esc(t('Dry-Run 11 Thư mục Taxonomy cố định', 'Dry-Run: 11 Fixed Taxonomy Folders'))}</strong>
+                <div class="dsp-scan-stats">
+                    <span class="dbp-badge dbp-badge-new">${esc(t('Mới', 'New'))}: ${newTotal}</span>
+                    <span class="dbp-badge dbp-badge-modified">${esc(t('Đã sửa', 'Modified'))}: ${modTotal}</span>
+                    <span class="dbp-badge dbp-badge-synced">${esc(t('Giữ nguyên', 'Unchanged'))}: ${sameTotal}</span>
+                    ${(symSkip > 0 || sensSkip > 0)
+                        ? `<span class="dsp-badge dsp-badge-neutral">${esc(t(`Bỏ qua: ${symSkip} symlink · ${sensSkip} sensitive`, `Skipped: ${symSkip} symlink · ${sensSkip} sensitive`))}</span>`
+                        : ''}
+                </div>
+            </div>
+            <div class="dbp-taxonomy-groups" style="max-height:220px; overflow:auto; display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:0.38rem;">
+                ${groupChips}
+            </div>
+        </div>
+    `;
+}
+
+function renderPickerLiveBuildSlot() {
+    const dialog = document.getElementById(PICKER_DIALOG_ID);
+    if (!dialog) return;
+    const slot = dialog.querySelector('#dspLiveBuildSlot');
+    if (!slot) return;
+
+    const snap = pickerState.liveSnapshot;
+    if (!snap || !snap.jobId) {
+        slot.hidden = !pickerState.liveError;
+        slot.innerHTML = pickerState.liveError
+            ? `<div class="dsp-banner dsp-banner-error" role="alert">${esc(pickerState.liveError)}</div>`
+            : '';
+        return;
+    }
+
+    const status = String(snap.status || 'queued').toLowerCase();
+    const isActive = DOC_ACTIVE_STATUSES.has(status);
+    const activeIdx = Object.prototype.hasOwnProperty.call(DOC_PHASE_INDEX, String(snap.phase || 'queued').toLowerCase())
+        ? DOC_PHASE_INDEX[String(snap.phase || 'queued').toLowerCase()]
+        : 0;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(snap.progressPct) || 0)));
+    const isEn = getLocale() === 'en';
+    const logs = Array.isArray(snap.logs) ? snap.logs.slice(-12) : [];
+
+    const stepsHtml = DOC_LIVE_STEPS.map((step, idx) => {
+        let cls = 'dbp-step';
+        let dot = esc(step.num);
+        if (status === 'done' || idx < activeIdx) {
+            cls += ' is-done';
+            dot = '✓';
+        } else if (status === 'failed' && idx === activeIdx) {
+            cls += ' is-error';
+            dot = '✕';
+        } else if (status === 'cancelled' && idx === activeIdx) {
+            cls += ' is-cancelled';
+            dot = '!';
+        } else if (idx === activeIdx) {
+            cls += ' is-active';
+        }
+        return `<li class="${cls}"><span class="dbp-step-dot" aria-hidden="true">${dot}</span><span class="dbp-step-label">${esc(isEn ? step.label_en : step.label_vi)}</span></li>`;
+    }).join('');
+
+    const logsHtml = logs.map((entry) => `
+        <div class="dbp-log-line is-${esc(entry.level || 'info')}">
+            <span class="dbp-log-level">${esc(String(entry.level || 'info').toUpperCase())}</span>
+            <span class="dbp-log-msg">${esc(entry.message || '')}</span>
+        </div>
+    `).join('');
+
+    slot.hidden = false;
+    slot.innerHTML = `
+        <section class="dbp-live-strip" aria-label="${esc(t('Tiến trình Build Tài liệu trực tiếp (5 giai đoạn)', 'Live Document Build Progress (5 phases)'))}">
+            <div class="dbp-live-header">
+                <div class="dbp-live-title-wrap">
+                    <div class="dbp-live-title">
+                        <span>${esc(t('Live Document Build (5 Phases SSE)', 'Live Document Build (5 Phases SSE)'))}</span>
+                        <span class="dbp-badge dbp-badge-mono">${esc(snap.processedFiles || 0)}/${esc(snap.totalFiles || 0)}</span>
+                    </div>
+                    <div class="dbp-live-subtitle">${esc(snap.relPath || '.')} · ${esc(snap.jobId)}</div>
+                </div>
+                <div class="dbp-live-actions">
+                    ${isActive ? `<button type="button" class="dbp-btn dbp-btn-danger dbp-btn-xs" data-dsp-action="cancel-live-build" ${snap.cancelling ? 'disabled' : ''}>${esc(snap.cancelling ? t('Đang dừng...', 'Stopping...') : t('Dừng Build', 'Cancel'))}</button>` : ''}
+                </div>
+            </div>
+            <ol class="dbp-stepper">${stepsHtml}</ol>
+            <div class="dbp-progress-wrap">
+                <div class="dbp-progress-header">
+                    <span class="dbp-progress-phase" role="status" aria-live="polite">${esc(snap.phaseLabel || snap.phase || 'queued')}</span>
+                    <span class="dbp-progress-pct">${pct}%</span>
+                </div>
+                <progress class="dbp-progress-bar${status === 'done' ? ' is-done' : (status === 'failed' ? ' is-error' : '')}" max="100" value="${pct}"></progress>
+                <div class="dbp-current-file">${snap.currentFile ? esc(snap.currentFile) : '&nbsp;'}</div>
+            </div>
+            <div class="dbp-kpi-row">
+                <div class="dbp-kpi-pill is-new"><span class="dbp-kpi-label">${esc(t('Mới', 'Imported'))}</span><span class="dbp-kpi-value">${esc(snap.importedCount || 0)}</span></div>
+                <div class="dbp-kpi-pill is-updated"><span class="dbp-kpi-label">${esc(t('Đã sửa', 'Updated'))}</span><span class="dbp-kpi-value">${esc(snap.updatedCount || 0)}</span></div>
+                <div class="dbp-kpi-pill is-skipped"><span class="dbp-kpi-label">${esc(t('Giữ nguyên', 'Skipped'))}</span><span class="dbp-kpi-value">${esc(snap.skippedCount || 0)}</span></div>
+                <div class="dbp-kpi-pill is-error"><span class="dbp-kpi-label">${esc(t('Lỗi', 'Errors'))}</span><span class="dbp-kpi-value">${esc(snap.errorCount || 0)}</span></div>
+            </div>
+            ${snap.errorDetail ? `<div class="dbp-banner dbp-banner-danger" role="alert"><div class="dbp-banner-body"><p class="dbp-banner-desc">${esc(snap.errorDetail)}</p></div></div>` : ''}
+            ${logsHtml ? `<div class="dbp-console" style="max-height:140px;" role="log" aria-live="polite">${logsHtml}</div>` : ''}
+        </section>
+    `;
+}
+
 function renderPickerTable() {
     const dialog = document.getElementById(PICKER_DIALOG_ID);
     if (!dialog) return;
@@ -1233,6 +1536,11 @@ function renderPickerTable() {
                 <span>${esc(t('Vui lòng cấu hình PB_PROJECT_WORKSPACE_ROOT trước khi nhập tài liệu từ máy chủ.', 'Configure PB_PROJECT_WORKSPACE_ROOT before importing server documents.'))}</span>
             </div>
         `;
+        return;
+    }
+
+    if (pickerState.unbound) {
+        container.innerHTML = renderUnboundNoticeHtml(pickerState.unboundMessage);
         return;
     }
 
@@ -1416,11 +1724,22 @@ function renderPickerFooter() {
         }
     }
 
+    const liveBtn = dialog.querySelector('#dspStartLiveBuildBtn');
+    const isBlocked = pickerState.unconfigured || pickerState.unbound;
+    const isLiveActive = Boolean(pickerState.liveSnapshot && DOC_ACTIVE_STATUSES.has(String(pickerState.liveSnapshot.status || '').toLowerCase()));
+
     if (submitBtn) {
-        submitBtn.disabled = pickerState.importing || selectedCount === 0 || pickerState.unconfigured;
+        submitBtn.disabled = pickerState.importing || selectedCount === 0 || isBlocked;
         submitBtn.innerHTML = pickerState.importing
-            ? `<span class="dsp-spinner" aria-hidden="true"></span><span>${esc(t('Đang nhập tài liệu...', 'Importing documents...'))}</span>`
+            ? `<span>${esc(t('Đang nhập tài liệu...', 'Importing documents...'))}</span>`
             : `<span>${esc(t(`Nhập ${selectedCount} tài liệu đã chọn`, `Import ${selectedCount} Selected Documents`))}</span>`;
+    }
+    if (liveBtn) {
+        const canLaunchLive = !isBlocked && !pickerState.submittingLive && !isLiveActive && Boolean(pickerState.activeRootId);
+        liveBtn.disabled = !canLaunchLive;
+        liveBtn.innerHTML = pickerState.submittingLive
+            ? `<span>${esc(t('Đang khởi tạo SSE...', 'Starting SSE...'))}</span>`
+            : `<span>${esc(isLiveActive ? t('Đang Build Live...', 'Live Build Active...') : t('Build & Sync Live (SSE)', 'Build & Sync Live (SSE)'))}</span>`;
     }
 }
 
@@ -1429,7 +1748,11 @@ async function loadPickerRoots() {
     pickerState.rootsError = '';
     pickerState.unconfigured = false;
     pickerState.unconfiguredMessage = '';
+    pickerState.unbound = false;
+    pickerState.unboundMessage = '';
     renderPickerLeftPane();
+    renderPickerDryRunSlot();
+    renderPickerLiveBuildSlot();
     renderPickerTable();
     renderPickerFooter();
 
@@ -1442,6 +1765,11 @@ async function loadPickerRoots() {
             const primary = roots.find((r) => r.is_primary) || roots[0];
             pickerState.activeRootId = String(primary.root_id || '');
             pickerState.activeRootLabel = String(primary.label || primary.root_id || '');
+            if (!pickerState.targetName) {
+                pickerState.targetName = pickerState.activeRootLabel || 'document';
+                const targetNameEl = document.getElementById('dspTargetNameInput');
+                if (targetNameEl) targetNameEl.value = pickerState.targetName;
+            }
             pickerState.loadingRoots = false;
             renderPickerLeftPane();
             await browsePickerDirectory('');
@@ -1454,6 +1782,9 @@ async function loadPickerRoots() {
         if (info.isUnconfigured) {
             pickerState.unconfigured = true;
             pickerState.unconfiguredMessage = info.message;
+        } else if (info.isUnbound) {
+            pickerState.unbound = true;
+            pickerState.unboundMessage = info.message;
         } else {
             pickerState.rootsError = info.message;
         }
@@ -1466,16 +1797,20 @@ async function loadPickerRoots() {
 }
 
 async function browsePickerDirectory(relPath = '') {
-    if (!pickerState.activeRootId || pickerState.unconfigured) return;
+    if (!pickerState.activeRootId || pickerState.unconfigured || pickerState.unbound) return;
     pickerState.loadingBrowse = true;
     pickerState.browseError = '';
+    pickerState.dryRunPreview = null;
+    pickerState.dryRunError = '';
     renderPickerLeftPane();
+    renderPickerDryRunSlot();
 
     try {
         const qs = new URLSearchParams({
             root_id: pickerState.activeRootId,
             rel_path: String(relPath || ''),
             project_id: pickerState.projectId,
+            scope_kind: 'docs',
             include_files: 'false'
         });
         const data = await PBWorkbench.apiJson(`/sources/workspace/browse?${qs.toString()}`);
@@ -1487,22 +1822,247 @@ async function browsePickerDirectory(relPath = '') {
             ? data.directories
             : (Array.isArray(data?.entries) ? data.entries : []);
         pickerState.dirTruncated = Boolean(data?.truncated);
+        pickerState.targetName = pickerState.currentRelPath || pickerState.activeRootLabel || 'document';
+        const targetNameEl = document.getElementById('dspTargetNameInput');
+        if (targetNameEl && document.activeElement !== targetNameEl) {
+            targetNameEl.value = pickerState.targetName;
+        }
     } catch (err) {
         const info = await parseApiError(err);
         if (info.isUnconfigured) {
             pickerState.unconfigured = true;
             pickerState.unconfiguredMessage = info.message;
+        } else if (info.isUnbound) {
+            pickerState.unbound = true;
+            pickerState.unboundMessage = info.message;
         } else {
             pickerState.browseError = info.message;
         }
     } finally {
         pickerState.loadingBrowse = false;
         renderPickerLeftPane();
+        renderPickerTable();
+        renderPickerFooter();
+    }
+}
+
+async function runPickerDryRun11Folders(relPathOverride = null) {
+    if (!pickerState.activeRootId || pickerState.unconfigured || pickerState.unbound || pickerState.dryRunLoading) return;
+    const targetRelPath = relPathOverride !== null ? String(relPathOverride) : pickerState.currentRelPath;
+    pickerState.dryRunLoading = true;
+    pickerState.dryRunError = '';
+    renderPickerLeftPane();
+    renderPickerDryRunSlot();
+
+    try {
+        const payload = {
+            project_id: pickerState.projectId,
+            root_id: pickerState.activeRootId,
+            rel_path: targetRelPath,
+            branch: pickerState.branch,
+            source_id: pickerState.scope === 'project_shared' ? '__shared__' : (pickerState.sourceId || null),
+            folder_mode: pickerState.folderMode || 'taxonomy',
+            target_folder_path: normalizeVirtualFolderPath(pickerState.targetFolderPath || '/'),
+            default_doc_role: pickerState.batchRole || 'general',
+            recursive: Boolean(pickerState.recursive),
+            max_files: 500
+        };
+        const res = await PBWorkbench.apiFetch('/sources/doc-build/dry-run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+            const info = await parseApiError(res);
+            if (info.isUnconfigured) {
+                pickerState.unconfigured = true;
+                pickerState.unconfiguredMessage = info.message;
+            } else if (info.isUnbound) {
+                pickerState.unbound = true;
+                pickerState.unboundMessage = info.message;
+            } else {
+                pickerState.dryRunError = info.message;
+            }
+            return;
+        }
+        pickerState.dryRunPreview = await res.json();
+    } catch (err) {
+        const info = await parseApiError(err);
+        if (info.isUnbound) {
+            pickerState.unbound = true;
+            pickerState.unboundMessage = info.message;
+        } else if (info.isUnconfigured) {
+            pickerState.unconfigured = true;
+            pickerState.unconfiguredMessage = info.message;
+        } else {
+            pickerState.dryRunError = info.message;
+        }
+    } finally {
+        pickerState.dryRunLoading = false;
+        renderPickerLeftPane();
+        renderPickerDryRunSlot();
+        renderPickerTable();
+        renderPickerFooter();
+    }
+}
+
+async function submitPickerLiveBuild() {
+    if (pickerState.submittingLive || pickerState.unconfigured || pickerState.unbound || !pickerState.activeRootId) return;
+    if (!canImportServerDocs(null, pickerState.projectId)) {
+        PBWorkbench.showToast(t('Bạn không có quyền khởi tạo Build Tài liệu.', 'You lack permission to start document build.'), 'warning');
+        return;
+    }
+
+    const relPath = pickerState.hasScanned ? pickerState.scannedRelPath : pickerState.currentRelPath;
+    const selectedRows = pickerState.files.filter((r) => r.selected && r.selectable);
+    const perFileItems = selectedRows.map((row) => ({
+        relative_path: row.relativePath,
+        rel_path: row.relativePath,
+        doc_role: computeEffectiveRole(row),
+        doc_group: computeEffectiveGroup(row),
+        folder_path: computeEffectiveFolder(row)
+    }));
+    const targetNameVal = String(document.getElementById('dspTargetNameInput')?.value ?? pickerState.targetName ?? '').trim();
+    const saveTargetVal = Boolean(document.getElementById('dspSaveTargetCheck')?.checked ?? pickerState.saveTarget);
+    pickerState.saveTarget = saveTargetVal;
+    pickerState.targetName = targetNameVal || relPath || pickerState.activeRootLabel || 'document';
+
+    const payload = {
+        project_id: pickerState.projectId,
+        source_id: pickerState.scope === 'project_shared' ? '__shared__' : (pickerState.sourceId || '__default__'),
+        branch: pickerState.branch || 'main',
+        root_id: pickerState.activeRootId,
+        rel_path: relPath || '',
+        folder_mode: pickerState.folderMode || 'taxonomy',
+        target_folder_path: normalizeVirtualFolderPath(pickerState.targetFolderPath || '/'),
+        default_doc_role: pickerState.batchRole || 'general',
+        recursive: Boolean(pickerState.recursive),
+        save_target: saveTargetVal,
+        target_display_name: saveTargetVal ? pickerState.targetName : null
+    };
+    if (perFileItems.length > 0) {
+        payload.selected_files = perFileItems;
+        payload.items = perFileItems;
+    }
+
+    pickerState.submittingLive = true;
+    pickerState.liveError = '';
+    renderPickerLiveBuildSlot();
+    renderPickerFooter();
+
+    try {
+        const res = await PBWorkbench.apiFetch('/sources/doc-build/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (res.status === 409) {
+            const info = await parseApiError(res);
+            pickerState.submittingLive = false;
+            if (info.activeJobId) {
+                PBWorkbench.showToast(t('Đang gắn vào tiến trình Build tài liệu hiện tại...', 'Attaching to active document build job...'), 'info');
+                attachDocBuildJobStream(info.activeJobId, {
+                    projectId: pickerState.projectId,
+                    relPath,
+                    branch: pickerState.branch,
+                    onStateChange: (snap) => {
+                        pickerState.liveSnapshot = snap;
+                        renderPickerLiveBuildSlot();
+                        renderPickerFooter();
+                    },
+                    onComplete: (summary) => {
+                        if (typeof pickerState.onComplete === 'function') {
+                            try { pickerState.onComplete(summary); } catch (_) { /* noop */ }
+                        }
+                    }
+                });
+                return;
+            }
+            pickerState.liveError = info.message;
+            renderPickerLiveBuildSlot();
+            renderPickerFooter();
+            return;
+        }
+        if (!res.ok) {
+            const info = await parseApiError(res);
+            pickerState.submittingLive = false;
+            if (info.isUnbound) {
+                pickerState.unbound = true;
+                pickerState.unboundMessage = info.message;
+            } else if (info.isUnconfigured) {
+                pickerState.unconfigured = true;
+                pickerState.unconfiguredMessage = info.message;
+            } else {
+                pickerState.liveError = info.message;
+                PBWorkbench.showToast(info.message, 'error');
+            }
+            renderPickerLeftPane();
+            renderPickerLiveBuildSlot();
+            renderPickerTable();
+            renderPickerFooter();
+            return;
+        }
+        const job = await res.json();
+        pickerState.submittingLive = false;
+        const jobId = String(job?.job_id || '');
+        if (jobId) {
+            PBWorkbench.showToast(
+                saveTargetVal
+                    ? t(`Đã lưu target "${pickerState.targetName}" & bắt đầu Build Live 5 giai đoạn.`, `Saved target "${pickerState.targetName}" & started 5-phase live build.`)
+                    : t('Đã bắt đầu Build & Sync Tài liệu Live (5 giai đoạn SSE).', 'Started 5-phase live document build.'),
+                'info'
+            );
+            attachDocBuildJobStream(jobId, {
+                projectId: pickerState.projectId,
+                targetId: String(job?.target_id || ''),
+                relPath,
+                branch: pickerState.branch,
+                status: job.status || 'queued',
+                phase: job.phase || 'scanning',
+                onStateChange: (snap) => {
+                    pickerState.liveSnapshot = snap;
+                    renderPickerLiveBuildSlot();
+                    renderPickerFooter();
+                },
+                onComplete: (summary) => {
+                    if (typeof pickerState.onComplete === 'function') {
+                        try { pickerState.onComplete(summary); } catch (_) { /* noop */ }
+                    }
+                }
+            });
+        }
+    } catch (err) {
+        pickerState.submittingLive = false;
+        const info = await parseApiError(err);
+        pickerState.liveError = info.message;
+        PBWorkbench.showToast(info.message, 'error');
+        renderPickerLiveBuildSlot();
+        renderPickerFooter();
+    }
+}
+
+async function cancelPickerLiveBuild() {
+    const jobId = pickerState.liveSnapshot?.jobId;
+    if (!jobId) return;
+    try {
+        const res = await PBWorkbench.apiFetch(`/sources/doc-build/jobs/${encodeURIComponent(jobId)}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'user_cancelled_from_picker' })
+        });
+        if (!res.ok) {
+            const info = await parseApiError(res);
+            PBWorkbench.showToast(info.message, 'error');
+        } else {
+            PBWorkbench.showToast(t('Đã gửi yêu cầu dừng an toàn.', 'Safe cancellation requested.'), 'warning');
+        }
+    } catch (err) {
+        PBWorkbench.showToast(String(err?.message || err), 'error');
     }
 }
 
 async function scanPickerDirectory(relPathOverride = null) {
-    if (!pickerState.activeRootId || pickerState.unconfigured || pickerState.scanning) return;
+    if (!pickerState.activeRootId || pickerState.unconfigured || pickerState.unbound || pickerState.scanning) return;
     const targetRelPath = relPathOverride !== null ? String(relPathOverride) : pickerState.currentRelPath;
 
     pickerState.scanning = true;
@@ -1557,6 +2117,9 @@ async function scanPickerDirectory(relPathOverride = null) {
         if (info.isUnconfigured) {
             pickerState.unconfigured = true;
             pickerState.unconfiguredMessage = info.message;
+        } else if (info.isUnbound) {
+            pickerState.unbound = true;
+            pickerState.unboundMessage = info.message;
         } else {
             pickerState.scanError = info.message;
             pickerState.hasScanned = true;
@@ -1692,8 +2255,20 @@ async function submitPickerImport() {
         }
     } catch (err) {
         const info = await parseApiError(err);
-        pickerState.importError = info.message;
-        PBWorkbench.showToast(info.message, 'error');
+        if (info.isUnbound) {
+            pickerState.unbound = true;
+            pickerState.unboundMessage = info.message;
+            renderPickerLeftPane();
+            renderPickerTable();
+        } else if (info.isUnconfigured) {
+            pickerState.unconfigured = true;
+            pickerState.unconfiguredMessage = info.message;
+            renderPickerLeftPane();
+            renderPickerTable();
+        } else {
+            pickerState.importError = info.message;
+        }
+        PBWorkbench.showToast(info.message, info.isUnbound || info.isUnconfigured ? 'warning' : 'error');
     } finally {
         pickerState.importing = false;
         renderPickerResultBanner();
@@ -1719,6 +2294,32 @@ function handlePickerClick(e) {
         }
         if (action === 'scan-current') {
             scanPickerDirectory(null);
+            runPickerDryRun11Folders(null);
+            return;
+        }
+        if (action === 'dry-run-preview') {
+            runPickerDryRun11Folders(null);
+            return;
+        }
+        if (action === 'start-live-build') {
+            submitPickerLiveBuild();
+            return;
+        }
+        if (action === 'cancel-live-build') {
+            cancelPickerLiveBuild();
+            return;
+        }
+        if (action === 'open-unified-build') {
+            const snapOpts = {
+                projectId: pickerState.projectId,
+                sourceId: pickerState.sourceId,
+                branch: pickerState.branch,
+                initialRelPath: pickerState.currentRelPath,
+                taxonomy: pickerState.taxonomy,
+                onComplete: pickerState.onComplete
+            };
+            dialog.close('switch-to-unified');
+            openDocBuildModal(snapOpts);
             return;
         }
         if (action === 'select-all') {
@@ -1893,6 +2494,13 @@ function handlePickerChange(e) {
         return;
     }
 
+    if (target.id === 'dspSaveTargetCheck') {
+        pickerState.saveTarget = Boolean(target.checked);
+        const nameInput = document.getElementById('dspTargetNameInput');
+        if (nameInput) nameInput.disabled = !pickerState.saveTarget;
+        return;
+    }
+
     if (target.id === 'dspRecursiveCheck') {
         pickerState.recursive = Boolean(target.checked);
         return;
@@ -1977,6 +2585,11 @@ function handlePickerInput(e) {
     const target = e.target;
     if (!target) return;
 
+    if (target.id === 'dspTargetNameInput') {
+        pickerState.targetName = String(target.value || '');
+        return;
+    }
+
     if (target.id === 'dspDirFilterInput') {
         pickerState.dirFilter = String(target.value || '');
         renderPickerLeftPane();
@@ -2001,7 +2614,9 @@ function handlePickerInput(e) {
  * Open the 2-Column Server Document Picker `<dialog>` modal.
  */
 export async function openServerDocPickerModal(opts = {}) {
-    if (!checkCapabilityWarning('docs:import_server')) return null;
+    const ctx = typeof PBWorkbench.getContext === 'function' ? PBWorkbench.getContext() : {};
+    const targetProjectId = String(opts.projectId || ctx.projectId || 'default').trim() || 'default';
+    if (!checkCapabilityWarning('docs:import_server', targetProjectId)) return null;
 
     const taxonomy = await resolveTaxonomy(opts.taxonomy);
     resetPickerState(opts, taxonomy);
@@ -2012,6 +2627,8 @@ export async function openServerDocPickerModal(opts = {}) {
     renderPickerShell(dialog);
     renderPickerLeftPane();
     renderPickerRightMetaAndFilters();
+    renderPickerDryRunSlot();
+    renderPickerLiveBuildSlot();
     renderPickerResultBanner();
     renderPickerTable();
     renderPickerFooter();
@@ -2048,6 +2665,8 @@ const scaffoldState = {
     directories: [],
     unconfigured: false,
     unconfiguredMessage: '',
+    unbound: false,
+    unboundMessage: '',
     loadingRoots: false,
     loadingBrowse: false,
     browseError: '',
@@ -2079,6 +2698,8 @@ function resetScaffoldState(opts, taxonomy) {
     scaffoldState.directories = [];
     scaffoldState.unconfigured = false;
     scaffoldState.unconfiguredMessage = '';
+    scaffoldState.unbound = false;
+    scaffoldState.unboundMessage = '';
     scaffoldState.loadingRoots = false;
     scaffoldState.loadingBrowse = false;
     scaffoldState.browseError = '';
@@ -2272,6 +2893,11 @@ function renderScaffoldPhysicalBrowser() {
         return;
     }
 
+    if (scaffoldState.unbound) {
+        slot.innerHTML = renderUnboundNoticeHtml(scaffoldState.unboundMessage);
+        return;
+    }
+
     if (scaffoldState.loadingRoots) {
         slot.innerHTML = `
             <div class="dsp-empty" style="padding:1rem;">
@@ -2413,7 +3039,7 @@ function renderScaffoldPreviewAndFooter() {
         }
     }
 
-    const physicalBlocked = scaffoldState.createPhysical && (scaffoldState.unconfigured || !scaffoldState.activeRootId);
+    const physicalBlocked = scaffoldState.createPhysical && (scaffoldState.unconfigured || scaffoldState.unbound || !scaffoldState.activeRootId);
     const canSubmit = !scaffoldState.submitting
         && orderedSelected.length > 0
         && invalidSubs.length === 0
@@ -2483,6 +3109,8 @@ async function loadScaffoldRoots() {
     scaffoldState.loadingRoots = true;
     scaffoldState.unconfigured = false;
     scaffoldState.unconfiguredMessage = '';
+    scaffoldState.unbound = false;
+    scaffoldState.unboundMessage = '';
     scaffoldState.browseError = '';
     renderScaffoldPhysicalBrowser();
     renderScaffoldPreviewAndFooter();
@@ -2507,6 +3135,9 @@ async function loadScaffoldRoots() {
         if (info.isUnconfigured) {
             scaffoldState.unconfigured = true;
             scaffoldState.unconfiguredMessage = info.message;
+        } else if (info.isUnbound) {
+            scaffoldState.unbound = true;
+            scaffoldState.unboundMessage = info.message;
         } else {
             scaffoldState.browseError = info.message;
         }
@@ -2518,7 +3149,7 @@ async function loadScaffoldRoots() {
 }
 
 async function browseScaffoldDirectory(relPath = '') {
-    if (!scaffoldState.activeRootId || scaffoldState.unconfigured) return;
+    if (!scaffoldState.activeRootId || scaffoldState.unconfigured || scaffoldState.unbound) return;
     scaffoldState.loadingBrowse = true;
     scaffoldState.browseError = '';
     renderScaffoldPhysicalBrowser();
@@ -2543,6 +3174,9 @@ async function browseScaffoldDirectory(relPath = '') {
         if (info.isUnconfigured) {
             scaffoldState.unconfigured = true;
             scaffoldState.unconfiguredMessage = info.message;
+        } else if (info.isUnbound) {
+            scaffoldState.unbound = true;
+            scaffoldState.unboundMessage = info.message;
         } else {
             scaffoldState.browseError = info.message;
         }
@@ -2606,8 +3240,13 @@ async function submitScaffoldRequest() {
         }
     } catch (err) {
         const info = await parseApiError(err);
+        if (info.isUnbound) {
+            scaffoldState.unbound = true;
+            scaffoldState.unboundMessage = info.message;
+            renderScaffoldPhysicalBrowser();
+        }
         scaffoldState.submitError = info.message;
-        PBWorkbench.showToast(info.message, 'error');
+        PBWorkbench.showToast(info.message, info.isUnbound ? 'warning' : 'error');
     } finally {
         scaffoldState.submitting = false;
         renderScaffoldResult();

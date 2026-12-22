@@ -44,6 +44,7 @@ from fastapi.testclient import TestClient
 
 from projectbrain.core.config import env
 from projectbrain.core.db import db
+from projectbrain.core.tenant_manager import tenant_manager
 from projectbrain.graphify_engine import build_runner as build_runner_mod
 from projectbrain.graphify_engine.build_runner import (
     build_preview_snapshot,
@@ -88,6 +89,22 @@ def _bearer(token: str) -> Dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _bind_project_ws(
+    project_id: str,
+    ws_rel: str,
+    *,
+    source_rel: Optional[str] = None,
+) -> None:
+    """Bind a project workspace subdirectory in isolated SQLite Master DB for non-admin jailing."""
+    tenant_manager.ensure_project_database(project_id, name=project_id)
+    tenant_manager.update_project_workspace_binding(
+        project_id,
+        workspace_root_id="primary",
+        workspace_rel_path=ws_rel,
+        source_rel_path=source_rel or ws_rel,
+    )
+
+
 def _write_text(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -107,7 +124,13 @@ def _make_sample_workspace(tmp_path: Path) -> Tuple[Path, Path]:
     )
 
     # Primary repo with Python + TypeScript code, Markdown docs, sensitive file, and symlink
-    repo_alpha = ws_root / "repo-alpha"
+    proj_a_dir = ws_root / "proj_a_ws"
+    proj_a_dir.mkdir(parents=True, exist_ok=True)
+    proj_b_dir = ws_root / "proj_b_ws"
+    proj_b_dir.mkdir(parents=True, exist_ok=True)
+    _write_text(proj_b_dir / "README.md", "# Project B\n")
+
+    repo_alpha = proj_a_dir / "repo-alpha"
     _write_text(repo_alpha / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write_text(
         repo_alpha / "src" / "auth_service.py",
@@ -159,7 +182,7 @@ def _make_sample_workspace(tmp_path: Path) -> Tuple[Path, Path]:
     (repo_alpha / "escaped_link.py").symlink_to(outside_py)
 
     # Second repo for batch build tests
-    repo_beta = ws_root / "repo-beta"
+    repo_beta = proj_a_dir / "repo-beta"
     _write_text(repo_beta / ".git" / "HEAD", "ref: refs/heads/develop\n")
     _write_text(
         repo_beta / "worker.py",
@@ -171,7 +194,7 @@ def _make_sample_workspace(tmp_path: Path) -> Tuple[Path, Path]:
     )
 
     # Symlink directory pointing outside workspace root
-    (ws_root / "escape_dir").symlink_to(outside, target_is_directory=True)
+    (proj_a_dir / "escape_dir").symlink_to(outside, target_is_directory=True)
 
     return ws_root.resolve(), outside.resolve()
 
@@ -397,21 +420,24 @@ class TestRBACMatrixAllRoles:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             tokens = _seed_all_role_tokens(client, PROJECT_A)
             headers = _bearer(tokens[role_name])
+            eff_root = "primary" if role_name == "admin" else "project"
+            eff_rel = "proj_a_ws/repo-alpha" if role_name == "admin" else "repo-alpha"
 
             r_roots = client.get(f"/graphify/workspace-roots?project_id={PROJECT_A}", headers=headers)
             assert r_roots.status_code == 200, r_roots.text
 
             r_browse = client.get(
-                f"/graphify/workspace-browse?root_id=primary&project_id={PROJECT_A}",
+                f"/graphify/workspace-browse?root_id={eff_root}&project_id={PROJECT_A}",
                 headers=headers,
             )
             assert r_browse.status_code == 200, r_browse.text
 
             r_preview = client.post(
                 "/graphify/workspace-preview",
-                json={"root_id": "primary", "rel_path": "repo-alpha", "project_id": PROJECT_A},
+                json={"root_id": eff_root, "rel_path": eff_rel, "project_id": PROJECT_A},
                 headers=headers,
             )
             assert r_preview.status_code == 200, r_preview.text
@@ -421,8 +447,8 @@ class TestRBACMatrixAllRoles:
                 json={
                     "project_id": PROJECT_A,
                     "source_id": f"svc-{role_name.replace('_', '-')}",
-                    "root_id": "primary",
-                    "rel_path": "repo-alpha",
+                    "root_id": eff_root,
+                    "rel_path": eff_rel,
                     "auto_split_docs": False,
                     "auto_link_sources": False,
                 },
@@ -472,6 +498,7 @@ class TestRBACMatrixAllRoles:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             tokens = _seed_all_role_tokens(client, PROJECT_A)
             pm_headers = _bearer(tokens["pm"])
 
@@ -481,7 +508,7 @@ class TestRBACMatrixAllRoles:
                 json={
                     "project_id": PROJECT_A,
                     "source_id": "svc-shared-view",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "repo-alpha",
                     "auto_split_docs": False,
                     "auto_link_sources": False,
@@ -617,6 +644,8 @@ class TestRBACMatrixAllRoles:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
+            _bind_project_ws(PROJECT_B, "proj_b_ws")
             pm_b = seed_account(
                 "pm_beta_only",
                 password=USER_PW,
@@ -811,44 +840,84 @@ class TestWorkspaceGuardHttpMapping:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_guard", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
+            admin_tok = rotate_admin_token(client, "pb_tok_admin")
+            admin_headers = _bearer(admin_tok)
 
-            # Traversal & NUL byte via POST endpoints -> 400 invalid_path
-            for bad_path in ("../outside_secret", "repo-alpha/../../outside_secret", "repo-alpha\x00evil"):
+            # Non-admin traversal -> 403 path_outside_root (INV-JAIL-03); admin traversal -> 400 invalid_path
+            for bad_path in ("../outside_secret", "repo-alpha/../../outside_secret"):
                 r_prev = client.post(
                     "/graphify/workspace-preview",
-                    json={"root_id": "primary", "rel_path": bad_path, "project_id": PROJECT_A},
+                    json={"root_id": "project", "rel_path": bad_path, "project_id": PROJECT_A},
                     headers=headers,
                 )
-                assert r_prev.status_code == 400, f"preview {bad_path!r}: {r_prev.status_code} {r_prev.text}"
-                assert r_prev.json()["detail"]["error"] == "invalid_path"
+                assert r_prev.status_code == 403, f"preview {bad_path!r}: {r_prev.status_code} {r_prev.text}"
+                assert r_prev.json()["detail"]["error"] == "path_outside_root"
 
                 r_bld = client.post(
                     "/graphify/build-jobs",
                     json={
                         "project_id": PROJECT_A,
                         "source_id": "svc-bad",
-                        "root_id": "primary",
+                        "root_id": "project",
                         "rel_path": bad_path,
                     },
                     headers=headers,
                 )
-                assert r_bld.status_code == 400, f"build {bad_path!r}: {r_bld.status_code} {r_bld.text}"
-                assert r_bld.json()["detail"]["error"] == "invalid_path"
+                assert r_bld.status_code == 403, f"build {bad_path!r}: {r_bld.status_code} {r_bld.text}"
+                assert r_bld.json()["detail"]["error"] == "path_outside_root"
 
-            # Traversal & URL-encoded NUL byte via GET /workspace-browse -> 400 invalid_path
-            for bad_qs in ("../outside_secret", "repo-alpha/../../outside_secret", "repo-alpha%00evil"):
+                r_adm_prev = client.post(
+                    "/graphify/workspace-preview",
+                    json={"root_id": "primary", "rel_path": bad_path, "project_id": PROJECT_A},
+                    headers=admin_headers,
+                )
+                assert r_adm_prev.status_code == 400, f"admin preview {bad_path!r}: {r_adm_prev.text}"
+                assert r_adm_prev.json()["detail"]["error"] == "invalid_path"
+
+            # NUL byte via POST endpoints -> 400 invalid_path
+            r_prev_nul = client.post(
+                "/graphify/workspace-preview",
+                json={"root_id": "project", "rel_path": "repo-alpha\x00evil", "project_id": PROJECT_A},
+                headers=headers,
+            )
+            assert r_prev_nul.status_code == 400, r_prev_nul.text
+            assert r_prev_nul.json()["detail"]["error"] == "invalid_path"
+
+            r_bld_nul = client.post(
+                "/graphify/build-jobs",
+                json={
+                    "project_id": PROJECT_A,
+                    "source_id": "svc-bad",
+                    "root_id": "project",
+                    "rel_path": "repo-alpha\x00evil",
+                },
+                headers=headers,
+            )
+            assert r_bld_nul.status_code == 400, r_bld_nul.text
+            assert r_bld_nul.json()["detail"]["error"] == "invalid_path"
+
+            # Traversal & URL-encoded NUL byte via GET /workspace-browse
+            for bad_qs in ("../outside_secret", "repo-alpha/../../outside_secret"):
                 r_br = client.get(
-                    f"/graphify/workspace-browse?root_id=primary&rel_path={bad_qs}&project_id={PROJECT_A}",
+                    f"/graphify/workspace-browse?root_id=project&rel_path={bad_qs}&project_id={PROJECT_A}",
                     headers=headers,
                 )
-                assert r_br.status_code == 400, f"browse {bad_qs!r}: {r_br.status_code} {r_br.text}"
-                assert r_br.json()["detail"]["error"] == "invalid_path"
+                assert r_br.status_code == 403, f"browse {bad_qs!r}: {r_br.status_code} {r_br.text}"
+                assert r_br.json()["detail"]["error"] == "path_outside_root"
+
+            r_br_nul = client.get(
+                f"/graphify/workspace-browse?root_id=project&rel_path=repo-alpha%00evil&project_id={PROJECT_A}",
+                headers=headers,
+            )
+            assert r_br_nul.status_code == 400, r_br_nul.text
+            assert r_br_nul.json()["detail"]["error"] == "invalid_path"
 
             # Symlink escape directory -> 403 symlink_escape_blocked on all 3 endpoints
             r_br_sym = client.get(
-                f"/graphify/workspace-browse?root_id=primary&rel_path=escape_dir&project_id={PROJECT_A}",
+                f"/graphify/workspace-browse?root_id=project&rel_path=escape_dir&project_id={PROJECT_A}",
                 headers=headers,
             )
             assert r_br_sym.status_code == 403, r_br_sym.text
@@ -856,7 +925,7 @@ class TestWorkspaceGuardHttpMapping:
 
             r_prev_sym = client.post(
                 "/graphify/workspace-preview",
-                json={"root_id": "primary", "rel_path": "escape_dir", "project_id": PROJECT_A},
+                json={"root_id": "project", "rel_path": "escape_dir", "project_id": PROJECT_A},
                 headers=headers,
             )
             assert r_prev_sym.status_code == 403, r_prev_sym.text
@@ -867,7 +936,7 @@ class TestWorkspaceGuardHttpMapping:
                 json={
                     "project_id": PROJECT_A,
                     "source_id": "svc-sym",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "escape_dir",
                 },
                 headers=headers,
@@ -886,6 +955,7 @@ class TestWorkspaceGuardHttpMapping:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_noleak", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -899,10 +969,10 @@ class TestWorkspaceGuardHttpMapping:
             roots = r_roots.json()["roots"]
             assert len(roots) == 1
             assert set(roots[0].keys()) == {"root_id", "label", "is_primary", "available"}
-            assert roots[0]["root_id"] == "primary"
+            assert roots[0]["root_id"] == "project"
 
             r_browse = client.get(
-                f"/graphify/workspace-browse?root_id=primary&project_id={PROJECT_A}",
+                f"/graphify/workspace-browse?root_id=project&project_id={PROJECT_A}",
                 headers=headers,
             )
             assert r_browse.status_code == 200
@@ -913,7 +983,7 @@ class TestWorkspaceGuardHttpMapping:
 
             r_prev = client.post(
                 "/graphify/workspace-preview",
-                json={"root_id": "primary", "rel_path": "repo-alpha", "project_id": PROJECT_A},
+                json={"root_id": "project", "rel_path": "repo-alpha", "project_id": PROJECT_A},
                 headers=headers,
             )
             assert r_prev.status_code == 200
@@ -974,6 +1044,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_e2e", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -982,7 +1053,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
                 json={
                     "project_id": PROJECT_A,
                     "source_id": "svc-alpha",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "repo-alpha",
                     "branch": "main",
                     "mode": "full",
@@ -1124,7 +1195,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
         pb_secret = "pb_tok_SecretLeakTest987654321"
 
         # Add a repo containing a secret-looking filename + fail a doc ingestion with secrets & host path
-        secret_repo = ws_root / "repo-dlp"
+        secret_repo = ws_root / "proj_a_ws" / "repo-dlp"
         _write_text(
             secret_repo / f"client-{sk_secret}.py",
             "def ping():\n    return 'pong'\n",
@@ -1136,7 +1207,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
 
         async def _failing_doc_ingest(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError(
-                f"Failed reading {ws_root}/repo-dlp/docs/trigger_err.md with "
+                f"Failed reading {ws_root}/proj_a_ws/repo-dlp/docs/trigger_err.md with "
                 f"key {sk_secret} api_key={qk_secret} token={pb_secret}"
             )
 
@@ -1147,6 +1218,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_dlp", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -1155,7 +1227,7 @@ class TestEndToEndAsyncBuildSseReplayAndDlp:
                 json={
                     "project_id": PROJECT_A,
                     "source_id": "svc-dlp",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "repo-dlp",
                     "auto_split_docs": True,
                     "auto_link_sources": False,
@@ -1210,7 +1282,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
         orig_collect = build_runner_mod.collect_safe_files
 
         def _gated_collect(root_id: str, rel_path: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-            if rel_path == "repo-alpha":
+            if rel_path.endswith("repo-alpha"):
                 entered.set()
                 release.wait(timeout=10.0)
             return orig_collect(root_id, rel_path, *args, **kwargs)
@@ -1225,6 +1297,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                 "PB_MAX_CONCURRENT_GRAPH_BUILDS": "2",
             },
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_lock", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -1235,7 +1308,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                         "project_id": PROJECT_A,
                         "source_id": "svc-lock",
                         "branch": "main",
-                        "root_id": "primary",
+                        "root_id": "project",
                         "rel_path": "repo-alpha",
                         "auto_split_docs": False,
                         "auto_link_sources": False,
@@ -1253,7 +1326,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                         "project_id": PROJECT_A,
                         "source_id": "svc-lock",
                         "branch": "main",
-                        "root_id": "primary",
+                        "root_id": "project",
                         "rel_path": "repo-alpha",
                     },
                     headers=headers,
@@ -1270,7 +1343,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                         "project_id": PROJECT_A,
                         "source_id": "svc-lock",
                         "branch": "develop",
-                        "root_id": "primary",
+                        "root_id": "project",
                         "rel_path": "repo-beta",
                         "auto_split_docs": False,
                         "auto_link_sources": False,
@@ -1292,7 +1365,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                     "project_id": PROJECT_A,
                     "source_id": "svc-lock",
                     "branch": "main",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "repo-beta",
                     "auto_split_docs": False,
                     "auto_link_sources": False,
@@ -1313,6 +1386,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_batch", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -1328,7 +1402,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
             too_many = [
                 {
                     "source_id": f"svc-{i}",
-                    "root_id": "primary",
+                    "root_id": "project",
                     "rel_path": "repo-alpha",
                 }
                 for i in range(21)
@@ -1350,7 +1424,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                     "items": [
                         {
                             "source_id": "svc-alpha",
-                            "root_id": "primary",
+                            "root_id": "project",
                             "rel_path": "repo-alpha",
                             "branch": "main",
                             "auto_split_docs": False,
@@ -1358,7 +1432,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                         },
                         {
                             "source_id": "svc-beta",
-                            "root_id": "primary",
+                            "root_id": "project",
                             "rel_path": "repo-beta",
                             "branch": "develop",
                             "auto_split_docs": False,
@@ -1403,6 +1477,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
             tmp_path,
             extra_env={"PB_PROJECT_WORKSPACE_ROOT": str(ws_root)},
         ) as (client, _):
+            _bind_project_ws(PROJECT_A, "proj_a_ws")
             pm = seed_account("pm_cancel", role_preset="pm", allowed_projects=[PROJECT_A])
             headers = _bearer(pm["token"])
 
@@ -1413,7 +1488,7 @@ class TestConcurrencyLockBatchCancelAndRecovery:
                     json={
                         "project_id": PROJECT_A,
                         "source_id": "svc-cancel-run",
-                        "root_id": "primary",
+                        "root_id": "project",
                         "rel_path": "repo-alpha",
                         "auto_split_docs": False,
                         "auto_link_sources": False,

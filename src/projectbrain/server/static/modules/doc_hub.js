@@ -23,6 +23,30 @@ import {
     buildRoleSelectOptionsHtml,
     resolveDocGroupFromTaxonomy
 } from './doc_server_picker.js';
+import {
+    ensureDocBuildPanelStyles,
+    canImportServerDocs,
+    getEffectiveProjectMembershipRole as getDocPanelMembershipRole,
+    renderDocBuildToolbarStrip,
+    openDocBuildModal,
+    triggerQuickDocSync
+} from './doc_build_panel.js';
+
+const FIXED_ROOT_FOLDER_IDS = [
+    '01-requirements', '02-design', '03-architecture', '04-development',
+    '05-testing-qa', '06-user-guide', '07-operations', '08-security-compliance',
+    '09-project-management', '10-client-qa', '11-general'
+];
+const FIXED_ROOT_FOLDER_SET = new Set(FIXED_ROOT_FOLDER_IDS);
+const SAFE_SUBFOLDER_SEG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const BIDI_CTRL_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
+const INVALID_FIXED_FOLDER_MSG_VI = 'Thư mục không hợp lệ: Vui lòng chọn 1 trong 11 thư mục Taxonomy cố định (/01-requirements .. /11-general).';
+const UNBOUND_DISK_NOTICE_VI = 'Đã lưu vào KB (chưa đồng bộ ổ đĩa vì dự án chưa gắn Workspace).';
+const UNCONFIGURED_DISK_NOTICE_VI = 'Đã lưu vào KB (chưa đồng bộ ổ đĩa vì server chưa cấu hình PB_PROJECT_WORKSPACE_ROOT).';
+
+let docBuildStripEl = null;
+let docBuildStripController = null;
+let docBuildStripKey = '';
 
 const MODAL_ID = 'docHubActionDialog';
 const TECH_LEAD_PRIORITY_ROLES = new Set(['adr', 'architecture', 'api_contract', 'tech_spec', 'spec', 'srs', 'prd']);
@@ -1415,10 +1439,305 @@ function renderDocRowHtml(doc) {
     `;
 }
 
+function getEffectiveProjectMembershipRole(projectId = state.projectId) {
+    const account = PBWorkbench.getAccount();
+    if (!account || typeof account !== 'object') return '';
+    const pid = String(projectId || state.projectId || 'default').trim();
+    const role = String(account.role || '').trim().toLowerCase();
+    const caps = Array.isArray(account.capabilities) ? account.capabilities : [];
+    if (role === 'admin' || caps.includes('*')) return 'admin';
+
+    const memberships = account.project_memberships;
+    if (memberships && typeof memberships === 'object' && pid) {
+        if (Object.prototype.hasOwnProperty.call(memberships, pid)) {
+            return String(memberships[pid] || '').trim().toLowerCase();
+        }
+        const pidLower = pid.toLowerCase();
+        for (const [k, v] of Object.entries(memberships)) {
+            if (String(k || '').trim().toLowerCase() === pidLower) {
+                return String(v || '').trim().toLowerCase();
+            }
+        }
+    }
+    if (typeof window !== 'undefined' && typeof window.getEffectiveProjectMembershipRole === 'function' && pid) {
+        try {
+            const winRole = window.getEffectiveProjectMembershipRole(pid);
+            if (winRole) return String(winRole).trim().toLowerCase();
+        } catch (_) {
+            // ignore
+        }
+    }
+    return getDocPanelMembershipRole(account, pid);
+}
+
+function getDocHubPermissions() {
+    const account = PBWorkbench.getAccount();
+    const isPortal = PBWorkbench.isPortalOnly();
+    const membershipRole = getEffectiveProjectMembershipRole(state.projectId);
+    const isReadOnlyMember = membershipRole === 'kb_reader' || membershipRole === 'doc_reader';
+    const isDocReader = membershipRole === 'doc_reader';
+    const isLead = membershipRole === 'lead';
+    const isAdmin = membershipRole === 'admin';
+
+    const hasWriteCap = isAdmin || isLead || can('doc:write', { allowLegacyCollaborator: true });
+    const hasImportCap = isAdmin || isLead || can('docs:import_server');
+    const canWrite = !isPortal && !isReadOnlyMember && hasWriteCap;
+    const canImportServer = !isPortal && !isReadOnlyMember && hasImportCap && hasWriteCap;
+    const canQuickSync = canImportServer && canImportServerDocs(account, state.projectId);
+    const canManageFolders = !isPortal && !isReadOnlyMember && (
+        isAdmin || isLead || can('docs:manage_folders')
+    );
+    const canApprove = !isPortal && !isReadOnlyMember && (
+        isAdmin ||
+        can('doc:approve') ||
+        can('adr:approve') ||
+        can('contract:approve')
+    );
+    const canPolicy = !isPortal && !isReadOnlyMember && (
+        isAdmin || account?.active_persona === 'pm'
+    );
+    const canSeeCodeGraph = !isPortal && !isDocReader;
+    return {
+        isPortal,
+        membershipRole,
+        isReadOnlyMember,
+        isDocReader,
+        canWrite,
+        canImportServer,
+        canQuickSync,
+        canManageFolders,
+        canApprove,
+        canPolicy,
+        canSeeCodeGraph
+    };
+}
+
+function destroyDocBuildStrip() {
+    if (docBuildStripController && typeof docBuildStripController.destroy === 'function') {
+        try { docBuildStripController.destroy(); } catch (_) { /* noop */ }
+    }
+    docBuildStripController = null;
+    docBuildStripKey = '';
+    if (docBuildStripEl && docBuildStripEl.parentNode) {
+        docBuildStripEl.parentNode.removeChild(docBuildStripEl);
+    }
+    docBuildStripEl = null;
+}
+
+function mountDocBuildToolbarStripIfAllowed(perms) {
+    if (typeof document === 'undefined' || !hostContainer) return;
+    const anchor = hostContainer.querySelector('#dhDocBuildStripAnchor');
+    if (!perms || !perms.canQuickSync) {
+        destroyDocBuildStrip();
+        if (anchor) anchor.remove();
+        return;
+    }
+    ensureDocBuildPanelStyles();
+    const account = PBWorkbench.getAccount();
+    const effBranch = state.branch === '%' ? 'main' : (state.branch || 'main');
+    const effSource = state.filters.sourceId || state.sourceId || '';
+    const nextKey = `${state.projectId || 'default'}|${effSource}|${effBranch}|${account?.username || ''}|${perms.membershipRole}`;
+
+    if (!docBuildStripEl) {
+        docBuildStripEl = document.createElement('div');
+        docBuildStripEl.id = 'dhDocBuildToolbarStrip';
+    }
+    if (anchor) {
+        anchor.replaceWith(docBuildStripEl);
+    }
+    if (docBuildStripKey !== nextKey || !docBuildStripController) {
+        if (docBuildStripController && typeof docBuildStripController.destroy === 'function') {
+            try { docBuildStripController.destroy(); } catch (_) { /* noop */ }
+        }
+        docBuildStripKey = nextKey;
+        docBuildStripController = renderDocBuildToolbarStrip(docBuildStripEl, {
+            projectId: state.projectId || 'default',
+            sourceId: effSource,
+            branch: effBranch,
+            account: null,
+            taxonomy: state.taxonomy,
+            onComplete: async () => {
+                await Promise.all([loadFolders(), loadDocuments({ preserveSelection: true })]);
+                notifyDocsChanged();
+            }
+        });
+    }
+}
+
+function getDefaultRoleForGroup(groupId) {
+    const meta = getDocGroupMeta(groupId);
+    if (meta && Array.isArray(meta.roles) && meta.roles.length > 0) {
+        return String(meta.roles[0]);
+    }
+    return 'general';
+}
+
+function parseFixedFolderParts(rawFolder, fallbackRole = 'general') {
+    const cleaned = normalizeFolderPath(rawFolder || '/');
+    const segs = cleaned.split('/').filter(Boolean);
+    if (segs.length > 0 && FIXED_ROOT_FOLDER_SET.has(segs[0])) {
+        return {
+            root: `/${segs[0]}`,
+            groupId: segs[0],
+            subfolder: segs.slice(1).join('/')
+        };
+    }
+    const grp = resolveDocGroupFromTaxonomy(fallbackRole || 'general', state.taxonomy);
+    const safeGrp = FIXED_ROOT_FOLDER_SET.has(grp) ? grp : '11-general';
+    return {
+        root: `/${safeGrp}`,
+        groupId: safeGrp,
+        subfolder: ''
+    };
+}
+
+function buildFixedFolderOptionsHtml(selectedRoot) {
+    const isVi = getDocLocale() === 'vi';
+    const sel = String(selectedRoot || '').trim();
+    const parts = [];
+    getTaxonomyGroups().forEach((g) => {
+        const fp = `/${g.id}`;
+        const label = isVi ? (g.label_vi || g.label_en || g.id) : (g.label_en || g.id);
+        parts.push(`<option value="${esc(fp)}"${sel === fp ? ' selected' : ''}>${esc(fp)} — ${esc(label)}</option>`);
+    });
+    return parts.join('');
+}
+
+function combineAndValidateFixedFolder(rootFolder, rawSubfolder = '') {
+    const rootClean = String(rootFolder || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!rootClean || !FIXED_ROOT_FOLDER_SET.has(rootClean)) {
+        return { ok: false, folderPath: '', errorMessage: INVALID_FIXED_FOLDER_MSG_VI };
+    }
+    const subRaw = String(rawSubfolder || '').trim();
+    if (!subRaw) {
+        return { ok: true, folderPath: `/${rootClean}`, errorMessage: '' };
+    }
+    if (BIDI_CTRL_RE.test(subRaw) || subRaw.includes('\\')) {
+        return { ok: false, folderPath: '', errorMessage: 'Tên thư mục con chứa ký tự điều khiển hoặc dấu phân cách không hợp lệ.' };
+    }
+    const segs = subRaw.replace(/^\/+|\/+$/g, '').split('/').filter((s) => s !== '');
+    for (const seg of segs) {
+        if (seg === '.' || seg === '..' || seg.startsWith('.') || !SAFE_SUBFOLDER_SEG_RE.test(seg)) {
+            return { ok: false, folderPath: '', errorMessage: `Tên thư mục con "${seg}" không hợp lệ (chỉ cho phép chữ, số, ".", "_", "-"; không bắt đầu bằng "." hoặc "..").` };
+        }
+    }
+    return {
+        ok: true,
+        folderPath: segs.length > 0 ? `/${rootClean}/${segs.join('/')}` : `/${rootClean}`,
+        errorMessage: ''
+    };
+}
+
+async function extractUploadErrorInfo(res, fallbackMsg = 'Upload failed.') {
+    let code = '';
+    let message = '';
+    try {
+        const cloned = typeof res.clone === 'function' ? res.clone() : res;
+        const payload = await cloned.json();
+        const detail = payload?.detail;
+        if (typeof detail === 'object' && detail !== null) {
+            code = String(detail.error || detail.code || '');
+            message = String(detail.message || detail.detail || detail.error || '');
+        } else if (typeof detail === 'string') {
+            message = detail;
+            if (detail.includes('invalid_fixed_folder')) code = 'invalid_fixed_folder';
+        }
+        code = code || String(payload?.error || payload?.code || '');
+        message = message || String(payload?.message || '');
+    } catch (_) {
+        message = await PBWorkbench.extractApiError(res, fallbackMsg);
+    }
+    const isInvalidFixed = res.status === 400 && (code === 'invalid_fixed_folder' || message.toLowerCase().includes('invalid_fixed_folder'));
+    return {
+        status: res.status,
+        code,
+        isInvalidFixed,
+        message: isInvalidFixed ? INVALID_FIXED_FOLDER_MSG_VI : (message || fallbackMsg)
+    };
+}
+
+function showUploadDiskSyncToast(data, { isBatch = false } = {}) {
+    if (!data || typeof data !== 'object') return;
+    const alignedNote = data.doc_role_aligned === true && data.doc_role
+        ? ` · Đã đồng bộ doc_role: ${data.doc_role}`
+        : '';
+
+    if (isBatch) {
+        const uploadedCount = (data.uploaded || []).length;
+        const skippedCount = (data.skipped_unchanged || []).length;
+        const errorsCount = (data.errors || []).length;
+        const syncedCount = Number(data.disk_synced_count ?? 0);
+        const reason = String(data.disk_sync_reason || '');
+        if (syncedCount > 0) {
+            PBWorkbench.showToast(
+                `Đã tải lên KB (${uploadedCount} tệp mới, ${skippedCount} giữ nguyên) & đồng bộ trực tiếp ổ đĩa server: ${syncedCount} tệp.${alignedNote}`,
+                errorsCount ? 'warning' : 'success',
+                5000
+            );
+        } else if (reason === 'project_workspace_not_bound') {
+            PBWorkbench.showToast(UNBOUND_DISK_NOTICE_VI, 'info', 5500);
+        } else if (reason === 'workspace_root_unconfigured') {
+            PBWorkbench.showToast(UNCONFIGURED_DISK_NOTICE_VI, 'info', 5500);
+        } else {
+            PBWorkbench.showToast(
+                `Hoàn tất phân tách RAG: ${uploadedCount} tệp mới, ${skippedCount} giữ nguyên.${alignedNote}`,
+                errorsCount ? 'warning' : 'success'
+            );
+        }
+        return;
+    }
+
+    if (data.disk_synced === true) {
+        const relTarget = data.disk_rel_path || data.folder_path || '';
+        PBWorkbench.showToast(
+            `Đã tải lên KB & lưu trực tiếp vào ổ đĩa server: ${relTarget}${alignedNote}`,
+            'success',
+            5000
+        );
+    } else if (data.disk_synced === false && data.disk_sync_reason === 'project_workspace_not_bound') {
+        PBWorkbench.showToast(UNBOUND_DISK_NOTICE_VI, 'info', 5500);
+    } else if (data.disk_synced === false && data.disk_sync_reason === 'workspace_root_unconfigured') {
+        PBWorkbench.showToast(UNCONFIGURED_DISK_NOTICE_VI, 'info', 5500);
+    } else {
+        PBWorkbench.showToast(
+            `Uploaded ${data.doc_key} (${data.doc_version})${alignedNote}`,
+            'success'
+        );
+    }
+}
+
+function buildRoleOptionsWithGroupHighlight(selectedRole, activeGroupId) {
+    const groups = getTaxonomyGroups();
+    const types = getTaxonomyTypes();
+    const isVi = getDocLocale() === 'vi';
+    const sel = String(selectedRole || 'general').trim().toLowerCase() || 'general';
+    const activeGrp = String(activeGroupId || '').trim();
+    const parts = [];
+    let matched = false;
+    groups.forEach((g) => {
+        const gLabel = isVi ? (g.label_vi || g.label_en || g.id) : (g.label_en || g.id);
+        const isGroupMatch = g.id === activeGrp;
+        const optgroupLabel = isGroupMatch ? `★ ${g.id} · ${gLabel}` : `${g.id} · ${gLabel}`;
+        const groupTypes = types.filter((item) => item.group_id === g.id);
+        const roleOpts = groupTypes.map((item) => {
+            const isSel = item.id === sel;
+            if (isSel) matched = true;
+            const lbl = isVi ? (item.label_vi || item.label_en || item.id) : (item.label_en || item.id);
+            return `<option value="${esc(item.id)}"${isSel ? ' selected' : ''}>${esc(lbl)} (${esc(item.id)})</option>`;
+        });
+        if (roleOpts.length > 0) {
+            parts.push(`<optgroup label="${esc(optgroupLabel)}"${isGroupMatch ? ' data-matched-group="true"' : ''}>${roleOpts.join('')}</optgroup>`);
+        }
+    });
+    if (sel && !matched) {
+        parts.unshift(`<option value="${esc(sel)}" selected>${esc(sel)}</option>`);
+    }
+    return parts.join('');
+}
+
 function renderFolderNodeHtml(node, depth = 0) {
     const isVi = getDocLocale() === 'vi';
-    const isPortal = PBWorkbench.isPortalOnly();
-    const canManageFolders = !isPortal && can('docs:manage_folders');
+    const { canManageFolders } = getDocHubPermissions();
     const isExpanded = state.expandedFolders.has(node.path) || depth === 0;
     const meta = node.meta || null;
     const localCount = countTreeDocs(node);
@@ -1533,8 +1852,7 @@ function renderDetailPaneHtml() {
     }
 
     if (!state.selectedDocKey) {
-        const isPortal = PBWorkbench.isPortalOnly();
-        const canUpload = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
+        const { canWrite: canUpload } = getDocHubPermissions();
         const hasAnyDocs = Array.isArray(state.documents) && state.documents.length > 0;
         return `
             <div class="dh-empty-state card">
@@ -1570,14 +1888,7 @@ function renderDetailPaneHtml() {
     const approvalStatus = String(content.approval_status || doc.approval_status || 'auto_approved').toLowerCase();
     const stInfo = getCanonicalStatusInfo({ status: docStatus, approval_status: approvalStatus });
     const title = content.title || doc.title || state.selectedDocKey;
-    const isPortal = PBWorkbench.isPortalOnly();
-    const canWrite = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
-    const canApprove = !isPortal && (
-        can('doc:approve') ||
-        can('adr:approve') ||
-        can('contract:approve') ||
-        PBWorkbench.getAccount()?.role === 'admin'
-    );
+    const { isPortal, canWrite, canApprove } = getDocHubPermissions();
     const canExport = isPortal ? PBWorkbench.hasCapability('export:download') : true;
     const supersedes = parseSupersedes(doc);
 
@@ -2346,11 +2657,16 @@ function renderMainView() {
     if (!hostContainer) return;
     injectDocHubStyles();
 
-    const isPortal = PBWorkbench.isPortalOnly();
-    const canWrite = !isPortal && can('doc:write', { allowLegacyCollaborator: true });
-    const canImportServer = !isPortal && can('docs:import_server');
-    const canManageFolders = !isPortal && can('docs:manage_folders');
-    const canPolicy = !isPortal && (PBWorkbench.getAccount()?.role === 'admin' || PBWorkbench.getAccount()?.active_persona === 'pm');
+    const perms = getDocHubPermissions();
+    const {
+        isPortal,
+        canWrite,
+        canImportServer,
+        canQuickSync,
+        canManageFolders,
+        canPolicy,
+        canSeeCodeGraph
+    } = perms;
     const isVi = getDocLocale() === 'vi';
 
     const filteredDocs = getFilteredDocuments();
@@ -2411,13 +2727,15 @@ function renderMainView() {
                             <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
                             ${esc(tr('segmentDocs'))} <span class="mono-num">(${esc(nonArchivedDocs.length)})</span>
                         </button>
-                        <button type="button" class="ges-doc-seg-btn" data-dh-action="switch-to-codebase">
-                            <i class="fa-solid fa-code" aria-hidden="true"></i> ${esc(tr('segmentCode'))}
-                        </button>
+                        ${canSeeCodeGraph ? `
+                            <button type="button" class="ges-doc-seg-btn" data-dh-action="switch-to-codebase">
+                                <i class="fa-solid fa-code" aria-hidden="true"></i> ${esc(tr('segmentCode'))}
+                            </button>
+                        ` : ''}
                     </div>
                 </div>
                 <div class="ges-doc-toolbar-actions">
-                    ${!isPortal ? `
+                    ${canSeeCodeGraph ? `
                         <a href="/app/graph/explorer" class="ges-doc-icon-btn" data-route="/app/graph/explorer" data-route-link title="${esc(isVi ? 'Mở CodeGraph Explorer' : 'Open CodeGraph Explorer')}" aria-label="${esc(isVi ? 'Mở CodeGraph Explorer' : 'Open CodeGraph Explorer')}">
                             <i class="fa-solid fa-circle-nodes" aria-hidden="true"></i>
                         </a>
@@ -2435,9 +2753,17 @@ function renderMainView() {
                             <i class="fa-solid fa-folder-tree" aria-hidden="true"></i> ${esc(isVi ? 'Khởi tạo Cây Thư Mục Chuẩn' : 'Scaffold Standard Folders')}
                         </button>
                     ` : ''}
+                    ${canQuickSync ? `
+                        <button type="button" class="btn btn-secondary btn-sm" id="dhQuickSyncDocsBtn" data-dh-action="quick-sync-docs">
+                            <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> ${esc(isVi ? 'Sync nhanh Tài liệu' : 'Quick Sync Docs')}
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="dhBuildDocsModalBtn" data-dh-action="open-doc-build-modal">
+                            <i class="fa-solid fa-server" aria-hidden="true"></i> ${esc(isVi ? 'Build & Sync Tài liệu (Server)' : 'Build & Sync Server Docs')}
+                        </button>
+                    ` : ''}
                     ${canImportServer ? `
                         <button type="button" class="btn btn-secondary btn-sm" id="dhServerDocPickerBtn" data-dh-action="open-server-doc-picker">
-                            <i class="fa-solid fa-server" aria-hidden="true"></i> ${esc(isVi ? 'Chọn Thư Mục Server' : 'Import from Server')}
+                            <i class="fa-solid fa-folder-open" aria-hidden="true"></i> ${esc(isVi ? 'Chọn Thư Mục Server' : 'Import from Server')}
                         </button>
                     ` : ''}
                     ${canWrite ? `
@@ -2492,6 +2818,8 @@ function renderMainView() {
                 </div>
             </div>
         </div>
+
+        <div id="dhDocBuildStripAnchor"></div>
 
         ${renderApprovalQueueBanner(filteredDocs)}
 
@@ -2558,6 +2886,8 @@ function renderMainView() {
             </div>
         </div>
     `;
+
+    mountDocBuildToolbarStripIfAllowed(perms);
 }
 
 // =========================================================================
@@ -2846,10 +3176,13 @@ function getActionDialog() {
 
 function openKnowledgeIntakeModal() {
     injectDocHubStyles();
+    const { canWrite, canImportServer } = getDocHubPermissions();
+    if (!canWrite) {
+        PBWorkbench.showToast('Vai trò hiện tại chỉ có quyền xem tài liệu trên dự án này.', 'warning');
+        return;
+    }
     const dialog = getActionDialog();
     const isVi = getDocLocale() === 'vi';
-    const isPortal = PBWorkbench.isPortalOnly();
-    const canImportServer = !isPortal && can('docs:import_server');
     const projectId = state.projectId || 'default';
     const repoLabel = state.sourceId || '<repo>';
     const cliCommand = `projectbrain graphify-sync --project ${projectId} --source-id ${repoLabel} --no-docs <path>`;
@@ -2923,14 +3256,23 @@ function openKnowledgeIntakeModal() {
 
 function openUploadModal({ isNewVersion = false } = {}) {
     injectDocHubStyles();
+    const { canWrite } = getDocHubPermissions();
+    if (!canWrite) {
+        PBWorkbench.showToast('Vai trò hiện tại chỉ có quyền xem tài liệu trên dự án này.', 'warning');
+        return;
+    }
     const dialog = getActionDialog();
     const doc = isNewVersion ? (getActiveVersionRecord() || state.selectedDocMeta || {}) : {};
     const curVersion = isNewVersion ? (state.selectedVersion || doc.version || 'v1') : '';
     const effSource = (isNewVersion ? doc.source_id : state.sourceId) || '__default__';
     const effScope = isNewVersion ? (doc.scope || 'source') : (effSource === '__shared__' ? 'project_shared' : 'source');
-    const effRole = isNewVersion ? (doc.doc_role || 'general') : 'general';
+    const initialRawFolder = isNewVersion ? doc.folder_path : (state.filters.folderPath || '');
+    const initialParts = parseFixedFolderParts(initialRawFolder, isNewVersion ? (doc.doc_role || 'general') : 'general');
+    const effRole = isNewVersion
+        ? (doc.doc_role || getDefaultRoleForGroup(initialParts.groupId))
+        : (initialRawFolder && FIXED_ROOT_FOLDER_SET.has(initialParts.groupId) ? getDefaultRoleForGroup(initialParts.groupId) : 'general');
     const effLang = isNewVersion ? (doc.language || 'en') : 'en';
-    const effFolder = isNewVersion ? normalizeFolderPath(doc.folder_path) : '/';
+    const effFolder = initialParts.subfolder ? `${initialParts.root}/${initialParts.subfolder}` : initialParts.root;
     const effTitle = isNewVersion ? (doc.title || '') : '';
     const versionBadgeText = isNewVersion ? `${state.selectedDocKey} @ ${curVersion || 'v1'}` : '';
 
@@ -2941,6 +3283,12 @@ function openUploadModal({ isNewVersion = false } = {}) {
                 ${versionBadgeText ? `<span class="status-tag info code-font">${esc(versionBadgeText)}</span>` : ''}
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="dhCloseModalBtn">Đóng</button>
+        </div>
+        <div id="dhUploadErrorBanner" class="alert-banner alert-warning" hidden role="alert">
+            <div class="alert-banner-body">
+                <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                <div id="dhUploadErrorMsg"></div>
+            </div>
         </div>
         <div id="dhUploadConflictBanner" class="alert-banner alert-warning" hidden>
             <div class="alert-banner-body">
@@ -2969,13 +3317,33 @@ function openUploadModal({ isNewVersion = false } = {}) {
             </div>
             <div class="ai-settings-row">
                 <div class="form-group">
+                    <label for="dhUpFolderRoot">Thư mục Taxonomy cố định (Bắt buộc) *</label>
+                    <select id="dhUpFolderRoot" required aria-label="Thư mục Taxonomy cố định">
+                        ${buildFixedFolderOptionsHtml(initialParts.root)}
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="dhUpSubfolder">Thư mục con tùy chọn (slug an toàn)</label>
+                    <input type="text" id="dhUpSubfolder" value="${esc(initialParts.subfolder)}" placeholder="VD: api-v2 (tùy chọn)" autocomplete="off">
+                </div>
+            </div>
+            <div class="dh-create-folder-preview" style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+                <div>
+                    <span class="field-hint">Đường dẫn lưu trữ chuẩn:</span>
+                    <code id="dhUpFolderPreview" class="code-font">${esc(effFolder)}</code>
+                </div>
+                <span id="dhUpSyncHint" class="field-hint">Đồng bộ 2 chiều với Doc Role</span>
+                <input type="hidden" id="dhUpFolder" value="${esc(effFolder)}">
+            </div>
+            <div class="ai-settings-row">
+                <div class="form-group">
                     <label for="dhUpTitle">Tên tài liệu (Title)</label>
                     <input type="text" id="dhUpTitle" value="${esc(effTitle)}" placeholder="VD: Đặc tả nghiệp vụ (tự điền theo tên tệp)">
                 </div>
                 <div class="form-group">
                     <label for="dhUpRole">Loại tài liệu (Doc Role)</label>
                     <select id="dhUpRole">
-                        ${renderDocRoleOptionsHtml(effRole)}
+                        ${buildRoleOptionsWithGroupHighlight(effRole, initialParts.groupId)}
                     </select>
                 </div>
             </div>
@@ -3025,11 +3393,6 @@ function openUploadModal({ isNewVersion = false } = {}) {
                     </div>
                     <div class="ai-settings-row">
                         <div class="form-group">
-                            <label for="dhUpFolder">Folder Path</label>
-                            <input type="text" id="dhUpFolder" list="dhUpKnownFoldersList" value="${esc(effFolder)}" placeholder="/02-design">
-                            ${buildKnownFoldersDatalistHtml('dhUpKnownFoldersList')}
-                        </div>
-                        <div class="form-group">
                             <label for="dhUpLang">Language</label>
                             <select id="dhUpLang">
                                 <option value="en"${effLang === 'en' ? ' selected' : ''}>en</option>
@@ -3060,24 +3423,76 @@ function openUploadModal({ isNewVersion = false } = {}) {
     const fileSizeEl = dialog.querySelector('#dhUpFileSize');
     const dropTitleEl = dialog.querySelector('#dhUpDropzoneTitle');
     const titleInput = dialog.querySelector('#dhUpTitle');
+    const errBanner = dialog.querySelector('#dhUploadErrorBanner');
+    const errMsgEl = dialog.querySelector('#dhUploadErrorMsg');
 
     let selectedFile = null;
     let titleManuallyEdited = Boolean(effTitle.trim());
-    let folderManuallyEdited = Boolean(isNewVersion || (effFolder && effFolder !== '/'));
 
     titleInput?.addEventListener('input', (e) => {
         titleManuallyEdited = e.target.value.trim().length > 0;
     });
+    const folderRootEl = dialog.querySelector('#dhUpFolderRoot');
+    const subfolderEl = dialog.querySelector('#dhUpSubfolder');
     const folderInputEl = dialog.querySelector('#dhUpFolder');
+    const folderPreviewEl = dialog.querySelector('#dhUpFolderPreview');
+    const syncHintEl = dialog.querySelector('#dhUpSyncHint');
     const roleSelectEl = dialog.querySelector('#dhUpRole');
-    folderInputEl?.addEventListener('input', () => {
-        folderManuallyEdited = true;
-    });
-    roleSelectEl?.addEventListener('change', (e) => {
-        if (!isNewVersion && !folderManuallyEdited && folderInputEl) {
-            const grp = resolveDocGroupFromTaxonomy(e.target.value, state.taxonomy);
-            folderInputEl.value = `/${grp}`;
+
+    const showInlineUploadErr = (msg) => {
+        if (errBanner && errMsgEl) {
+            errMsgEl.textContent = msg;
+            errBanner.hidden = false;
         }
+    };
+    const clearInlineUploadErr = () => {
+        if (errBanner) errBanner.hidden = true;
+    };
+
+    const syncDerivedFolder = () => {
+        const res = combineAndValidateFixedFolder(folderRootEl?.value, subfolderEl?.value);
+        if (res.ok) {
+            if (folderInputEl) folderInputEl.value = res.folderPath;
+            if (folderPreviewEl) folderPreviewEl.textContent = res.folderPath;
+            clearInlineUploadErr();
+        } else {
+            if (folderInputEl) folderInputEl.value = '';
+            if (folderPreviewEl) folderPreviewEl.textContent = 'Không hợp lệ';
+        }
+        return res;
+    };
+
+    folderRootEl?.addEventListener('change', () => {
+        const rootVal = String(folderRootEl.value || '').replace(/^\/+/, '');
+        const check = syncDerivedFolder();
+        if (check.ok && roleSelectEl) {
+            const curRoleGroup = resolveDocGroupFromTaxonomy(roleSelectEl.value, state.taxonomy);
+            const nextRole = curRoleGroup === rootVal ? roleSelectEl.value : getDefaultRoleForGroup(rootVal);
+            roleSelectEl.innerHTML = buildRoleOptionsWithGroupHighlight(nextRole, rootVal);
+            roleSelectEl.value = nextRole;
+            if (syncHintEl) {
+                syncHintEl.textContent = curRoleGroup === rootVal
+                    ? `Nhóm khớp: ${rootVal}`
+                    : `Đã đồng bộ Doc Role → ${nextRole} (${rootVal})`;
+            }
+        }
+    });
+
+    subfolderEl?.addEventListener('input', syncDerivedFolder);
+
+    roleSelectEl?.addEventListener('change', (e) => {
+        const selectedRole = String(e.target.value || 'general').trim().toLowerCase();
+        const grp = resolveDocGroupFromTaxonomy(selectedRole, state.taxonomy);
+        const safeGrp = FIXED_ROOT_FOLDER_SET.has(grp) ? grp : '11-general';
+        if (folderRootEl && folderRootEl.value !== `/${safeGrp}`) {
+            folderRootEl.value = `/${safeGrp}`;
+            roleSelectEl.innerHTML = buildRoleOptionsWithGroupHighlight(selectedRole, safeGrp);
+            roleSelectEl.value = selectedRole;
+            if (syncHintEl) {
+                syncHintEl.textContent = `Đã đồng bộ Thư mục cố định → /${safeGrp}`;
+            }
+        }
+        syncDerivedFolder();
     });
 
     const applySelectedFile = (file) => {
@@ -3149,8 +3564,16 @@ function openUploadModal({ isNewVersion = false } = {}) {
             return;
         }
 
+        const folderCheck = syncDerivedFolder();
+        if (!folderCheck.ok || folderCheck.folderPath === '/') {
+            showInlineUploadErr(folderCheck.errorMessage || INVALID_FIXED_FOLDER_MSG_VI);
+            PBWorkbench.showToast(folderCheck.errorMessage || INVALID_FIXED_FOLDER_MSG_VI, 'warning');
+            return;
+        }
+
         const submitBtn = dialog.querySelector('#dhSubmitUploadBtn');
         submitBtn.disabled = true;
+        clearInlineUploadErr();
         const fd = new FormData();
         fd.append('file', file);
         fd.append('project_id', state.projectId || 'default');
@@ -3168,7 +3591,7 @@ function openUploadModal({ isNewVersion = false } = {}) {
         setOpt('scope', 'dhUpScope');
         setOpt('doc_role', 'dhUpRole');
         setOpt('source_id', 'dhUpSourceId');
-        setOpt('folder_path', 'dhUpFolder');
+        fd.append('folder_path', folderCheck.folderPath);
         setOpt('language', 'dhUpLang');
         setOpt('change_summary', 'dhUpSummary');
 
@@ -3208,18 +3631,24 @@ function openUploadModal({ isNewVersion = false } = {}) {
                 return;
             }
             if (!res.ok) {
-                throw new Error(await PBWorkbench.extractApiError(res, 'Upload failed.'));
+                const errInfo = await extractUploadErrorInfo(res, 'Upload failed.');
+                showInlineUploadErr(errInfo.message);
+                PBWorkbench.showToast(errInfo.message, errInfo.isInvalidFixed ? 'warning' : 'error', errInfo.isInvalidFixed ? 5500 : 4000);
+                submitBtn.disabled = false;
+                return;
             }
             const data = await res.json();
             dialog.close();
-            PBWorkbench.showToast(`Uploaded ${data.doc_key} (${data.doc_version})`, 'success');
+            showUploadDiskSyncToast(data, { isBatch: false });
             state.selectedDocKey = data.doc_key;
             state.selectedVersion = data.doc_version;
             state.selectedSourceId = data.source_id || dialog.querySelector('#dhUpSourceId').value.trim() || '__default__';
-            await loadDocuments({ preserveSelection: true });
+            await Promise.all([loadFolders(), loadDocuments({ preserveSelection: true })]);
             notifyDocsChanged();
         } catch (err) {
-            PBWorkbench.showToast(err?.message || 'Upload failed.', 'error');
+            const msg = err?.message || 'Upload failed.';
+            showInlineUploadErr(msg);
+            PBWorkbench.showToast(msg, 'error');
             submitBtn.disabled = false;
         }
     });
@@ -3274,7 +3703,14 @@ function openBatchUploadModal(options = {}) {
 
     const dialog = getActionDialog();
     const isVi = getDocLocale() === 'vi';
-    const canImportServer = !PBWorkbench.isPortalOnly() && PBWorkbench.hasCapability('docs:import_server');
+    const { canWrite, canImportServer } = getDocHubPermissions();
+    if (!canWrite) {
+        PBWorkbench.showToast('Vai trò hiện tại chỉ có quyền xem tài liệu trên dự án này.', 'warning');
+        return;
+    }
+    const batchInitialParts = parseFixedFolderParts(state.filters.folderPath || '', 'general');
+    const batchInitialFolder = batchInitialParts.subfolder ? `${batchInitialParts.root}/${batchInitialParts.subfolder}` : batchInitialParts.root;
+    const batchInitialRole = state.filters.folderPath ? getDefaultRoleForGroup(batchInitialParts.groupId) : 'general';
     const modalState = {
         uploadItems: [],   // { id, file, relative_path, filename, ext, size_bytes, supported, selected }
         filterText: ''
@@ -3341,16 +3777,24 @@ function openBatchUploadModal(options = {}) {
                 <div class="form-group">
                     <label for="dhBatchDocRole">${esc(isVi ? 'Loại tài liệu (Doc Role)' : 'Doc Role')}</label>
                     <select id="dhBatchDocRole">
-                        ${renderDocRoleOptionsHtml('general')}
+                        ${buildRoleOptionsWithGroupHighlight(batchInitialRole, batchInitialParts.groupId)}
                     </select>
                 </div>
             </div>
             <div class="ai-settings-row">
                 <div class="form-group">
-                    <label for="dhBatchFolder">${esc(isVi ? 'Thư mục đích trong Document Hub' : 'Target Virtual Folder')}</label>
-                    <input type="text" id="dhBatchFolder" list="dhBatchKnownFoldersList" value="${esc(state.filters.folderPath || '/')}" placeholder="/01-requirements">
-                    ${buildKnownFoldersDatalistHtml('dhBatchKnownFoldersList')}
+                    <label for="dhBatchFolderRoot">${esc(isVi ? 'Thư mục Taxonomy cố định (Bắt buộc) *' : 'Fixed Taxonomy Root Folder *')}</label>
+                    <select id="dhBatchFolderRoot" required>
+                        ${buildFixedFolderOptionsHtml(batchInitialParts.root)}
+                    </select>
                 </div>
+                <div class="form-group">
+                    <label for="dhBatchSubfolder">${esc(isVi ? 'Thư mục con tùy chọn' : 'Optional Subfolder Slug')}</label>
+                    <input type="text" id="dhBatchSubfolder" value="${esc(batchInitialParts.subfolder)}" placeholder="vd: specs-v2">
+                    <input type="hidden" id="dhBatchFolder" value="${esc(batchInitialFolder)}">
+                </div>
+            </div>
+            <div class="ai-settings-row">
                 <div class="form-group">
                     <label for="dhBatchInitialStatus">${esc(isVi ? 'Trạng thái ban đầu' : 'Initial Status')}</label>
                     <select id="dhBatchInitialStatus">
@@ -3502,6 +3946,40 @@ function openBatchUploadModal(options = {}) {
     dialog.querySelector('#dhBatchClose').addEventListener('click', () => dialog.close());
     dialog.querySelector('#dhBatchCancel').addEventListener('click', () => dialog.close());
 
+    const batchFolderRootEl = dialog.querySelector('#dhBatchFolderRoot');
+    const batchSubfolderEl = dialog.querySelector('#dhBatchSubfolder');
+    const batchFolderHiddenEl = dialog.querySelector('#dhBatchFolder');
+    const batchRoleEl = dialog.querySelector('#dhBatchDocRole');
+
+    const syncBatchFolder = () => {
+        const check = combineAndValidateFixedFolder(batchFolderRootEl?.value, batchSubfolderEl?.value);
+        if (batchFolderHiddenEl) batchFolderHiddenEl.value = check.ok ? check.folderPath : '';
+        return check;
+    };
+
+    batchFolderRootEl?.addEventListener('change', () => {
+        const rootVal = String(batchFolderRootEl.value || '').replace(/^\/+/, '');
+        const check = syncBatchFolder();
+        if (check.ok && batchRoleEl) {
+            const curGrp = resolveDocGroupFromTaxonomy(batchRoleEl.value, state.taxonomy);
+            const nextRole = curGrp === rootVal ? batchRoleEl.value : getDefaultRoleForGroup(rootVal);
+            batchRoleEl.innerHTML = buildRoleOptionsWithGroupHighlight(nextRole, rootVal);
+            batchRoleEl.value = nextRole;
+        }
+    });
+    batchSubfolderEl?.addEventListener('input', syncBatchFolder);
+    batchRoleEl?.addEventListener('change', (e) => {
+        const roleVal = String(e.target.value || 'general').trim().toLowerCase();
+        const grp = resolveDocGroupFromTaxonomy(roleVal, state.taxonomy);
+        const safeGrp = FIXED_ROOT_FOLDER_SET.has(grp) ? grp : '11-general';
+        if (batchFolderRootEl && batchFolderRootEl.value !== `/${safeGrp}`) {
+            batchFolderRootEl.value = `/${safeGrp}`;
+            batchRoleEl.innerHTML = buildRoleOptionsWithGroupHighlight(roleVal, safeGrp);
+            batchRoleEl.value = roleVal;
+        }
+        syncBatchFolder();
+    });
+
     dialog.querySelector('#dhBatchForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         const items = modalState.uploadItems.filter((it) => it.selected && it.supported && !it.exceeds_limit);
@@ -3510,11 +3988,17 @@ function openBatchUploadModal(options = {}) {
             return;
         }
 
+        const folderCheck = syncBatchFolder();
+        if (!folderCheck.ok || folderCheck.folderPath === '/') {
+            PBWorkbench.showToast(folderCheck.errorMessage || INVALID_FIXED_FOLDER_MSG_VI, 'warning');
+            return;
+        }
+
         submitBtn.disabled = true;
         const scopeVal = dialog.querySelector('#dhBatchScope').value;
         const srcVal = dialog.querySelector('#dhBatchSource').value.trim();
-        const roleVal = dialog.querySelector('#dhBatchDocRole').value || 'general';
-        const folderVal = dialog.querySelector('#dhBatchFolder').value.trim() || '/';
+        const roleVal = batchRoleEl?.value || 'general';
+        const folderVal = folderCheck.folderPath;
         const preserveSub = Boolean(dialog.querySelector('#dhPreserveSubfolders')?.checked);
         const initSt = dialog.querySelector('#dhBatchInitialStatus').value;
 
@@ -3528,13 +4012,26 @@ function openBatchUploadModal(options = {}) {
             fd.append('scope', scopeVal);
             fd.append('doc_role', roleVal);
             if (srcVal) fd.append('source_id', srcVal);
-            if (folderVal) fd.append('folder_path', folderVal);
+            fd.append('folder_path', folderVal);
             if (initSt) fd.append('initial_status', initSt);
-            const data = await PBWorkbench.apiJson('/sources/upload-batch', { method: 'POST', body: fd });
+            const res = await PBWorkbench.apiFetch('/sources/upload-batch', { method: 'POST', body: fd });
+            if (!res.ok) {
+                const errInfo = await extractUploadErrorInfo(res, isVi ? 'Phân tách tài liệu RAG thất bại.' : 'Batch upload failed.');
+                PBWorkbench.showToast(errInfo.message, errInfo.isInvalidFixed ? 'warning' : 'error', errInfo.isInvalidFixed ? 5500 : 4000);
+                return;
+            }
+            const data = await res.json();
 
             const uploaded = (data?.uploaded || []).length;
             const skipped = (data?.skipped_unchanged || []).length;
             const errors = data?.errors || [];
+            const diskSyncedCnt = Number(data?.disk_synced_count ?? 0);
+            const diskReason = String(data?.disk_sync_reason || '');
+            const diskBadgeHtml = diskSyncedCnt > 0
+                ? `<span class="diff-badge added">${esc(isVi ? `Đã đồng bộ ổ đĩa: ${diskSyncedCnt}` : `Disk synced: ${diskSyncedCnt}`)}</span>`
+                : (diskReason === 'project_workspace_not_bound'
+                    ? `<span class="diff-badge modified">${esc(isVi ? 'Chưa gắn Workspace (chỉ lưu KB)' : 'Unbound Workspace (KB only)')}</span>`
+                    : '');
             const box = dialog.querySelector('#dhBatchResults');
             box.hidden = false;
             box.innerHTML = `
@@ -3542,10 +4039,11 @@ function openBatchUploadModal(options = {}) {
                     <span class="diff-badge added">${esc(isVi ? 'Đã nạp & tạo RAG' : 'Uploaded')}: ${esc(uploaded)}</span>
                     <span class="diff-badge">${esc(isVi ? 'Giữ nguyên (SHA khớp)' : 'Unchanged')}: ${esc(skipped)}</span>
                     <span class="diff-badge deleted">${esc(isVi ? 'Lỗi' : 'Errors')}: ${esc(errors.length)}</span>
+                    ${diskBadgeHtml}
                 </div>
                 ${errors.length > 0 ? `<ul>${errors.map(er => `<li>${esc(typeof er === 'string' ? er : (er.filename ? `${er.filename}: ${er.error}` : JSON.stringify(er)))}</li>`).join('')}</ul>` : ''}
             `;
-            PBWorkbench.showToast(`Hoàn tất phân tách RAG: ${uploaded} tệp mới, ${skipped} giữ nguyên.`, errors.length ? 'warning' : 'success');
+            showUploadDiskSyncToast(data, { isBatch: true });
             await Promise.all([loadFolders(), loadDocuments({ preserveSelection: true })]);
             notifyDocsChanged();
         } catch (err) {
@@ -4141,6 +4639,46 @@ async function saveResolutionPinning() {
     }
 }
 
+async function launchDocBuildModal() {
+    await loadTaxonomy();
+    await openDocBuildModal({
+        projectId: state.projectId || 'default',
+        sourceId: state.filters.sourceId || state.sourceId || '',
+        branch: state.branch === '%' ? 'main' : (state.branch || 'main'),
+        taxonomy: state.taxonomy,
+        onComplete: async () => {
+            await Promise.all([loadFolders(), loadDocuments({ preserveSelection: true })]);
+            if (docBuildStripController && typeof docBuildStripController.refresh === 'function') {
+                docBuildStripController.refresh();
+            }
+            notifyDocsChanged();
+        },
+        onTargetsChanged: () => {
+            if (docBuildStripController && typeof docBuildStripController.refresh === 'function') {
+                docBuildStripController.refresh();
+            }
+        }
+    });
+}
+
+async function triggerDocHubQuickSync() {
+    if (docBuildStripController && typeof docBuildStripController.triggerQuickSync === 'function') {
+        await docBuildStripController.triggerQuickSync();
+        return;
+    }
+    await loadTaxonomy();
+    await triggerQuickDocSync({
+        projectId: state.projectId || 'default',
+        sourceId: state.filters.sourceId || state.sourceId || '',
+        branch: state.branch === '%' ? 'main' : (state.branch || 'main'),
+        taxonomy: state.taxonomy,
+        onComplete: async () => {
+            await Promise.all([loadFolders(), loadDocuments({ preserveSelection: true })]);
+            notifyDocsChanged();
+        }
+    });
+}
+
 async function launchServerDocPicker() {
     await loadTaxonomy();
     await openServerDocPickerModal({
@@ -4298,6 +4836,23 @@ async function openCreateFolderModal() {
                     ? 'Server chưa cấu hình PB_PROJECT_WORKSPACE_ROOT (503). Hãy bỏ chọn tạo thư mục vật lý để tạo thư mục ảo.'
                     : 'Server PB_PROJECT_WORKSPACE_ROOT is not configured (503). Uncheck physical creation to create a virtual folder only.')}</div>`;
                 return;
+            }
+            if (res.status === 403) {
+                let isUnbound = false;
+                try {
+                    const p = await res.clone().json();
+                    const hay = `${p?.error || ''} ${p?.detail?.error || ''} ${typeof p?.detail === 'string' ? p.detail : ''}`.toLowerCase();
+                    isUnbound = hay.includes('project_workspace_not_bound');
+                } catch (_) { /* ignore */ }
+                if (isUnbound) {
+                    rootsUnconfigured = true;
+                    rootsLoaded = true;
+                    physFields.hidden = true;
+                    physStatus.innerHTML = `<div class="dh-phys-warn-box">${esc(isVi
+                        ? 'Dự án chưa được Admin gắn thư mục Workspace trên server (Fail-Closed). Vui lòng liên hệ Admin vào Quản lý Dự án để gắn thư mục.'
+                        : 'Project workspace is not bound (Fail-Closed). Ask an Admin to bind it in /app/workspace/projects.')}</div>`;
+                    return;
+                }
             }
             if (!res.ok) {
                 throw new Error(await PBWorkbench.extractApiError(res, `HTTP ${res.status}`));
@@ -4493,6 +5048,10 @@ function bindContainerEvents(container) {
             await loadDocuments({ preserveSelection: true });
         } else if (action === 'open-server-doc-picker') {
             await launchServerDocPicker();
+        } else if (action === 'open-doc-build-modal') {
+            await launchDocBuildModal();
+        } else if (action === 'quick-sync-docs') {
+            await triggerDocHubQuickSync();
         } else if (action === 'open-scaffold-folders') {
             await launchFolderScaffold();
         } else if (action === 'open-create-folder') {
@@ -4860,6 +5419,7 @@ export async function init({ container } = {}) {
     }
     const initialProj = resolveDocHubProjectId({}, null);
     if (initialProj) state.projectId = initialProj;
+    ensureDocBuildPanelStyles();
     loadTaxonomy().catch(() => {});
 }
 
@@ -4884,6 +5444,7 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.filters.folderPath = '';
     state.folders = [];
     state.foldersLoaded = false;
+    destroyDocBuildStrip();
 
     if (tabEl && tabEl.classList.contains('active')) {
         loadWorkspaceMetadata().then(() => {
@@ -4909,7 +5470,9 @@ if (typeof window !== 'undefined') {
 }
 
 window.PBDocHub = Object.assign(window.PBDocHub || {}, {
-    openRagIngestModal: (options) => openBatchUploadModal(options || {})
+    openRagIngestModal: (options) => openBatchUploadModal(options || {}),
+    openDocBuildModal: launchDocBuildModal,
+    triggerQuickDocSync: triggerDocHubQuickSync
 });
 
 export default {
