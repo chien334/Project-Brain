@@ -94,6 +94,26 @@ _M8V2_RULE_APP_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("score", "REAL"),
 )
 
+_MASTER_PROJECT_WORKSPACE_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("parent_program", "TEXT"),
+    ("workspace_root_id", "TEXT DEFAULT 'primary'"),
+    ("workspace_rel_path", "TEXT"),
+    ("source_rel_path", "TEXT"),
+    ("docs_rel_path", "TEXT"),
+    ("strict_fixed_doc_folders", "INTEGER NOT NULL DEFAULT 1"),
+    ("sync_uploads_to_disk", "INTEGER NOT NULL DEFAULT 1"),
+)
+
+_MASTER_SOURCE_BUILD_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("workspace_root_id", "TEXT DEFAULT 'primary'"),
+    ("workspace_rel_path", "TEXT"),
+    ("default_mode", "TEXT DEFAULT 'delta'"),
+    ("auto_split_docs", "INTEGER NOT NULL DEFAULT 1"),
+    ("auto_link_sources", "INTEGER NOT NULL DEFAULT 1"),
+    ("last_job_id", "TEXT"),
+    ("last_built_at", "BIGINT"),
+)
+
 _current_tenant: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
     "pb_current_tenant", default=None
 )
@@ -1379,6 +1399,13 @@ _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
         backend_type TEXT NOT NULL,
         db_descriptor TEXT,
         status TEXT DEFAULT 'active',
+        parent_program TEXT,
+        workspace_root_id TEXT DEFAULT 'primary',
+        workspace_rel_path TEXT,
+        source_rel_path TEXT,
+        docs_rel_path TEXT,
+        strict_fixed_doc_folders INTEGER NOT NULL DEFAULT 1,
+        sync_uploads_to_disk INTEGER NOT NULL DEFAULT 1,
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     )
@@ -1412,6 +1439,13 @@ _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
         tech_stack_json TEXT DEFAULT '[]',
         repo_url TEXT,
         workspace_subpath TEXT,
+        workspace_root_id TEXT DEFAULT 'primary',
+        workspace_rel_path TEXT,
+        default_mode TEXT DEFAULT 'delta',
+        auto_split_docs INTEGER NOT NULL DEFAULT 1,
+        auto_link_sources INTEGER NOT NULL DEFAULT 1,
+        last_job_id TEXT,
+        last_built_at BIGINT,
         root_branch TEXT DEFAULT 'main',
         root_schema TEXT NOT NULL,
         current_version TEXT DEFAULT '1.0.0',
@@ -1489,6 +1523,81 @@ _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_master_shared_doc_bindings_proj ON master_shared_doc_bindings(project_id, target_source_id)",
+    """
+    CREATE TABLE IF NOT EXISTS project_memberships (
+        username TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        membership_role TEXT NOT NULL DEFAULT 'member',
+        granted_by TEXT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (username, project_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_proj_memberships_project ON project_memberships(project_id, membership_role)",
+    "CREATE INDEX IF NOT EXISTS idx_proj_memberships_user ON project_memberships(username)",
+    """
+    CREATE TABLE IF NOT EXISTS project_doc_build_targets (
+        target_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        workspace_root_id TEXT NOT NULL DEFAULT 'primary',
+        workspace_rel_path TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        folder_mode TEXT NOT NULL DEFAULT 'taxonomy',
+        selected_groups_json TEXT NOT NULL DEFAULT '[]',
+        last_synced_at BIGINT,
+        last_file_count INTEGER NOT NULL DEFAULT 0,
+        last_summary_json TEXT NOT NULL DEFAULT '{}',
+        created_by TEXT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_pdbt_project_updated ON project_doc_build_targets(project_id, updated_at)",
+    """
+    CREATE TABLE IF NOT EXISTS doc_build_jobs (
+        job_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        target_id TEXT,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        root_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        folder_mode TEXT NOT NULL DEFAULT 'taxonomy',
+        selected_groups_json TEXT NOT NULL DEFAULT '[]',
+        initial_status TEXT,
+        status TEXT NOT NULL DEFAULT 'queued',
+        phase TEXT NOT NULL DEFAULT 'queued',
+        progress_pct INTEGER NOT NULL DEFAULT 0,
+        total_files INTEGER NOT NULL DEFAULT 0,
+        processed_files INTEGER NOT NULL DEFAULT 0,
+        current_file TEXT,
+        imported_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        skipped_unchanged_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        skipped_symlinks INTEGER NOT NULL DEFAULT 0,
+        skipped_sensitive INTEGER NOT NULL DEFAULT 0,
+        folders_created_json TEXT NOT NULL DEFAULT '[]',
+        group_summary_json TEXT NOT NULL DEFAULT '{}',
+        error_code TEXT,
+        error_detail TEXT,
+        logs_tail_json TEXT NOT NULL DEFAULT '[]',
+        requested_by TEXT NOT NULL,
+        requested_role TEXT NOT NULL,
+        requested_persona TEXT NOT NULL,
+        cancel_requested_at BIGINT,
+        cancel_requested_by TEXT,
+        started_at BIGINT,
+        finished_at BIGINT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dbj_project_created ON doc_build_jobs(project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_dbj_status_created ON doc_build_jobs(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_dbj_lock_lookup ON doc_build_jobs(project_id, branch, status)",
 )
 
 
@@ -1702,15 +1811,17 @@ class ProjectDatabaseManager:
             return False
 
     def ensure_master_catalog(self) -> None:
-        """Ensure `master_projects` and `master_branches` tables exist on Master DB."""
+        """Ensure Master DB catalog tables and idempotent upgrade columns exist."""
         with self._lock:
             _, conn, is_pg, _ = self._get_master_context()
             conn_id = id(conn)
             if self._master_catalog_ensured_conn_id == conn_id:
                 return
             for stmt in _MASTER_CATALOG_STATEMENTS:
-                self._master_execute(stmt.strip())
+                sql = _adapt_ddl_for_postgres(stmt.strip()) if is_pg else stmt.strip()
+                self._master_execute(sql)
             self._ensure_doc_v2_columns_on_conn(conn, is_pg=is_pg)
+            self._ensure_workspace_and_build_columns_on_conn(conn, is_pg=is_pg)
             self._master_catalog_ensured_conn_id = conn_id
 
     def _resolve_sqlite_projects_root(self, master_url: str) -> Optional[Path]:
@@ -2089,6 +2200,49 @@ class ProjectDatabaseManager:
                 self._ensure_m8v2_columns_pg(cur)
         else:
             self._ensure_m8v2_columns_sqlite(conn)
+
+    def _ensure_workspace_and_build_columns_sqlite(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add workspace isolation & build-binding columns on SQLite Master DB."""
+        for tbl, col_defs in (
+            ("master_projects", _MASTER_PROJECT_WORKSPACE_COLUMNS),
+            ("master_project_sources", _MASTER_SOURCE_BUILD_COLUMNS),
+        ):
+            try:
+                existing_cols = self._sqlite_table_columns(conn, tbl)
+                if not existing_cols:
+                    continue
+                for col_name, col_def in col_defs:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+                        existing_cols.add(col_name)
+            except Exception as exc:
+                logger.debug(
+                    "SQLite workspace/build column upgrader skipped for %s: %s",
+                    tbl,
+                    exc,
+                )
+
+    def _ensure_workspace_and_build_columns_pg(self, cur: Any) -> None:
+        """Idempotently add workspace isolation & build-binding columns on PostgreSQL Master DB."""
+        for tbl, col_defs in (
+            ("master_projects", _MASTER_PROJECT_WORKSPACE_COLUMNS),
+            ("master_project_sources", _MASTER_SOURCE_BUILD_COLUMNS),
+        ):
+            for col_name, col_def in col_defs:
+                cur.execute(
+                    _adapt_ddl_for_postgres(
+                        f"ALTER TABLE IF EXISTS {tbl} "
+                        f"ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+                    )
+                )
+
+    def _ensure_workspace_and_build_columns_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently add workspace isolation & build-binding columns to Master catalog tables."""
+        if is_pg:
+            with conn.cursor() as cur:
+                self._ensure_workspace_and_build_columns_pg(cur)
+        else:
+            self._ensure_workspace_and_build_columns_sqlite(conn)
 
     def _ensure_v2_project_root_tables_sqlite(self, conn: sqlite3.Connection) -> None:
         table_stmts, index_stmts = self._split_ddl_tables_and_indexes(
@@ -3228,6 +3382,9 @@ class ProjectDatabaseManager:
                 "master_shared_doc_bindings",
                 "project_governance_policies",
                 "document_templates",
+                "project_memberships",
+                "project_doc_build_targets",
+                "doc_build_jobs",
             ):
                 if self._master_table_exists(tbl):
                     self._master_execute(
@@ -3267,7 +3424,383 @@ class ProjectDatabaseManager:
         out["sync_generation"] = int(row.get("sync_generation") or 0)
         out["tech_stack"] = self._safe_json_loads(row.get("tech_stack_json"), [])
         out["metadata"] = self._safe_json_loads(row.get("metadata_json"), {})
+        out["workspace_root_id"] = (
+            str(row.get("workspace_root_id") or "primary").strip() or "primary"
+        )
+        ws_rel = row.get("workspace_rel_path")
+        out["workspace_rel_path"] = (
+            str(ws_rel).strip() if ws_rel is not None and str(ws_rel).strip() else None
+        )
+        out["default_mode"] = str(row.get("default_mode") or "delta").strip() or "delta"
+        out["auto_split_docs"] = bool(
+            1 if row.get("auto_split_docs") is None else row.get("auto_split_docs")
+        )
+        out["auto_link_sources"] = bool(
+            1 if row.get("auto_link_sources") is None else row.get("auto_link_sources")
+        )
+        out["last_job_id"] = row.get("last_job_id")
+        out["last_built_at"] = row.get("last_built_at")
         return out
+
+    @staticmethod
+    def _format_workspace_binding_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        ws_rel = row.get("workspace_rel_path")
+        ws_rel_clean = (
+            str(ws_rel).strip() if ws_rel is not None and str(ws_rel).strip() else None
+        )
+        src_rel = row.get("source_rel_path")
+        src_rel_clean = (
+            str(src_rel).strip() if src_rel is not None and str(src_rel).strip() else None
+        )
+        docs_rel = row.get("docs_rel_path")
+        docs_rel_clean = (
+            str(docs_rel).strip()
+            if docs_rel is not None and str(docs_rel).strip()
+            else None
+        )
+        parent_prog = row.get("parent_program")
+        parent_prog_clean = (
+            str(parent_prog).strip()
+            if parent_prog is not None and str(parent_prog).strip()
+            else None
+        )
+        root_id = str(row.get("workspace_root_id") or "primary").strip() or "primary"
+        strict_raw = row.get("strict_fixed_doc_folders")
+        strict_int = 1 if strict_raw is None else (1 if int(strict_raw) else 0)
+        sync_raw = row.get("sync_uploads_to_disk")
+        sync_int = 1 if sync_raw is None else (1 if int(sync_raw) else 0)
+        workspace_bound = bool(ws_rel_clean and ws_rel_clean not in (".", "..", "/"))
+        return {
+            "project_id": str(row["project_id"]),
+            "name": row.get("name") or str(row["project_id"]),
+            "parent_program": parent_prog_clean,
+            "workspace_root_id": root_id,
+            "workspace_rel_path": ws_rel_clean,
+            "source_rel_path": src_rel_clean,
+            "docs_rel_path": docs_rel_clean,
+            "strict_fixed_doc_folders": strict_int,
+            "sync_uploads_to_disk": sync_int,
+            "workspace_bound": workspace_bound,
+            "updated_at": row.get("updated_at"),
+        }
+
+    def _format_doc_build_target_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(row)
+        out["workspace_root_id"] = (
+            str(row.get("workspace_root_id") or "primary").strip() or "primary"
+        )
+        out["branch"] = str(row.get("branch") or "main").strip() or "main"
+        out["folder_mode"] = str(row.get("folder_mode") or "taxonomy").strip() or "taxonomy"
+        out["selected_groups_json"] = str(row.get("selected_groups_json") or "[]")
+        out["selected_groups"] = self._safe_json_loads(out["selected_groups_json"], [])
+        out["last_file_count"] = int(row.get("last_file_count") or 0)
+        out["last_summary_json"] = str(row.get("last_summary_json") or "{}")
+        out["last_summary"] = self._safe_json_loads(out["last_summary_json"], {})
+        return out
+
+    def get_project_workspace_binding(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """Return workspace binding metadata for `project_id`, or None if unregistered in `master_projects`."""
+        with self._lock:
+            self._get_master_context()
+            if not self._master_table_exists("master_projects"):
+                return None
+            self.ensure_master_catalog()
+            proj = parse_tenant_from_user_id(project_id)[0]
+            row = self._master_fetchone(
+                "SELECT project_id, name, parent_program, workspace_root_id, "
+                "workspace_rel_path, source_rel_path, docs_rel_path, "
+                "strict_fixed_doc_folders, sync_uploads_to_disk, updated_at "
+                "FROM master_projects WHERE project_id = ?",
+                (proj,),
+            )
+            if not row:
+                return None
+            return self._format_workspace_binding_row(row)
+
+    def update_project_workspace_binding(
+        self, project_id: str, **fields: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Update workspace binding fields on an existing `master_projects` row."""
+        with self._lock:
+            self._get_master_context()
+            self.ensure_master_catalog()
+            proj = parse_tenant_from_user_id(project_id)[0]
+            existing = self.get_project_workspace_binding(proj)
+            if existing is None:
+                return None
+
+            set_clauses: List[str] = []
+            params: List[Any] = []
+
+            nullable_str_cols = (
+                "parent_program",
+                "workspace_rel_path",
+                "source_rel_path",
+                "docs_rel_path",
+            )
+            for key, val in fields.items():
+                if key in nullable_str_cols:
+                    clean_val = (
+                        str(val).strip()
+                        if val is not None and str(val).strip()
+                        else None
+                    )
+                    set_clauses.append(f"{key} = ?")
+                    params.append(clean_val)
+                elif key == "workspace_root_id":
+                    clean_root = (
+                        str(val).strip()
+                        if val is not None and str(val).strip()
+                        else "primary"
+                    )
+                    set_clauses.append("workspace_root_id = ?")
+                    params.append(clean_root)
+                elif key in ("strict_fixed_doc_folders", "sync_uploads_to_disk"):
+                    if val is not None:
+                        set_clauses.append(f"{key} = ?")
+                        params.append(1 if int(bool(val)) else 0)
+
+            if not set_clauses:
+                return existing
+
+            now_ms = int(time.time() * 1000)
+            set_clauses.append("updated_at = ?")
+            params.append(now_ms)
+            params.append(proj)
+
+            self._master_execute(
+                f"UPDATE master_projects SET {', '.join(set_clauses)} WHERE project_id = ?",
+                tuple(params),
+            )
+            return self.get_project_workspace_binding(proj)
+
+    def upsert_doc_build_target(
+        self,
+        project_id: str,
+        display_name: str,
+        workspace_rel_path: str,
+        *,
+        target_id: Optional[str] = None,
+        workspace_root_id: str = "primary",
+        branch: str = "main",
+        folder_mode: str = "taxonomy",
+        selected_groups: Optional[Any] = None,
+        selected_groups_json: Optional[str] = None,
+        created_by: Optional[str] = None,
+        last_synced_at: Optional[int] = None,
+        last_file_count: Optional[int] = None,
+        last_summary: Optional[Any] = None,
+        last_summary_json: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Insert or update a saved document build/sync target in `project_doc_build_targets`."""
+        with self._lock:
+            _, _, is_pg, _ = self._get_master_context()
+            self.ensure_master_catalog()
+            proj = parse_tenant_from_user_id(project_id)[0]
+            disp = str(display_name or "").strip()
+            rel = str(workspace_rel_path or "").strip()
+            if not disp or not rel:
+                raise ValueError("display_name and workspace_rel_path are required")
+
+            tid = (target_id or "").strip() or f"dbt_{uuid.uuid4().hex[:16]}"
+            existing = self._master_fetchone(
+                "SELECT project_id, last_synced_at, last_file_count, last_summary_json "
+                "FROM project_doc_build_targets WHERE target_id = ?",
+                (tid,),
+            )
+            if existing is not None and str(existing.get("project_id") or "") != proj:
+                raise ValueError("target_id belongs to a different project")
+
+            eff_root_id = str(workspace_root_id or "primary").strip() or "primary"
+            eff_branch = str(branch or "main").strip() or "main"
+            eff_mode = str(folder_mode or "taxonomy").strip() or "taxonomy"
+
+            if selected_groups_json is not None:
+                groups_json = str(selected_groups_json)
+            elif selected_groups is not None:
+                groups_json = (
+                    selected_groups
+                    if isinstance(selected_groups, str)
+                    else json.dumps(selected_groups)
+                )
+            else:
+                groups_json = "[]"
+
+            eff_synced_at = (
+                last_synced_at
+                if last_synced_at is not None
+                else (existing.get("last_synced_at") if existing else None)
+            )
+            eff_file_count = (
+                int(last_file_count)
+                if last_file_count is not None
+                else (int(existing.get("last_file_count") or 0) if existing else 0)
+            )
+            if last_summary_json is not None:
+                eff_summary_json = str(last_summary_json)
+            elif last_summary is not None:
+                eff_summary_json = (
+                    last_summary
+                    if isinstance(last_summary, str)
+                    else json.dumps(last_summary)
+                )
+            elif existing and existing.get("last_summary_json"):
+                eff_summary_json = str(existing["last_summary_json"])
+            else:
+                eff_summary_json = "{}"
+
+            now_ms = int(time.time() * 1000)
+            self._master_execute(
+                """
+                INSERT INTO project_doc_build_targets (
+                    target_id, project_id, display_name, workspace_root_id,
+                    workspace_rel_path, branch, folder_mode, selected_groups_json,
+                    last_synced_at, last_file_count, last_summary_json,
+                    created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (target_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    workspace_root_id = excluded.workspace_root_id,
+                    workspace_rel_path = excluded.workspace_rel_path,
+                    branch = excluded.branch,
+                    folder_mode = excluded.folder_mode,
+                    selected_groups_json = excluded.selected_groups_json,
+                    last_synced_at = excluded.last_synced_at,
+                    last_file_count = excluded.last_file_count,
+                    last_summary_json = excluded.last_summary_json,
+                    updated_at = excluded.updated_at
+                """.replace("excluded.", "EXCLUDED." if is_pg else "excluded."),
+                (
+                    tid,
+                    proj,
+                    disp,
+                    eff_root_id,
+                    rel,
+                    eff_branch,
+                    eff_mode,
+                    groups_json,
+                    eff_synced_at,
+                    eff_file_count,
+                    eff_summary_json,
+                    created_by,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            row = self.get_doc_build_target(tid, proj)
+            if row is not None:
+                return row
+            return self._format_doc_build_target_row(
+                {
+                    "target_id": tid,
+                    "project_id": proj,
+                    "display_name": disp,
+                    "workspace_root_id": eff_root_id,
+                    "workspace_rel_path": rel,
+                    "branch": eff_branch,
+                    "folder_mode": eff_mode,
+                    "selected_groups_json": groups_json,
+                    "last_synced_at": eff_synced_at,
+                    "last_file_count": eff_file_count,
+                    "last_summary_json": eff_summary_json,
+                    "created_by": created_by,
+                    "created_at": now_ms,
+                    "updated_at": now_ms,
+                }
+            )
+
+    def update_doc_build_target_sync_stats(
+        self,
+        target_id: str,
+        project_id: str,
+        *,
+        last_synced_at: int,
+        last_file_count: int,
+        last_summary: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update last sync timestamp, file count, and summary JSON on a saved doc build target."""
+        with self._lock:
+            self._get_master_context()
+            self.ensure_master_catalog()
+            proj = parse_tenant_from_user_id(project_id)[0]
+            tid = (target_id or "").strip()
+            if not tid:
+                return None
+            existing = self.get_doc_build_target(tid, proj)
+            if existing is None:
+                return None
+            if last_summary is None:
+                summary_json = existing.get("last_summary_json", "{}")
+            elif isinstance(last_summary, str):
+                summary_json = last_summary
+            else:
+                summary_json = json.dumps(last_summary)
+            now_ms = int(time.time() * 1000)
+            self._master_execute(
+                "UPDATE project_doc_build_targets "
+                "SET last_synced_at = ?, last_file_count = ?, last_summary_json = ?, updated_at = ? "
+                "WHERE target_id = ? AND project_id = ?",
+                (int(last_synced_at), int(last_file_count), summary_json, now_ms, tid, proj),
+            )
+            return self.get_doc_build_target(tid, proj)
+
+    def list_doc_build_targets(self, project_id: str) -> List[Dict[str, Any]]:
+        """List saved document build targets for `project_id`."""
+        with self._lock:
+            self._get_master_context()
+            if not self._master_table_exists("project_doc_build_targets"):
+                return []
+            proj = parse_tenant_from_user_id(project_id)[0]
+            rows = self._master_fetchall(
+                "SELECT * FROM project_doc_build_targets "
+                "WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC",
+                (proj,),
+            )
+            return [self._format_doc_build_target_row(r) for r in rows]
+
+    def get_doc_build_target(
+        self, target_id: str, project_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch a single saved document build target by `target_id` (optionally scoped to `project_id`)."""
+        with self._lock:
+            self._get_master_context()
+            if not self._master_table_exists("project_doc_build_targets"):
+                return None
+            tid = (target_id or "").strip()
+            if not tid:
+                return None
+            if project_id is not None and str(project_id).strip():
+                proj = parse_tenant_from_user_id(project_id)[0]
+                row = self._master_fetchone(
+                    "SELECT * FROM project_doc_build_targets "
+                    "WHERE target_id = ? AND project_id = ?",
+                    (tid, proj),
+                )
+            else:
+                row = self._master_fetchone(
+                    "SELECT * FROM project_doc_build_targets WHERE target_id = ?",
+                    (tid,),
+                )
+            return self._format_doc_build_target_row(row) if row else None
+
+    def delete_doc_build_target(self, target_id: str, project_id: str) -> bool:
+        """Delete a saved document build target row by `(target_id, project_id)`."""
+        with self._lock:
+            self._get_master_context()
+            if not self._master_table_exists("project_doc_build_targets"):
+                return False
+            tid = (target_id or "").strip()
+            if not tid:
+                return False
+            proj = parse_tenant_from_user_id(project_id)[0]
+            existing = self.get_doc_build_target(tid, proj)
+            if existing is None:
+                return False
+            self._master_execute(
+                "DELETE FROM project_doc_build_targets WHERE target_id = ? AND project_id = ?",
+                (tid, proj),
+            )
+            return True
 
     def _format_relation_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(row)
@@ -3512,6 +4045,11 @@ class ProjectDatabaseManager:
         current_version: str = "1.0.0",
         inherit_shared_docs: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
+        workspace_root_id: Optional[str] = None,
+        workspace_rel_path: Optional[str] = None,
+        default_mode: Optional[str] = None,
+        auto_split_docs: Optional[bool] = None,
+        auto_link_sources: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Register (or update) a sub-source within `project_id` and provision its root schema."""
         with self._lock:
@@ -3551,25 +4089,74 @@ class ProjectDatabaseManager:
             eff_type = (source_type or "service").strip() or "service"
             eff_ver = (current_version or "1.0.0").strip() or "1.0.0"
             inherit_int = 1 if inherit_shared_docs else 0
+            eff_ws_root = (
+                str(workspace_root_id).strip()
+                if workspace_root_id is not None and str(workspace_root_id).strip()
+                else None
+            )
+            eff_ws_rel = (
+                str(workspace_rel_path).strip()
+                if workspace_rel_path is not None and str(workspace_rel_path).strip()
+                else None
+            )
+            eff_def_mode = (
+                str(default_mode).strip()
+                if default_mode is not None and str(default_mode).strip()
+                else None
+            )
+            eff_split_int = (
+                (1 if auto_split_docs else 0) if auto_split_docs is not None else None
+            )
+            eff_link_int = (
+                (1 if auto_link_sources else 0) if auto_link_sources is not None else None
+            )
             now_ms = int(time.time() * 1000)
             rec_id = (
                 f"src_{hashlib.sha256(f'{proj}::{eff_src}'.encode('utf-8')).hexdigest()[:16]}"
             )
 
+            ws_root_update = (
+                "excluded.workspace_root_id"
+                if eff_ws_root is not None
+                else "master_project_sources.workspace_root_id"
+            )
+            def_mode_update = (
+                "excluded.default_mode"
+                if eff_def_mode is not None
+                else "master_project_sources.default_mode"
+            )
+            split_update = (
+                "excluded.auto_split_docs"
+                if eff_split_int is not None
+                else "master_project_sources.auto_split_docs"
+            )
+            link_update = (
+                "excluded.auto_link_sources"
+                if eff_link_int is not None
+                else "master_project_sources.auto_link_sources"
+            )
+
             self._master_execute(
-                """
+                f"""
                 INSERT INTO master_project_sources (
                     id, project_id, source_id, display_name, source_type, tech_stack_json,
-                    repo_url, workspace_subpath, root_branch, root_schema, current_version,
+                    repo_url, workspace_subpath, workspace_root_id, workspace_rel_path,
+                    default_mode, auto_split_docs, auto_link_sources,
+                    root_branch, root_schema, current_version,
                     sync_generation, last_commit_sha, last_sync_status, inherit_shared_docs,
                     status, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (project_id, source_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     source_type = excluded.source_type,
                     tech_stack_json = excluded.tech_stack_json,
                     repo_url = COALESCE(excluded.repo_url, master_project_sources.repo_url),
                     workspace_subpath = COALESCE(excluded.workspace_subpath, master_project_sources.workspace_subpath),
+                    workspace_root_id = {ws_root_update},
+                    workspace_rel_path = COALESCE(excluded.workspace_rel_path, master_project_sources.workspace_rel_path),
+                    default_mode = {def_mode_update},
+                    auto_split_docs = {split_update},
+                    auto_link_sources = {link_update},
                     root_branch = excluded.root_branch,
                     root_schema = excluded.root_schema,
                     current_version = COALESCE(excluded.current_version, master_project_sources.current_version),
@@ -3587,6 +4174,11 @@ class ProjectDatabaseManager:
                     tech_stack_json,
                     repo_url,
                     workspace_subpath,
+                    eff_ws_root or "primary",
+                    eff_ws_rel,
+                    eff_def_mode or "delta",
+                    1 if eff_split_int is None else eff_split_int,
+                    1 if eff_link_int is None else eff_link_int,
                     eff_root,
                     root_schema,
                     eff_ver,
@@ -3690,6 +4282,7 @@ class ProjectDatabaseManager:
     ) -> Optional[Dict[str, Any]]:
         """Update mutable attributes on a registered sub-source."""
         with self._lock:
+            self.ensure_master_catalog()
             proj = parse_tenant_from_user_id(project_id)[0]
             src = (source_id or "").strip()
             existing = self.get_project_source(proj, src)
@@ -3705,6 +4298,11 @@ class ProjectDatabaseManager:
                 "tech_stack_json",
                 "repo_url",
                 "workspace_subpath",
+                "workspace_root_id",
+                "workspace_rel_path",
+                "default_mode",
+                "last_job_id",
+                "last_built_at",
                 "root_branch",
                 "root_schema",
                 "current_version",
@@ -3725,9 +4323,12 @@ class ProjectDatabaseManager:
                     params.append(
                         val if isinstance(val, str) else json.dumps(val or {})
                     )
-                elif key == "inherit_shared_docs":
-                    set_clauses.append("inherit_shared_docs = ?")
+                elif key in ("inherit_shared_docs", "auto_split_docs", "auto_link_sources"):
+                    set_clauses.append(f"{key} = ?")
                     params.append(1 if val else 0)
+                elif key == "default_build_mode" and "default_mode" not in fields:
+                    set_clauses.append("default_mode = ?")
+                    params.append(val)
                 elif key in direct_cols:
                     set_clauses.append(f"{key} = ?")
                     params.append(val)
@@ -4987,6 +5588,7 @@ class ProjectDatabaseManager:
                 shared_doc_cnt, relation_cnt = self._query_project_hub_counts(
                     pid, proj_root
                 )
+                ws_binding = self._format_workspace_binding_row(p)
 
                 project_nodes.append(
                     {
@@ -4999,6 +5601,14 @@ class ProjectDatabaseManager:
                         "backend_type": p.get("backend_type"),
                         "db_descriptor": p.get("db_descriptor"),
                         "status": p.get("status") or "active",
+                        "parent_program": ws_binding["parent_program"],
+                        "workspace_root_id": ws_binding["workspace_root_id"],
+                        "workspace_rel_path": ws_binding["workspace_rel_path"],
+                        "source_rel_path": ws_binding["source_rel_path"],
+                        "docs_rel_path": ws_binding["docs_rel_path"],
+                        "strict_fixed_doc_folders": ws_binding["strict_fixed_doc_folders"],
+                        "sync_uploads_to_disk": ws_binding["sync_uploads_to_disk"],
+                        "workspace_bound": ws_binding["workspace_bound"],
                         "created_at": p.get("created_at"),
                         "updated_at": p.get("updated_at"),
                         "branches": proj_branches,
@@ -5037,6 +5647,11 @@ def _ensure_doc_v2_columns_on_conn(conn: Any, is_pg: bool) -> None:
 def _ensure_v2_project_root_tables_on_conn(conn: Any, is_pg: bool) -> None:
     """Module-level wrapper for idempotent v3.1 project-root table upgrades."""
     tenant_manager._ensure_v2_project_root_tables_on_conn(conn, is_pg)
+
+
+def _ensure_workspace_and_build_columns_on_conn(conn: Any, is_pg: bool) -> None:
+    """Module-level wrapper for idempotent workspace isolation & build-binding column upgrades."""
+    tenant_manager._ensure_workspace_and_build_columns_on_conn(conn, is_pg)
 
 
 def analyze_cross_source_impact(

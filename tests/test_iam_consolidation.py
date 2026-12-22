@@ -11,6 +11,7 @@ from typing import Dict
 import pytest
 
 from projectbrain.core.db import db
+from projectbrain.core.tenant_manager import tenant_manager
 from projectbrain.gateway.presets import ODC_ROLE_PRESETS
 
 from ges_helpers import make_ges_client, rotate_admin_token, seed_account
@@ -127,6 +128,17 @@ def test_admin_presets_legacy_client_provision_all_and_live_doc_cap_grant(
     with make_ges_client(monkeypatch, tmp_path) as (client, _):
         admin_tok = rotate_admin_token(client, "pb_tok_admin")
         admin_hdr = _bearer(admin_tok)
+        tenant_manager.ensure_project_database(PROJECT_ID, name=PROJECT_ID)
+        r_bind = client.patch(
+            f"/master/projects/{PROJECT_ID}",
+            json={
+                "workspace_root_id": "primary",
+                "workspace_rel_path": "docs",
+                "docs_rel_path": "docs",
+            },
+            headers=admin_hdr,
+        )
+        assert r_bind.status_code == 200, r_bind.text
         pm = seed_account("pm_presets", password=USER_PW, role_preset="pm", allowed_projects=[PROJECT_ID])
 
         # INV-IAM-05: Admin sees 10 DB-seeded presets + legacy_roles=[client]
@@ -166,7 +178,7 @@ def test_admin_presets_legacy_client_provision_all_and_live_doc_cap_grant(
         assert (
             client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "docs", "project_id": PROJECT_ID},
+                json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=dev_hdr,
             ).status_code
             == 403
@@ -198,7 +210,7 @@ def test_admin_presets_legacy_client_provision_all_and_live_doc_cap_grant(
         assert (
             client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "docs", "project_id": PROJECT_ID},
+                json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=dev_hdr,
             ).status_code
             == 200
@@ -240,7 +252,7 @@ def test_admin_presets_legacy_client_provision_all_and_live_doc_cap_grant(
         assert (
             client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "docs", "project_id": PROJECT_ID},
+                json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=dev_hdr,
             ).status_code
             == 403

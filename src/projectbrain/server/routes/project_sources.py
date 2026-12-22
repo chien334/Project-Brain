@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ...core.config import env
@@ -15,8 +15,18 @@ from ...core.tenant_manager import (
     parse_tenant_from_user_id,
     tenant_manager,
 )
+from ...graphify_engine.workspace_guard import (
+    ProjectWorkspaceNotBoundError,
+    WorkspacePathError,
+    WorkspaceRootUnconfiguredError,
+    _validate_and_split_rel_segments,
+    resolve_project_safe_dir,
+)
+from . import auth
 
 router = APIRouter(tags=["project-sources"])
+
+_VALID_DEFAULT_MODES = frozenset({"full", "delta", "git_dirty"})
 
 
 def _check_read_only() -> None:
@@ -47,6 +57,11 @@ class RegisterSourceRequest(BaseModel):
     tech_stack: Optional[Any] = None
     repo_url: Optional[str] = None
     workspace_subpath: Optional[str] = None
+    workspace_root_id: Optional[str] = None
+    workspace_rel_path: Optional[str] = None
+    default_mode: Optional[str] = None
+    auto_split_docs: Optional[bool] = None
+    auto_link_sources: Optional[bool] = None
     root_branch: str = "main"
     current_version: str = "1.0.0"
     inherit_shared_docs: bool = True
@@ -60,6 +75,13 @@ class UpdateSourceRequest(BaseModel):
     tech_stack: Optional[Any] = None
     repo_url: Optional[str] = None
     workspace_subpath: Optional[str] = None
+    workspace_root_id: Optional[str] = None
+    workspace_rel_path: Optional[str] = None
+    default_mode: Optional[str] = None
+    auto_split_docs: Optional[bool] = None
+    auto_link_sources: Optional[bool] = None
+    last_job_id: Optional[str] = None
+    last_built_at: Optional[int] = None
     root_branch: Optional[str] = None
     current_version: Optional[str] = None
     inherit_shared_docs: Optional[bool] = None
@@ -125,6 +147,7 @@ class AutoLinkRequest(BaseModel):
 
 class HubDiscoverRequest(BaseModel):
     workspace_root: str = "."
+    project_id: Optional[str] = None
 
 
 class HubBootstrapRequest(BaseModel):
@@ -218,11 +241,316 @@ def _validate_workspace_map(
     return validated
 
 
+def _map_workspace_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, WorkspaceRootUnconfiguredError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": str(exc) or "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+    if isinstance(exc, ProjectWorkspaceNotBoundError):
+        return HTTPException(
+            status_code=403,
+            detail={
+                "error": "project_workspace_not_bound",
+                "message": str(exc) or "Project workspace is not bound.",
+            },
+        )
+    if isinstance(exc, WorkspacePathError):
+        status = (
+            403
+            if exc.code in ("symlink_escape_blocked", "path_outside_root", "project_workspace_not_bound")
+            else 400
+        )
+        return HTTPException(
+            status_code=status,
+            detail={"error": exc.code, "message": str(exc)},
+        )
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _validate_default_mode(raw_mode: Optional[str]) -> Optional[str]:
+    if raw_mode is None:
+        return None
+    cleaned = str(raw_mode).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in _VALID_DEFAULT_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid default_mode '{raw_mode}'. Allowed values: full, delta, git_dirty.",
+        )
+    return cleaned
+
+
+def _strip_prefix_for_non_admin(raw_rel: Optional[str], prefixes: List[str]) -> Optional[str]:
+    if raw_rel is None:
+        return None
+    cleaned = str(raw_rel).strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        return None
+    norm = cleaned.strip("/")
+    for pref in prefixes:
+        if not pref:
+            continue
+        if norm == pref:
+            return ""
+        if norm.startswith(pref + "/"):
+            return norm[len(pref) + 1 :]
+    return None
+
+
+def redact_source_for_caller(
+    source: Dict[str, Any],
+    project_id: str,
+    *,
+    is_admin: Optional[bool],
+    binding: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Strip bound project/parent workspace prefixes for non-admin callers (INV-JAIL-05)."""
+    if is_admin is not False:
+        return source
+
+    out = dict(source)
+    eff_binding = (
+        binding
+        if binding is not None
+        else tenant_manager.get_project_workspace_binding(project_id)
+    )
+    prefixes: List[str] = []
+    if eff_binding:
+        for key in ("source_rel_path", "docs_rel_path", "workspace_rel_path", "parent_program"):
+            val = str(eff_binding.get(key) or "").strip().replace("\\", "/").strip("/")
+            if val and val not in prefixes:
+                prefixes.append(val)
+    prefixes.sort(key=len, reverse=True)
+
+    is_bound = bool(eff_binding and eff_binding.get("workspace_bound"))
+    out["workspace_root_id"] = "project" if is_bound else None
+    out["workspace_rel_path"] = (
+        _strip_prefix_for_non_admin(out.get("workspace_rel_path"), prefixes)
+        if is_bound
+        else None
+    )
+
+    raw_sub = out.get("workspace_subpath")
+    if isinstance(raw_sub, str) and raw_sub.strip():
+        sub_clean = raw_sub.strip().replace("\\", "/")
+        if sub_clean.startswith("/") or (len(sub_clean) >= 2 and sub_clean[1] == ":"):
+            out["workspace_subpath"] = None
+        else:
+            stripped_sub = _strip_prefix_for_non_admin(sub_clean, prefixes)
+            if stripped_sub is not None:
+                out["workspace_subpath"] = stripped_sub
+
+    if isinstance(out.get("metadata"), dict) and "workspace_path" in out["metadata"]:
+        meta_copy = dict(out["metadata"])
+        meta_copy.pop("workspace_path", None)
+        out["metadata"] = meta_copy
+
+    return out
+
+
+def _resolve_source_binding_for_write(
+    base_proj: str,
+    *,
+    workspace_root_id: Optional[str],
+    workspace_rel_path: Optional[str],
+    account: Optional[Dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate and canonicalize source build-binding path for POST/PATCH /master/sources."""
+    if workspace_rel_path is None:
+        return workspace_root_id, None
+
+    cleaned_rel = str(workspace_rel_path).strip()
+    if not cleaned_rel:
+        return workspace_root_id, None
+
+    is_admin_caller = account is None or auth.is_admin_account(account)
+    try:
+        if not is_admin_caller:
+            _root, _resolved_dir, canon_root_rel = resolve_project_safe_dir(
+                base_proj,
+                workspace_root_id or "project",
+                cleaned_rel,
+                is_admin=False,
+                scope_kind="source",
+            )
+            binding = tenant_manager.get_project_workspace_binding(base_proj) or {}
+            canon_root_id = str(binding.get("workspace_root_id") or "primary").strip() or "primary"
+            return canon_root_id, canon_root_rel
+
+        segs, _ = _validate_and_split_rel_segments(
+            cleaned_rel,
+            allow_empty=False,
+            escape_code="path_outside_root",
+            allow_leading_slash=False,
+        )
+        return workspace_root_id, "/".join(segs)
+    except (
+        WorkspaceRootUnconfiguredError,
+        ProjectWorkspaceNotBoundError,
+        WorkspacePathError,
+    ) as exc:
+        raise _map_workspace_error(exc) from exc
+
+
+def _enforce_source_read_access(
+    request: Optional[Request],
+    project_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Allow kb_reader/member/lead/admin on source/relation reads; deny doc_reader & unauthorized projects."""
+    from ...gateway.project_memberships import resolve_membership_role
+
+    account = auth._require_capability(
+        request,
+        min_role="reader",
+        project_id=project_id,
+    )
+    if account is None or auth.is_admin_account(account):
+        return account
+    mem_role = str(
+        account.get("project_membership_role")
+        or resolve_membership_role(account, project_id)
+        or ""
+    ).strip().lower()
+    if mem_role == "doc_reader":
+        detail = (
+            "Permission denied: Project membership 'doc_reader' cannot access "
+            "source or relation metadata."
+        )
+        auth._record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason="doc_reader_restricted",
+            detail=detail,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "doc_reader_restricted", "message": detail},
+        )
+    return account
+
+
+def _authorize_and_resolve_hub_root(
+    request: Optional[Request],
+    workspace_root: str,
+    project_id: Optional[str],
+) -> str:
+    """Enforce graph:build RBAC and jailed workspace resolution for /master/hub/* routes."""
+    token = auth.extract_bearer_token(request) if request is not None else None
+    raw_account = auth.get_authenticated_account(request) if request is not None else None
+    auth_active = (raw_account is not None) or bool(token) or auth._is_rest_auth_required()
+    if not auth_active:
+        return _validate_hub_workspace_root(workspace_root)
+
+    account = auth._require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=project_id,
+    )
+    if auth.is_admin_account(account):
+        return _validate_hub_workspace_root(workspace_root)
+
+    if not project_id:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "project_id_required",
+                "message": "project_id is required for non-admin hub operations.",
+            },
+        )
+    raw_ws = str(workspace_root or "").strip()
+    if raw_ws.startswith("/") or (len(raw_ws) >= 2 and raw_ws[1] == ":"):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "path_outside_root",
+                "message": "Absolute host paths are forbidden for non-admin callers.",
+            },
+        )
+    rel_arg = "" if raw_ws in ("", ".") else raw_ws
+    try:
+        _root, resolved_dir, _canon = resolve_project_safe_dir(
+            project_id,
+            "project",
+            rel_arg,
+            is_admin=False,
+            scope_kind="source",
+        )
+        return str(resolved_dir)
+    except (
+        WorkspaceRootUnconfiguredError,
+        ProjectWorkspaceNotBoundError,
+        WorkspacePathError,
+    ) as exc:
+        raise _map_workspace_error(exc) from exc
+
+
+def _resolve_relation_guard_project(
+    relation_id: str,
+    eff_proj: Optional[str],
+    request: Optional[Request],
+) -> Optional[str]:
+    """Resolve owning project_id for a relation before mutation to prevent cross-project IDOR."""
+    actual_proj: Optional[str] = None
+    try:
+        actual_proj = tenant_manager._resolve_project_for_relation(relation_id, None)
+    except Exception:
+        actual_proj = None
+
+    target_proj = actual_proj or eff_proj
+    if target_proj is not None:
+        auth._require_capability(
+            request,
+            min_role="collaborator",
+            project_id=target_proj,
+        )
+        if eff_proj is not None and actual_proj is not None and eff_proj != actual_proj:
+            auth._require_capability(
+                request,
+                min_role="collaborator",
+                project_id=eff_proj,
+            )
+            raise HTTPException(
+                status_code=404,
+                detail=f"Relation '{relation_id}' not found",
+            )
+        return target_proj
+
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        project_id=None,
+    )
+    return None
+
+
 @router.get("/master/sources")
-async def list_project_sources(project_id: str = Query(..., min_length=1)):
+async def list_project_sources(
+    project_id: str = Query(..., min_length=1),
+    request: Request = None,
+):
     base_proj = _normalize_project_id(project_id)
+    account = _enforce_source_read_access(request, base_proj)
+    caller_is_admin: Optional[bool] = (
+        auth.is_admin_account(account) if account is not None else None
+    )
     try:
         sources = tenant_manager.list_project_sources(base_proj)
+        if caller_is_admin is False:
+            binding = tenant_manager.get_project_workspace_binding(base_proj)
+            sources = [
+                redact_source_for_caller(s, base_proj, is_admin=False, binding=binding)
+                for s in sources
+            ]
         return {
             "status": "ok",
             "project_id": base_proj,
@@ -234,10 +562,60 @@ async def list_project_sources(project_id: str = Query(..., min_length=1)):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@router.get("/master/sources/{source_id}")
+async def get_project_source(
+    source_id: str,
+    project_id: str = Query(..., min_length=1),
+    request: Request = None,
+):
+    base_proj = _normalize_project_id(project_id)
+    account = _enforce_source_read_access(request, base_proj)
+    caller_is_admin: Optional[bool] = (
+        auth.is_admin_account(account) if account is not None else None
+    )
+    try:
+        source = tenant_manager.get_project_source(base_proj, source_id)
+        if source is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Source '{source_id}' not found in project '{base_proj}'",
+            )
+        if caller_is_admin is False:
+            source = redact_source_for_caller(source, base_proj, is_admin=False)
+        return {
+            "status": "ok",
+            "project_id": base_proj,
+            "source": source,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @router.post("/master/sources")
-async def register_project_source(req: RegisterSourceRequest):
+async def register_project_source(req: RegisterSourceRequest, request: Request = None):
     _check_read_only()
     base_proj = _normalize_project_id(req.project_id)
+    account = auth.get_authenticated_account(request) if request is not None else None
+    caller_is_admin: Optional[bool] = (
+        auth.is_admin_account(account) if account is not None else None
+    )
+    if account is not None and caller_is_admin is False:
+        auth._require_capability(
+            request,
+            min_role="collaborator",
+            project_id=base_proj,
+        )
+
+    eff_mode = _validate_default_mode(req.default_mode)
+    eff_ws_root, eff_ws_rel = _resolve_source_binding_for_write(
+        base_proj,
+        workspace_root_id=req.workspace_root_id,
+        workspace_rel_path=req.workspace_rel_path,
+        account=account,
+    )
+
     try:
         source = tenant_manager.register_project_source(
             project_id=base_proj,
@@ -247,11 +625,18 @@ async def register_project_source(req: RegisterSourceRequest):
             tech_stack=req.tech_stack,
             repo_url=req.repo_url,
             workspace_subpath=req.workspace_subpath,
+            workspace_root_id=eff_ws_root,
+            workspace_rel_path=eff_ws_rel,
+            default_mode=eff_mode,
+            auto_split_docs=req.auto_split_docs,
+            auto_link_sources=req.auto_link_sources,
             root_branch=req.root_branch,
             current_version=req.current_version,
             inherit_shared_docs=req.inherit_shared_docs,
             metadata=req.metadata,
         )
+        if caller_is_admin is False:
+            source = redact_source_for_caller(source, base_proj, is_admin=False)
         return {
             "status": "ok",
             "source": source,
@@ -270,10 +655,40 @@ async def update_project_source(
     source_id: str,
     req: UpdateSourceRequest,
     project_id: Optional[str] = Query(default=None),
+    request: Request = None,
 ):
     _check_read_only()
     base_proj = _normalize_project_id(project_id or req.project_id)
+    account = auth.get_authenticated_account(request) if request is not None else None
+    caller_is_admin: Optional[bool] = (
+        auth.is_admin_account(account) if account is not None else None
+    )
+    if account is not None and caller_is_admin is False:
+        auth._require_capability(
+            request,
+            min_role="collaborator",
+            project_id=base_proj,
+        )
+
     updates = req.model_dump(exclude_unset=True, exclude={"project_id"})
+    if "default_mode" in updates:
+        validated_mode = _validate_default_mode(updates["default_mode"])
+        if validated_mode is None:
+            updates.pop("default_mode", None)
+        else:
+            updates["default_mode"] = validated_mode
+
+    if "workspace_rel_path" in updates:
+        eff_ws_root, eff_ws_rel = _resolve_source_binding_for_write(
+            base_proj,
+            workspace_root_id=updates.get("workspace_root_id"),
+            workspace_rel_path=updates.get("workspace_rel_path"),
+            account=account,
+        )
+        updates["workspace_rel_path"] = eff_ws_rel
+        if eff_ws_root is not None:
+            updates["workspace_root_id"] = eff_ws_root
+
     try:
         updated = tenant_manager.update_project_source(base_proj, source_id, **updates)
         if updated is None:
@@ -281,6 +696,8 @@ async def update_project_source(
                 status_code=404,
                 detail=f"Source '{source_id}' not found in project '{base_proj}'",
             )
+        if caller_is_admin is False:
+            updated = redact_source_for_caller(updated, base_proj, is_admin=False)
         return {
             "status": "ok",
             "source": updated,
@@ -298,9 +715,15 @@ async def update_project_source(
 async def delete_project_source(
     source_id: str,
     project_id: str = Query(..., min_length=1),
+    request: Request = None,
 ):
     _check_read_only()
     base_proj = _normalize_project_id(project_id)
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        project_id=base_proj,
+    )
     try:
         res = tenant_manager.drop_project_source(base_proj, source_id)
         return {
@@ -321,9 +744,15 @@ async def upgrade_project_source(
     source_id: str,
     req: UpgradeSourceRequest,
     project_id: Optional[str] = Query(default=None),
+    request: Request = None,
 ):
     _check_read_only()
     base_proj = _normalize_project_id(project_id or req.project_id)
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        project_id=base_proj,
+    )
     try:
         upgrade = tenant_manager.record_source_upgrade(
             project_id=base_proj,
@@ -362,8 +791,10 @@ async def list_project_source_upgrades(
     source_id: str,
     project_id: str = Query(..., min_length=1),
     limit: int = Query(default=50, ge=1, le=1000),
+    request: Request = None,
 ):
     base_proj = _normalize_project_id(project_id)
+    _enforce_source_read_access(request, base_proj)
     try:
         upgrades = tenant_manager.list_source_upgrades(
             base_proj,
@@ -389,8 +820,10 @@ async def list_relations(
     branch: Optional[str] = Query(default=None),
     relation_type: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
+    request: Request = None,
 ):
     base_proj = _normalize_project_id(project_id)
+    _enforce_source_read_access(request, base_proj)
     try:
         relations = tenant_manager.list_cross_source_relations(
             base_proj,
@@ -411,9 +844,14 @@ async def list_relations(
 
 
 @router.post("/master/relations")
-async def create_relation(req: CreateRelationRequest):
+async def create_relation(req: CreateRelationRequest, request: Request = None):
     _check_read_only()
     base_proj = _normalize_project_id(req.project_id)
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        project_id=base_proj,
+    )
     try:
         relation = tenant_manager.upsert_cross_source_relation(
             project_id=base_proj,
@@ -448,9 +886,14 @@ async def create_relation(req: CreateRelationRequest):
 
 
 @router.post("/master/relations/auto-link")
-async def auto_link_relations(req: AutoLinkRequest):
+async def auto_link_relations(req: AutoLinkRequest, request: Request = None):
     _check_read_only()
     base_proj = _normalize_project_id(req.project_id)
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        project_id=base_proj,
+    )
     validated_map = _validate_workspace_map(base_proj, req.workspace_map)
     try:
         from ...graphify_engine.cross_source_linker import CrossSourceLinker
@@ -477,10 +920,14 @@ async def update_relation(
     relation_id: str,
     req: UpdateRelationRequest,
     project_id: Optional[str] = Query(default=None),
+    request: Request = None,
 ):
     _check_read_only()
     raw_proj = project_id or req.project_id
     eff_proj = _normalize_project_id(raw_proj) if raw_proj and raw_proj.strip() else None
+    guard_proj = _resolve_relation_guard_project(relation_id, eff_proj, request)
+    if eff_proj is None and guard_proj is not None:
+        eff_proj = guard_proj
     updates: Dict[str, Any] = {}
     if req.status is not None:
         updates["status"] = req.status
@@ -516,6 +963,7 @@ async def update_relation(
 async def delete_relation(
     relation_id: str,
     project_id: Optional[str] = Query(default=None),
+    request: Request = None,
 ):
     _check_read_only()
     eff_proj = (
@@ -523,6 +971,9 @@ async def delete_relation(
         if project_id is not None and project_id.strip()
         else None
     )
+    guard_proj = _resolve_relation_guard_project(relation_id, eff_proj, request)
+    if eff_proj is None and guard_proj is not None:
+        eff_proj = guard_proj
     try:
         deleted = tenant_manager.delete_cross_source_relation(
             relation_id,
@@ -572,9 +1023,15 @@ async def list_shared_bindings(
 
 
 @router.post("/sources/shared-bindings")
-async def bind_shared_document(req: BindSharedDocRequest):
+async def bind_shared_document(req: BindSharedDocRequest, request: Request = None):
     _check_read_only()
     base_proj = _normalize_project_id(req.project_id)
+    auth._require_capability(
+        request,
+        min_role="collaborator",
+        capability="doc:write",
+        project_id=base_proj,
+    )
     try:
         binding = tenant_manager.bind_shared_doc(
             project_id=base_proj,
@@ -597,8 +1054,9 @@ async def bind_shared_document(req: BindSharedDocRequest):
 
 
 @router.post("/master/hub/discover")
-async def discover_hub_sources(req: HubDiscoverRequest):
-    safe_root = _validate_hub_workspace_root(req.workspace_root)
+async def discover_hub_sources(req: HubDiscoverRequest, request: Request = None):
+    target_proj = _normalize_project_id(req.project_id) if (req.project_id and req.project_id.strip()) else None
+    safe_root = _authorize_and_resolve_hub_root(request, req.workspace_root, target_proj)
     try:
         from ...graphify_engine.hub_bootstrap import discover_workspace_sources
 
@@ -612,10 +1070,10 @@ async def discover_hub_sources(req: HubDiscoverRequest):
 
 
 @router.post("/master/hub/bootstrap")
-async def bootstrap_hub(req: HubBootstrapRequest):
+async def bootstrap_hub(req: HubBootstrapRequest, request: Request = None):
     _check_read_only()
     base_proj = _normalize_project_id(req.project_id)
-    safe_root = _validate_hub_workspace_root(req.workspace_root)
+    safe_root = _authorize_and_resolve_hub_root(request, req.workspace_root, base_proj)
     try:
         from ...graphify_engine.hub_bootstrap import bootstrap_project_hub
 

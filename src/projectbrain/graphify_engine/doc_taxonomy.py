@@ -27,13 +27,22 @@ __all__ = [
     "LEGACY_ROLE_ALIASES",
     "ALL_DOC_ROLE_IDS",
     "ALL_DOC_GROUP_IDS",
+    "FIXED_ROOT_FOLDER_IDS",
     "resolve_doc_group",
     "get_roles_for_group",
+    "default_role_for_group",
     "normalize_doc_role",
     "normalize_virtual_folder_path",
     "default_folder_for_role",
     "get_group_folder_path",
     "is_valid_doc_role",
+    "is_valid_fixed_folder_path",
+    "is_fixed_taxonomy_folder",
+    "resolve_group_from_folder_path",
+    "resolve_group_from_folder",
+    "validate_fixed_folder_path",
+    "sync_folder_and_role",
+    "validate_fixed_folder_for_upload",
     "classify_document_path",
     "auto_classify_document",
     "export_taxonomy_payload",
@@ -210,6 +219,14 @@ ALL_DOC_ROLE_IDS: FrozenSet[str] = frozenset(
     t["id"] for t in DOC_TYPES
 ) | frozenset(LEGACY_ROLE_ALIASES)  # 36 canonical + "spec" = 37
 ALL_DOC_GROUP_IDS: FrozenSet[str] = frozenset(g["id"] for g in DOC_GROUPS)
+FIXED_ROOT_FOLDER_IDS: Tuple[str, ...] = tuple(
+    g["id"] for g in sorted(DOC_GROUPS, key=lambda g: g["sort_order"])
+)
+
+# group id -> primary default canonical role (first role listed in DOC_GROUPS)
+_GROUP_DEFAULT_ROLE: Dict[str, str] = {
+    g["id"]: g["roles"][0] for g in DOC_GROUPS
+}
 
 # role id -> group id (canonical codes + legacy aliases)
 _ROLE_TO_GROUP: Dict[str, str] = {}
@@ -345,6 +362,206 @@ def default_folder_for_role(doc_role: Optional[str]) -> str:
 def get_group_folder_path(doc_group: str) -> str:
     """Return the default folder path for a group ID; unknown -> ``/11-general``."""
     return _GROUP_FOLDER.get(str(doc_group or "").strip(), _GROUP_FOLDER[GENERAL_GROUP_ID])
+
+
+def default_role_for_group(group_id: Optional[str]) -> str:
+    """Return the primary canonical ``doc_role`` for one of the 11 groups.
+
+    Unknown/empty values fall back to ``"general"``.
+    """
+    key = str(group_id or "").strip().lower()
+    return _GROUP_DEFAULT_ROLE.get(key, GENERAL_ROLE_ID)
+
+
+# ---------------------------------------------------------------------------
+# 2b. Fixed Taxonomy Folder Enforcement & Bidirectional Folder <-> Role Sync
+# ---------------------------------------------------------------------------
+
+
+def _extract_fixed_folder_parts(folder_path: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Validate ``folder_path`` against the 11 fixed taxonomy roots.
+
+    Returns ``(normalized_path, group_id)`` ONLY when ``folder_path`` normalizes
+    strictly (rejecting traversal, control chars, BiDi/zero-width, NFKC
+    lookalikes, Windows drives, UNC paths) to one of the 11 canonical group
+    roots (``/01-requirements`` .. ``/11-general``) or a safe nested subfolder
+    beneath one of them (excluding hidden dotdirs). Returns ``None`` otherwise.
+    """
+    if folder_path is None or not isinstance(folder_path, str):
+        return None
+    if not folder_path.strip():
+        return None
+    try:
+        normalized = normalize_virtual_folder_path(folder_path, strict=True)
+    except ValueError:
+        return None
+    if normalized == "/":
+        return None
+    parts = [seg for seg in normalized.split("/") if seg]
+    if not parts:
+        return None
+    root_seg = parts[0]
+    if root_seg not in ALL_DOC_GROUP_IDS:
+        return None
+    for sub in parts[1:]:
+        sub_nfkc = unicodedata.normalize("NFKC", sub)
+        if sub.startswith(".") or sub_nfkc.startswith("."):
+            return None
+    return normalized, root_seg
+
+
+def is_valid_fixed_folder_path(folder_path: Optional[str]) -> bool:
+    """Return ``True`` ONLY when ``folder_path`` equals one of the 11 canonical
+    taxonomy roots (``/01-requirements`` .. ``/11-general``) or a strict safe
+    subfolder beneath one of them (e.g. ``/02-design/web-fe``).
+
+    Returns ``False`` for ``"/"``, empty strings, paths outside the 11 roots,
+    hidden dotdir segments, traversal, BiDi/zero-width chars, or NFKC lookalikes.
+    """
+    return _extract_fixed_folder_parts(folder_path) is not None
+
+
+def is_fixed_taxonomy_folder(folder_path: Optional[str]) -> bool:
+    """Alias of :func:`is_valid_fixed_folder_path`."""
+    return is_valid_fixed_folder_path(folder_path)
+
+
+def resolve_group_from_folder_path(folder_path: Optional[str]) -> Optional[str]:
+    """Extract the canonical ``doc_group`` ID (``01-requirements`` ..
+    ``11-general``) from a valid fixed taxonomy folder path, or return ``None``."""
+    extracted = _extract_fixed_folder_parts(folder_path)
+    return extracted[1] if extracted is not None else None
+
+
+def resolve_group_from_folder(folder_path: Optional[str]) -> Optional[str]:
+    """Alias of :func:`resolve_group_from_folder_path`."""
+    return resolve_group_from_folder_path(folder_path)
+
+
+def validate_fixed_folder_path(folder_path: Optional[str], *, strict: bool = True) -> str:
+    """Validate and normalize ``folder_path`` under the 11 fixed taxonomy roots.
+
+    * Valid fixed folder: returns normalized path (e.g. ``"/03-architecture/api"``).
+    * Invalid path with ``strict=True`` (default): raises
+      ``ValueError("invalid_fixed_folder: ...")``.
+    * Invalid path with ``strict=False``: falls back to ``"/11-general"``.
+    """
+    extracted = _extract_fixed_folder_parts(folder_path)
+    if extracted is not None:
+        return extracted[0]
+    if strict:
+        raise ValueError(
+            f"invalid_fixed_folder: {folder_path!r} must be under one of the 11 "
+            "canonical taxonomy roots (/01-requirements .. /11-general)"
+        )
+    return _GROUP_FOLDER[GENERAL_GROUP_ID]
+
+
+def sync_folder_and_role(
+    folder_path: Optional[str],
+    doc_role: Optional[str] = None,
+    *,
+    strict_fixed: bool = False,
+) -> Tuple[str, str, str, bool]:
+    """Bidirectionally synchronize ``folder_path`` and ``doc_role`` (``INV-UPL-01..02``).
+
+    Returns:
+        ``(canon_folder_path, aligned_doc_role, doc_group, role_aligned)``
+
+    Rules when ``strict_fixed=True``:
+      1. Syntactically invalid paths (traversal, BiDi, NFKC lookalikes, etc.)
+         always raise ``ValueError("invalid_fixed_folder: ...")``.
+      2. Empty or ``"/"`` ``folder_path``:
+         - If a valid non-``general`` ``doc_role`` is supplied, auto-routes to
+           ``/{resolve_doc_group(doc_role)}`` (``role_aligned=False``).
+         - Otherwise raises ``ValueError("invalid_fixed_folder: ...")``.
+      3. Valid fixed taxonomy folder (``/01-requirements`` .. ``/11-general`` or
+         safe nested subfolder):
+         - Omitted/unknown/``"general"`` ``doc_role`` receives
+           :func:`default_role_for_group` (keeping ``"general"`` for
+           ``/11-general``).
+         - Matching explicit ``doc_role`` (including legacy ``"spec"`` in
+           ``/03-architecture``) is preserved unchanged (``role_aligned=False``).
+         - Mismatched explicit ``doc_role`` yields to explicit ``folder_path``:
+           storage stays in ``folder_path`` and ``doc_role`` aligns to
+           :func:`default_role_for_group` with ``role_aligned=True``.
+      4. Non-root paths outside the 11 canonical roots (e.g. ``/docs``,
+         ``/specs/auth``, ``/random``, dotdirs) raise
+         ``ValueError("invalid_fixed_folder: ...")``.
+
+    When ``strict_fixed=False`` (legacy unregistered projects), non-taxonomy
+    paths are preserved normalized without raising.
+    """
+    raw_role = str(doc_role or "").strip().lower()
+    norm_role = normalize_doc_role(raw_role, strict=False)
+    has_non_general_role = (raw_role in ALL_DOC_ROLE_IDS) and (raw_role != GENERAL_ROLE_ID)
+    had_unknown_role = bool(raw_role and raw_role not in ALL_DOC_ROLE_IDS)
+
+    raw_folder = "" if folder_path is None else str(folder_path).strip()
+    if raw_folder:
+        try:
+            norm_folder = normalize_virtual_folder_path(raw_folder, strict=True)
+        except ValueError as exc:
+            if strict_fixed:
+                raise ValueError(f"invalid_fixed_folder: {exc}") from exc
+            norm_folder = "/"
+    else:
+        norm_folder = "/"
+
+    if norm_folder == "/":
+        if strict_fixed:
+            if has_non_general_role:
+                doc_group = resolve_doc_group(norm_role)
+                return _GROUP_FOLDER[doc_group], norm_role, doc_group, False
+            raise ValueError(
+                f"invalid_fixed_folder: {folder_path!r} must be under one of the 11 "
+                "canonical taxonomy roots (/01-requirements .. /11-general)"
+            )
+        return "/", norm_role, resolve_doc_group(norm_role), False
+
+    extracted = _extract_fixed_folder_parts(norm_folder)
+    if extracted is not None:
+        canon_folder, folder_group = extracted
+        if not has_non_general_role:
+            aligned_role = (
+                GENERAL_ROLE_ID
+                if folder_group == GENERAL_GROUP_ID
+                else default_role_for_group(folder_group)
+            )
+            role_aligned = (aligned_role != norm_role) or had_unknown_role
+            return canon_folder, aligned_role, folder_group, role_aligned
+        if resolve_doc_group(norm_role) == folder_group:
+            return canon_folder, norm_role, folder_group, False
+        aligned_role = default_role_for_group(folder_group)
+        return canon_folder, aligned_role, folder_group, True
+
+    if strict_fixed:
+        raise ValueError(
+            f"invalid_fixed_folder: {folder_path!r} must be under one of the 11 "
+            "canonical taxonomy roots (/01-requirements .. /11-general)"
+        )
+    return norm_folder, norm_role, resolve_doc_group(norm_role), False
+
+
+def validate_fixed_folder_for_upload(
+    folder_path: Optional[str],
+    doc_role: Optional[str] = None,
+    *,
+    strict: bool = True,
+) -> Tuple[str, str, str]:
+    """Validate and normalize ``(folder_path, doc_group, doc_role)`` for upload.
+
+    Delegates to :func:`sync_folder_and_role` with ``strict_fixed=strict`` and
+    returns ``(normalized_folder_path, doc_group, aligned_doc_role)``.
+    Raises ``ValueError("invalid_fixed_folder: ...")`` when ``strict=True`` and
+    the folder cannot be validated or auto-routed per ``INV-UPL-01..02``.
+    """
+    canon_folder, aligned_role, doc_group, _ = sync_folder_and_role(
+        folder_path,
+        doc_role,
+        strict_fixed=strict,
+    )
+    return canon_folder, doc_group, aligned_role
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +814,7 @@ def export_taxonomy_payload() -> Dict[str, Any]:
             "label_en": g["label_en"],
             "label_vi": g["label_vi"],
             "sort_order": g["sort_order"],
+            "default_role": default_role_for_group(g["id"]),
             "roles": sorted(_GROUP_ROLES[g["id"]]),
         }
         for g in sorted(DOC_GROUPS, key=lambda g: g["sort_order"])

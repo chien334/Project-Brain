@@ -48,6 +48,17 @@ from ...gateway.presets import (
     validate_quota_ceiling,
 )
 from ...gateway.schema import ensure_gateway_schema
+from ...gateway.project_memberships import (
+    VALID_MEMBERSHIP_ROLES,
+    build_effective_memberships_map,
+    delete_membership,
+    ensure_project_memberships_schema,
+    list_memberships_for_project,
+    list_memberships_for_user,
+    resolve_membership_role,
+    sync_account_allowed_projects,
+    upsert_membership,
+)
 from ...gateway.upstream_pool import live_sessions
 from .auth import (
     PERSONA_CAPABILITIES,
@@ -185,6 +196,12 @@ class TeamUserPermissionsUpdateRequest(BaseModel):
     reset_mcp_tools_to_role: bool = False
 
 
+class ProjectMembershipUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    membership_role: str
+
+
 # ---------------------------------------------------------------------------
 # Authorization & Scope Helpers (INV-01, INV-02, INV-04)
 # ---------------------------------------------------------------------------
@@ -296,11 +313,14 @@ def _raise_policy(
 def _require_team_actor(request: Request) -> Dict[str, Any]:
     """Require an active Admin or PM holding ``iam:manage_team``.
 
-    Rejects the default seed token when ``PB_ODC_LOCAL_ONLY`` is active and
-    requires non-admin PMs to hold an explicit non-empty project scope.
+    Rejects the default seed token when ``PB_ODC_LOCAL_ONLY`` is active,
+    denies ``kb_reader`` / ``doc_reader`` memberships on all ``/pm/team/*``
+    routes (INV-MEM-02), and requires non-admin PMs to hold an explicit
+    non-empty managed project scope.
     """
     ensure_auth_schema()
     ensure_gateway_schema()
+    ensure_project_memberships_schema()
     actor = require_authenticated_user(request)
 
     status = (actor.get("status") or "active").strip().lower()
@@ -313,6 +333,25 @@ def _require_team_actor(request: Request) -> Dict[str, Any]:
     eff_persona = (actor.get("primary_persona") or "").strip().lower()
     is_admin = eff_role == "admin"
     caps = set(actor.get("capabilities") or [])
+
+    if not is_admin:
+        # Explicitly deny kb_reader / doc_reader targeting a project on /pm/team/*
+        qp_pid = (request.query_params.get("project_id") or "").strip()
+        if qp_pid:
+            qp_mrole = resolve_membership_role(actor, qp_pid)
+            if qp_mrole in ("kb_reader", "doc_reader"):
+                _log_audit(
+                    f"{qp_mrole}_restricted",
+                    "denied",
+                    actor_username=actor.get("username"),
+                    request=request,
+                    details={"project_id": qp_pid, "membership_role": qp_mrole},
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{qp_mrole}_restricted: '{qp_mrole}' members cannot access /pm/team routes.",
+                    headers={"X-Error-Code": f"{qp_mrole}_restricted"},
+                )
 
     if not is_admin and ("iam:manage_team" not in caps or eff_persona != "pm"):
         _log_audit(
@@ -352,13 +391,33 @@ def _require_team_actor(request: Request) -> Dict[str, Any]:
         else:
             actor_projects = _parse_project_set(raw_projects)
     else:
-        actor_projects = _parse_project_set(raw_projects)
-        if not actor_projects or "*" in actor_projects or "__none__" in actor_projects:
+        raw_actor_projects = _parse_project_set(raw_projects)
+        if not raw_actor_projects or "*" in raw_actor_projects or "__none__" in raw_actor_projects:
             _raise_policy(
                 PolicyViolation(
                     403,
                     "pm_cross_project_denied",
                     "PM must hold an explicit non-empty project scope without '*' or '__none__'.",
+                ),
+                actor=actor,
+                request=request,
+            )
+        actor_memberships = build_effective_memberships_map(actor)
+        actor_projects = {
+            pid
+            for pid in raw_actor_projects
+            if actor_memberships.get(pid, "member") not in ("kb_reader", "doc_reader")
+        }
+        if not actor_projects:
+            has_doc_reader = any(
+                actor_memberships.get(pid) == "doc_reader" for pid in raw_actor_projects
+            )
+            deny_code = "doc_reader_restricted" if has_doc_reader else "kb_reader_restricted"
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    deny_code,
+                    "Read-only project members ('kb_reader'/'doc_reader') cannot access /pm/team.",
                 ),
                 actor=actor,
                 request=request,
@@ -370,6 +429,140 @@ def _require_team_actor(request: Request) -> Dict[str, Any]:
         "actor_persona": eff_persona or ("admin" if is_admin else "pm"),
         "actor_projects": actor_projects,
     }
+
+
+def _require_project_membership_manager(
+    request: Request, project_id: str
+) -> Tuple[Dict[str, Any], str, bool]:
+    """Require Admin, PM (with ``iam:manage_team`` on ``project_id``), or project ``lead``.
+
+    Explicitly denies ``kb_reader``, ``doc_reader``, unrelated projects, and non-managers
+    with HTTP 403. Returns ``(actor_dict, clean_project_id, can_grant_lead)``.
+    """
+    ensure_auth_schema()
+    ensure_gateway_schema()
+    ensure_project_memberships_schema()
+    actor = require_authenticated_user(request)
+
+    status = (actor.get("status") or "active").strip().lower()
+    if status == "disabled":
+        raise HTTPException(status_code=401, detail="Invalid or expired credentials.")
+    if status == "suspended":
+        raise HTTPException(status_code=403, detail="Account is suspended.")
+
+    if is_odc_local_only() and actor.get("has_default_token"):
+        _log_audit(
+            "default_seed_token_blocked",
+            "denied",
+            actor_username=actor.get("username"),
+            request=request,
+            details={"route": str(request.url.path)},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "default_seed_token_blocked: Default seed token cannot be used on "
+                "/pm/team endpoints while PB_ODC_LOCAL_ONLY=true. Rotate the admin token first."
+            ),
+            headers={"X-Error-Code": "default_seed_token_blocked"},
+        )
+
+    clean_pid = (project_id or "").strip()
+    if (
+        not clean_pid
+        or clean_pid in ("*", "__none__", ".", "..")
+        or "," in clean_pid
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean_pid)
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid project_id: '{project_id}'.")
+
+    eff_role = (actor.get("role") or "reader").strip().lower()
+    eff_persona = (actor.get("primary_persona") or "").strip().lower()
+    is_admin = eff_role == "admin"
+    caps = set(actor.get("capabilities") or [])
+
+    if is_admin:
+        raw_projects = (actor.get("allowed_projects") or "").strip()
+        actor_projects: Set[str] = (
+            set() if (not raw_projects or raw_projects == "*") else _parse_project_set(raw_projects)
+        )
+        return (
+            {
+                **actor,
+                "is_admin": True,
+                "actor_persona": eff_persona or "admin",
+                "actor_projects": actor_projects,
+            },
+            clean_pid,
+            True,
+        )
+
+    caller_mrole = resolve_membership_role(actor, clean_pid)
+    if caller_mrole is None:
+        _raise_policy(
+            PolicyViolation(
+                403,
+                "pm_cross_project_denied",
+                f"Caller is not authorized for project '{clean_pid}'.",
+            ),
+            actor=actor,
+            request=request,
+        )
+
+    if caller_mrole in ("kb_reader", "doc_reader"):
+        _raise_policy(
+            PolicyViolation(
+                403,
+                f"{caller_mrole}_restricted",
+                f"'{caller_mrole}' members cannot view or manage project memberships.",
+            ),
+            actor=actor,
+            request=request,
+        )
+
+    is_pm_manager = bool(
+        eff_persona == "pm" and "iam:manage_team" in caps and caller_mrole in ("lead", "member")
+    )
+    is_project_lead = caller_mrole == "lead"
+
+    if not (is_pm_manager or is_project_lead):
+        _raise_policy(
+            PolicyViolation(
+                403,
+                "role_escalation_denied",
+                f"Requires Admin, PM with 'iam:manage_team', or project 'lead' on '{clean_pid}'.",
+            ),
+            actor=actor,
+            request=request,
+        )
+
+    actor_memberships = build_effective_memberships_map(actor)
+    if is_pm_manager:
+        raw_projects = _parse_project_set(actor.get("allowed_projects"))
+        managed_projects = {
+            pid
+            for pid in raw_projects
+            if pid not in ("*", "__none__")
+            and actor_memberships.get(pid, "member") in ("lead", "member")
+        }
+    else:
+        managed_projects = {
+            pid
+            for pid, role in actor_memberships.items()
+            if pid not in ("*", "__none__") and role == "lead"
+        }
+
+    return (
+        {
+            **actor,
+            "is_admin": False,
+            "actor_persona": eff_persona or "lead",
+            "actor_projects": managed_projects,
+            "caller_membership_role": caller_mrole,
+        },
+        clean_pid,
+        is_pm_manager,
+    )
 
 
 def _resolve_preset_spec(role_preset: str) -> Dict[str, Any]:
@@ -661,6 +854,7 @@ def _format_user_response(
     *,
     pm_assignable_ids: Optional[Set[str]] = None,
     role_specs: Optional[Dict[str, Dict[str, Any]]] = None,
+    explicit_memberships: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     username = str(acct["username"])
     role_preset = _resolve_target_preset(acct, profile)
@@ -668,11 +862,30 @@ def _format_user_response(
     is_admin = bool(actor["is_admin"])
     actor_projects: Set[str] = actor["actor_projects"]
 
+    if explicit_memberships is None:
+        try:
+            explicit_map: Dict[str, str] = {
+                str(r["project_id"]): str(r["membership_role"])
+                for r in list_memberships_for_user(username)
+                if r.get("project_id") and r.get("membership_role") in VALID_MEMBERSHIP_ROLES
+            }
+        except Exception:
+            explicit_map = {}
+    else:
+        explicit_map = explicit_memberships
+
     if is_admin:
         visible_projects = sorted(target_projects)
         external_count = 0
         primary_project = acct.get("primary_project_id")
         can_manage = True
+        scoped_memberships: Dict[str, str] = {}
+        for pid in visible_projects:
+            if pid not in ("*", "__none__"):
+                scoped_memberships[pid] = explicit_map.get(pid, "member")
+        for pid, mrole in sorted(explicit_map.items()):
+            if pid not in ("*", "__none__"):
+                scoped_memberships[pid] = mrole
     else:
         shared = sorted(target_projects.intersection(actor_projects))
         visible_projects = shared
@@ -690,6 +903,14 @@ def _format_user_response(
             and (acct.get("role") or "").strip().lower() != "admin"
             and target_projects.issubset(actor_projects)
         )
+        # Strictly mask project_memberships to actor_projects (INV-MEM-05: never leak foreign projects).
+        scoped_memberships = {}
+        for pid in visible_projects:
+            if pid in actor_projects and pid not in ("*", "__none__"):
+                scoped_memberships[pid] = explicit_map.get(pid, "member")
+        for pid, mrole in sorted(explicit_map.items()):
+            if pid in actor_projects and pid not in ("*", "__none__"):
+                scoped_memberships[pid] = mrole
 
     llm_obj: Optional[Dict[str, Any]] = None
     if llm_policy is not None:
@@ -722,6 +943,7 @@ def _format_user_response(
         "managed_by": acct.get("managed_by"),
         "primary_project_id": primary_project,
         "allowed_projects": visible_projects,
+        "project_memberships": scoped_memberships,
         "external_projects_count": external_count,
         "can_manage": can_manage,
         "allowed_tools": acct.get("allowed_tools"),
@@ -860,6 +1082,14 @@ async def list_team_users(
     prof_map = {str(r["username"]): r for r in prof_rows if r.get("username")}
     llm_rows = fetchall("SELECT * FROM user_llm_policies")
     llm_map = {str(r["username"]): r for r in llm_rows if r.get("username")}
+    mem_rows = fetchall("SELECT username, project_id, membership_role FROM project_memberships")
+    explicit_mem_by_user: Dict[str, Dict[str, str]] = {}
+    for mr in mem_rows:
+        mu = str(mr.get("username") or "").strip()
+        mp = str(mr.get("project_id") or "").strip()
+        mrole = str(mr.get("membership_role") or "").strip().lower()
+        if mu and mp and mrole in VALID_MEMBERSHIP_ROLES:
+            explicit_mem_by_user.setdefault(mu, {})[mp] = mrole
 
     users_out: List[Dict[str, Any]] = []
     actor_projects: Set[str] = actor["actor_projects"]
@@ -904,6 +1134,7 @@ async def list_team_users(
                 actor,
                 pm_assignable_ids=pm_assignable_ids,
                 role_specs=role_specs,
+                explicit_memberships=explicit_mem_by_user.get(uname, {}),
             )
         )
 
@@ -2526,3 +2757,230 @@ async def team_cancel_live_session(request_id: str, request: Request) -> JSONRes
         },
         headers=_NO_STORE_HEADERS,
     )
+
+
+# ---------------------------------------------------------------------------
+# Project-Scoped Membership Management (Spec §5.2, INV-MEM-01..05)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/projects/{project_id:path}/memberships")
+async def get_project_memberships_endpoint(
+    project_id: str,
+    request: Request,
+) -> Dict[str, Any]:
+    """List project memberships for ``project_id`` (Admin, project PM, or project ``lead``)."""
+    actor, clean_pid, _can_grant_lead = _require_project_membership_manager(request, project_id)
+    members = list_memberships_for_project(clean_pid)
+
+    if not actor["is_admin"]:
+        actor_projects: Set[str] = actor["actor_projects"]
+        filtered: List[Dict[str, Any]] = []
+        for entry in members:
+            if str(entry.get("role") or "").strip().lower() == "admin":
+                continue
+            item = dict(entry)
+            raw_primary = item.get("primary_project_id")
+            if raw_primary and str(raw_primary) not in actor_projects:
+                item["primary_project_id"] = None
+            filtered.append(item)
+        members = filtered
+
+    return {
+        "status": "success",
+        "project_id": clean_pid,
+        "memberships": members,
+    }
+
+
+@router.put("/projects/{project_id:path}/memberships/{username}")
+async def upsert_project_membership_endpoint(
+    project_id: str,
+    username: str,
+    req: ProjectMembershipUpsertRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """Grant or update a user's scoped membership role on ``project_id``."""
+    actor, clean_pid, can_grant_lead = _require_project_membership_manager(request, project_id)
+    target_username = (username or "").strip()
+    if not target_username:
+        raise HTTPException(status_code=400, detail="username is required.")
+
+    membership_role = (req.membership_role or "").strip().lower()
+    if membership_role not in VALID_MEMBERSHIP_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid membership_role '{req.membership_role}'. "
+                "Allowed values: lead, member, kb_reader, doc_reader."
+            ),
+        )
+
+    bundle = _load_target_bundle(target_username)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Account '{target_username}' not found.")
+
+    acct = bundle["account"]
+    target_role = (acct.get("role") or "reader").strip().lower()
+    target_preset = _resolve_target_preset(acct, bundle.get("profile"))
+
+    if not actor["is_admin"]:
+        if target_username == actor["username"]:
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "self_modify_denied",
+                    "Cannot modify your own project membership via /pm/team.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+        if target_role == "admin":
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "role_escalation_denied",
+                    "Non-admin cannot modify project memberships for a global admin account.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+        if membership_role == "lead" and not can_grant_lead:
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "role_escalation_denied",
+                    "Only Admin or a PM holding 'iam:manage_team' on this project may grant 'lead'.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+        if not can_grant_lead and target_preset == "pm":
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "role_escalation_denied",
+                    "Project lead cannot modify a PM account's project membership.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+
+    try:
+        saved = upsert_membership(
+            target_username,
+            clean_pid,
+            membership_role,
+            granted_by=str(actor["username"]),
+            sync_allowed_projects=True,
+        )
+        sync_account_allowed_projects(target_username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _log_audit(
+        "project_membership_upserted",
+        "success",
+        actor_username=actor["username"],
+        target_username=target_username,
+        request=request,
+        details={
+            "project_id": clean_pid,
+            "membership_role": membership_role,
+        },
+    )
+    return {
+        "status": "success",
+        "project_id": clean_pid,
+        "username": target_username,
+        "membership": saved,
+    }
+
+
+@router.delete("/projects/{project_id:path}/memberships/{username}")
+async def delete_project_membership_endpoint(
+    project_id: str,
+    username: str,
+    request: Request,
+) -> Dict[str, Any]:
+    """Revoke a user's scoped membership on ``project_id`` and synchronize ``allowed_projects``."""
+    actor, clean_pid, can_grant_lead = _require_project_membership_manager(request, project_id)
+    target_username = (username or "").strip()
+    if not target_username:
+        raise HTTPException(status_code=400, detail="username is required.")
+
+    bundle = _load_target_bundle(target_username)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Account '{target_username}' not found.")
+
+    acct = bundle["account"]
+    target_role = (acct.get("role") or "reader").strip().lower()
+    target_preset = _resolve_target_preset(acct, bundle.get("profile"))
+
+    if not actor["is_admin"]:
+        if target_username == actor["username"]:
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "self_modify_denied",
+                    "Cannot revoke your own project membership via /pm/team.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+        if target_role == "admin":
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "role_escalation_denied",
+                    "Non-admin cannot revoke project membership of a global admin account.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+        if not can_grant_lead and target_preset == "pm":
+            _raise_policy(
+                PolicyViolation(
+                    403,
+                    "role_escalation_denied",
+                    "Project lead cannot revoke a PM account's project membership.",
+                ),
+                actor=actor,
+                target_username=target_username,
+                request=request,
+            )
+
+    try:
+        revoked = delete_membership(
+            target_username,
+            clean_pid,
+            revoked_by=str(actor["username"]),
+            sync_allowed_projects=True,
+        )
+        sync_account_allowed_projects(target_username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _log_audit(
+        "project_membership_revoked",
+        "success",
+        actor_username=actor["username"],
+        target_username=target_username,
+        request=request,
+        details={
+            "project_id": clean_pid,
+            "revoked": bool(revoked),
+        },
+    )
+    return {
+        "status": "success",
+        "project_id": clean_pid,
+        "username": target_username,
+        "revoked": bool(revoked),
+    }

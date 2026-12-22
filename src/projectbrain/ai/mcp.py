@@ -574,14 +574,45 @@ def _resolve_dms_mcp_target(
     return target_proj, eff_source, eff_branch
 
 
+def _build_mcp_account_from_ctx(ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """Enrich ContextVar auth context with DB ``allowed_tools`` / ``role_preset`` (never widening)."""
+    account = dict(ctx)
+    username = str(account.get("username") or "").strip()
+    if not username:
+        return account
+    if account.get("allowed_tools") is not None and account.get("role_preset") is not None:
+        return account
+    try:
+        from ..gateway.db_tx import fetchone as gw_fetchone
+
+        row = gw_fetchone(
+            "SELECT allowed_tools, role_preset FROM mcp_accounts WHERE username = ?",
+            (username,),
+        )
+        if row:
+            if account.get("allowed_tools") is None and row.get("allowed_tools") is not None:
+                account["allowed_tools"] = row.get("allowed_tools")
+            if account.get("role_preset") is None and row.get("role_preset") is not None:
+                account["role_preset"] = row.get("role_preset")
+    except Exception as exc:
+        logger.debug(f"[MCP] Could not enrich account '{username}' for membership check: {exc}")
+    return account
+
+
 def _check_mcp_auth_context(
     resolved_project_id: str,
     *,
     write: bool = False,
     allow_portal: bool = False,
     allow_portal_approved_only: bool = False,
+    tool_name: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
-    """Enforce `allowed_projects`, `role`, and `portal:only` when an auth context is active."""
+    """Enforce `allowed_projects`, `role`, `portal:only`, and project-scoped membership rules."""
+    from ..gateway.project_memberships import (
+        resolve_effective_mcp_tools_for_project,
+        resolve_membership_role,
+        resolve_project_auth_context,
+    )
     from ..server.routes.auth import get_current_request_auth_context, is_project_allowed
 
     ctx = get_current_request_auth_context()
@@ -619,7 +650,46 @@ def _check_mcp_auth_context(
             ctx,
         )
 
-    if write and eff_role == "reader" and not (is_portal and allow_portal):
+    membership_role: Optional[str] = None
+    eff_project_role: str = eff_role
+    eff_project_caps: set = set(capabilities)
+    clean_proj = (resolved_project_id or "").strip()
+    if clean_proj and eff_role != "admin":
+        account = _build_mcp_account_from_ctx(ctx)
+        membership_role = resolve_membership_role(account, clean_proj)
+        if membership_role is None:
+            return (
+                f"Permission denied: Account is not authorized for project '{clean_proj}'.",
+                ctx,
+            )
+        eff_project_role, eff_project_caps, _ = resolve_project_auth_context(
+            account, clean_proj
+        )
+        if membership_role in ("kb_reader", "doc_reader"):
+            scoped_meta = {
+                **ctx,
+                "effective_project_role": eff_project_role,
+                "effective_project_capabilities": sorted(eff_project_caps),
+                "project_membership_role": membership_role,
+            }
+            if write:
+                return (
+                    f"Permission denied (403): Project membership '{membership_role}' is read-only "
+                    f"and cannot perform mutating operations on project '{clean_proj}'.",
+                    scoped_meta,
+                )
+            if tool_name:
+                eff_tools = resolve_effective_mcp_tools_for_project(account, clean_proj)
+                if eff_tools is not None and tool_name not in eff_tools:
+                    return (
+                        f"Permission denied (403): Project membership '{membership_role}' is not "
+                        f"authorized to call tool '{tool_name}' on project '{clean_proj}'.",
+                        scoped_meta,
+                    )
+    elif clean_proj and eff_role == "admin":
+        membership_role = "lead"
+
+    if write and eff_project_role == "reader" and not (is_portal and allow_portal):
         return (
             "Permission denied: Read-only accounts cannot perform mutating operations.",
             ctx,
@@ -630,6 +700,9 @@ def _check_mcp_auth_context(
         "authenticated": True,
         "approved_only": is_portal and allow_portal_approved_only,
         "client_only": is_portal,
+        "effective_project_role": eff_project_role,
+        "effective_project_capabilities": sorted(eff_project_caps),
+        "project_membership_role": membership_role,
     }
 
 
@@ -788,12 +861,14 @@ def _resolve_query_doc_scope(
     target_source: Optional[str],
     doc_keys: Optional[List[str]],
     working_set_id: Optional[str],
+    tool_name: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[List[str]], Optional[List[str]]]:
     """Resolve M9 ACL & working-set scope for `projectbrain_query` and `projectbrain_hybrid_query`."""
     auth_err, auth_info = _check_mcp_auth_context(
         target_proj,
         write=False,
         allow_portal_approved_only=True,
+        tool_name=tool_name,
     )
     if auth_err:
         return auth_err, None, None, None
@@ -966,6 +1041,7 @@ async def projectbrain_query(
             target_source=target_source,
             doc_keys=doc_keys,
             working_set_id=working_set_id,
+            tool_name="projectbrain_query",
         )
         if scope_err:
             return f"Error: {scope_err}"
@@ -1135,6 +1211,9 @@ async def projectbrain_store(
             stype = "contextual"
 
         uid = resolve_mcp_user_id(user_id)
+        auth_err, _ = _check_mcp_write_rbac(uid, tool_name="projectbrain_store")
+        if auth_err:
+            return f"Error: {auth_err}"
         
         # Read tags from args, apply configured tags if present
         actual_tags = tags or []
@@ -1225,9 +1304,27 @@ async def projectbrain_store(
 async def projectbrain_get(id: str) -> str:
     """Fetch a single memory by ID."""
     try:
+        req_proj = (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_auth_context(
+            req_proj, write=False, tool_name="projectbrain_get"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         m = await mem.get(id)
         if not m:
             return f"Memory {id} not found"
+        if auth_info.get("authenticated"):
+            mem_proj = str(m.get("user_id") or "").strip()
+            eff_role = str(auth_info.get("role") or "reader").strip().lower()
+            raw_allowed = str(auth_info.get("allowed_projects") or "*").strip() or "*"
+            if mem_proj:
+                mem_err, _ = _check_mcp_auth_context(
+                    mem_proj, write=False, tool_name="projectbrain_get"
+                )
+                if mem_err:
+                    return f"Error: {mem_err}"
+            elif eff_role != "admin" and raw_allowed != "*":
+                return "Error: Permission denied (403): Account is not authorized to access unscoped memory."
         return json.dumps(dict(m), default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
@@ -1240,6 +1337,9 @@ async def projectbrain_delete(id: str, user_id: str = None) -> str:
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
         uid = resolve_mcp_user_id(user_id)
+        auth_err, _ = _check_mcp_write_rbac(uid, tool_name="projectbrain_delete")
+        if auth_err:
+            return f"Error: {auth_err}"
         m = await mem.get(id)
         if not m:
             return f"Memory {id} not found"
@@ -1256,6 +1356,18 @@ async def projectbrain_list(limit: int = 20, user_id: str = None) -> str:
     """List recent memories."""
     try:
         uid = resolve_mcp_user_id(user_id)
+        auth_err, auth_info = _check_mcp_auth_context(
+            uid or "", write=False, tool_name="projectbrain_list"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and not uid
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+            and (str(auth_info.get("allowed_projects") or "*").strip() or "*") != "*"
+        ):
+            return "Error: Permission denied (403): Explicit user_id/project_id is required for project-scoped accounts."
         res = mem.history(user_id=uid, limit=limit)
         return json.dumps([dict(r) for r in res], default=str, indent=2)
     except Exception as e:
@@ -1268,9 +1380,27 @@ async def projectbrain_reinforce(id: str) -> str:
     try:
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+        req_proj = (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_write_rbac(
+            req_proj, tool_name="projectbrain_reinforce"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         m = await mem.get(id)
         if not m:
             return f"Memory {id} not found"
+        if auth_info.get("authenticated"):
+            mem_proj = str(m.get("user_id") or "").strip()
+            eff_role = str(auth_info.get("role") or "reader").strip().lower()
+            raw_allowed = str(auth_info.get("allowed_projects") or "*").strip() or "*"
+            if mem_proj:
+                mem_err, _ = _check_mcp_write_rbac(
+                    mem_proj, tool_name="projectbrain_reinforce"
+                )
+                if mem_err:
+                    return f"Error: {mem_err}"
+            elif eff_role != "admin" and raw_allowed != "*":
+                return "Error: Permission denied (403): Account is not authorized to modify unscoped memory."
         new_sal = await applyRetrievalTraceReinforcementToMemory(id, m.get("salience", 0) or 0)
         db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (new_sal, int(datetime.datetime.now().timestamp()*1000), id))
         db.commit()
@@ -1286,6 +1416,9 @@ async def projectbrain_delete_all(user_id: str = None) -> str:
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
         uid = resolve_mcp_user_id(user_id)
+        auth_err, _ = _check_mcp_write_rbac(uid, tool_name="projectbrain_delete_all")
+        if auth_err:
+            return f"Error: {auth_err}"
         await mem.delete_all(user_id=uid)
         return f"All memories deleted for user {uid or 'default'}"
     except Exception as e:
@@ -1297,6 +1430,18 @@ async def projectbrain_stats(user_id: str = None) -> str:
     """Retrieve cognitive memory engine statistics (total count, sectors, tags)."""
     try:
         uid = resolve_mcp_user_id(user_id)
+        auth_err, auth_info = _check_mcp_auth_context(
+            uid or "", write=False, tool_name="projectbrain_stats"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and not uid
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+            and (str(auth_info.get("allowed_projects") or "*").strip() or "*") != "*"
+        ):
+            return "Error: Permission denied (403): Explicit user_id/project_id is required for project-scoped accounts."
         if uid:
             total_res = db.fetchone("SELECT count(*) as c FROM memories WHERE user_id=?", (uid,))
             sector_res = db.fetchall("SELECT primary_sector, count(*) as c FROM memories WHERE user_id=? GROUP BY primary_sector", (uid,))
@@ -1330,6 +1475,18 @@ async def projectbrain_ingest(source: str, creds: dict = None, filters: dict = N
         actual_creds = creds or {}
         actual_filters = filters or {}
         uid = resolve_mcp_user_id(user_id)
+        auth_err, auth_info = _check_mcp_write_rbac(
+            uid or "", tool_name="projectbrain_ingest"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and not uid
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+            and (str(auth_info.get("allowed_projects") or "*").strip() or "*") != "*"
+        ):
+            return "Error: Permission denied (403): Explicit user_id/project_id is required for project-scoped accounts."
         
         src = mem.source(source)
         if uid:
@@ -1496,6 +1653,9 @@ async def projectbrain_sync_codegraph(
     parsed_proj, parsed_src, parsed_br = parse_tenant_spec(
         project_id, default_branch=branch or "main", default_source=source_id
     )
+    auth_err, _ = _check_mcp_write_rbac(parsed_proj, tool_name="projectbrain_sync_codegraph")
+    if auth_err:
+        return f"Error: {auth_err}"
     eff_source = (
         str(source_id).strip()
         if isinstance(source_id, str) and source_id.strip()
@@ -1791,6 +1951,15 @@ async def projectbrain_diff_project_versions(base_project_id: str, target_projec
         target_project_id: The target project ID to compare against (e.g. 'E-commerce-jp-vn:feature-x')
     """
     try:
+        for cmp_proj in (base_project_id, target_project_id):
+            clean_cmp = (cmp_proj or "").strip()
+            if "::" in clean_cmp:
+                clean_cmp = clean_cmp.split("::", 1)[0].strip()
+            auth_err, _ = _check_mcp_auth_context(
+                clean_cmp, write=False, tool_name="projectbrain_diff_project_versions"
+            )
+            if auth_err:
+                return f"Error: {auth_err}"
         from ..server.routes.codegraph import diff_projects
         
         # 1. Diff codegraph
@@ -1901,6 +2070,19 @@ async def projectbrain_register_mcp_tool(
     try:
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+        eff_reg_proj = (mcp_request_project_id.get() or "").strip() or (
+            "" if user_id == "default" else str(user_id or "").strip()
+        )
+        auth_err, auth_info = _check_mcp_write_rbac(
+            eff_reg_proj, tool_name="projectbrain_register_mcp"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+        ):
+            return "Error: Permission denied (403): Admin role is required to register MCP servers."
         from ..server.routes.mcp_registry import register_mcp, RegisterMCPRequest
         req = RegisterMCPRequest(
             transport_type=transport_type,
@@ -1932,6 +2114,17 @@ async def projectbrain_register_external_mcp_tool(
     try:
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+        eff_ext_proj = (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_write_rbac(
+            eff_ext_proj, tool_name="projectbrain_register_external_mcp"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+        ):
+            return "Error: Permission denied (403): Admin role is required to register external MCP servers."
         from ..server.routes.mcp_registry import save_external_mcp_server, ExternalMCPRequest
         req = ExternalMCPRequest(
             name=name,
@@ -1989,6 +2182,12 @@ async def projectbrain_query_codegraph(
 
         graph_target = _format_graph_target(base_proj, eff_source)
         uid = f"{graph_target}:{parsed_br}" if ":" in str(raw_uid or "") else graph_target
+
+        auth_err, _ = _check_mcp_auth_context(
+            base_proj, write=False, tool_name="projectbrain_query_codegraph"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         db.connect()
         cursor = db.conn.cursor()
@@ -2204,6 +2403,12 @@ async def projectbrain_hardware_status(
 ) -> Dict[str, Any]:
     """Return combined OCR, Graphify GPU/CPU, and Local AI hardware readiness status."""
     try:
+        eff_hw_proj = (mcp_request_project_id.get() or "").strip()
+        auth_err, _ = _check_mcp_auth_context(
+            eff_hw_proj, write=False, tool_name="projectbrain_hardware_status"
+        )
+        if auth_err:
+            return {"status": "error", "error": auth_err}
         remote_url = os.getenv("PB_REMOTE_URL")
         if is_pb_remote_mode() or remote_url:
             import httpx
@@ -2318,8 +2523,12 @@ def _parse_exclude_globs(raw_globs: Optional[Union[str, List[str]]]) -> List[str
     return [str(g).strip() for g in raw_globs if g and str(g).strip()]
 
 
-def _check_mcp_write_rbac(resolved_project_id: str) -> Tuple[Optional[str], Dict[str, Any]]:
-    """Enforce collaborator/admin write RBAC (explicitly rejecting reader/trainee/auditor/client)."""
+def _check_mcp_write_rbac(
+    resolved_project_id: str,
+    *,
+    tool_name: Optional[str] = None,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Enforce collaborator/admin write RBAC (explicitly rejecting reader/trainee/auditor/client/kb_reader/doc_reader)."""
     raw_req_role = mcp_request_role.get() or os.getenv("PB_MCP_ROLE")
     if raw_req_role is not None and str(raw_req_role).strip():
         norm_req_role = str(raw_req_role).strip().lower()
@@ -2331,13 +2540,22 @@ def _check_mcp_write_rbac(resolved_project_id: str) -> Tuple[Optional[str], Dict
             )
 
     auth_err, auth_info = _check_mcp_auth_context(
-        resolved_project_id, write=True, allow_portal=False
+        resolved_project_id, write=True, allow_portal=False, tool_name=tool_name
     )
     if auth_err:
         return auth_err, auth_info
 
     if auth_info.get("authenticated"):
-        eff_role = str(auth_info.get("role") or "reader").strip().lower()
+        membership_role = str(auth_info.get("project_membership_role") or "").strip().lower()
+        if membership_role in ("kb_reader", "doc_reader"):
+            return (
+                f"Permission denied (403): Project membership '{membership_role}' is read-only "
+                f"and cannot perform mutating operations on project '{resolved_project_id}'.",
+                auth_info,
+            )
+        eff_role = str(
+            auth_info.get("effective_project_role") or auth_info.get("role") or "reader"
+        ).strip().lower()
         eff_persona = str(auth_info.get("primary_persona") or "").strip().lower()
         eff_caps = set(auth_info.get("capabilities") or ())
 
@@ -2718,11 +2936,15 @@ async def projectbrain_sync_graphify(
         graph_target = _format_graph_target(target_proj, target_source)
 
         if not local_only or route_docs_to_hub:
-            auth_err, auth_info = _check_mcp_write_rbac(target_proj)
+            auth_err, auth_info = _check_mcp_write_rbac(
+                target_proj, tool_name="projectbrain_sync_graphify"
+            )
             if auth_err:
                 return f"Error: {auth_err}"
         else:
-            auth_err, auth_info = _check_mcp_auth_context(target_proj, write=False)
+            auth_err, auth_info = _check_mcp_auth_context(
+                target_proj, write=False, tool_name="projectbrain_sync_graphify"
+            )
             if auth_err:
                 return f"Error: {auth_err}"
 
@@ -3000,7 +3222,9 @@ async def projectbrain_ingest_docs_folder(
         )
         eff_source = "__shared__" if eff_scope == "project_shared" else target_source
 
-        auth_err, auth_info = _check_mcp_write_rbac(target_proj)
+        auth_err, auth_info = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_ingest_docs_folder"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -3080,6 +3304,12 @@ async def projectbrain_query_graphify(
             project_id, source_id=source_id, branch=branch
         )
         graph_target = _format_graph_target(target_proj, target_source)
+
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_query_graphify"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         resolver = get_hybrid_resolver()
         try:
@@ -3196,6 +3426,12 @@ async def projectbrain_local_graphify_diff(
             target_proj = resolved_proj
             target_branch = branch or "main"
 
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_local_graphify_diff"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
         extractor = GraphifyExtractor()
         if refresh_local:
             delta = extractor.extract_workspace(
@@ -3259,6 +3495,7 @@ async def projectbrain_hybrid_query(
             target_source=target_source,
             doc_keys=doc_keys,
             working_set_id=working_set_id,
+            tool_name="projectbrain_hybrid_query",
         )
         if scope_err:
             return f"Error: {scope_err}"
@@ -3447,6 +3684,11 @@ async def projectbrain_upload_document(
         target_proj, target_source, target_branch = _resolve_project_source_branch(
             project_id, source_id=source_id, branch=branch, scope=scope
         )
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_upload_document"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         eff_scope = "project_shared" if (scope == "project_shared" or target_source == "__shared__") else (scope or "source")
         eff_source = "__shared__" if eff_scope == "project_shared" else target_source
         eff_doc_role = (doc_role or "general").strip() or "general"
@@ -3609,6 +3851,11 @@ async def projectbrain_push_processed_document(
         target_proj, target_source, target_branch = _resolve_project_source_branch(
             project_id, source_id=source_id, branch=branch, scope=scope
         )
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_push_processed_document"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         eff_scope = "project_shared" if (scope == "project_shared" or target_source == "__shared__") else (scope or "source")
         eff_source = "__shared__" if eff_scope == "project_shared" else target_source
         eff_doc_role = (doc_role or "general").strip() or "general"
@@ -3751,7 +3998,10 @@ async def projectbrain_list_document_versions(
             project_id, branch=branch, source_id=source_id, default_branch=None
         )
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_list_document_versions",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -3824,7 +4074,10 @@ async def projectbrain_diff_document_versions(
         )
         target_branch = resolved_branch or "main"
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_diff_document_versions",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -3911,6 +4164,12 @@ async def projectbrain_promote_branch_graph(
             target_proj = resolved_proj
             source_branch = branch
 
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_promote_branch_graph"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
         if is_pb_remote_mode():
             import httpx
             server_url = get_pb_server_url()
@@ -3974,6 +4233,12 @@ async def projectbrain_build_complete_kb(
             project_id, source_id=source_id, branch=branch
         )
         graph_target = _format_graph_target(target_proj, target_source)
+
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_build_complete_kb"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             import httpx
@@ -4094,6 +4359,12 @@ async def projectbrain_trace_code_and_docs(
             project_id, source_id=source_id, branch=branch
         )
         graph_target = _format_graph_target(target_proj, target_source)
+
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_trace_code_and_docs"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             import httpx
@@ -4216,6 +4487,12 @@ async def projectbrain_kb_coverage_report(
             target_proj = resolved_proj
             target_branch = branch or "main"
 
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_kb_coverage_report"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
         if is_pb_remote_mode():
             import httpx
             server_url = get_pb_server_url()
@@ -4273,6 +4550,12 @@ async def projectbrain_generate_project_docs(
         else:
             target_proj = resolved_proj
             target_branch = branch or "main"
+
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_generate_project_docs"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         target_formats = [f.lower().strip() for f in formats] if formats else ["wiki", "docx", "xlsx", "pptx"]
 
@@ -4501,6 +4784,12 @@ async def projectbrain_list_plugins(
 ) -> str:
     """List all registered ProjectBrain plugins and health status."""
     try:
+        eff_plugin_proj = (project_id or "").strip() or (mcp_request_project_id.get() or "").strip()
+        auth_err, _ = _check_mcp_auth_context(
+            eff_plugin_proj, write=False, tool_name="projectbrain_list_plugins"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         from ..server.routes.plugins_v3 import _redact_plugin_config
 
         if is_pb_remote_mode():
@@ -4565,6 +4854,18 @@ async def projectbrain_toggle_plugin(
         req_role = mcp_request_role.get() or os.getenv("PB_MCP_ROLE")
         if req_role is not None and str(req_role).strip().lower() != "admin":
             return "Error: Permission denied. Admin role is required to toggle or configure plugins."
+
+        eff_toggle_proj = (project_id or "").strip() or (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_write_rbac(
+            eff_toggle_proj, tool_name="projectbrain_toggle_plugin"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+        if (
+            auth_info.get("authenticated")
+            and str(auth_info.get("role") or "").strip().lower() != "admin"
+        ):
+            return "Error: Permission denied (403). Admin role is required to toggle or configure plugins."
 
         from ..server.routes.plugins_v3 import _redact_plugin_config
 
@@ -4638,6 +4939,13 @@ async def projectbrain_v3_ingest_etl(
         if not file_path and content is None:
             return "Error: Either 'file_path' or 'content' must be provided."
 
+        target_proj, target_branch = _resolve_v3_project_branch(project_id, branch)
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_v3_ingest_etl"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
         validated_path: Optional[Path] = None
         if file_path is not None:
             try:
@@ -4650,8 +4958,6 @@ async def projectbrain_v3_ingest_etl(
                     },
                     indent=2,
                 )
-
-        target_proj, target_branch = _resolve_v3_project_branch(project_id, branch)
 
         if is_pb_remote_mode():
             payload = {
@@ -4778,6 +5084,11 @@ async def projectbrain_v3_script_cache_lookup(
     """Look up a verified UDCP script in the Layer 1 script cache."""
     try:
         target_proj, _ = _resolve_v3_project_branch(project_id)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_v3_script_cache_lookup"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             payload = {
@@ -4836,6 +5147,11 @@ async def projectbrain_v3_script_cache_store(
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
 
         target_proj, _ = _resolve_v3_project_branch(project_id)
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_v3_script_cache_store"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         payload = {
             "project_id": target_proj,
             "intent_id": intent_id,
@@ -4892,6 +5208,11 @@ async def projectbrain_v3_index_artifact(
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
 
         target_proj, _ = _resolve_v3_project_branch(project_id)
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_v3_index_artifact"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         payload = {
             "project_id": target_proj,
             "run_id": run_id,
@@ -4942,6 +5263,11 @@ async def projectbrain_v3_query_evidence_window(
     """Query synchronized telemetry artifacts within a +/- window_ms NTP window."""
     try:
         target_proj, _ = _resolve_v3_project_branch(project_id)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_v3_query_evidence_window"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
 
         if is_pb_remote_mode():
             res = await _pb_remote_v3_request(
@@ -4992,6 +5318,11 @@ async def projectbrain_v3_plan_test_dag(
     """Plan an impact-driven topological test execution DAG via brain.planner."""
     try:
         target_proj, target_branch = _resolve_v3_project_branch(project_id, branch)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_v3_plan_test_dag"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         payload = {
             "project_id": target_proj,
             "branch": target_branch,
@@ -5037,6 +5368,11 @@ async def projectbrain_v3_oracle_context(
     """Evaluate telemetry against knowledge base rules via brain.oracle."""
     try:
         target_proj, target_branch = _resolve_v3_project_branch(project_id, branch)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_v3_oracle_context"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         payload = {
             "project_id": target_proj,
             "branch": target_branch,
@@ -5083,6 +5419,11 @@ async def projectbrain_v3_rca_triage(
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
 
         target_proj, _ = _resolve_v3_project_branch(project_id)
+        auth_err, _ = _check_mcp_write_rbac(
+            target_proj, tool_name="projectbrain_v3_rca_triage"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         payload = {
             "project_id": target_proj,
             "stacktrace_or_log": stacktrace_or_log,
@@ -5121,30 +5462,108 @@ async def projectbrain_database_topology(
 ) -> str:
     """Return read-only Master -> Project DB -> Branch Schema database topology."""
     try:
-        if is_pb_remote_mode():
-            res = await _pb_remote_v3_request(
-                "GET",
-                "/master/topology",
-                params={"project_id": project_id} if project_id else None,
+        eff_topo_proj = (project_id or "").strip() or (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_auth_context(
+            eff_topo_proj, write=False, tool_name="projectbrain_database_topology"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        is_authenticated = bool(auth_info.get("authenticated"))
+        caller_is_admin: Optional[bool] = None
+        caller_allowed_projects: Optional[str] = None
+        account_for_filter: Optional[Dict[str, Any]] = None
+        if is_authenticated:
+            caller_is_admin = (
+                str(auth_info.get("role") or "").strip().lower() == "admin"
             )
-            if isinstance(res, dict):
-                for proj_item in res.get("projects") or []:
-                    if isinstance(proj_item, dict):
-                        proj_item.setdefault("sources", [])
-                        proj_item.setdefault("shared_doc_count", 0)
-                        proj_item.setdefault("relation_count", 0)
-            return json.dumps(res, default=str, indent=2)
+            caller_allowed_projects = auth_info.get("allowed_projects")
+            if not caller_is_admin:
+                raw_allowed = str(caller_allowed_projects or "").strip() or "*"
+                if not eff_topo_proj and raw_allowed != "*":
+                    return (
+                        "Error: Permission denied (403): Explicit project_id is required "
+                        "for project-scoped accounts."
+                    )
+                account_for_filter = _build_mcp_account_from_ctx(auth_info)
 
-        from ..server.routes.master_topology import collect_master_topology
+        def _scrub_topology_response(payload: Any) -> Any:
+            if not isinstance(payload, dict):
+                return payload
+            projects_list = list(payload.get("projects") or [])
+            if caller_is_admin is False:
+                from ..gateway.project_memberships import (
+                    resolve_effective_mcp_tools_for_project,
+                    resolve_membership_role,
+                )
 
-        topo = collect_master_topology(project_id=project_id)
-        if isinstance(topo, dict):
-            for proj_item in topo.get("projects") or []:
+                filtered_projects: List[Dict[str, Any]] = []
+                for proj_item in projects_list:
+                    if not isinstance(proj_item, dict):
+                        continue
+                    pid = str(proj_item.get("project_id") or "").strip()
+                    if not eff_topo_proj and account_for_filter is not None and pid:
+                        m_role = resolve_membership_role(account_for_filter, pid)
+                        if m_role is None or m_role == "doc_reader":
+                            continue
+                        if m_role == "kb_reader":
+                            eff_tools = resolve_effective_mcp_tools_for_project(
+                                account_for_filter, pid
+                            )
+                            if (
+                                eff_tools is not None
+                                and "projectbrain_database_topology" not in eff_tools
+                            ):
+                                continue
+                    clean_item = dict(proj_item)
+                    clean_item["db_descriptor"] = ""
+                    clean_item.setdefault("sources", [])
+                    clean_item.setdefault("shared_doc_count", 0)
+                    clean_item.setdefault("relation_count", 0)
+                    filtered_projects.append(clean_item)
+                out = dict(payload)
+                out["projects"] = filtered_projects
+                master_db = out.get("master_database")
+                if isinstance(master_db, dict):
+                    master_copy = dict(master_db)
+                    master_copy["descriptor"] = str(out.get("backend_type") or "sqlite")
+                    if not eff_topo_proj or len(filtered_projects) != len(projects_list):
+                        master_copy["project_count"] = len(filtered_projects)
+                        master_copy["branch_schema_count"] = sum(
+                            len(p.get("branches") or []) for p in filtered_projects
+                        )
+                    out["master_database"] = master_copy
+                return out
+
+            for proj_item in projects_list:
                 if isinstance(proj_item, dict):
                     proj_item.setdefault("sources", [])
                     proj_item.setdefault("shared_doc_count", 0)
                     proj_item.setdefault("relation_count", 0)
-        return json.dumps(topo, default=str, indent=2)
+            return payload
+
+        base_topo_proj = (
+            eff_topo_proj.split("::", 1)[0].split(":", 1)[0].split("@", 1)[0].strip()
+            if eff_topo_proj
+            else None
+        )
+
+        if is_pb_remote_mode():
+            res = await _pb_remote_v3_request(
+                "GET",
+                "/master/topology",
+                params={"project_id": base_topo_proj} if base_topo_proj else None,
+            )
+            return json.dumps(_scrub_topology_response(res), default=str, indent=2)
+
+        from ..server.routes.master_topology import collect_master_topology
+
+        topo = collect_master_topology(
+            project_id=base_topo_proj,
+            is_admin=caller_is_admin,
+            allowed_projects=caller_allowed_projects,
+        )
+        return json.dumps(_scrub_topology_response(topo), default=str, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_database_topology: {str(e)}"
@@ -5174,6 +5593,11 @@ async def projectbrain_register_source(
         from ..core.tenant_manager import parse_tenant_from_user_id, tenant_manager
 
         base_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, _ = _check_mcp_write_rbac(
+            base_proj, tool_name="projectbrain_register_source"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         if is_pb_remote_mode():
             payload: Dict[str, Any] = {
                 "project_id": base_proj,
@@ -5219,6 +5643,11 @@ async def projectbrain_list_sources(
         from ..core.tenant_manager import parse_tenant_from_user_id, tenant_manager
 
         base_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, _ = _check_mcp_auth_context(
+            base_proj, write=False, tool_name="projectbrain_list_sources"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         if is_pb_remote_mode():
             res = await _pb_remote_v3_request(
                 "GET",
@@ -5266,6 +5695,11 @@ async def projectbrain_link_sources(
         from ..core.tenant_manager import parse_tenant_from_user_id, tenant_manager
 
         base_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, _ = _check_mcp_write_rbac(
+            base_proj, tool_name="projectbrain_link_sources"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         if is_pb_remote_mode():
             payload: Dict[str, Any] = {
                 "project_id": base_proj,
@@ -5320,6 +5754,11 @@ async def projectbrain_auto_link_sources(
         from ..core.tenant_manager import parse_tenant_from_user_id
 
         base_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, _ = _check_mcp_write_rbac(
+            base_proj, tool_name="projectbrain_auto_link_sources"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         if is_pb_remote_mode():
             payload: Dict[str, Any] = {
                 "project_id": base_proj,
@@ -5376,7 +5815,9 @@ async def projectbrain_cross_source_impact(
         base_proj, parsed_src, parsed_br = parse_tenant_spec(
             project_id, default_branch=branch or "main", default_source=source_id
         )
-        auth_err, _ = _check_mcp_auth_context(base_proj, write=False)
+        auth_err, _ = _check_mcp_auth_context(
+            base_proj, write=False, tool_name="projectbrain_cross_source_impact"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -5549,6 +5990,11 @@ async def projectbrain_bind_shared_doc(
         from ..core.tenant_manager import parse_tenant_from_user_id, tenant_manager
 
         base_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, _ = _check_mcp_write_rbac(
+            base_proj, tool_name="projectbrain_bind_shared_doc"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         if is_pb_remote_mode():
             payload: Dict[str, Any] = {
                 "project_id": base_proj,
@@ -5585,7 +6031,49 @@ async def projectbrain_discover_workspace_sources(
 ) -> str:
     """Auto-discover sub-sources and shared docs inside `workspace_root`."""
     try:
-        safe_root = _validate_mcp_safe_path(workspace_root)
+        eff_disc_proj = (mcp_request_project_id.get() or "").strip()
+        auth_err, auth_info = _check_mcp_auth_context(
+            eff_disc_proj,
+            write=False,
+            tool_name="projectbrain_discover_workspace_sources",
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        is_auth_non_admin = bool(auth_info.get("authenticated")) and (
+            str(auth_info.get("role") or "").strip().lower() != "admin"
+        )
+        if is_auth_non_admin:
+            if not eff_disc_proj:
+                return (
+                    "Error: Permission denied (403): Explicit project_id is required "
+                    "for non-admin workspace discovery."
+                )
+            from ..core.tenant_manager import parse_tenant_from_user_id
+            from ..graphify_engine.workspace_guard import (
+                ProjectWorkspaceNotBoundError,
+                WorkspacePathError,
+                WorkspaceRootUnconfiguredError,
+                resolve_project_safe_dir,
+            )
+
+            base_disc_proj = parse_tenant_from_user_id(eff_disc_proj)[0]
+            raw_ws = (workspace_root or "").strip()
+            rel_ws = "" if raw_ws in ("", ".") else raw_ws
+            try:
+                _jr, safe_root, _canon_rel = resolve_project_safe_dir(
+                    base_disc_proj,
+                    "project",
+                    rel_ws,
+                    is_admin=False,
+                    scope_kind="source",
+                )
+            except WorkspaceRootUnconfiguredError as wue:
+                return f"Error: Workspace root unconfigured (503): {wue}"
+            except (ProjectWorkspaceNotBoundError, WorkspacePathError) as wpe:
+                return f"Error: Permission denied (403): {wpe}"
+        else:
+            safe_root = _validate_mcp_safe_path(workspace_root)
         if is_pb_remote_mode():
             res = await _pb_remote_v3_request(
                 "POST",
@@ -5627,19 +6115,78 @@ async def projectbrain_bootstrap_project_hub(
         if check_read_only():
             return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
 
-        safe_root = _validate_mcp_safe_path(workspace_root)
-        if sources:
-            for s in sources:
-                if isinstance(s, dict):
-                    raw_p = s.get("path") or s.get("workspace_subpath")
-                    if isinstance(raw_p, str) and raw_p.strip() and Path(raw_p.strip()).is_absolute():
-                        _validate_mcp_safe_path(raw_p)
-        if shared_docs:
-            for d in shared_docs:
-                if isinstance(d, dict):
-                    raw_p = d.get("path")
-                    if isinstance(raw_p, str) and raw_p.strip() and Path(raw_p.strip()).is_absolute():
-                        _validate_mcp_safe_path(raw_p)
+        from ..core.tenant_manager import parse_tenant_from_user_id
+
+        base_boot_proj = parse_tenant_from_user_id(project_id)[0]
+        auth_err, auth_info = _check_mcp_write_rbac(
+            base_boot_proj, tool_name="projectbrain_bootstrap_project_hub"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        is_auth_non_admin = bool(auth_info.get("authenticated")) and (
+            str(auth_info.get("role") or "").strip().lower() != "admin"
+        )
+        if is_auth_non_admin:
+            from ..graphify_engine.workspace_guard import (
+                ProjectWorkspaceNotBoundError,
+                WorkspacePathError,
+                WorkspaceRootUnconfiguredError,
+                resolve_project_safe_dir,
+            )
+
+            raw_ws = (workspace_root or "").strip()
+            rel_ws = "" if raw_ws in ("", ".") else raw_ws
+            try:
+                _jr, safe_root, _canon_rel = resolve_project_safe_dir(
+                    base_boot_proj,
+                    "project",
+                    rel_ws,
+                    is_admin=False,
+                    scope_kind="source",
+                )
+                if sources:
+                    for s in sources:
+                        if isinstance(s, dict):
+                            raw_p = s.get("path") or s.get("workspace_subpath")
+                            if isinstance(raw_p, str) and raw_p.strip():
+                                resolve_project_safe_dir(
+                                    base_boot_proj,
+                                    "project",
+                                    raw_p.strip(),
+                                    is_admin=False,
+                                    scope_kind="source",
+                                )
+                if shared_docs:
+                    for d in shared_docs:
+                        if isinstance(d, dict):
+                            raw_p = d.get("path")
+                            if isinstance(raw_p, str) and raw_p.strip():
+                                resolve_project_safe_dir(
+                                    base_boot_proj,
+                                    "project",
+                                    raw_p.strip(),
+                                    is_admin=False,
+                                    scope_kind="source",
+                                )
+            except WorkspaceRootUnconfiguredError as wue:
+                return f"Error: Workspace root unconfigured (503): {wue}"
+            except (ProjectWorkspaceNotBoundError, WorkspacePathError) as wpe:
+                return f"Error: Permission denied (403): {wpe}"
+        else:
+            safe_root = _validate_mcp_safe_path(workspace_root)
+            if sources:
+                for s in sources:
+                    if isinstance(s, dict):
+                        raw_p = s.get("path") or s.get("workspace_subpath")
+                        if isinstance(raw_p, str) and raw_p.strip() and Path(raw_p.strip()).is_absolute():
+                            _validate_mcp_safe_path(raw_p)
+            if shared_docs:
+                for d in shared_docs:
+                    if isinstance(d, dict):
+                        raw_p = d.get("path")
+                        if isinstance(raw_p, str) and raw_p.strip() and Path(raw_p.strip()).is_absolute():
+                            _validate_mcp_safe_path(raw_p)
 
         if is_pb_remote_mode():
             payload: Dict[str, Any] = {
@@ -5697,6 +6244,12 @@ async def projectbrain_get_agent_setup_playbook(
 ) -> str:
     """Return structured multi-source onboarding steps, MCP sequence, and rules snippet."""
     try:
+        eff_pb_proj = (project_id or "").strip() or (mcp_request_project_id.get() or "").strip()
+        auth_err, _ = _check_mcp_auth_context(
+            eff_pb_proj, write=False, tool_name="projectbrain_get_agent_setup_playbook"
+        )
+        if auth_err:
+            return f"Error: {auth_err}"
         safe_root = _validate_mcp_safe_path(workspace_root)
         from ..graphify_engine.hub_bootstrap import build_agent_setup_playbook
 
@@ -5750,7 +6303,10 @@ async def projectbrain_get_document_content(
         )
         target_branch = resolved_branch or "main"
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_get_document_content",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -5847,7 +6403,11 @@ async def projectbrain_rollback_document_version(
             project_id, branch=branch, source_id=source_id, default_branch="main"
         )
         target_branch = resolved_branch or "main"
-        auth_err, auth_info = _check_mcp_auth_context(target_proj, write=True)
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj,
+            write=True,
+            tool_name="projectbrain_rollback_document_version",
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -5918,7 +6478,9 @@ async def _run_doc_version_impact_tool(
             project_id, branch=branch, source_id=source_id, default_branch="main"
         )
         target_branch = resolved_branch or "main"
-        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name=tool_name
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -6028,7 +6590,9 @@ async def projectbrain_query_rtm(
             project_id, branch=branch, default_branch="main"
         )
         target_branch = resolved_branch or "main"
-        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_query_rtm"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -6083,7 +6647,9 @@ async def projectbrain_get_release_readiness(
             project_id, branch=branch, default_branch="main"
         )
         target_branch = resolved_branch or "main"
-        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_get_release_readiness"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -6132,7 +6698,9 @@ async def projectbrain_get_uat_status(
             project_id, branch=branch, default_branch="main"
         )
         target_branch = resolved_branch or "main"
-        auth_err, _ = _check_mcp_auth_context(target_proj, write=False)
+        auth_err, _ = _check_mcp_auth_context(
+            target_proj, write=False, tool_name="projectbrain_get_uat_status"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -6228,7 +6796,10 @@ async def projectbrain_submit_feedback(
         )
         target_branch = resolved_branch or "main"
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=True, allow_portal=True
+            target_proj,
+            write=True,
+            allow_portal=True,
+            tool_name="projectbrain_submit_feedback",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -6323,7 +6894,10 @@ async def projectbrain_query_learned_rules(
             project_id, branch=None, default_branch=None
         )
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_query_learned_rules",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -6396,7 +6970,11 @@ async def projectbrain_trace_feedback_attribution(
         target_proj, _, _ = _resolve_dms_mcp_target(
             project_id, branch=None, default_branch=None
         )
-        auth_err, auth_info = _check_mcp_auth_context(target_proj, write=False)
+        auth_err, auth_info = _check_mcp_auth_context(
+            target_proj,
+            write=False,
+            tool_name="projectbrain_trace_feedback_attribution",
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -6544,7 +7122,10 @@ async def projectbrain_get_project_pitfalls(
         target_slug = str(slug or "pitfalls").strip() or "pitfalls"
 
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal=True
+            target_proj,
+            write=False,
+            allow_portal=True,
+            tool_name="projectbrain_get_project_pitfalls",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -6635,13 +7216,18 @@ async def projectbrain_report_mistake(
         target_source = eff_source or "__default__"
 
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=True, allow_portal=False
+            target_proj,
+            write=True,
+            allow_portal=False,
+            tool_name="projectbrain_report_mistake",
         )
         if auth_err:
             return f"Error: {auth_err}"
 
         if consolidate:
-            write_err, write_auth_info = _check_mcp_write_rbac(target_proj)
+            write_err, write_auth_info = _check_mcp_write_rbac(
+                target_proj, tool_name="projectbrain_report_mistake"
+            )
             if write_err:
                 return f"Error: {write_err}"
             auth_info = write_auth_info
@@ -6857,7 +7443,10 @@ async def projectbrain_discover_documents(
         )
         target_branch = resolved_branch or _resolve_mcp_project_root_branch(target_proj)
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_discover_documents",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -6925,7 +7514,10 @@ async def projectbrain_list_working_sets(
             project_id, branch=None, default_branch=None
         )
         auth_err, auth_info = _check_mcp_auth_context(
-            target_proj, write=False, allow_portal_approved_only=True
+            target_proj,
+            write=False,
+            allow_portal_approved_only=True,
+            tool_name="projectbrain_list_working_sets",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -7002,6 +7594,7 @@ async def projectbrain_manage_working_set(
             write=True,
             allow_portal=True,
             allow_portal_approved_only=True,
+            tool_name="projectbrain_manage_working_set",
         )
         if auth_err:
             return f"Error: {auth_err}"
@@ -7191,9 +7784,13 @@ _WF_MCP_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}\Z")
 
 def _check_mcp_workflow_trigger_rbac(
     resolved_project_id: str,
+    *,
+    tool_name: str = "projectbrain_trigger_workflow",
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Enforce workflow trigger RBAC (`admin`/`pm`/`tech_lead`/`ba`/`qc` + `workflow:run` + project scope)."""
-    write_err, auth_info = _check_mcp_write_rbac(resolved_project_id)
+    write_err, auth_info = _check_mcp_write_rbac(
+        resolved_project_id, tool_name=tool_name
+    )
     if write_err:
         return write_err, auth_info
 
@@ -7233,6 +7830,8 @@ def _check_mcp_workflow_trigger_rbac(
 
 def _check_mcp_workflow_view_rbac(
     resolved_project_id: str,
+    *,
+    tool_name: str = "projectbrain_get_workflow_run",
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Enforce authenticated project viewer access (blocks auditor/client/trainee/cross-project)."""
     raw_req_role = mcp_request_role.get() or os.getenv("PB_MCP_ROLE")
@@ -7245,7 +7844,10 @@ def _check_mcp_workflow_view_rbac(
             )
 
     auth_err, auth_info = _check_mcp_auth_context(
-        resolved_project_id, write=False, allow_portal=False
+        resolved_project_id,
+        write=False,
+        allow_portal=False,
+        tool_name=tool_name,
     )
     if auth_err:
         return auth_err, auth_info
@@ -7307,7 +7909,9 @@ async def projectbrain_trigger_workflow(
         target_proj, _, _ = _resolve_dms_mcp_target(
             clean_proj_raw, branch=None, default_branch=None
         )
-        auth_err, auth_info = _check_mcp_workflow_trigger_rbac(target_proj)
+        auth_err, auth_info = _check_mcp_workflow_trigger_rbac(
+            target_proj, tool_name="projectbrain_trigger_workflow"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 
@@ -7440,7 +8044,9 @@ async def projectbrain_get_workflow_run(
         target_proj, _, _ = _resolve_dms_mcp_target(
             clean_proj_raw, branch=None, default_branch=None
         )
-        auth_err, _ = _check_mcp_workflow_view_rbac(target_proj)
+        auth_err, _ = _check_mcp_workflow_view_rbac(
+            target_proj, tool_name="projectbrain_get_workflow_run"
+        )
         if auth_err:
             return f"Error: {auth_err}"
 

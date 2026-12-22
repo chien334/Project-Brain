@@ -224,8 +224,45 @@ const TR = {
         subtitle: 'Add members in 1 step, share an instant CodeVista setup kit, and manage project MCP permissions.',
         tabPresets: 'Roles & MCP',
         tabDirectory: 'Team Members',
+        tabMemberships: 'Project Memberships',
         tabUsageAudit: 'Usage & Audit',
         tabLive: 'Live Sessions',
+        memHeading: 'Project Access Memberships (Cross-Project Sharing)',
+        memHint: 'Grant, update, or revoke scoped project access for any member. Cross-project shares default to KB Reader (Docs + Graph + MCP read-only).',
+        memProjectLabel: 'Target project',
+        memProjectPlaceholder: 'e.g. child-alpha',
+        memLoadBtn: 'Load Memberships',
+        memGrantTitle: 'Share / Update Project Membership',
+        memUsernameLabel: 'Username',
+        memUsernamePlaceholder: 'e.g. dev.user',
+        memRoleLabel: 'Membership Role',
+        memGrantBtn: 'Save Membership',
+        memColUser: 'User',
+        memColPreset: 'Account Preset',
+        memColRole: 'Project Access Role',
+        memColGranted: 'Granted By / Updated',
+        memColActions: 'Actions',
+        memRevokeBtn: 'Revoke',
+        memEmpty: 'No project memberships recorded for this project yet.',
+        memSelectProject: 'Select or enter a project ID to view and manage project memberships.',
+        memSaved: 'Project membership updated for {username} ({role}).',
+        memRevoked: 'Revoked project membership for {username}.',
+        memRoleLead: 'Sub-project Lead (Lead)',
+        memRoleLeadDesc: 'Full project Docs, Graph, Team memberships inside this project (still jailed to project workspace).',
+        memRoleMember: 'Core Member (Member)',
+        memRoleMemberDesc: 'Inherits account preset & custom capabilities within this project.',
+        memRoleKbReader: 'KB Reader: Docs + Graph + MCP (Recommended)',
+        memRoleKbReaderDesc: 'Read-only Docs, Graph Explorer & 12 investigate/estimate MCP tools (intersected with own allowed_tools).',
+        memRoleDocReader: 'Doc Reader: Docs only (Doc Reader)',
+        memRoleDocReaderDesc: 'Read-only Docs & Docs-only Copilot/MCP. Hides CodeGraph and all write/server-disk controls.',
+        memCrossProjectTag: 'Cross-project',
+        memRestrictedTitle: 'Team Management Restricted on This Project',
+        memRestrictedKb: 'Your membership on project "{project}" is read-only KB Reader (Docs + Graph). Team management and membership editing are disabled.',
+        memRestrictedDoc: 'Your membership on project "{project}" is read-only Doc Reader (Docs only). Team management and membership editing are disabled.',
+        memProtectedRow: 'Managed by Admin or cannot modify self.',
+        memNeedUsername: 'Enter a username to grant or update membership.',
+        memNeedProject: 'Enter a target project ID first.',
+        memColScopeLabel: 'Memberships:',
         project: 'Project',
         loading: 'Loading...',
         refresh: 'Refresh',
@@ -526,8 +563,45 @@ const TR = {
         subtitle: 'Thêm thành viên nhanh, tạo sẵn Bộ cài đặt CodeVista và phân quyền công cụ MCP theo dự án.',
         tabPresets: 'Bộ Vai trò & MCP',
         tabDirectory: 'Thành viên Dự án',
+        tabMemberships: 'Phân quyền Dự án',
         tabUsageAudit: 'Thống kê & Nhật ký',
         tabLive: 'Phiên đang chạy (Live)',
+        memHeading: 'Phân quyền truy cập Dự án (Project Memberships)',
+        memHint: 'Cấp, cập nhật hoặc thu hồi quyền truy cập theo từng dự án con. Mặc định khi chia sẻ chéo dự án là Chỉ đọc KB (Docs + Graph + MCP).',
+        memProjectLabel: 'Dự án mục tiêu',
+        memProjectPlaceholder: 'vd: child-alpha',
+        memLoadBtn: 'Tải danh sách quyền',
+        memGrantTitle: 'Chia sẻ / Cập nhật quyền truy cập Dự án',
+        memUsernameLabel: 'Tên đăng nhập (Username)',
+        memUsernamePlaceholder: 'vd: dev.user',
+        memRoleLabel: 'Vai trò truy cập dự án',
+        memGrantBtn: 'Cấp / Cập nhật quyền',
+        memColUser: 'Người dùng',
+        memColPreset: 'Vai trò tài khoản',
+        memColRole: 'Quyền trên dự án',
+        memColGranted: 'Người cấp / Cập nhật',
+        memColActions: 'Thao tác',
+        memRevokeBtn: 'Thu hồi',
+        memEmpty: 'Chưa có thành viên nào được phân quyền trên dự án này.',
+        memSelectProject: 'Chọn hoặc nhập mã dự án để xem và quản lý phân quyền truy cập.',
+        memSaved: 'Đã cập nhật quyền dự án cho {username} ({role}).',
+        memRevoked: 'Đã thu hồi quyền dự án của {username}.',
+        memRoleLead: 'Trưởng dự án con (Lead)',
+        memRoleLeadDesc: 'Toàn quyền Docs, Graph và phân quyền trong dự án con này (vẫn bị giới hạn trong workspace của dự án).',
+        memRoleMember: 'Thành viên chính (Member)',
+        memRoleMemberDesc: 'Kế thừa vai trò và quyền tùy chỉnh của tài khoản trong dự án này.',
+        memRoleKbReader: 'Chỉ đọc KB: Docs + Graph + MCP (KB Reader)',
+        memRoleKbReaderDesc: 'Mặc định khi chia sẻ chéo: chỉ đọc Docs, Graph Explorer và MCP investigate/estimate (giao với allowed_tools).',
+        memRoleDocReader: 'Chỉ đọc Tài liệu: Docs only (Doc Reader)',
+        memRoleDocReaderDesc: 'Chỉ đọc Docs và Copilot/MCP Docs-only. Ẩn CodeGraph và toàn bộ nút ghi / server disk.',
+        memCrossProjectTag: 'Chia sẻ chéo',
+        memRestrictedTitle: 'Không có quyền quản lý đội ngũ trên dự án này',
+        memRestrictedKb: 'Bạn đang có quyền Chỉ đọc KB (Docs + Graph) trên dự án "{project}" nên không thể xem hoặc chỉnh sửa thành viên / phân quyền.',
+        memRestrictedDoc: 'Bạn đang có quyền Chỉ đọc Tài liệu trên dự án "{project}" nên không thể xem hoặc chỉnh sửa thành viên / phân quyền.',
+        memProtectedRow: 'Chỉ Admin quản lý hoặc không thể tự chỉnh sửa chính mình.',
+        memNeedUsername: 'Vui lòng nhập username cần cấp hoặc cập nhật quyền.',
+        memNeedProject: 'Vui lòng nhập mã dự án mục tiêu.',
+        memColScopeLabel: 'Quyền dự án:',
         project: 'Dự án',
         loading: 'Đang tải...',
         refresh: 'Làm mới',
@@ -870,6 +944,72 @@ function isAdminAccount() {
         ? PBWorkbench.getAccount()
         : null;
     return String(acct?.role || '').trim().toLowerCase() === 'admin';
+}
+
+function getActiveMembershipRole(projectId = '') {
+    const acct = PBWorkbench && typeof PBWorkbench.getAccount === 'function'
+        ? PBWorkbench.getAccount()
+        : null;
+    if (!acct || typeof acct !== 'object') return '';
+    if (String(acct.role || '').trim().toLowerCase() === 'admin') return 'admin';
+    const rawPid = String(projectId || state.projectId || '').trim();
+    const basePid = rawPid.split(':')[0].split('@')[0].trim();
+    const map = acct.project_memberships;
+    if (map && typeof map === 'object' && basePid) {
+        if (Object.prototype.hasOwnProperty.call(map, basePid)) {
+            return String(map[basePid] || '').trim().toLowerCase();
+        }
+        const lower = basePid.toLowerCase();
+        for (const [k, v] of Object.entries(map)) {
+            if (String(k || '').trim().toLowerCase() === lower) {
+                return String(v || '').trim().toLowerCase();
+            }
+        }
+    }
+    const allowed = Array.isArray(acct.allowed_projects)
+        ? acct.allowed_projects.map(p => String(p || '').trim())
+        : parseList(acct.allowed_projects);
+    if (allowed.includes('__none__')) return '';
+    if (allowed.includes('*')) return 'member';
+    if (basePid && allowed.includes(basePid)) return 'member';
+    return '';
+}
+
+function isLeadOnlyActor(projectId = '') {
+    if (isAdminAccount()) return false;
+    const caps = getActorCapabilitySet();
+    if (caps.has('iam:manage_team')) return false;
+    return getActiveMembershipRole(projectId) === 'lead';
+}
+
+function membershipRoleLabel(role) {
+    const key = String(role || 'member').trim().toLowerCase();
+    if (key === 'lead') return tr('memRoleLead');
+    if (key === 'kb_reader') return tr('memRoleKbReader');
+    if (key === 'doc_reader') return tr('memRoleDocReader');
+    return tr('memRoleMember');
+}
+
+function membershipRolePillClass(role) {
+    const key = String(role || 'member').trim().toLowerCase();
+    if (key === 'lead') return 'ges-pmt-pill-ok';
+    if (key === 'kb_reader') return 'ges-pmt-pill-info';
+    if (key === 'doc_reader') return 'ges-pmt-pill-warn';
+    return '';
+}
+
+function renderMembershipRoleOptionsHtml(selectedRole = 'kb_reader', { allowLead = true } = {}) {
+    const options = [
+        { value: 'kb_reader', label: tr('memRoleKbReader') },
+        { value: 'doc_reader', label: tr('memRoleDocReader') },
+        { value: 'member', label: tr('memRoleMember') }
+    ];
+    if (allowLead) {
+        options.unshift({ value: 'lead', label: tr('memRoleLead') });
+    }
+    return options.map(opt => (
+        `<option value="${esc(opt.value)}" ${opt.value === selectedRole ? 'selected' : ''}>${esc(opt.label)}</option>`
+    )).join('');
 }
 
 function getActorCapabilitySet() {
@@ -1361,7 +1501,8 @@ const state = {
     projectId: 'default',
     sourceId: '',
     branch: 'main',
-    activeTab: 'presets', // presets | directory | usage-audit | live
+    activeTab: 'presets', // presets | directory | memberships | usage-audit | live
+    membershipRestrictedRole: '',
     forbidden: false,
     forbiddenDetail: '',
     unlocking: false,
@@ -1405,6 +1546,17 @@ const state = {
         refreshMs: 0,
         loadedAt: '',
         cancellingId: ''
+    },
+    memberships: {
+        projectId: '',
+        items: [],
+        loading: false,
+        error: '',
+        savingUser: '',
+        form: {
+            username: '',
+            membership_role: 'kb_reader'
+        }
     },
     modal: null,
     keys: {
@@ -2515,6 +2667,255 @@ function renderQuotaCell(user) {
     `;
 }
 
+async function loadProjectMemberships(projectIdOverride = '') {
+    if (state.membershipRestrictedRole) return;
+    const pid = String(projectIdOverride || state.memberships.projectId || defaultProjectValue() || '').trim();
+    state.memberships.projectId = pid;
+    if (!pid || pid === 'default' || pid === '*' || pid === '__none__') {
+        state.memberships.items = [];
+        state.memberships.error = '';
+        renderMain();
+        return;
+    }
+    state.memberships.loading = true;
+    state.memberships.error = '';
+    renderMain();
+    try {
+        const data = await PBWorkbench.apiJson(`/pm/team/projects/${encodeURIComponent(pid)}/memberships`);
+        if (state.memberships.projectId === pid) {
+            state.memberships.items = Array.isArray(data?.memberships) ? data.memberships : [];
+        }
+    } catch (err) {
+        if (state.memberships.projectId === pid) {
+            state.memberships.items = [];
+            state.memberships.error = err?.status === 403
+                ? formatForbiddenMessage(err)
+                : (err?.message || tr('errorGeneric'));
+        }
+    } finally {
+        state.memberships.loading = false;
+        renderMain();
+    }
+}
+
+async function saveProjectMembership(username, membershipRole) {
+    const pid = String(state.memberships.projectId || defaultProjectValue() || '').trim();
+    const uname = String(username || '').trim();
+    const mrole = String(membershipRole || 'kb_reader').trim().toLowerCase();
+    if (!pid || pid === 'default') {
+        state.memberships.error = tr('memNeedProject');
+        renderMain();
+        return;
+    }
+    if (!uname) {
+        state.memberships.error = tr('memNeedUsername');
+        renderMain();
+        return;
+    }
+    state.memberships.savingUser = uname;
+    state.memberships.error = '';
+    renderMain();
+    try {
+        await PBWorkbench.apiJson(
+            `/pm/team/projects/${encodeURIComponent(pid)}/memberships/${encodeURIComponent(uname)}`,
+            {
+                method: 'PUT',
+                headers: JSON_HEADERS,
+                body: JSON.stringify({ membership_role: mrole })
+            }
+        );
+        PBWorkbench.showToast(tr('memSaved', { username: uname, role: membershipRoleLabel(mrole) }), 'success', 3200);
+        state.memberships.form.username = '';
+        state.memberships.form.membership_role = 'kb_reader';
+        await loadProjectMemberships(pid);
+        if (!isLeadOnlyActor(pid)) {
+            await loadUsers();
+        }
+    } catch (err) {
+        const msg = err?.status === 403 ? formatForbiddenMessage(err) : (err?.message || tr('errorGeneric'));
+        state.memberships.error = msg;
+        PBWorkbench.showToast(msg, 'error');
+    } finally {
+        state.memberships.savingUser = '';
+        renderMain();
+    }
+}
+
+async function revokeProjectMembership(username) {
+    const pid = String(state.memberships.projectId || defaultProjectValue() || '').trim();
+    const uname = String(username || '').trim();
+    if (!pid || !uname || state.memberships.savingUser) return;
+    state.memberships.savingUser = uname;
+    state.memberships.error = '';
+    renderMain();
+    try {
+        await PBWorkbench.apiJson(
+            `/pm/team/projects/${encodeURIComponent(pid)}/memberships/${encodeURIComponent(uname)}`,
+            { method: 'DELETE' }
+        );
+        PBWorkbench.showToast(tr('memRevoked', { username: uname }), 'success', 3200);
+        await loadProjectMemberships(pid);
+        if (!isLeadOnlyActor(pid)) {
+            await loadUsers();
+        }
+    } catch (err) {
+        const msg = err?.status === 403 ? formatForbiddenMessage(err) : (err?.message || tr('errorGeneric'));
+        state.memberships.error = msg;
+        PBWorkbench.showToast(msg, 'error');
+    } finally {
+        state.memberships.savingUser = '';
+        renderMain();
+    }
+}
+
+function renderMembershipRestrictedHtml() {
+    const mrole = state.membershipRestrictedRole;
+    const pid = state.projectId || 'default';
+    const msg = mrole === 'doc_reader'
+        ? tr('memRestrictedDoc', { project: pid })
+        : tr('memRestrictedKb', { project: pid });
+    return `
+        <section class="ges-pmt-shell ges-pmt-denied" role="alert">
+            <div class="ges-pmt-denied-card">
+                <i class="fa-solid fa-ban" aria-hidden="true"></i>
+                <h2>${esc(tr('memRestrictedTitle'))}</h2>
+                <div class="ges-pmt-denied-detail">${esc(msg)}</div>
+            </div>
+        </section>
+    `;
+}
+
+function renderMembershipsPanelHtml() {
+    const pid = String(state.memberships.projectId || defaultProjectValue() || '').trim();
+    const actor = PBWorkbench.getAccount();
+    const actorName = String(actor?.username || '').trim().toLowerCase();
+    const isAdmin = isAdminAccount();
+    const canGrantLead = isAdmin || getActorCapabilitySet().has('iam:manage_team');
+    const items = Array.isArray(state.memberships.items) ? state.memberships.items : [];
+    const datalistOptions = (Array.isArray(state.users) ? state.users : [])
+        .map(u => `<option value="${esc(String(u.username || ''))}">${esc(String(u.display_name || ''))}</option>`)
+        .join('');
+
+    const rowsHtml = items.length === 0
+        ? `<tr><td colspan="5"><div class="ges-pmt-placeholder">${esc(pid ? tr('memEmpty') : tr('memSelectProject'))}</div></td></tr>`
+        : items.map(entry => {
+            const uname = String(entry?.username || '');
+            const displayName = String(entry?.display_name || '').trim();
+            const preset = String(entry?.role_preset || '').trim().toLowerCase();
+            const mrole = String(entry?.membership_role || 'member').trim().toLowerCase();
+            const targetIsAdmin = String(entry?.role || '').trim().toLowerCase() === 'admin';
+            const isSelf = actorName && uname.toLowerCase() === actorName;
+            const locked = !isAdmin && (targetIsAdmin || isSelf || (!canGrantLead && preset === 'pm'));
+            const isBusy = state.memberships.savingUser === uname;
+            const grantedBy = String(entry?.granted_by || '—');
+            const updatedAt = entry?.updated_at ? formatTs(entry.updated_at) : '';
+            const isCross = Boolean(entry?.is_cross_project);
+            return `
+                <tr>
+                    <td>
+                        <div class="ges-pmt-mono" style="font-weight:700;">${esc(uname)}</div>
+                        ${displayName ? `<div class="ges-pmt-hint">${esc(displayName)}</div>` : ''}
+                        ${isCross ? `<span class="ges-pmt-pill ges-pmt-pill-info" style="margin-top:0.2rem;">${esc(tr('memCrossProjectTag'))}</span>` : ''}
+                    </td>
+                    <td>
+                        <span class="ges-pmt-pill">${esc(presetDisplay(preset || 'developer'))}</span>
+                    </td>
+                    <td>
+                        <select class="ges-pmt-select" data-ges-pmt-mem-role-select="true"
+                            data-username="${esc(uname)}" ${locked || isBusy ? 'disabled' : ''}
+                            title="${locked ? esc(tr('memProtectedRow')) : ''}">
+                            ${renderMembershipRoleOptionsHtml(mrole, { allowLead: canGrantLead || mrole === 'lead' })}
+                        </select>
+                        <div class="ges-pmt-hint" style="margin-top:0.2rem;">
+                            <span class="ges-pmt-pill ${esc(membershipRolePillClass(mrole))}">${esc(membershipRoleLabel(mrole))}</span>
+                        </div>
+                    </td>
+                    <td>
+                        <div class="ges-pmt-mono">${esc(grantedBy)}</div>
+                        ${updatedAt ? `<div class="ges-pmt-hint">${esc(updatedAt)}</div>` : ''}
+                    </td>
+                    <td>
+                        <button type="button" class="ges-pmt-btn ges-pmt-btn-sm ges-pmt-btn-danger"
+                            data-ges-pmt-action="revoke-membership" data-username="${esc(uname)}"
+                            ${locked || isBusy ? 'disabled' : ''}
+                            title="${locked ? esc(tr('memProtectedRow')) : ''}">
+                            <i class="fa-solid fa-trash-can" aria-hidden="true"></i> ${esc(tr('memRevokeBtn'))}
+                        </button>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+
+    return `
+        <div class="ges-pmt-panel">
+            <div class="ges-pmt-card">
+                <h3 class="ges-pmt-section-title"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i> ${esc(tr('memHeading'))}</h3>
+                <p class="ges-pmt-hint" style="margin:0;">${esc(tr('memHint'))}</p>
+                <div class="ges-pmt-chip-row" style="margin-top:0.25rem;">
+                    <span class="ges-pmt-pill ges-pmt-pill-ok" title="${esc(tr('memRoleLeadDesc'))}">${esc(tr('memRoleLead'))}</span>
+                    <span class="ges-pmt-pill" title="${esc(tr('memRoleMemberDesc'))}">${esc(tr('memRoleMember'))}</span>
+                    <span class="ges-pmt-pill ges-pmt-pill-info" title="${esc(tr('memRoleKbReaderDesc'))}">${esc(tr('memRoleKbReader'))}</span>
+                    <span class="ges-pmt-pill ges-pmt-pill-warn" title="${esc(tr('memRoleDocReaderDesc'))}">${esc(tr('memRoleDocReader'))}</span>
+                </div>
+            </div>
+
+            <form id="ges-pmt-mem-project-form" class="ges-pmt-toolbar">
+                <div class="ges-pmt-field">
+                    <label for="ges-pmt-mem-project">${esc(tr('memProjectLabel'))}</label>
+                    <input id="ges-pmt-mem-project" class="ges-pmt-input ges-pmt-mono" type="text"
+                        value="${esc(pid)}" placeholder="${esc(tr('memProjectPlaceholder'))}" autocomplete="off" />
+                </div>
+                <button type="submit" class="ges-pmt-btn ges-pmt-btn-sm">
+                    <i class="fa-solid fa-rotate" aria-hidden="true"></i> ${esc(tr('memLoadBtn'))}
+                </button>
+            </form>
+
+            <form id="ges-pmt-mem-grant-form" class="ges-pmt-card">
+                <h4 class="ges-pmt-section-title">${esc(tr('memGrantTitle'))}</h4>
+                <div class="ges-pmt-form-grid">
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-mem-username">${esc(tr('memUsernameLabel'))}</label>
+                        <input id="ges-pmt-mem-username" class="ges-pmt-input ges-pmt-mono" type="text"
+                            list="ges-pmt-mem-user-list" value="${esc(state.memberships.form.username)}"
+                            placeholder="${esc(tr('memUsernamePlaceholder'))}" autocomplete="off" required />
+                        <datalist id="ges-pmt-mem-user-list">${datalistOptions}</datalist>
+                    </div>
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-mem-role">${esc(tr('memRoleLabel'))}</label>
+                        <select id="ges-pmt-mem-role" class="ges-pmt-select">
+                            ${renderMembershipRoleOptionsHtml(state.memberships.form.membership_role || 'kb_reader', { allowLead: canGrantLead })}
+                        </select>
+                    </div>
+                </div>
+                <div class="ges-pmt-hint">${esc(tr('memRoleKbReaderDesc'))}</div>
+                <div class="ges-pmt-form-actions">
+                    <button type="submit" class="ges-pmt-btn ges-pmt-btn-primary ges-pmt-btn-sm" ${state.memberships.savingUser ? 'disabled' : ''}>
+                        <i class="fa-solid fa-user-plus" aria-hidden="true"></i> ${esc(tr('memGrantBtn'))}
+                    </button>
+                </div>
+            </form>
+
+            ${errorHtml(state.memberships.error)}
+            ${state.memberships.loading && items.length === 0 ? loadingHtml() : `
+                <div class="ges-pmt-table-wrap">
+                    <table class="ges-pmt-table">
+                        <thead>
+                            <tr>
+                                <th>${esc(tr('memColUser'))}</th>
+                                <th>${esc(tr('memColPreset'))}</th>
+                                <th>${esc(tr('memColRole'))}</th>
+                                <th>${esc(tr('memColGranted'))}</th>
+                                <th>${esc(tr('memColActions'))}</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rowsHtml}</tbody>
+                    </table>
+                </div>
+            `}
+        </div>
+    `;
+}
+
 function renderDirectoryPanelHtml() {
     const presetOptions = Array.from(new Set([
         ...(state.presets || []).map(p => p.role_preset).filter(Boolean),
@@ -2568,6 +2969,13 @@ function renderDirectoryPanelHtml() {
                     <td>
                         <div class="ges-pmt-mono">${esc(formatProjectValue(projects))}</div>
                         ${user.primary_project_id ? `<div class="ges-pmt-hint">${esc(tr('primary'))}: ${esc(user.primary_project_id)}</div>` : ''}
+                        ${user.project_memberships && typeof user.project_memberships === 'object' && Object.keys(user.project_memberships).length > 0 ? (() => {
+                            const entries = Object.entries(user.project_memberships);
+                            const badges = entries.map(([mpid, mrole]) => (
+                                `<span class="ges-pmt-pill ${esc(membershipRolePillClass(mrole))}" title="${esc(membershipRoleLabel(mrole))}">${esc(mpid)}: ${esc(String(mrole || 'member'))}</span>`
+                            )).join('');
+                            return `<div class="ges-pmt-chip-row" style="margin-top:0.25rem;" aria-label="${esc(tr('memColScopeLabel'))}">${badges}</div>`;
+                        })() : ''}
                         ${externalCount > 0 ? `<div class="ges-pmt-hint">+${esc(externalCount)} ${esc(tr('externalProjects'))}</div>` : ''}
                     </td>
                     <td>${renderQuotaCell(user)}</td>
@@ -3046,6 +3454,11 @@ function renderLivePanelHtml() {
 
 function renderMain() {
     if (!hostContainer) return;
+    if (state.membershipRestrictedRole) {
+        injectStyles();
+        hostContainer.innerHTML = renderMembershipRestrictedHtml();
+        return;
+    }
     if (state.forbidden) {
         injectStyles();
         hostContainer.innerHTML = renderForbiddenHtml();
@@ -3053,9 +3466,14 @@ function renderMain() {
     }
     injectStyles();
 
+    const leadOnly = isLeadOnlyActor(state.projectId);
     let bodyHtml = '';
+    if (leadOnly && state.activeTab !== 'memberships') {
+        state.activeTab = 'memberships';
+    }
     if (state.activeTab === 'presets') bodyHtml = renderPresetsPanelHtml();
     else if (state.activeTab === 'directory') bodyHtml = renderDirectoryPanelHtml();
+    else if (state.activeTab === 'memberships') bodyHtml = renderMembershipsPanelHtml();
     else if (state.activeTab === 'live') bodyHtml = renderLivePanelHtml();
     else bodyHtml = renderUsageAuditPanelHtml();
 
@@ -3081,6 +3499,7 @@ function renderMain() {
             </div>
 
             <div class="ges-pmt-subtabs" role="tablist" aria-label="${esc(tr('title'))}">
+                ${!leadOnly ? `
                 <button type="button" class="ges-pmt-subtab-btn ${state.activeTab === 'presets' ? 'is-active' : ''}"
                     data-ges-pmt-action="switch-tab" data-tab="presets" role="tab">
                     <i class="fa-solid fa-id-card-clip" aria-hidden="true"></i>
@@ -3092,7 +3511,14 @@ function renderMain() {
                     <i class="fa-solid fa-people-group" aria-hidden="true"></i>
                     ${esc(tr('tabDirectory'))}
                     <span class="ges-pmt-count-badge">${esc(state.users.length)}</span>
+                </button>` : ''}
+                <button type="button" class="ges-pmt-subtab-btn ${state.activeTab === 'memberships' ? 'is-active' : ''}"
+                    data-ges-pmt-action="switch-tab" data-tab="memberships" role="tab">
+                    <i class="fa-solid fa-share-nodes" aria-hidden="true"></i>
+                    ${esc(tr('tabMemberships'))}
+                    <span class="ges-pmt-count-badge">${esc(state.memberships.items.length)}</span>
                 </button>
+                ${!leadOnly ? `
                 <button type="button" class="ges-pmt-subtab-btn ${state.activeTab === 'usage-audit' ? 'is-active' : ''}"
                     data-ges-pmt-action="switch-tab" data-tab="usage-audit" role="tab">
                     <i class="fa-solid fa-chart-line" aria-hidden="true"></i>
@@ -3103,7 +3529,7 @@ function renderMain() {
                     <i class="fa-solid fa-tower-broadcast" aria-hidden="true"></i>
                     ${esc(tr('tabLive'))}
                     <span class="ges-pmt-count-badge">${esc(String(Number(state.live?.data?.summary?.total_active) || 0))}</span>
-                </button>
+                </button>` : ''}
             </div>
 
             ${bodyHtml}
@@ -5769,6 +6195,14 @@ function bindEvents(container) {
     container.dataset.gesPmtBound = 'true';
 
     container.addEventListener('change', (e) => {
+        if (e.target.matches?.('[data-ges-pmt-mem-role-select]')) {
+            const uname = e.target.getAttribute('data-username') || '';
+            const nextRole = String(e.target.value || 'kb_reader').trim().toLowerCase();
+            if (uname) {
+                void saveProjectMembership(uname, nextRole);
+            }
+            return;
+        }
         if (e.target.matches?.('[data-ges-pmt-live-refresh]')) {
             const ms = Number(e.target.value) || 0;
             state.live.refreshMs = [0, 2000, 5000].includes(ms) ? ms : 0;
@@ -5801,6 +6235,21 @@ function bindEvents(container) {
             e.preventDefault();
             readUsageAuditForm();
             await Promise.allSettled([loadUsage(), loadAudit()]);
+        } else if (e.target.id === 'ges-pmt-mem-project-form') {
+            e.preventDefault();
+            const pidInput = container.querySelector('#ges-pmt-mem-project');
+            const nextPid = pidInput ? String(pidInput.value || '').trim() : '';
+            state.memberships.projectId = nextPid;
+            await loadProjectMemberships(nextPid);
+        } else if (e.target.id === 'ges-pmt-mem-grant-form') {
+            e.preventDefault();
+            const userInput = container.querySelector('#ges-pmt-mem-username');
+            const roleSel = container.querySelector('#ges-pmt-mem-role');
+            const uname = userInput ? String(userInput.value || '').trim() : '';
+            const mrole = roleSel ? String(roleSel.value || 'kb_reader').trim().toLowerCase() : 'kb_reader';
+            state.memberships.form.username = uname;
+            state.memberships.form.membership_role = mrole;
+            await saveProjectMembership(uname, mrole);
         } else if (e.target.id === 'ges-pmt-live-form') {
             e.preventDefault();
             const projectInput = container.querySelector('#ges-pmt-live-project');
@@ -5828,6 +6277,8 @@ function bindEvents(container) {
             renderMain();
             if (tab === 'directory' && state.users.length === 0 && !state.loading.users) {
                 await loadUsers();
+            } else if (tab === 'memberships') {
+                await loadProjectMemberships(state.memberships.projectId || defaultProjectValue());
             } else if (tab === 'usage-audit') {
                 readUsageAuditForm();
                 if (state.usageProjectId) {
@@ -5836,6 +6287,11 @@ function bindEvents(container) {
             } else if (tab === 'live') {
                 syncLiveRefreshTimer();
                 await loadLiveSessions({ silent: true });
+            }
+        } else if (action === 'revoke-membership') {
+            const uname = btn.getAttribute('data-username') || '';
+            if (uname) {
+                await revokeProjectMembership(uname);
             }
         } else if (action === 'preset-card') {
             const preset = btn.getAttribute('data-preset') || 'developer';
@@ -5924,6 +6380,9 @@ async function onActivate(payload = {}) {
         state.presetsProjectId = validCtxProject;
         state.filters.projectId = validCtxProject;
         state.usageProjectId = validCtxProject;
+        state.memberships.projectId = validCtxProject;
+        state.memberships.items = [];
+        state.memberships.error = '';
         state.presets = [];
         state.legacyRoles = [];
         state.projectPolicy = null;
@@ -5940,12 +6399,29 @@ async function onActivate(payload = {}) {
         contextDirty = true;
     }
 
+    const activeMrole = getActiveMembershipRole(state.projectId);
+    if (activeMrole === 'kb_reader' || activeMrole === 'doc_reader') {
+        state.membershipRestrictedRole = activeMrole;
+        clearLiveRefreshTimer();
+        renderMain();
+        return;
+    }
+    state.membershipRestrictedRole = '';
+
     const searchParams = payload.searchParams
         || (typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams());
     const viewParam = searchParams.get('view') || searchParams.get('tab');
     if (viewParam === 'directory' || viewParam === 'users') state.activeTab = 'directory';
+    else if (viewParam === 'memberships' || viewParam === 'sharing' || viewParam === 'access') state.activeTab = 'memberships';
     else if (viewParam === 'usage' || viewParam === 'audit' || viewParam === 'usage-audit') state.activeTab = 'usage-audit';
     else if (viewParam === 'live' || viewParam === 'live-calls' || viewParam === 'calls') state.activeTab = 'live';
+
+    if (isLeadOnlyActor(state.projectId)) {
+        state.activeTab = 'memberships';
+        renderMain();
+        await loadProjectMemberships(state.memberships.projectId || defaultProjectValue());
+        return;
+    }
 
     if (state.forbidden) {
         clearLiveRefreshTimer();
@@ -5959,9 +6435,13 @@ async function onActivate(payload = {}) {
         contextDirty = false;
         await Promise.allSettled([loadPresets(), loadUsers()]);
         if (state.forbidden) return;
-        if (state.activeTab === 'usage-audit' && state.usageProjectId) {
+        if (state.activeTab === 'memberships') {
+            await loadProjectMemberships(state.memberships.projectId || defaultProjectValue());
+        } else if (state.activeTab === 'usage-audit' && state.usageProjectId) {
             await Promise.allSettled([loadUsage(), loadAudit()]);
         }
+    } else if (!shouldReload && state.activeTab === 'memberships') {
+        await loadProjectMemberships(state.memberships.projectId || defaultProjectValue());
     } else if (!shouldReload && state.activeTab === 'usage-audit' && state.usageProjectId && (!state.usage || !state.audit)) {
         await Promise.allSettled([loadUsage(), loadAudit()]);
     }
@@ -6012,6 +6492,9 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.presetsProjectId = validCtxProject;
     state.filters.projectId = validCtxProject;
     state.usageProjectId = validCtxProject;
+    state.memberships.projectId = validCtxProject;
+    state.memberships.items = [];
+    state.memberships.error = '';
     state.presets = [];
     state.legacyRoles = [];
     state.projectPolicy = null;
@@ -6023,15 +6506,32 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.live.projectId = validCtxProject;
     state.live.loadedAt = '';
     clearLiveRefreshTimer();
+    const nextMrole = getActiveMembershipRole(nextProj);
+    state.membershipRestrictedRole = (nextMrole === 'kb_reader' || nextMrole === 'doc_reader') ? nextMrole : '';
     contextDirty = true;
 
-    if (hostContainer && hostContainer.classList.contains('active') && !state.forbidden) {
-        contextDirty = false;
-        renderMain();
-        Promise.allSettled([loadPresets(), loadUsers()]);
-        if (state.activeTab === 'live') {
-            syncLiveRefreshTimer();
-            loadLiveSessions({ silent: true });
+    if (hostContainer && hostContainer.classList.contains('active')) {
+        if (state.membershipRestrictedRole) {
+            renderMain();
+            return;
+        }
+        if (isLeadOnlyActor(nextProj)) {
+            state.activeTab = 'memberships';
+            contextDirty = false;
+            renderMain();
+            loadProjectMemberships(validCtxProject);
+            return;
+        }
+        if (!state.forbidden) {
+            contextDirty = false;
+            renderMain();
+            Promise.allSettled([loadPresets(), loadUsers()]);
+            if (state.activeTab === 'memberships') {
+                loadProjectMemberships(validCtxProject);
+            } else if (state.activeTab === 'live') {
+                syncLiveRefreshTimer();
+                loadLiveSessions({ silent: true });
+            }
         }
     }
 });

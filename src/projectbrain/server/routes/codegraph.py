@@ -212,7 +212,18 @@ def _replace_codegraph_tables(
 
 
 @router.get("/projects")
-async def get_projects():
+async def get_projects(request: Request = None):
+    from . import auth
+    from ...gateway.project_memberships import build_effective_memberships_map
+
+    token = auth.extract_bearer_token(request) if request is not None else None
+    account = auth.get_authenticated_account(request) if request is not None else None
+    if token and account is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+    if account is None and auth._is_rest_auth_required():
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    caller_is_admin = auth.is_admin_account(account) if account is not None else None
+
     db.connect()
     try:
         rows = db.fetchall(
@@ -320,21 +331,53 @@ async def get_projects():
             )
             p["branches"] = branches_by_proj.get(proj_key, [])
 
+        if account is not None and caller_is_admin is False:
+            memberships_map = build_effective_memberships_map(account)
+            allowed_raw = str(account.get("allowed_projects") or "").strip()
+            is_wildcard = allowed_raw in ("", "*")
+            filtered_projects: List[Dict[str, Any]] = []
+            for p in projects:
+                proj_key, _ = parse_project_and_branch(p["id"], default_branch=eff_root)
+                if not auth.is_project_allowed(proj_key, account.get("allowed_projects")):
+                    continue
+                mem_role = memberships_map.get(proj_key) or memberships_map.get(p["id"])
+                if mem_role is None:
+                    if is_wildcard:
+                        mem_role = "member"
+                    else:
+                        continue
+                if str(mem_role).strip().lower() == "doc_reader":
+                    continue
+                p_out = dict(p)
+                p_out["project_path"] = None
+                filtered_projects.append(p_out)
+            projects = filtered_projects
+
         return {"projects": projects}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load projects: {str(e)}")
 
 
 @router.post("/projects")
-async def create_project(req: CreateProjectRequest):
+async def create_project(req: CreateProjectRequest, request: Request = None):
     import os
+    from .auth import _require_capability
+
     if os.getenv("PB_READ_ONLY", "false").lower() in ("true", "1", "yes") or os.getenv("OM_READ_ONLY", "false").lower() in ("true", "1", "yes"):
         raise HTTPException(status_code=403, detail="Operation not permitted: Server is running in Read-Only mode.")
+    eff_default_root = _effective_root_branch()
+    proj, branch = parse_project_and_branch(req.id, default_branch=eff_default_root)
+    _require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=proj,
+    )
     db.connect()
     ts = int(time.time())
     try:
-        eff_default_root = _effective_root_branch()
-        proj, branch = parse_project_and_branch(req.id, default_branch=eff_default_root)
         desc = req.description or f"Project {req.name}"
         proj_meta = tenant_manager.ensure_project_database(
             proj, name=req.name, description=desc
@@ -396,13 +439,21 @@ async def create_project(req: CreateProjectRequest):
 
 
 @router.delete("/projects/{project_id:path}")
-async def delete_project(project_id: str):
+async def delete_project(project_id: str, request: Request = None):
     import os
+    from .auth import _require_capability
+
     if os.getenv("PB_READ_ONLY", "false").lower() in ("true", "1", "yes") or os.getenv("OM_READ_ONLY", "false").lower() in ("true", "1", "yes"):
         raise HTTPException(status_code=403, detail="Operation not permitted: Server is running in Read-Only mode.")
 
     eff_default_root = _effective_root_branch()
     proj, branch = parse_project_and_branch(project_id, default_branch=eff_default_root)
+    _require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=proj,
+    )
     proj_root = eff_default_root
     try:
         row = tenant_manager._master_fetchone(
@@ -468,8 +519,104 @@ async def delete_project(project_id: str):
                 pass
         raise HTTPException(status_code=500, detail=f"Failed to delete project: {str(e)}")
 
+def _is_client_portal_account(account: Dict[str, Any]) -> bool:
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    caps = {str(c).strip() for c in (account.get("capabilities") or ())}
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    preset = str(account.get("role_preset") or "").strip().lower()
+    return "portal:only" in caps or persona == "client" or preset == "client"
+
+
+def _enforce_codegraph_read_access(
+    request: Optional[Request],
+    project_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Allow kb_reader/member/lead/admin on read-only CodeGraph routes; deny doc_reader with 403.
+
+    Preserves unauthenticated legacy test behavior when PB_REQUIRE_REST_AUTH=false
+    and no Authorization credential is presented.
+    """
+    if request is None:
+        return None
+    from ...gateway.project_memberships import resolve_membership_role
+    from .auth import (
+        _is_rest_auth_required,
+        _record_capability_denial,
+        get_authenticated_account,
+        is_admin_account,
+    )
+
+    account = get_authenticated_account(request)
+    if not account:
+        if _is_rest_auth_required():
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        return None
+    if is_admin_account(account):
+        return account
+    if _is_client_portal_account(account):
+        detail = "Permission denied: Client portal-only accounts cannot access CodeGraph."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason="client_portal_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    eff_raw = (
+        project_id
+        if (project_id and str(project_id).strip())
+        else (request.headers.get("X-PB-Project-Id") or "").strip()
+    )
+    if eff_raw:
+        base_proj, _ = parse_project_and_branch(eff_raw)
+        base_proj = base_proj.split("@", 1)[0].strip()
+        if "%" in base_proj:
+            allowed_str = (account.get("allowed_projects") or "*").strip() or "*"
+            if allowed_str != "*":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Permission denied: Wildcard project query is not allowed for project-scoped accounts.",
+                )
+            return account
+        m_role = resolve_membership_role(account, base_proj)
+        if m_role is None:
+            detail = f"Permission denied: Account is not authorized for project '{base_proj}'."
+            _record_capability_denial(
+                account,
+                request,
+                project_id=base_proj,
+                source_id=None,
+                reason="project_not_allowed",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+        if m_role == "doc_reader":
+            detail = "doc_reader_restricted: CodeGraph access is disabled for doc_reader membership"
+            _record_capability_denial(
+                account,
+                request,
+                project_id=base_proj,
+                source_id=None,
+                reason="doc_reader_restricted",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+    return account
+
+
 @router.get("/diff")
-async def diff_projects(base_project_id: str, target_project_id: str):
+async def diff_projects(
+    base_project_id: str,
+    target_project_id: str,
+    request: Request = None,
+):
+    _enforce_codegraph_read_access(request, base_project_id)
+    _enforce_codegraph_read_access(request, target_project_id)
     # Try GraphStore diff first
     try:
         from ...graphify_engine.store import get_graph_store
@@ -574,7 +721,11 @@ async def diff_projects(base_project_id: str, target_project_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to diff projects: {str(e)}")
 
 @router.get("/status")
-async def get_codegraph_status(project_id: Optional[str] = None):
+async def get_codegraph_status(
+    project_id: Optional[str] = None,
+    request: Request = None,
+):
+    _enforce_codegraph_read_access(request, project_id)
     if project_id:
         proj_id, branch = parse_project_and_branch(project_id)
         # Try GraphStore first
@@ -664,8 +815,10 @@ async def get_codegraph_data(
     project_id: Optional[str] = None,
     query: Optional[str] = None,
     kinds: Optional[str] = None,
-    limit: int = Query(default=300, le=1000)
+    limit: int = Query(default=300, le=1000),
+    request: Request = None,
 ):
+    _enforce_codegraph_read_access(request, project_id)
     if project_id:
         proj_id, branch = parse_project_and_branch(project_id)
         # Try GraphStore first
@@ -880,8 +1033,17 @@ async def get_codegraph_data(
 @router.post("/sync")
 async def sync_codegraph_data(req: SyncRequest, request: Request = None):
     import os
+    from .auth import _require_capability
+
     if os.getenv("PB_READ_ONLY", "false").lower() in ("true", "1", "yes") or os.getenv("OM_READ_ONLY", "false").lower() in ("true", "1", "yes"):
         raise HTTPException(status_code=403, detail="Operation not permitted: Server is running in Read-Only mode.")
+    proj, branch = parse_project_and_branch(req.project_id, default_branch=_effective_root_branch())
+    _require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=proj,
+    )
     if not req.nodes:
         raise HTTPException(
             status_code=400,
@@ -896,7 +1058,6 @@ async def sync_codegraph_data(req: SyncRequest, request: Request = None):
 
     
     try:
-        proj, branch = parse_project_and_branch(req.project_id, default_branch=_effective_root_branch())
         proj_meta = _replace_codegraph_tables(
             project_id_key=req.project_id,
             proj=proj,
@@ -990,8 +1151,17 @@ async def upload_codegraph_db(
     request: Request = None
 ):
     import os
+    from .auth import _require_capability
+
     if os.getenv("PB_READ_ONLY", "false").lower() in ("true", "1", "yes") or os.getenv("OM_READ_ONLY", "false").lower() in ("true", "1", "yes"):
         raise HTTPException(status_code=403, detail="Operation not permitted: Server is running in Read-Only mode.")
+    proj_auth, _branch_auth = parse_project_and_branch(project_id, default_branch=_effective_root_branch())
+    _require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=proj_auth,
+    )
     import tempfile
     import os
     import shutil

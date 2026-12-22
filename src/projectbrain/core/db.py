@@ -71,6 +71,9 @@ _MASTER_ONLY_TABLES = (
     "workflow_audit_logs",
     "workflow_enrollment_tokens",
     "workflow_session_secrets",
+    "project_memberships",
+    "project_doc_build_targets",
+    "doc_build_jobs",
 )
 
 _PROJECT_ROOT_TABLES = (
@@ -540,6 +543,7 @@ class DB:
         )
         tenant_manager._ensure_doc_v2_columns_on_conn(c, self.is_postgres)
         tenant_manager._ensure_v2_project_root_tables_on_conn(c, self.is_postgres)
+        tenant_manager._ensure_workspace_and_build_columns_on_conn(c, self.is_postgres)
 
     def init_schema(self):
         self.run_migrations()

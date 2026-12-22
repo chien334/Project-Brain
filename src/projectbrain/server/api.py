@@ -15,9 +15,14 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from ..core.config import env
+from ..gateway.project_memberships import (
+    build_effective_memberships_map,
+    resolve_effective_mcp_tools_for_project,
+    resolve_membership_role,
+)
 from ..gateway.proxy import retention_purge_loop
 from ..gateway.schema import ensure_gateway_schema
 from ..gateway.upstream_pool import registry as upstream_registry
@@ -26,7 +31,7 @@ from ..graphify_engine.mistake_consolidator import (
     mistake_consolidation_loop,
 )
 from ..workflows.artifacts import purge_expired_artifacts
-from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
+from .routes import memory, health, sources, doc_build, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
 from .routes.auth import (
     get_current_request_auth_context,
     request_allowed_projects_ctx,
@@ -159,6 +164,7 @@ _PROJECT_SCOPED_PREFIXES = (
     "/memory",
     "/codegraph",
     "/graphify",
+    "/master",
     "/kb",
     "/sources",
     "/dms",
@@ -171,6 +177,30 @@ _PROJECT_SCOPED_PREFIXES = (
     "/client-kit/reports",
     "/workflows",
 )
+
+_MCP_PROJECT_ARG_KEYS: Tuple[str, ...] = (
+    "project_id",
+    "user_id",
+    "base_project_id",
+    "target_project_id",
+    "source_project_id",
+)
+
+_REST_PATH_PROJECT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/codegraph/projects/(.+)$"),
+    re.compile(r"^/master/projects/([^/]+)/branches(?:/.*)?$"),
+    re.compile(r"^/master/projects/([^/]+)(?:/.*)?$"),
+)
+
+
+def _extract_rest_path_project_id(normalized_path: str) -> Optional[str]:
+    for pat in _REST_PATH_PROJECT_PATTERNS:
+        m = pat.match(normalized_path)
+        if m:
+            raw = unquote(m.group(1)).strip()
+            if raw:
+                return raw
+    return None
 
 _CLIENT_ALLOWED_GET_EXACT = frozenset(
     {
@@ -758,6 +788,13 @@ class _McpAsgiMiddleware:
             allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
             auth_method = account.get("auth_method") or "none"
             has_default_token = bool(account.get("has_default_token"))
+            effective_memberships = build_effective_memberships_map(account)
+
+            def _is_mcp_proj_permitted(candidate_proj: str) -> bool:
+                if auth.is_project_allowed(candidate_proj, allowed_projects_str):
+                    return True
+                base_cand = candidate_proj.split(":", 1)[0].split("@", 1)[0].strip()
+                return bool(base_cand and base_cand in effective_memberships)
 
             # Block portal:only (client) accounts from MCP transports unless admin.
             if role != "admin" and ("portal:only" in capabilities or primary_persona == "client"):
@@ -767,18 +804,30 @@ class _McpAsgiMiddleware:
                 )
                 return
 
-            if allowed_projects_str == "__none__":
+            if allowed_projects_str == "__none__" and not effective_memberships:
                 await reject_403(
                     "Permission denied: Account has no allowed projects ('__none__').",
                     code=-32003,
                 )
                 return
 
-            if req_project_id and not auth.is_project_allowed(req_project_id, allowed_projects_str):
+            if req_project_id and not _is_mcp_proj_permitted(req_project_id):
                 await reject_403(
                     f"Permission denied: Account is not authorized for project '{req_project_id}'."
                 )
                 return
+
+            filter_role = role
+            filter_allowed_tools_str = allowed_tools_str
+            if req_project_id and role != "admin":
+                req_m_role = resolve_membership_role(account, req_project_id)
+                if req_m_role in ("kb_reader", "doc_reader"):
+                    filter_role = "reader"
+                    eff_req_tools = resolve_effective_mcp_tools_for_project(account, req_project_id)
+                    if eff_req_tools:
+                        filter_allowed_tools_str = ",".join(sorted(eff_req_tools))
+                    else:
+                        filter_allowed_tools_str = "__none__"
 
             if method == "POST":
                 rpc_items: List[Dict[str, Any]] = []
@@ -797,28 +846,102 @@ class _McpAsgiMiddleware:
                         params = {}
                     tool_name = params.get("name", "") or ""
                     tool_args = params.get("arguments")
+                    short_tool_name = tool_name.split("-", 1)[1] if "-" in tool_name else tool_name
 
-                    arg_proj: Optional[str] = None
+                    referenced_projects: List[str] = []
                     if isinstance(tool_args, dict):
-                        raw_arg_proj = tool_args.get("project_id") or tool_args.get("user_id")
-                        if isinstance(raw_arg_proj, str) and raw_arg_proj.strip():
-                            arg_proj = raw_arg_proj.strip()
-                            if not auth.is_project_allowed(arg_proj, allowed_projects_str):
+                        for p_key in _MCP_PROJECT_ARG_KEYS:
+                            raw_val = tool_args.get(p_key)
+                            if raw_val is None:
+                                continue
+                            if not isinstance(raw_val, str):
                                 await reject_403(
-                                    f"Permission denied: Account is not authorized for project '{arg_proj}'.",
+                                    f"Permission denied: Invalid non-string project argument '{p_key}'.",
+                                    code=-32003,
                                     err_id=item_id,
                                 )
                                 return
+                            cleaned_val = raw_val.strip()
+                            if not cleaned_val:
+                                continue
+                            if "::" in cleaned_val:
+                                cleaned_val = cleaned_val.split("::", 1)[0].strip()
+                            if cleaned_val and cleaned_val not in referenced_projects:
+                                referenced_projects.append(cleaned_val)
 
-                    if allowed_projects_str != "*" and not (arg_proj or req_project_id):
+                    if req_project_id:
+                        req_cleaned = req_project_id.strip()
+                        if "::" in req_cleaned:
+                            req_cleaned = req_cleaned.split("::", 1)[0].strip()
+                        if req_cleaned and req_cleaned not in referenced_projects:
+                            referenced_projects.append(req_cleaned)
+
+                    for cand_proj in referenced_projects:
+                        if not _is_mcp_proj_permitted(cand_proj):
+                            await reject_403(
+                                f"Permission denied: Account is not authorized for project '{cand_proj}'.",
+                                code=-32003,
+                                err_id=item_id,
+                            )
+                            return
+
+                    if allowed_projects_str != "*" and not referenced_projects:
                         await reject_403(
                             "Permission denied: Explicit project_id is required for project-scoped accounts.",
+                            code=-32003,
                             err_id=item_id,
                         )
                         return
 
+                    if role != "admin":
+                        if referenced_projects:
+                            for cand_proj in referenced_projects:
+                                m_role = resolve_membership_role(account, cand_proj)
+                                if m_role is None:
+                                    await reject_403(
+                                        f"Permission denied: Account is not authorized for project '{cand_proj}'.",
+                                        code=-32003,
+                                        err_id=item_id,
+                                    )
+                                    return
+                                if m_role in ("kb_reader", "doc_reader"):
+                                    eff_mcp_tools = resolve_effective_mcp_tools_for_project(account, cand_proj)
+                                    if (
+                                        eff_mcp_tools is None
+                                        or (
+                                            tool_name not in eff_mcp_tools
+                                            and short_tool_name not in eff_mcp_tools
+                                        )
+                                        or _is_write_tool(tool_name)
+                                        or _is_admin_tool(tool_name)
+                                    ):
+                                        await reject_403(
+                                            f"Permission denied ({m_role}_restricted): Membership '{m_role}' on project '{cand_proj}' cannot execute tool '{tool_name}'.",
+                                            code=-32003,
+                                            err_id=item_id,
+                                        )
+                                        return
+                        elif effective_memberships:
+                            for mem_pid, mem_role in effective_memberships.items():
+                                if mem_role in ("kb_reader", "doc_reader"):
+                                    eff_mcp_tools = resolve_effective_mcp_tools_for_project(account, mem_pid)
+                                    if (
+                                        eff_mcp_tools is None
+                                        or (
+                                            tool_name not in eff_mcp_tools
+                                            and short_tool_name not in eff_mcp_tools
+                                        )
+                                        or _is_write_tool(tool_name)
+                                        or _is_admin_tool(tool_name)
+                                    ):
+                                        await reject_403(
+                                            f"Permission denied ({mem_role}_restricted): Account holds restricted membership '{mem_role}' on project '{mem_pid}'; explicit permitted project_id is required to execute tool '{tool_name}'.",
+                                            code=-32003,
+                                            err_id=item_id,
+                                        )
+                                        return
+
                     if allowed_list is not None:
-                        short_tool_name = tool_name.split("-", 1)[1] if "-" in tool_name else tool_name
                         if tool_name not in allowed_list and short_tool_name not in allowed_list:
                             await reject_403(
                                 f"Permission denied: Your account is not authorized to call tool '{tool_name}'.",
@@ -889,7 +1012,7 @@ class _McpAsgiMiddleware:
                 "root_path": mcp_root_path,
             }
 
-            need_tool_filter = (role != "admin") or (allowed_tools_str != "*")
+            need_tool_filter = (filter_role != "admin") or (filter_allowed_tools_str != "*")
             inject_sse_token = (not is_http_transport) and (method == "GET")
             sse_filter: Optional[SSEFilter] = None
             is_sse_response = False
@@ -918,8 +1041,8 @@ class _McpAsgiMiddleware:
                             )
                         if logged_status == 200 and (inject_sse_token or need_tool_filter):
                             sse_filter = SSEFilter(
-                                role,
-                                allowed_tools_str,
+                                filter_role,
+                                filter_allowed_tools_str,
                                 inject_token=token if inject_sse_token else None,
                                 inject_project_id=req_project_id if inject_sse_token else None,
                             )
@@ -960,7 +1083,7 @@ class _McpAsgiMiddleware:
                             try:
                                 text = raw_body.decode("utf-8")
                                 filtered_json = _filter_jsonrpc_tools_payload(
-                                    text, role, allowed_tools_str
+                                    text, filter_role, filter_allowed_tools_str
                                 )
                                 if filtered_json is not None:
                                     raw_body = filtered_json.encode("utf-8")
@@ -1123,6 +1246,15 @@ def create_app() -> FastAPI:
                 logger.info(f"Recovered {recovered_jobs} stale graph build job(s) on startup.")
         except Exception as exc:
             logger.info(f"Skipped stale graph build job recovery on startup: {exc}")
+
+        try:
+            from ..graphify_engine.doc_build_runner import get_doc_build_runner
+
+            recovered_doc_jobs = get_doc_build_runner().recover_stale_doc_build_jobs()
+            if recovered_doc_jobs:
+                logger.info(f"Recovered {recovered_doc_jobs} stale document build job(s) on startup.")
+        except Exception as exc:
+            logger.info(f"Skipped stale document build job recovery on startup: {exc}")
 
         try:
             from ..workflows.dag_engine import get_workflow_engine
@@ -1297,6 +1429,10 @@ def create_app() -> FastAPI:
                     and normalized_path.endswith("/stream")
                 )
                 or (
+                    normalized_path.startswith("/sources/doc-build/jobs/")
+                    and normalized_path.endswith("/stream")
+                )
+                or (
                     normalized_path.startswith("/workflows/runs/")
                     and normalized_path.endswith("/stream")
                 )
@@ -1335,7 +1471,7 @@ def create_app() -> FastAPI:
 
         # Helper to parse small JSON body once (Starlette caches request._body).
         async def _read_json_payload() -> Optional[Dict[str, Any]]:
-            if method not in ("POST", "PUT", "PATCH"):
+            if method not in ("POST", "PUT", "PATCH", "DELETE"):
                 return None
             ctype = (request.headers.get("content-type") or "").lower()
             if "application/json" not in ctype:
@@ -1460,30 +1596,88 @@ def create_app() -> FastAPI:
                     status_code=403,
                     content={"detail": "Permission denied: Account has no allowed projects ('__none__')."},
                 )
-            req_project_id = (
-                request.query_params.get("project_id")
-                or request.query_params.get("user_id")
-                or (request.headers.get("X-PB-Project-Id") or "").strip()
-                or None
-            )
-            if not req_project_id and method in ("POST", "PUT", "PATCH"):
+
+        if not is_self_service_auth_route:
+            req_project_ids: List[str] = []
+
+            def _add_req_project(raw_val: Any) -> None:
+                if not isinstance(raw_val, str):
+                    return
+                cleaned = raw_val.strip()
+                if not cleaned:
+                    return
+                if "::" in cleaned:
+                    cleaned = cleaned.split("::", 1)[0].strip()
+                if cleaned and cleaned not in req_project_ids:
+                    req_project_ids.append(cleaned)
+
+            _add_req_project(request.query_params.get("project_id"))
+            _add_req_project(request.query_params.get("user_id"))
+            _add_req_project(request.headers.get("X-PB-Project-Id"))
+            _add_req_project(_extract_rest_path_project_id(normalized_path))
+
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
                 if json_payload is None:
                     json_payload = await _read_json_payload()
                 if isinstance(json_payload, dict):
-                    body_proj = json_payload.get("project_id") or json_payload.get("user_id")
-                    if isinstance(body_proj, str) and body_proj.strip():
-                        req_project_id = body_proj.strip()
+                    _add_req_project(json_payload.get("project_id"))
+                    _add_req_project(json_payload.get("user_id"))
 
-            if req_project_id and not auth.is_project_allowed(req_project_id, allowed_projects_str):
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": f"Permission denied: Account is not authorized for project '{req_project_id}'."},
+            for cand_proj in req_project_ids:
+                if allowed_projects_str != "*" and not auth.is_project_allowed(
+                    cand_proj, allowed_projects_str
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": f"Permission denied: Account is not authorized for project '{cand_proj}'."},
+                    )
+
+            if role != "admin" and req_project_ids and method in ("POST", "PUT", "PATCH", "DELETE"):
+                is_self_service_scope = (
+                    (method == "POST" and _is_client_allowed_scope_post(normalized_path))
+                    or (method in ("PATCH", "DELETE") and _is_client_allowed_scope_mutation(normalized_path))
                 )
-            is_project_scoped_path = any(
-                normalized_path == p or path.startswith(p + "/")
-                for p in _PROJECT_SCOPED_PREFIXES
+                is_read_only_post = (
+                    method == "POST"
+                    and normalized_path in _READ_ONLY_POST_ROUTES
+                    and normalized_path != "/master/hub/discover"
+                )
+                if not is_self_service_scope and not is_read_only_post:
+                    for cand_proj in req_project_ids:
+                        m_role = resolve_membership_role(account, cand_proj)
+                        if m_role is None:
+                            return JSONResponse(
+                                status_code=403,
+                                content={"detail": f"Permission denied: Account is not authorized for project '{cand_proj}'."},
+                            )
+                        if m_role in ("kb_reader", "doc_reader"):
+                            return JSONResponse(
+                                status_code=403,
+                                content={
+                                    "detail": (
+                                        f"Permission denied ({m_role}_restricted): Membership '{m_role}' "
+                                        f"on project '{cand_proj}' cannot perform mutating operations."
+                                    )
+                                },
+                            )
+
+            is_project_scoped_path = (
+                any(
+                    normalized_path == p or path.startswith(p + "/")
+                    for p in _PROJECT_SCOPED_PREFIXES
+                )
+                and not (
+                    method == "GET"
+                    and normalized_path in ("/master/topology", "/master/projects")
+                )
             )
-            if not req_project_id and is_project_scoped_path and has_portal_only and method in ("POST", "PATCH", "DELETE"):
+            if (
+                allowed_projects_str != "*"
+                and not req_project_ids
+                and is_project_scoped_path
+                and has_portal_only
+                and method in ("POST", "PATCH", "DELETE")
+            ):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Permission denied: Explicit project_id is required for project-scoped accounts."},
@@ -1558,6 +1752,7 @@ def create_app() -> FastAPI:
     app.include_router(codegraph.router, prefix="/codegraph", tags=["codegraph"])
     app.include_router(auth.router, prefix="/auth", tags=["auth"])
     app.include_router(project_sources.router)
+    app.include_router(doc_build.router)
     app.include_router(sources.router)
     app.include_router(graphify.router)
     app.include_router(master_topology.router)

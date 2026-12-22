@@ -157,6 +157,64 @@ const TRAINEE_ALLOWED_IDS = new Set([
     'btnTabProfile'
 ]);
 
+const KB_READER_ALLOWED_IDS = new Set([
+    'btnTabCopilot',
+    'btnTabDocHub',
+    'btnTabCodeGraph',
+    'btnTabProfile'
+]);
+
+const DOC_READER_ALLOWED_IDS = new Set([
+    'btnTabCopilot',
+    'btnTabDocHub',
+    'btnTabProfile'
+]);
+
+const VALID_MEMBERSHIP_ROLES = new Set(['lead', 'member', 'kb_reader', 'doc_reader']);
+
+const PROJECT_MEMBERSHIP_META = {
+    admin: {
+        vi: 'Admin',
+        en: 'Admin',
+        descVi: 'Toàn quyền quản trị hệ thống',
+        descEn: 'Full system administrator',
+        badgeClass: 'is-admin',
+        icon: 'fa-user-shield'
+    },
+    lead: {
+        vi: 'Trưởng dự án (Lead)',
+        en: 'Lead',
+        descVi: 'Quản lý dự án con: Docs, Graph & Phân quyền dự án',
+        descEn: 'Project lead: Docs, Graph & Project memberships',
+        badgeClass: 'is-lead',
+        icon: 'fa-shield-halved'
+    },
+    member: {
+        vi: 'Thành viên',
+        en: 'Member',
+        descVi: 'Quyền tiêu chuẩn theo vai trò trên dự án này',
+        descEn: 'Standard role capabilities on this project',
+        badgeClass: 'is-member',
+        icon: 'fa-user-check'
+    },
+    kb_reader: {
+        vi: 'Chỉ đọc KB (Docs + Graph)',
+        en: 'KB Reader',
+        descVi: 'Chỉ đọc Tài liệu, Graph Explorer và Copilot trên dự án này',
+        descEn: 'Read-only Docs, Graph Explorer & Copilot on this project',
+        badgeClass: 'is-kb-reader',
+        icon: 'fa-book-open'
+    },
+    doc_reader: {
+        vi: 'Chỉ đọc Tài liệu',
+        en: 'Doc Reader',
+        descVi: 'Chỉ đọc Tài liệu và Copilot (Docs-only) trên dự án này',
+        descEn: 'Read-only Docs & Docs-only Copilot on this project',
+        badgeClass: 'is-doc-reader',
+        icon: 'fa-file-lines'
+    }
+};
+
 /**
  * Specialized/infrequent tools placed inside the collapsed `#gesMoreNavList` disclosure.
  * Exact order matches spec §3.2.
@@ -341,7 +399,150 @@ export function enforcePortalRouteGuard(routePath) {
     return '/app/portal';
 }
 
-function canShowNavLink(linkId, account, effectiveRole) {
+function normalizeBaseProjectId(rawProjectId) {
+    const cleaned = String(rawProjectId || '').trim();
+    if (!cleaned || cleaned === '*' || cleaned === '__none__') return '';
+    const beforeBranch = cleaned.split(':')[0].trim();
+    return beforeBranch.split('@')[0].trim();
+}
+
+export function resolveActiveProjectId(projectIdInput = '') {
+    const explicit = normalizeBaseProjectId(projectIdInput);
+    if (explicit) return explicit;
+    try {
+        const ctx = PBWorkbench.getContext();
+        const fromCtx = normalizeBaseProjectId(ctx?.projectId);
+        if (fromCtx) return fromCtx;
+    } catch (_) {
+        // Ignore bridge timing issues
+    }
+    if (typeof document !== 'undefined') {
+        const sel = document.getElementById('currentProject');
+        const fromSel = normalizeBaseProjectId(sel?.value);
+        if (fromSel) return fromSel;
+    }
+    try {
+        if (typeof localStorage !== 'undefined') {
+            return normalizeBaseProjectId(localStorage.getItem('activeProject'));
+        }
+    } catch (_) {
+        // Ignore storage errors
+    }
+    return '';
+}
+
+function parseAllowedProjectsList(rawAllowed) {
+    if (Array.isArray(rawAllowed)) {
+        return rawAllowed.map(v => String(v || '').trim()).filter(Boolean);
+    }
+    const str = String(rawAllowed || '').trim();
+    if (!str) return ['*'];
+    return str.split(',').map(v => v.trim()).filter(Boolean);
+}
+
+/**
+ * Resolve effective project membership role for `(account, projectId)`:
+ * `'admin' | 'lead' | 'member' | 'kb_reader' | 'doc_reader' | ''`.
+ * Falls back to `'member'` for legacy `allowed_projects` entries without explicit rows.
+ */
+export function getEffectiveProjectMembershipRole(accountInput = null, projectIdInput = '') {
+    const account = accountInput ?? PBWorkbench.getAccount();
+    if (!account || typeof account !== 'object') return '';
+
+    const baseRole = String(account.role || '').trim().toLowerCase();
+    const caps = Array.isArray(account.capabilities) ? account.capabilities : [];
+    if (baseRole === 'admin' || caps.includes('*')) {
+        return 'admin';
+    }
+
+    const baseProj = resolveActiveProjectId(projectIdInput);
+    const memberships = account.project_memberships;
+    if (memberships && typeof memberships === 'object' && baseProj) {
+        if (Object.prototype.hasOwnProperty.call(memberships, baseProj)) {
+            const direct = String(memberships[baseProj] || '').trim().toLowerCase();
+            if (VALID_MEMBERSHIP_ROLES.has(direct)) return direct;
+        }
+        const targetLower = baseProj.toLowerCase();
+        for (const [k, v] of Object.entries(memberships)) {
+            if (String(k || '').trim().toLowerCase() === targetLower) {
+                const matched = String(v || '').trim().toLowerCase();
+                if (VALID_MEMBERSHIP_ROLES.has(matched)) return matched;
+            }
+        }
+    }
+
+    const allowedList = parseAllowedProjectsList(account.allowed_projects);
+    if (allowedList.includes('__none__')) return '';
+    if (allowedList.includes('*')) return 'member';
+    if (baseProj && allowedList.some(p => normalizeBaseProjectId(p).toLowerCase() === baseProj.toLowerCase())) {
+        return 'member';
+    }
+    return '';
+}
+
+export function getMembershipBadgeMeta(membershipRole) {
+    const key = String(membershipRole || '').trim().toLowerCase();
+    const meta = PROJECT_MEMBERSHIP_META[key];
+    if (!meta) return null;
+    const isEn = getUiLang() === 'en';
+    return {
+        role: key,
+        label: isEn ? meta.en : meta.vi,
+        description: isEn ? meta.descEn : meta.descVi,
+        badgeClass: meta.badgeClass,
+        icon: meta.icon
+    };
+}
+
+function updateProjectMembershipBadge(account, membershipRole, activeProjectId) {
+    if (typeof document !== 'undefined' && document.documentElement) {
+        if (account && membershipRole) {
+            document.documentElement.setAttribute('data-pb-membership', membershipRole);
+        } else {
+            document.documentElement.removeAttribute('data-pb-membership');
+        }
+    }
+
+    const badgeEl = document.getElementById('gesProjectMembershipBadge');
+    if (!badgeEl) return;
+
+    if (!account || !activeProjectId || !membershipRole || membershipRole === 'admin') {
+        badgeEl.hidden = true;
+        badgeEl.textContent = '';
+        badgeEl.className = 'ges-membership-badge';
+        return;
+    }
+
+    const hasExplicitMemberships = Boolean(
+        account.project_memberships &&
+        typeof account.project_memberships === 'object' &&
+        Object.keys(account.project_memberships).length > 0
+    );
+    const shouldShow = (
+        membershipRole === 'kb_reader' ||
+        membershipRole === 'doc_reader' ||
+        membershipRole === 'lead' ||
+        hasExplicitMemberships
+    );
+    if (!shouldShow) {
+        badgeEl.hidden = true;
+        badgeEl.textContent = '';
+        badgeEl.className = 'ges-membership-badge';
+        return;
+    }
+
+    const meta = getMembershipBadgeMeta(membershipRole);
+    if (!meta) {
+        badgeEl.hidden = true;
+        return;
+    }
+    badgeEl.hidden = false;
+    badgeEl.className = `ges-membership-badge ${meta.badgeClass}`;
+    badgeEl.setAttribute('title', meta.description);
+    badgeEl.innerHTML = `<i class="fa-solid ${PBWorkbench.escapeHTML(meta.icon)}" aria-hidden="true"></i><span>${PBWorkbench.escapeHTML(meta.label)}</span>`;
+}
+
+function canShowNavLink(linkId, account, effectiveRole, membershipRole = '') {
     const isPortalOnly = PBWorkbench.isPortalOnly() || effectiveRole === 'client';
     if (isPortalOnly) {
         return linkId === 'btnTabClientPortal';
@@ -352,6 +553,16 @@ function canShowNavLink(linkId, account, effectiveRole) {
     const isAuditor = effectiveRole === 'auditor';
     const isTrainee = effectiveRole === 'trainee';
     const caps = Array.isArray(account?.capabilities) ? account.capabilities : [];
+
+    // Strict per-project read-only membership clamping (INV-MEM-02)
+    if (!isAdmin) {
+        if (membershipRole === 'doc_reader') {
+            return DOC_READER_ALLOWED_IDS.has(linkId);
+        }
+        if (membershipRole === 'kb_reader') {
+            return KB_READER_ALLOWED_IDS.has(linkId);
+        }
+    }
 
     // Strict allow-lists for specialized restricted roles (INV-CLEAN-03)
     if (isAuditor) {
@@ -377,7 +588,12 @@ function canShowNavLink(linkId, account, effectiveRole) {
     }
 
     if (linkId === 'btnTabPmTeam') {
-        return isEffectiveAdmin || PBWorkbench.hasCapability('iam:manage_team') || (isAdmin && effectiveRole === 'pm');
+        return (
+            isEffectiveAdmin ||
+            PBWorkbench.hasCapability('iam:manage_team') ||
+            membershipRole === 'lead' ||
+            (isAdmin && effectiveRole === 'pm')
+        );
     }
 
     if (linkId === 'btnTabAuditConsole') {
@@ -578,12 +794,17 @@ export function applyPersonaNavVisibility(accountInput = null) {
     const account = accountInput ?? PBWorkbench.getAccount();
     const isPortalOnly = PBWorkbench.isPortalOnly();
     const effectiveRole = resolveEffectiveRole(account);
+    const activeProjectId = resolveActiveProjectId();
+    const membershipRole = getEffectiveProjectMembershipRole(account, activeProjectId);
+    const isReadOnlyMember = !isPortalOnly && (membershipRole === 'kb_reader' || membershipRole === 'doc_reader');
+    const isDocReaderMember = !isPortalOnly && membershipRole === 'doc_reader';
     const lang = getUiLang();
 
     bindMoreNavToggleOnce();
     updateLocalizedShellChrome();
     updateQuickConnectAction(effectiveRole);
     renderAdminPreviewBanner(account, effectiveRole);
+    updateProjectMembershipBadge(account, membershipRole, activeProjectId);
 
     const roleBadgeEl = document.getElementById('userProfileRole');
     const avatarMenuRoleEl = document.getElementById('gesAvatarRoleBadge');
@@ -626,7 +847,7 @@ export function applyPersonaNavVisibility(accountInput = null) {
 
         const placedIds = new Set();
         const isClient = isPortalOnly || effectiveRole === 'client';
-        const hideSecondaryDrawer = isClient || effectiveRole === 'trainee' || effectiveRole === 'auditor';
+        const hideSecondaryDrawer = isClient || effectiveRole === 'trainee' || effectiveRole === 'auditor' || isReadOnlyMember;
 
         // 1. Client (portal:only) sees standalone Client Portal link in core; zero secondary drawer
         if (isClient) {
@@ -645,7 +866,7 @@ export function applyPersonaNavVisibility(accountInput = null) {
                 section.items.forEach(item => {
                     const el = linkById.get(item.id);
                     if (!el) return;
-                    if (!canShowNavLink(item.id, account, effectiveRole)) {
+                    if (!canShowNavLink(item.id, account, effectiveRole, membershipRole)) {
                         return;
                     }
                     el.hidden = false;
@@ -684,7 +905,7 @@ export function applyPersonaNavVisibility(accountInput = null) {
                 if (placedIds.has(item.id)) return;
                 const el = linkById.get(item.id);
                 if (!el) return;
-                if (!canShowNavLink(item.id, account, effectiveRole)) {
+                if (!canShowNavLink(item.id, account, effectiveRole, membershipRole)) {
                     return;
                 }
                 el.hidden = false;
@@ -746,6 +967,29 @@ export function applyPersonaNavVisibility(accountInput = null) {
         const ctxBar = document.getElementById('gesContextBar');
         if (ctxBar) ctxBar.hidden = true;
     }
+
+    // Hide write/project-creation and non-doc context controls for read-only memberships
+    const btnAddProjEl = document.getElementById('btnAddProject');
+    if (btnAddProjEl && !isPortalOnly) {
+        if (isReadOnlyMember) {
+            btnAddProjEl.hidden = true;
+            btnAddProjEl.dataset.hiddenByMembership = 'true';
+        } else if (btnAddProjEl.dataset.hiddenByMembership === 'true') {
+            btnAddProjEl.hidden = false;
+            delete btnAddProjEl.dataset.hiddenByMembership;
+        }
+    }
+    ['sourceSelectorContainer', 'branchSelectorContainer'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el || isPortalOnly) return;
+        if (isDocReaderMember) {
+            el.hidden = true;
+            el.dataset.hiddenByMembership = 'true';
+        } else if (el.dataset.hiddenByMembership === 'true') {
+            el.hidden = false;
+            delete el.dataset.hiddenByMembership;
+        }
+    });
 
     // If portal:only user is currently on a non-portal route, immediately redirect to /app/portal
     if (isPortalOnly && account) {
@@ -1106,7 +1350,9 @@ export function initPersonaNav() {
     });
 
     PBWorkbench.subscribeContext(() => {
-        if (PBWorkbench.getAccount()) {
+        const account = PBWorkbench.getAccount();
+        if (account) {
+            applyPersonaNavVisibility(account);
             fetchNotificationsFeed();
         }
     });
@@ -1120,6 +1366,26 @@ export function initPersonaNav() {
             applyPersonaNavVisibility(account);
             updateNotificationUI(lastNotifications);
         });
+    }
+
+    if (typeof window !== 'undefined') {
+        window.PBPersonaNav = {
+            initPersonaNav,
+            syncPersonaNav,
+            applyPersonaNavVisibility,
+            enforcePortalRouteGuard,
+            fetchNotificationsFeed,
+            resolveEffectiveRole,
+            getPersonaDefaultRoute,
+            getPersonaLabel,
+            resolveActiveProjectId,
+            getEffectiveProjectMembershipRole,
+            getMembershipBadgeMeta,
+            expandMoreNavIfContainsActive
+        };
+        window.getEffectiveProjectMembershipRole = (projectId = '', account = null) => (
+            getEffectiveProjectMembershipRole(account ?? PBWorkbench.getAccount(), projectId)
+        );
     }
 
     void (async () => {
@@ -1139,5 +1405,8 @@ export default {
     resolveEffectiveRole,
     getPersonaDefaultRoute,
     getPersonaLabel,
+    resolveActiveProjectId,
+    getEffectiveProjectMembershipRole,
+    getMembershipBadgeMeta,
     expandMoreNavIfContainsActive
 };

@@ -1,0 +1,265 @@
+{
+  "feature_id": "ges-project-workspace-isolation-and-unified-doc-build",
+  "task_id": "W-14-TEST",
+  "branch": "develop-ges",
+  "executed_at": "2026-12-22T14:32:02Z",
+  "duration_seconds": 190.5,
+  "environment": {
+    "python": ".venv/bin/python",
+    "test_db": "isolated_sqlite_per_test",
+    "live_postgres_mutated": false,
+    "generic_names_only": [
+      "parent-program",
+      "child-alpha",
+      "child-beta",
+      "child-gamma",
+      "web-fe",
+      "api-be"
+    ]
+  },
+  "summary": {
+    "total_files": 16,
+    "total_tests": 245,
+    "passed": 245,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0,
+    "result": "PASSED"
+  },
+  "suites": [
+    {
+      "file": "tests/test_ges_workspace_isolation.py",
+      "type": "new",
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_project_memberships.py",
+      "type": "new",
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_unified_doc_build.py",
+      "type": "new",
+      "passed": 8,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_workspace_guard.py",
+      "type": "regression",
+      "passed": 49,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_ui_graph_builder.py",
+      "type": "fixture_aligned",
+      "passed": 23,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_doc_taxonomy_and_folders.py",
+      "type": "fixture_aligned",
+      "passed": 57,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_dms_routes.py",
+      "type": "regression",
+      "passed": 10,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_doc_versioning_v2.py",
+      "type": "regression",
+      "passed": 11,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_security_dms_v2.py",
+      "type": "regression",
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_iam_consolidation.py",
+      "type": "fixture_aligned",
+      "passed": 4,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_hierarchical_iam.py",
+      "type": "regression",
+      "passed": 23,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_ui_cleanup.py",
+      "type": "regression",
+      "passed": 20,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_ges_role_mcp_binding.py",
+      "type": "regression",
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_mcp_live_fixes.py",
+      "type": "regression",
+      "passed": 8,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_multi_db_and_branch_schema.py",
+      "type": "regression",
+      "passed": 5,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "tests/test_project_sources_isolation.py",
+      "type": "regression",
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  ],
+  "findings": [
+    {
+      "id": "BUG-01",
+      "severity": "medium",
+      "status": "resolved",
+      "location": "src/projectbrain/server/routes/graphify.py:1798",
+      "function": "_require_graph_viewer",
+      "summary": "Blocked both kb_reader and doc_reader on graph build-job endpoints with HTTP 403.",
+      "detail": "Verified _require_graph_viewer is called strictly by /graphify/build-jobs, /graphify/build-jobs/{job_id}, and /graphify/build-jobs/{job_id}/stream (not read-only Graph Explorer routes). Updated guard to block membership_role in ('kb_reader', 'doc_reader') for non-admin accounts with reason '{membership_role}_restricted', matching doc_build.py:326.",
+      "verified_by": "tests/test_ges_project_memberships.py::test_inv_mem_01_04_dev_fe_kb_reader_doc_reader_and_home_preserved"
+    },
+    {
+      "id": "BUG-02",
+      "severity": "medium",
+      "status": "resolved",
+      "location": "src/projectbrain/graphify_engine/doc_build_runner.py:1018",
+      "function": "_load_existing_active_hashes",
+      "summary": "Dry-run and doc-build SHA-256 delta check now tracks latest active or draft version per doc_key.",
+      "detail": "Updated _load_existing_active_hashes() to query status IN ('active', 'draft') (ANSI SQLite/PostgreSQL compatible) and select the highest-ranked version per doc_key via (_version_sort_key(version), created_at, id), so draft imports under governance accurately report unchanged/modified instead of new and skip unchanged drafts before upload. Read-only note: upload_batch_documents() in doc_versioning.py:5354 and _load_existing_active_hashes() in sources.py:2330 still check status='active' only (outside W-13-FIX owned files).",
+      "verified_by": "tests/test_ges_unified_doc_build.py::test_bug02_draft_dry_run_and_audit01_initial_status_governance"
+    },
+    {
+      "id": "AUDIT-01",
+      "severity": "low",
+      "status": "resolved",
+      "location": "src/projectbrain/server/routes/doc_build.py:796",
+      "function": "create_doc_build_job",
+      "summary": "Enforced doc:approve capability gate for initial_status='active' on governed projects.",
+      "detail": "In gateway/presets.py, the 'ba' preset holds doc:approve while 'qc' holds docs:import_server + doc:write without doc:approve. Added an explicit fail-closed check on POST /sources/doc-build/jobs returning HTTP 403 ('doc_approve_required') and recording a capability denial when a non-admin caller lacking 'doc:approve' requests initial_status='active' on a project where get_governance_policy(base_proj)['require_doc_approval'] is True. Read-only note for W-14 security audit: sources.py upload/upload-batch/workspace/import-docs pass initial_status directly to doc_versioning without a doc:approve check (matches kb.py:673 pattern; sources.py is outside W-13-FIX owned files).",
+      "verified_by": "tests/test_ges_unified_doc_build.py::test_bug02_draft_dry_run_and_audit01_initial_status_governance"
+    },
+    {
+      "id": "NOTE-01",
+      "severity": "info",
+      "status": "behavior_verified",
+      "location": "src/projectbrain/graphify_engine/workspace_guard.py:1478",
+      "summary": "Browsing literal sibling name 'child-beta' inside jailed root 'project' returns 400 not_directory (zero sibling-existence oracle).",
+      "detail": "Traversal ('../child-beta', '../../parent-program/child-beta'), symlink escapes ('link_to_beta', 'link_to_outside'), and alternate root_ids ('primary', 'extra_1') all return HTTP 403. PATCH /master/projects/child-alpha with workspace_rel_path='.' returns 403 path_outside_root (allowed per spec §5.1 400/403)."
+    }
+  ],
+  "adversarial_security_regression_verified": [
+    {
+      "id": "SEC-01",
+      "status": "PASS",
+      "summary": "kb_reader calling POST /mcp-http?project_id=child-beta with projectbrain_database_topology receives redacted topology (zero parent_program, zero unredacted workspace/source/docs rel paths, zero filesystem DB paths in master_database.descriptor / db_descriptor); omitting project_id cannot enumerate foreign/sibling projects.",
+      "verified_by": "tests/test_ges_project_memberships.py::test_sec01_mcp_database_topology_redaction_and_no_enumeration"
+    },
+    {
+      "id": "SEC-02",
+      "status": "PASS",
+      "summary": "Cross-project collaborator (member on child-alpha, kb_reader on child-beta, doc_reader on child-gamma) denied HTTP 403 on POST /graphify/sync, DELETE /graphify/branches, DELETE /codegraph/projects/child-beta, DELETE /master/sources/api-be?project_id=child-beta, POST /master/hub/discover jail bypass, GET /master/sources?project_id=child-gamma (doc_reader_restricted), and cross-project IDOR DELETE/PATCH /master/relations/<rel_id> with project_id omitted; GET /codegraph/projects excludes child-gamma and redacts project_path.",
+      "verified_by": "tests/test_ges_project_memberships.py::test_sec02_cross_project_collaborator_mutating_rest_and_idor_blocked"
+    },
+    {
+      "id": "SEC-03",
+      "status": "PASS",
+      "summary": "Dual-argument smuggling on POST /mcp-http?project_id=child-alpha with projectbrain_list / projectbrain_ingest ({project_id: child-alpha, user_id: child-beta}) returns HTTP 403 (-32003); projectbrain_toggle_plugin denied HTTP 403 for non-admin.",
+      "verified_by": "tests/test_ges_project_memberships.py::test_sec03_mcp_dual_arg_smuggling_and_toggle_plugin_admin_only"
+    },
+    {
+      "id": "SEC-04",
+      "status": "PASS",
+      "summary": "Non-approver (qc) sending initial_status='active' on POST /sources/upload for a governed project receives HTTP 403 doc_approve_required; invalid initial_status returns 400 invalid_initial_status; draft succeeds for qc and active succeeds for approver (ba).",
+      "verified_by": "tests/test_ges_unified_doc_build.py::test_sec04_sources_upload_initial_status_active_requires_doc_approve"
+    },
+    {
+      "id": "SEC-06",
+      "status": "PASS",
+      "summary": "Default ba account with preset default allowed_tools='*' granted kb_reader on child-beta is still denied HTTP 403 (-32003) on projectbrain_query_codegraph and projectbrain_query_graphify via /mcp-http while retaining document read tools.",
+      "verified_by": "tests/test_ges_project_memberships.py::test_sec06_default_ba_wildcard_tools_kb_reader_denied_codegraph"
+    },
+    {
+      "id": "SEC-07",
+      "status": "PASS",
+      "summary": "_mask_str fails closed returning '[DLP_REDACTION_ERROR]' when mask_text raises an exception (zero raw secret or host path leakage).",
+      "verified_by": "tests/test_ges_unified_doc_build.py::test_sec07_mask_str_fails_closed_on_mask_text_exception_and_sec08_env_clamps"
+    },
+    {
+      "id": "SEC-08",
+      "status": "PASS",
+      "summary": "Composite '@' / ':' project IDs rejected with HTTP 400 on membership writes; PB_MAX_UPLOAD_MB (<= 500 MB) and PB_MAX_IMPORT_TOTAL_MB (<= 2048 MB) upper-bound clamps verified.",
+      "verified_by": [
+        "tests/test_ges_project_memberships.py::test_sec02_cross_project_collaborator_mutating_rest_and_idor_blocked",
+        "tests/test_ges_unified_doc_build.py::test_sec07_mask_str_fails_closed_on_mask_text_exception_and_sec08_env_clamps"
+      ]
+    }
+  ],
+  "live_service_verification": {
+    "ges_8090_health": 200,
+    "prod_8080_health": 200,
+    "prod_8080_untouched": true,
+    "systemctl_restart_attempted": false,
+    "systemctl_restart_note": "sudo -n requires interactive authentication (SUDO_NOPASS:NO); service was not restarted.",
+    "postgres_ges_schema_readonly_check": {
+      "source_env": ".env.ges",
+      "new_tables_present": [],
+      "expected_new_tables": [
+        "project_memberships",
+        "project_doc_build_targets",
+        "doc_build_jobs"
+      ],
+      "master_projects_has_new_binding_cols": false,
+      "master_project_sources_has_new_build_cols": false,
+      "note": "Pending projectbrain-ges.service restart / Migration 020 execution on live PostgreSQL."
+    }
+  }
+}

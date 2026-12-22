@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from projectbrain.core.db import db, ensure_doc_versioning_tables
-from projectbrain.core.tenant_manager import tenant_context
+from projectbrain.core.tenant_manager import tenant_context, tenant_manager
 from projectbrain.graphify_engine import doc_folders, doc_taxonomy, doc_versioning
 
 from ges_helpers import make_ges_client, rotate_admin_token, seed_account
@@ -26,6 +26,28 @@ PROJECT_ID = "proj-tax-alpha"
 
 def _bearer(token: str) -> Dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def _bind_project_docs_ws(
+    client: TestClient,
+    admin_headers: Dict[str, str],
+    project_id: str,
+    ws_rel: str,
+    *,
+    docs_rel: str | None = None,
+) -> None:
+    tenant_manager.ensure_project_database(project_id, name=project_id)
+    r = client.patch(
+        f"/master/projects/{project_id}",
+        json={
+            "workspace_root_id": "primary",
+            "workspace_rel_path": ws_rel,
+            "docs_rel_path": docs_rel or ws_rel,
+            "strict_fixed_doc_folders": False,
+        },
+        headers=admin_headers,
+    )
+    assert r.status_code == 200, f"Failed binding workspace for {project_id}: {r.status_code} {r.text}"
 
 
 def _error_code(resp) -> str:
@@ -285,6 +307,7 @@ def test_dual_folder_scaffold_idempotent_preserve_files_and_virtual_delete(
 
     with make_ges_client(monkeypatch, tmp_path) as (client, _):
         actors = _seed_actors(client)
+        _bind_project_docs_ws(client, actors["admin"], PROJECT_ID, "acme", docs_rel="acme/docs")
 
         # Verify DB schema table and index exist
         with tenant_context(PROJECT_ID, "main"):
@@ -306,8 +329,8 @@ def test_dual_folder_scaffold_idempotent_preserve_files_and_virtual_delete(
                 "branch": "main",
                 "sub_modules": ["web-frontend", "billing-api"],
                 "create_physical": True,
-                "root_id": "primary",
-                "rel_path": "acme/docs",
+                "root_id": "project",
+                "rel_path": "",
             },
             headers=actors["ba"],
         )
@@ -333,8 +356,8 @@ def test_dual_folder_scaffold_idempotent_preserve_files_and_virtual_delete(
                 "branch": "main",
                 "sub_modules": ["web-frontend", "billing-api"],
                 "create_physical": True,
-                "root_id": "primary",
-                "rel_path": "acme/docs",
+                "root_id": "project",
+                "rel_path": "",
             },
             headers=actors["ba"],
         )
@@ -694,6 +717,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
 
     with make_ges_client(monkeypatch, tmp_path) as (client, _):
         actors = _seed_actors(client)
+        _bind_project_docs_ws(client, actors["admin"], PROJECT_ID, "proj_docs")
 
         # RBAC: developer gets 403; ba, qc, admin get 200
         assert (
@@ -707,7 +731,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         assert (
             client.get(
                 "/sources/workspace/browse",
-                params={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+                params={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=actors["developer"],
             ).status_code
             == 403
@@ -715,7 +739,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         assert (
             client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+                json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=actors["developer"],
             ).status_code
             == 403
@@ -724,8 +748,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
             client.post(
                 "/sources/workspace/import-docs",
                 json={
-                    "root_id": "primary",
-                    "rel_path": "proj_docs",
+                    "root_id": "project",
+                    "rel_path": "",
                     "project_id": PROJECT_ID,
                     "selected_files": [{"relative_path": "design/erd_billing.md"}],
                 },
@@ -751,6 +775,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         )
 
         for ok_role in ("ba", "qc", "admin"):
+            eff_root = "primary" if ok_role == "admin" else "project"
+            eff_rel = "proj_docs" if ok_role == "admin" else ""
             r_rt = client.get(
                 "/sources/workspace/roots",
                 params={"project_id": PROJECT_ID},
@@ -760,7 +786,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
             assert str(ws_root) not in r_rt.text
             r_sc = client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+                json={"root_id": eff_root, "rel_path": eff_rel, "project_id": PROJECT_ID},
                 headers=actors[ok_role],
             )
             assert r_sc.status_code == 200, f"{ok_role}: {r_sc.text}"
@@ -786,7 +812,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         assert (
             client.post(
                 "/sources/workspace/scan-docs",
-                json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+                json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
                 headers=actors["developer"],
             ).status_code
             == 200
@@ -795,7 +821,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         # Initial scan reports sync_status == "new" for all 3 files
         sc1 = client.post(
             "/sources/workspace/scan-docs",
-            json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+            json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
             headers=actors["ba"],
         ).json()
         by_rel1 = {f["relative_path"]: f for f in sc1["files"]}
@@ -808,8 +834,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_bad_role = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "selected_files": [{"relative_path": "design/erd_billing.md", "doc_role": "not_a_role"}],
             },
@@ -821,8 +847,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_bad_folder = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "selected_files": [{"relative_path": "design/erd_billing.md", "folder_path": "/../escape"}],
             },
@@ -834,8 +860,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_bad_mode = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "folder_mode": "telepathic",
                 "selected_files": [{"relative_path": "design/erd_billing.md"}],
@@ -849,8 +875,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_imp_tax = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "folder_mode": "taxonomy",
@@ -891,7 +917,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         # Rescan shows unchanged; re-import skips unchanged
         sc2 = client.post(
             "/sources/workspace/scan-docs",
-            json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+            json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
             headers=actors["ba"],
         ).json()
         by_rel2 = {f["relative_path"]: f for f in sc2["files"]}
@@ -901,8 +927,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_imp_same = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "folder_mode": "taxonomy",
@@ -924,7 +950,7 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         erd_file.write_text("# Billing ERD v2\nAdded invoice_lines table.\n", encoding="utf-8")
         sc3 = client.post(
             "/sources/workspace/scan-docs",
-            json={"root_id": "primary", "rel_path": "proj_docs", "project_id": PROJECT_ID},
+            json={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID},
             headers=actors["ba"],
         ).json()
         by_rel3 = {f["relative_path"]: f for f in sc3["files"]}
@@ -933,8 +959,8 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
         r_imp_v2 = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "folder_mode": "taxonomy",
@@ -956,12 +982,13 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
 
         # "preserve" routing mode on a separate project
         p_pres = "proj-mode-preserve"
+        _bind_project_docs_ws(client, actors["admin"], p_pres, "proj_docs")
         pres_acct = seed_account("ba_pres", password=USER_PW, role_preset="ba", allowed_projects=[p_pres])
         r_pres = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": p_pres,
                 "folder_mode": "preserve",
                 "target_folder_path": "/mirror",
@@ -978,12 +1005,13 @@ def test_workspace_rbac_routing_modes_overrides_and_sha256_sync(
 
         # "flat" routing mode on a separate project
         p_flat = "proj-mode-flat"
+        _bind_project_docs_ws(client, actors["admin"], p_flat, "proj_docs")
         flat_acct = seed_account("ba_flat", password=USER_PW, role_preset="ba", allowed_projects=[p_flat])
         r_flat = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "proj_docs",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": p_flat,
                 "folder_mode": "flat",
                 "target_folder_path": "/inbox",
@@ -1190,6 +1218,7 @@ def test_f01_import_dedup_and_bounded_limits(
 
     with make_ges_client(monkeypatch, tmp_path) as (client, _):
         actors = _seed_actors(client, PROJECT_ID)
+        _bind_project_docs_ws(client, actors["admin"], PROJECT_ID, "harden_f01")
 
         # Duplicate aliases collapse to ONE entry even when PB_MAX_IMPORT_FILES=1
         monkeypatch.setenv("PB_MAX_IMPORT_FILES", "1")
@@ -1197,8 +1226,8 @@ def test_f01_import_dedup_and_bounded_limits(
         r_dup_ws = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "harden_f01",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "folder_mode": "taxonomy",
@@ -1231,8 +1260,8 @@ def test_f01_import_dedup_and_bounded_limits(
         r_lim_ws = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "harden_f01",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "selected_files": [{"relative_path": "a.md"}, {"relative_path": "b.md"}],
@@ -1261,8 +1290,8 @@ def test_f01_import_dedup_and_bounded_limits(
         r_tot_ws = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "harden_f01",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "selected_files": [{"relative_path": "a.md"}, {"relative_path": "b.md"}],
@@ -1297,6 +1326,7 @@ def test_f02_f03_import_requires_doc_write_and_browse_files_requires_import_cap(
 
     with make_ges_client(monkeypatch, tmp_path) as (client, _):
         actors = _seed_actors(client, PROJECT_ID)
+        _bind_project_docs_ws(client, actors["admin"], PROJECT_ID, "harden_f02")
 
         # QC holds doc:write + docs:import_server + collaborator -> 200 on both import routes
         qc_me = client.get("/auth/me", headers=actors["qc"]).json()["account"]
@@ -1306,8 +1336,8 @@ def test_f02_f03_import_requires_doc_write_and_browse_files_requires_import_cap(
         r_qc_ws = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "harden_f02",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "selected_files": [{"relative_path": "checklist.md"}],
@@ -1341,8 +1371,8 @@ def test_f02_f03_import_requires_doc_write_and_browse_files_requires_import_cap(
         r_ba_ws = client.post(
             "/sources/workspace/import-docs",
             json={
-                "root_id": "primary",
-                "rel_path": "harden_f02",
+                "root_id": "project",
+                "rel_path": "",
                 "project_id": PROJECT_ID,
                 "branch": "main",
                 "selected_files": [{"relative_path": "checklist.md"}],
@@ -1378,14 +1408,14 @@ def test_f02_f03_import_requires_doc_write_and_browse_files_requires_import_cap(
 
         r_br_dirs = client.get(
             "/sources/workspace/browse",
-            params={"root_id": "primary", "rel_path": "harden_f02", "project_id": PROJECT_ID, "include_files": False},
+            params={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID, "include_files": False},
             headers=actors["developer"],
         )
         assert r_br_dirs.status_code == 200, r_br_dirs.text
 
         r_br_files = client.get(
             "/sources/workspace/browse",
-            params={"root_id": "primary", "rel_path": "harden_f02", "project_id": PROJECT_ID, "include_files": True},
+            params={"root_id": "project", "rel_path": "", "project_id": PROJECT_ID, "include_files": True},
             headers=actors["developer"],
         )
         assert r_br_files.status_code == 403, r_br_files.text
