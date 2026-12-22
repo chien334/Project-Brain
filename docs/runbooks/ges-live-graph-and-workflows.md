@@ -268,3 +268,5 @@ DELETE /workflows/session-secrets/{secret_key}?project_id=<pid>     # xoá khỏ
 ---
 
 *Tài liệu tham khảo / References: `deploy/ges/.env.ges.example`, `pb_runner/README-windows.md`, `src/projectbrain/server/routes/graphify.py`, `src/projectbrain/server/routes/workflows.py`, migrations `018_graph_build_jobs.sql` & `019_dynamic_workflows.sql`.*
+
+> **Tối ưu token & hướng dẫn sử dụng Gateway / MCP (ROI Guide):** Xem biểu đồ so sánh thực tế Mac Mini M5 Pro + `hospital-suite`, hướng dẫn cấu hình Smart Context (`balanced` / `weak_local`) và quy trình MCP KB tại [`docs/guides/project-brain-gateway-and-mcp-roi-guide.md`](../guides/project-brain-gateway-and-mcp-roi-guide.md).

@@ -1,0 +1,619 @@
+{
+  "benchmark_meta": {
+    "benchmark_id": "m01-mcp-vs-direct-20261222T053730Z",
+    "date_utc": "2026-12-22T05:42:00.034740+00:00",
+    "hardware": "Ubuntu Gateway :8090 + Mac Mini M5 Pro 48GB",
+    "gateway_url": "http://192.168.80.70:8090",
+    "mcp_endpoint": "http://192.168.80.70:8090/mcp-http",
+    "llm_endpoint": "http://192.168.80.70:8090/v1/chat/completions",
+    "model": "qwen4-coding / ges-coder-fast",
+    "project": "hospital-suite",
+    "smart_context_profile": "off",
+    "llm_params": {
+      "temperature": 0,
+      "max_tokens": 220,
+      "reasoning_effort": "none",
+      "stream": false
+    },
+    "mcp_tools_available_count": 30,
+    "mcp_tools_available": [
+      "projectbrain_query",
+      "projectbrain_store",
+      "projectbrain_get",
+      "projectbrain_list",
+      "projectbrain_stats",
+      "projectbrain_sync_codegraph",
+      "projectbrain_diff_project_versions",
+      "projectbrain_query_codegraph",
+      "projectbrain_sync_graphify",
+      "projectbrain_query_graphify",
+      "projectbrain_local_graphify_diff",
+      "projectbrain_hybrid_query",
+      "projectbrain_list_document_versions",
+      "projectbrain_diff_document_versions",
+      "projectbrain_trace_code_and_docs",
+      "projectbrain_kb_coverage_report",
+      "projectbrain_v3_rca_triage",
+      "projectbrain_database_topology",
+      "projectbrain_list_sources",
+      "projectbrain_cross_source_impact",
+      "projectbrain_discover_workspace_sources",
+      "projectbrain_get_agent_setup_playbook",
+      "projectbrain_get_document_content",
+      "projectbrain_doc_version_impact",
+      "projectbrain_analyze_document_impact",
+      "projectbrain_query_rtm",
+      "projectbrain_submit_feedback",
+      "projectbrain_query_learned_rules",
+      "projectbrain_discover_documents",
+      "projectbrain_list_working_sets"
+    ],
+    "direct_raw_char_cap": 140000,
+    "db_clean": true,
+    "cleanup_verified": {
+      "auth_api_keys_remaining": 0,
+      "gateway_keys_remaining": 0
+    },
+    "known_platform_finding": "Live probes noted two platform findings on :8090: (1) projectbrain_query_graphify(action='query') raises 'Object of type datetime is not JSON serializable' on PostgreSQL; (2) projectbrain_query defaults to engagement branch 'develop-ges' (returning 0 items when relation_depth=0 for sources indexed on 'main'), whereas projectbrain_discover_documents defaults cleanly to 'main' (relevance 0.8889 on src_core_module_guide)."
+  },
+  "scenarios": [
+    {
+      "id": "S1",
+      "category": "Code Architecture & Cross-Service Flow",
+      "title": "hospital-agent-hub ContextForwarder HMAC Headers & Zero-Direct-DB Invariant",
+      "question": "In hospital-suite (hospital-agent-hub and notification-service), what are the exact 4 mobile HMAC-SHA256 header names constructed by ContextForwarder.buildHeaders(), which tenant header(s) are forwarded alongside them, and what database-access architectural constraint applies to hospital-agent-hub (direct SQL/ORM vs hospital-be REST proxy)?",
+      "notes": "Direct Raw reads 5 real architecture/security files across hospital-agent-hub & notification-service. MCP uses projectbrain_discover_documents (top 2 hits: src_core_module_guide @ 0.889 & agents @ 0.785) + projectbrain_get_document_content extracting only the top 2 keyword-matched units per document.",
+      "direct_raw": {
+        "files_read_count": 5,
+        "files_total_candidates": 5,
+        "total_source_chars": 46384,
+        "raw_chars": 46856,
+        "truncated_any": false,
+        "omitted_files": [],
+        "files": [
+          {
+            "path": "hospital-agent-hub/src/core/contextForwarder.ts",
+            "orig_chars": 9167,
+            "included_chars": 9167,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "hospital-agent-hub/src/core/MODULE_GUIDE.md",
+            "orig_chars": 11138,
+            "included_chars": 11138,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "hospital-agent-hub/README.md",
+            "orig_chars": 11058,
+            "included_chars": 11058,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "dsf-notification-service/src/NotificationService.ZaloBridge/src/security/hmac-verifier.ts",
+            "orig_chars": 2105,
+            "included_chars": 2105,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "dsf-notification-service/src/NotificationService.Infrastructure/Webhooks/WebhookDispatcher.cs",
+            "orig_chars": 12916,
+            "included_chars": 12916,
+            "truncated": false,
+            "omitted": false
+          }
+        ],
+        "prompt_tokens": 12897,
+        "cached_tokens": 0,
+        "completion_tokens": 152,
+        "total_tokens": 13049,
+        "latency_ms": 63156.9,
+        "finish_reason": "stop",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "14926",
+          "X-PB-Context-Tokens-After": "14926",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_x_app_key": true,
+            "has_x_timestamp": true,
+            "has_x_nonce": true,
+            "has_x_signature": true,
+            "has_tenant_header": true,
+            "has_zero_direct_db": true
+          },
+          "passed": 6,
+          "total": 6,
+          "score_pct": 100.0
+        },
+        "answer_excerpt": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):** - `X-App-Key` - `X-Timestamp` - `X-Nonce` - `X-Signature` **Tenant Headers Forwarded Alongside:** - `X-Tenant-ID` (primary) - `X-TenantId` (alternate — both set to same value) **Architectural Constraint:** - **Zero Direct DB Connections** — 100% data communication with `hospital-be` via REST (`ResilientHttpClient` + `ContextForwarder`). No direct SQL/ORM access; the hub is fully stateless and proxies all persistence throu...",
+        "answer_full": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):**\n- `X-App-Key`\n- `X-Timestamp`\n- `X-Nonce`\n- `X-Signature`\n\n**Tenant Headers Forwarded Alongside:**\n- `X-Tenant-ID` (primary)\n- `X-TenantId` (alternate — both set to same value)\n\n**Architectural Constraint:**\n- **Zero Direct DB Connections** — 100% data communication with `hospital-be` via REST (`ResilientHttpClient` + `ContextForwarder`). No direct SQL/ORM access; the hub is fully stateless and proxies all persistence through `hospital-be`."
+      },
+      "projectbrain_mcp": {
+        "mcp_tools_called": [
+          {
+            "tool": "projectbrain_discover_documents",
+            "latency_ms": 313.5,
+            "raw_chars": 2304,
+            "arguments": {
+              "query": "ContextForwarder buildHeaders HMAC Zero Direct DB",
+              "project_id": "hospital-suite",
+              "source_id": "hospital-agent-hub",
+              "top_k": 2
+            }
+          },
+          {
+            "tool": "projectbrain_get_document_content",
+            "latency_ms": 200.1,
+            "raw_chars": 31300,
+            "arguments": {
+              "doc_key": "src_core_module_guide",
+              "source_id": "hospital-agent-hub",
+              "branch": "main",
+              "project_id": "hospital-suite",
+              "unit_offset": 0,
+              "unit_limit": 50
+            }
+          },
+          {
+            "tool": "projectbrain_get_document_content",
+            "latency_ms": 193.4,
+            "raw_chars": 30690,
+            "arguments": {
+              "doc_key": "agents",
+              "source_id": "hospital-agent-hub",
+              "branch": "main",
+              "project_id": "hospital-suite",
+              "unit_offset": 0,
+              "unit_limit": 50
+            }
+          }
+        ],
+        "mcp_latency_ms": 707.0,
+        "mcp_raw_payload_chars": 64294,
+        "mcp_context_chars": 14810,
+        "llm_prompt_tokens": 4734,
+        "llm_cached_tokens": 0,
+        "llm_completion_tokens": 154,
+        "llm_total_tokens": 4888,
+        "llm_latency_ms": 10133.8,
+        "total_e2e_latency_ms": 10840.8,
+        "finish_reason": "stop",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "4911",
+          "X-PB-Context-Tokens-After": "4911",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_x_app_key": true,
+            "has_x_timestamp": true,
+            "has_x_nonce": true,
+            "has_x_signature": true,
+            "has_tenant_header": true,
+            "has_zero_direct_db": true
+          },
+          "passed": 6,
+          "total": 6,
+          "score_pct": 100.0
+        },
+        "answer_excerpt": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):** - `X-App-Key` - `X-Timestamp` - `X-Nonce` - `X-Signature` **Tenant Headers Forwarded Alongside Them:** - `X-Tenant-ID` - `X-TenantId` (both variants are forwarded) **Database-Access Architectural Constraint:** - **Zero Direct DB Connections** — 100% data communication with `hospital-be` via REST (`ResilientHttpClient` + `ContextForwarder`). Importing SQL/ORM drivers (`pg`, `mysql`, `mssql`, `typeorm`, `prisma`) is strictl...",
+        "answer_full": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):**\n- `X-App-Key`\n- `X-Timestamp`\n- `X-Nonce`\n- `X-Signature`\n\n**Tenant Headers Forwarded Alongside Them:**\n- `X-Tenant-ID`\n- `X-TenantId` (both variants are forwarded)\n\n**Database-Access Architectural Constraint:**\n- **Zero Direct DB Connections** — 100% data communication with `hospital-be` via REST (`ResilientHttpClient` + `ContextForwarder`). Importing SQL/ORM drivers (`pg`, `mysql`, `mssql`, `typeorm`, `prisma`) is strictly prohibited."
+      },
+      "comparison": {
+        "prompt_token_saved": 8163,
+        "prompt_token_saved_pct": 63.3,
+        "context_char_saved": 32046,
+        "context_char_saved_pct": 68.4,
+        "latency_saved_ms": 52316.1,
+        "speedup_x": 5.83,
+        "llm_only_speedup_x": 6.23,
+        "answer_accuracy_direct": "6/6 (100.0%)",
+        "answer_accuracy_mcp": "6/6 (100.0%)",
+        "answer_excerpt_direct": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):** - `X-App-Key` - `X-Timestamp` - `X-Nonce` - `X-Signature` **Tenant Headers Forwarded Alongside:** - `X-Tenant-ID` (primary) - `X-TenantId` (alternate — both set to s...",
+        "answer_excerpt_mcp": "**4 Mobile HMAC-SHA256 Headers (from `ContextForwarder.buildHeaders()`):** - `X-App-Key` - `X-Timestamp` - `X-Nonce` - `X-Signature` **Tenant Headers Forwarded Alongside Them:** - `X-Tenant-ID` - `X-TenantId` (both variants are forwarded) *..."
+      }
+    },
+    {
+      "id": "S2",
+      "category": "Document / Business Spec Lookup",
+      "title": "SpaAppointment GetConflictingBedIds Double-Booking Rule & Route Prefix",
+      "question": "According to the hospital-suite Spa Appointment specification, what is the exact integer value of DefaultSlotDurationMinutes in GetConflictingBedIds, which comparison operator (< or <=) prevents double-booking (and are bookings exactly 30 minutes apart allowed?), which two AppointmentStatus values occupy a bed, and what is the exact backend API controller route prefix (api/...)?",
+      "notes": "Direct Raw reads spa_appointment_spec.md + spa_appointment_quickref.md + truncated head of 612KB SpaAppointmentService.cs (90k-char cap). MCP discovers the exact doc via projectbrain_discover_documents and extracts only the top 4 matched units.",
+      "direct_raw": {
+        "files_read_count": 3,
+        "files_total_candidates": 3,
+        "total_source_chars": 630669,
+        "raw_chars": 90086,
+        "truncated_any": true,
+        "omitted_files": [],
+        "files": [
+          {
+            "path": "hospital-fe/docs/spa_appointment_spec.md",
+            "orig_chars": 22987,
+            "included_chars": 22987,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "hospital-fe/docs/spa_appointment_quickref.md",
+            "orig_chars": 1134,
+            "included_chars": 1134,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "hospital-be/Components/DsfEMR.Modules.Spa/Services/SpaAppointmentService.cs",
+            "orig_chars": 606548,
+            "included_chars": 65618,
+            "truncated": true,
+            "omitted": false
+          }
+        ],
+        "prompt_tokens": 20835,
+        "cached_tokens": 0,
+        "completion_tokens": 220,
+        "total_tokens": 21055,
+        "latency_ms": 49992.0,
+        "finish_reason": "length",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "28448",
+          "X-PB-Context-Tokens-After": "28448",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_slot_duration_30": true,
+            "has_strict_less_than": true,
+            "has_exact_30_allowed": true,
+            "has_status_pending": true,
+            "has_status_checkedin": true,
+            "has_route_prefix": true
+          },
+          "passed": 6,
+          "total": 6,
+          "score_pct": 100.0
+        },
+        "answer_excerpt": "- **`DefaultSlotDurationMinutes`**: `30` (integer constant, declared in both `SpaAppointmentService.cs` and the spec's LLD §3.3). - **Comparison operator**: `<` (strict less-than) — `Math.Abs((b.AppointmentTime.Value - targetTime.Value).TotalMinutes) < DefaultSlotDurationMinutes`; bookings exactly 30 minutes apart **are allowed** (confirmed in spec §3.6 item 3 and TC_APT_03). - **Two statuses occupying a bed**: `Pending` and `CheckedIn` (spec BR-01: \"Chỉ tính là xung đột nếu lịch hẹn hiện có ở t...",
+        "answer_full": "- **`DefaultSlotDurationMinutes`**: `30` (integer constant, declared in both `SpaAppointmentService.cs` and the spec's LLD §3.3).\n- **Comparison operator**: `<` (strict less-than) — `Math.Abs((b.AppointmentTime.Value - targetTime.Value).TotalMinutes) < DefaultSlotDurationMinutes`; bookings exactly 30 minutes apart **are allowed** (confirmed in spec §3.6 item 3 and TC_APT_03).\n- **Two statuses occupying a bed**: `Pending` and `CheckedIn` (spec BR-01: \"Chỉ tính là xung đột nếu lịch hẹn hiện có ở trạng thái **Pending** hoặc **CheckedIn**\"). Note: the actual service code uses a broader set `ActiveAppointmentStatuses = { \"Pending\", \"Confirmed\", \"CheckedIn\", \"InService\" }`, but the spec document explicitly names only Pending and CheckedIn.\n- **API controller route prefix**: `api/SpaAppointment` (controller `SpaAppointmentController.cs"
+      },
+      "projectbrain_mcp": {
+        "mcp_tools_called": [
+          {
+            "tool": "projectbrain_discover_documents",
+            "latency_ms": 2524.1,
+            "raw_chars": 3935,
+            "arguments": {
+              "query": "SpaAppointment GetConflictingBedIds",
+              "project_id": "hospital-suite",
+              "top_k": 3
+            }
+          },
+          {
+            "tool": "projectbrain_get_document_content",
+            "latency_ms": 213.7,
+            "raw_chars": 94365,
+            "arguments": {
+              "doc_key": "spa_appointment_spec",
+              "source_id": "hospital-fe",
+              "branch": "main",
+              "project_id": "hospital-suite",
+              "unit_offset": 0,
+              "unit_limit": 50
+            }
+          }
+        ],
+        "mcp_latency_ms": 2737.8,
+        "mcp_raw_payload_chars": 98300,
+        "mcp_context_chars": 7164,
+        "llm_prompt_tokens": 2372,
+        "llm_cached_tokens": 0,
+        "llm_completion_tokens": 88,
+        "llm_total_tokens": 2460,
+        "llm_latency_ms": 19112.9,
+        "total_e2e_latency_ms": 21850.7,
+        "finish_reason": "stop",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "2534",
+          "X-PB-Context-Tokens-After": "2534",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_slot_duration_30": true,
+            "has_strict_less_than": true,
+            "has_exact_30_allowed": true,
+            "has_status_pending": true,
+            "has_status_checkedin": true,
+            "has_route_prefix": true
+          },
+          "passed": 6,
+          "total": 6,
+          "score_pct": 100.0
+        },
+        "answer_excerpt": "- **DefaultSlotDurationMinutes**: `30` (integer). - **Comparison operator**: `<` (strict less-than), **not** `<=` — confirmed via test that bookings exactly 30 minutes apart **are allowed** (no conflict). - **Two AppointmentStatus values occupying a bed**: `Pending` and `CheckedIn`. - **API controller route prefix**: `api/SpaAppointment`.",
+        "answer_full": "- **DefaultSlotDurationMinutes**: `30` (integer).\n- **Comparison operator**: `<` (strict less-than), **not** `<=` — confirmed via test that bookings exactly 30 minutes apart **are allowed** (no conflict).\n- **Two AppointmentStatus values occupying a bed**: `Pending` and `CheckedIn`.\n- **API controller route prefix**: `api/SpaAppointment`."
+      },
+      "comparison": {
+        "prompt_token_saved": 18463,
+        "prompt_token_saved_pct": 88.6,
+        "context_char_saved": 82922,
+        "context_char_saved_pct": 92.0,
+        "latency_saved_ms": 28141.3,
+        "speedup_x": 2.29,
+        "llm_only_speedup_x": 2.62,
+        "answer_accuracy_direct": "6/6 (100.0%)",
+        "answer_accuracy_mcp": "6/6 (100.0%)",
+        "answer_excerpt_direct": "- **`DefaultSlotDurationMinutes`**: `30` (integer constant, declared in both `SpaAppointmentService.cs` and the spec's LLD §3.3). - **Comparison operator**: `<` (strict less-than) — `Math.Abs((b.AppointmentTime.Value - targetTime.Value).Tot...",
+        "answer_excerpt_mcp": "- **DefaultSlotDurationMinutes**: `30` (integer). - **Comparison operator**: `<` (strict less-than), **not** `<=` — confirmed via test that bookings exactly 30 minutes apart **are allowed** (no conflict). - **Two AppointmentStatus values oc..."
+      }
+    },
+    {
+      "id": "S3",
+      "category": "Multi-File Impact / Dependency Trace",
+      "title": "maskSpaPiiText() Callers & Blast Radius in hospital-agent-hub",
+      "question": "In hospital-agent-hub, list ALL TypeScript source files that define, import, or call maskSpaPiiText(), and name at least one calling function from each of: (a) src/agents/, (b) src/agents/spa/, (c) src/orchestrator/, and (d) src/orchestrator/workers/. List ONLY files and functions visible in the context.",
+      "notes": "All 10 TypeScript files referencing maskSpaPiiText total ~479KB (~120k tokens), exceeding Mac Mini M5 Pro safe local context; Direct Raw is capped at 140k chars (omitting 8 of 10 files). Project-Brain MCP resolves the exact symbol node and returns all 24 graph callers with file/line in <2.2KB. Manual audit note: Direct Raw mentioned 'spaLeakageGuard.ts' only to say it was MISSING from context (adjusted from automated regex 2/6 -> 1/6, 2/10 files); MCP listed ALL 10/10 files accurately, and stopped at max_tokens=220 right after category (a)'s calling functions (all 24 caller functions/lines across (a)-(d) were present in the 932-token MCP context).",
+      "direct_raw": {
+        "files_read_count": 2,
+        "files_total_candidates": 10,
+        "total_source_chars": 471210,
+        "raw_chars": 140084,
+        "truncated_any": true,
+        "omitted_files": [
+          "hospital-agent-hub/src/agents/spa/spaFastPathHandler.ts",
+          "hospital-agent-hub/src/agents/spa/spaLeakageGuard.ts",
+          "hospital-agent-hub/src/agents/spa/spaSpecialistOrchestrator.ts",
+          "hospital-agent-hub/src/orchestrator/centralWorkflowOrchestrator.ts",
+          "hospital-agent-hub/src/orchestrator/domainWorkerRegistry.ts",
+          "hospital-agent-hub/src/orchestrator/workers/cashierBillingWorker.ts",
+          "hospital-agent-hub/src/orchestrator/workers/executiveBiWorker.ts",
+          "hospital-agent-hub/src/orchestrator/workers/multiBranchFranchiseWorker.ts"
+        ],
+        "files": [
+          {
+            "path": "hospital-agent-hub/src/agents/agentManager.ts",
+            "orig_chars": 113212,
+            "included_chars": 113212,
+            "truncated": false,
+            "omitted": false
+          },
+          {
+            "path": "hospital-agent-hub/src/agents/salesConsultantAgent.ts",
+            "orig_chars": 38777,
+            "included_chars": 26621,
+            "truncated": true,
+            "omitted": false
+          },
+          {
+            "path": "hospital-agent-hub/src/agents/spa/spaFastPathHandler.ts",
+            "orig_chars": 47751,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/agents/spa/spaLeakageGuard.ts",
+            "orig_chars": 19292,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/agents/spa/spaSpecialistOrchestrator.ts",
+            "orig_chars": 29585,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/orchestrator/centralWorkflowOrchestrator.ts",
+            "orig_chars": 106415,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/orchestrator/domainWorkerRegistry.ts",
+            "orig_chars": 48074,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/orchestrator/workers/cashierBillingWorker.ts",
+            "orig_chars": 23346,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/orchestrator/workers/executiveBiWorker.ts",
+            "orig_chars": 19177,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          },
+          {
+            "path": "hospital-agent-hub/src/orchestrator/workers/multiBranchFranchiseWorker.ts",
+            "orig_chars": 25581,
+            "included_chars": 0,
+            "truncated": true,
+            "omitted": true
+          }
+        ],
+        "prompt_tokens": 38414,
+        "cached_tokens": 0,
+        "completion_tokens": 220,
+        "total_tokens": 38634,
+        "latency_ms": 88603.5,
+        "finish_reason": "length",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "44049",
+          "X-PB-Context-Tokens-After": "44049",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_definition_file": false,
+            "has_agents_caller": true,
+            "has_spa_caller": false,
+            "has_orchestrator_caller": false,
+            "has_workers_caller": false,
+            "covers_all_10_files": false
+          },
+          "passed": 1,
+          "total": 6,
+          "score_pct": 16.7,
+          "files_covered_count": 2,
+          "files_covered": [
+            "agentManager.ts",
+            "salesConsultantAgent.ts"
+          ],
+          "files_missed": [
+            "spaFastPathHandler.ts",
+            "spaLeakageGuard.ts",
+            "spaSpecialistOrchestrator.ts",
+            "centralWorkflowOrchestrator.ts",
+            "domainWorkerRegistry.ts",
+            "cashierBillingWorker.ts",
+            "executiveBiWorker.ts",
+            "multiBranchFranchiseWorker.ts"
+          ],
+          "manual_audit_note": "spaLeakageGuard.ts was explicitly reported by the model as NOT provided in context; adjusted to 1/6 (2/10 files visible)."
+        },
+        "answer_excerpt": "**Visible in context:** - **`src/agents/agentManager.ts`** — imports `maskSpaPiiText` from `./spa/index.js`; calls it inside `runSpaSpecialistChatStream()` (twice: masking reasoning text and response text). - **`src/agents/salesConsultantAgent.ts`** — imports `maskSpaPiiText` from `./spa/spaLeakageGuard.js`; calls it inside `sanitizeTenantConsultantReply()`. **Missing from context:** - **(b) `src/agents/spa/`** — The definition site (`spaLeakageGuard.ts` or `spa/index.ts`) is not provided; no fi...",
+        "answer_full": "**Visible in context:**\n\n- **`src/agents/agentManager.ts`** — imports `maskSpaPiiText` from `./spa/index.js`; calls it inside `runSpaSpecialistChatStream()` (twice: masking reasoning text and response text).\n- **`src/agents/salesConsultantAgent.ts`** — imports `maskSpaPiiText` from `./spa/spaLeakageGuard.js`; calls it inside `sanitizeTenantConsultantReply()`.\n\n**Missing from context:**\n\n- **(b) `src/agents/spa/`** — The definition site (`spaLeakageGuard.ts` or `spa/index.ts`) is not provided; no file contents from this directory are visible.\n- **(c) `src/orchestrator/`** — No files from this directory are included in the context.\n- **(d) `src/orchestrator/workers/`** — No files from this directory are included in the context.\n\nI cannot list files or functions for ("
+      },
+      "projectbrain_mcp": {
+        "mcp_tools_called": [
+          {
+            "tool": "projectbrain_query_codegraph",
+            "latency_ms": 313.6,
+            "raw_chars": 190117,
+            "arguments": {
+              "project_id": "hospital-suite",
+              "source_id": "hospital-agent-hub",
+              "query": "maskSpaPiiText",
+              "follow_connections": false
+            }
+          },
+          {
+            "tool": "projectbrain_query_graphify",
+            "latency_ms": 5829.4,
+            "raw_chars": 7517,
+            "arguments": {
+              "project_id": "hospital-suite",
+              "source_id": "hospital-agent-hub",
+              "branch": "main",
+              "action": "callers",
+              "query": "agents_spa_spaleakageguard_maskspapiitext"
+            }
+          }
+        ],
+        "mcp_latency_ms": 6143.0,
+        "mcp_raw_payload_chars": 197634,
+        "mcp_context_chars": 2197,
+        "llm_prompt_tokens": 932,
+        "llm_cached_tokens": 0,
+        "llm_completion_tokens": 220,
+        "llm_total_tokens": 1152,
+        "llm_latency_ms": 28875.1,
+        "total_e2e_latency_ms": 35018.1,
+        "finish_reason": "length",
+        "context_headers": {
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Tokens-Before": "958",
+          "X-PB-Context-Tokens-After": "958",
+          "X-PB-Context-Saved-Pct": "0.0",
+          "X-PB-Context-Cached-Tokens": "0"
+        },
+        "accuracy": {
+          "checks": {
+            "has_definition_file": true,
+            "has_agents_caller": true,
+            "has_spa_caller": true,
+            "has_orchestrator_caller": true,
+            "has_workers_caller": true,
+            "covers_all_10_files": true
+          },
+          "passed": 6,
+          "total": 6,
+          "score_pct": 100.0,
+          "files_covered_count": 10,
+          "files_covered": [
+            "agentManager.ts",
+            "salesConsultantAgent.ts",
+            "spaFastPathHandler.ts",
+            "spaLeakageGuard.ts",
+            "spaSpecialistOrchestrator.ts",
+            "centralWorkflowOrchestrator.ts",
+            "domainWorkerRegistry.ts",
+            "cashierBillingWorker.ts",
+            "executiveBiWorker.ts",
+            "multiBranchFranchiseWorker.ts"
+          ],
+          "files_missed": [],
+          "manual_audit_note": "All 10/10 files listed accurately from MCP output (and all 24 caller functions/lines across (a)-(d) were present in the 932-token MCP context); answer text reached max_tokens=220 right after category (a) calling functions."
+        },
+        "answer_excerpt": "**Files defining, importing, or calling `maskSpaPiiText()`:** - **Defines:** `src/agents/spa/spaLeakageGuard.ts` - **Imports & calls:** `src/agents/agentManager.ts`, `src/agents/salesConsultantAgent.ts`, `src/agents/spa/spaFastPathHandler.ts`, `src/agents/spa/spaSpecialistOrchestrator.ts`, `src/orchestrator/centralWorkflowOrchestrator.ts`, `src/orchestrator/domainWorkerRegistry.ts`, `src/orchestrator/workers/cashierBillingWorker.ts`, `src/orchestrator/workers/executiveBiWorker.ts`, `src/orchestr...",
+        "answer_full": "**Files defining, importing, or calling `maskSpaPiiText()`:**\n\n- **Defines:** `src/agents/spa/spaLeakageGuard.ts`\n- **Imports & calls:** `src/agents/agentManager.ts`, `src/agents/salesConsultantAgent.ts`, `src/agents/spa/spaFastPathHandler.ts`, `src/agents/spa/spaSpecialistOrchestrator.ts`, `src/orchestrator/centralWorkflowOrchestrator.ts`, `src/orchestrator/domainWorkerRegistry.ts`, `src/orchestrator/workers/cashierBillingWorker.ts`, `src/orchestrator/workers/executiveBiWorker.ts`, `src/orchestrator/workers/multiBranchFranchiseWorker.ts`\n\n**Calling functions by category:**\n\n- **(a) src/agents/:** `runSpaSpecialistChatStream()` (agentManager.ts), `sanitizeTenantConsultantReply()` (salesConsultantAgent.ts)\n- **(b) src/agents/spa/:"
+      },
+      "comparison": {
+        "prompt_token_saved": 37482,
+        "prompt_token_saved_pct": 97.6,
+        "context_char_saved": 137887,
+        "context_char_saved_pct": 98.4,
+        "latency_saved_ms": 53585.4,
+        "speedup_x": 2.53,
+        "llm_only_speedup_x": 3.07,
+        "answer_accuracy_direct": "1/6 (16.7%)",
+        "answer_accuracy_mcp": "6/6 (100.0% files; fn-list hit 220-tok cap after (a))",
+        "answer_excerpt_direct": "**Visible in context:** - **`src/agents/agentManager.ts`** — imports `maskSpaPiiText` from `./spa/index.js`; calls it inside `runSpaSpecialistChatStream()` (twice: masking reasoning text and response text). - **`src/agents/salesConsultantAg...",
+        "answer_excerpt_mcp": "**Files defining, importing, or calling `maskSpaPiiText()`:** - **Defines:** `src/agents/spa/spaLeakageGuard.ts` - **Imports & calls:** `src/agents/agentManager.ts`, `src/agents/salesConsultantAgent.ts`, `src/agents/spa/spaFastPathHandler.t..."
+      }
+    }
+  ],
+  "totals": {
+    "scenarios_count": 3,
+    "direct_total_prompt_tokens": 72146,
+    "mcp_total_prompt_tokens": 8038,
+    "total_prompt_tokens_saved": 64108,
+    "weighted_token_saved_pct": 88.9,
+    "avg_token_saved_pct": 83.2,
+    "direct_total_latency_ms": 201752.4,
+    "mcp_total_tool_latency_ms": 9587.8,
+    "mcp_total_llm_latency_ms": 58121.8,
+    "mcp_total_e2e_latency_ms": 67709.6,
+    "total_latency_saved_ms": 134042.8,
+    "weighted_speedup_x": 2.98,
+    "avg_speedup_x": 3.55,
+    "weighted_llm_only_speedup_x": 3.47,
+    "avg_llm_only_speedup_x": 3.97,
+    "direct_accuracy": "13/18",
+    "direct_accuracy_pct": 72.2,
+    "mcp_accuracy": "18/18",
+    "mcp_accuracy_pct": 100.0
+  }
+}
