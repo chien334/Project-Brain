@@ -323,3 +323,318 @@ async def test_read_tools_resolve_project_default_branch_not_server_cwd(
     assert dms_master["branch"] == "master"
     assert dms_explicit["branch"] == "feat/x"
     assert seen_dms_branches == ["main", "master", "feat/x"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Compact MCP response budget guard (RC-3: ~10KB valid JSON)
+# ---------------------------------------------------------------------------
+
+
+def _build_oversized_graph_payload(
+    *,
+    num_nodes: int = 200,
+    num_edges: int = 500,
+) -> Dict[str, Any]:
+    long_blob = "Detailed implementation summary for ContextForwarder routing. " * 12  # >700 chars
+    nodes = [
+        {
+            "id": f"sym:fn_{i}",
+            "label": f"handler_function_{i}",
+            "name": f"handler_function_{i}",
+            "file_path": f"src/modules/service_{i % 15}/handler_{i}.py",
+            "line": i + 10,
+            "kind": "function",
+            "source_id": "backend-api",
+            "score": round(1.0 - (i * 0.001), 4),
+            "docstring": long_blob,
+            "content": long_blob,
+            "summary": long_blob,
+            "embedding": [0.123456] * 32,
+            "empty_meta": {},
+            "empty_tags": [],
+            "unused_note": None,
+        }
+        for i in range(num_nodes)
+    ]
+    edges = [
+        {
+            "id": f"edge_{i}",
+            "source": f"sym:fn_{i % num_nodes}",
+            "target": f"sym:fn_{(i * 7 + 3) % num_nodes}",
+            "relation": "calls",
+            "line": (i % 400) + 1,
+            "body": long_blob[:350],
+            "metadata": {"empty": None, "vector": [0.5] * 8},
+        }
+        for i in range(num_edges)
+    ]
+    return {
+        "status": "ok",
+        "project_id": "hospital-suite",
+        "branch": "main",
+        "context_markdown": long_blob * 20,
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+def test_compact_mcp_payload_caps_large_graph_and_preserves_totals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _build_oversized_graph_payload(num_nodes=200, num_edges=500)
+    raw_full = json.dumps(payload)
+    assert len(raw_full) > 60000
+
+    out = pb_mcp._compact_mcp_payload(payload, max_chars=10000, max_items_per_list=25)
+    assert len(out) <= 10000
+    parsed = json.loads(out)
+    assert parsed["truncated"] is True
+    assert "Compact MCP output applied" in parsed["hint"]
+    assert parsed["total_nodes"] == 200
+    assert parsed["total_edges"] == 500
+    assert 0 < len(parsed["nodes"]) <= 25
+    assert 0 < len(parsed["edges"]) <= 25
+
+    n0 = parsed["nodes"][0]
+    assert n0["id"] == "sym:fn_0"
+    assert n0["label"] == "handler_function_0"
+    assert n0["file_path"] == "src/modules/service_0/handler_0.py"
+    assert n0["line"] == 10
+    assert "embedding" not in n0
+    assert "empty_meta" not in n0
+    assert "empty_tags" not in n0
+    assert "unused_note" not in n0
+    assert len(n0["docstring"]) <= 280
+    assert len(n0["content"]) <= 280
+    assert len(n0["summary"]) <= 280
+    # Original input dict must remain unmutated.
+    assert len(payload["nodes"]) == 200
+    assert "embedding" in payload["nodes"][0]
+
+    # Env clamping: default 10000, min 2000, max 100000
+    monkeypatch.delenv("PB_MCP_MAX_RESPONSE_CHARS", raising=False)
+    monkeypatch.delenv("OM_MCP_MAX_RESPONSE_CHARS", raising=False)
+    assert pb_mcp._mcp_max_response_chars() == 10000
+    monkeypatch.setenv("PB_MCP_MAX_RESPONSE_CHARS", "500")
+    assert pb_mcp._mcp_max_response_chars() == 2000
+    monkeypatch.setenv("PB_MCP_MAX_RESPONSE_CHARS", "999999")
+    assert pb_mcp._mcp_max_response_chars() == 100000
+    monkeypatch.setenv("PB_MCP_MAX_RESPONSE_CHARS", "not-a-number")
+    assert pb_mcp._mcp_max_response_chars() == 10000
+
+    # Extreme budget still produces valid parseable JSON with exact counts
+    tiny_out = pb_mcp._compact_mcp_payload(payload, max_chars=500, max_items_per_list=25)
+    assert len(tiny_out) <= 500
+    tiny_parsed = json.loads(tiny_out)
+    assert tiny_parsed["truncated"] is True
+    assert tiny_parsed["total_nodes"] == 200
+    assert tiny_parsed["total_edges"] == 500
+
+
+def test_compact_mcp_payload_nested_impact_and_root_list() -> None:
+    ts = datetime.datetime(2026, 12, 22, 8, 0, 0, tzinfo=datetime.timezone.utc)
+    nested_payload = {
+        "status": "ok",
+        "intra_source_impact": {
+            "found": True,
+            "callers": [
+                {"id": f"c{i}", "label": f"caller_{i}", "file_path": f"src/f{i % 10}.py", "line": i}
+                for i in range(24)
+            ],
+            "affected_files": [f"src/f{i}.py" for i in range(10)],
+        },
+        "updated_at": ts,
+        "score": decimal.Decimal("0.91"),
+        "tags": {"z", "a"},
+    }
+    raw = pb_mcp._compact_mcp_payload(nested_payload, max_chars=10000, max_items_per_list=10)
+    parsed = json.loads(raw)
+    assert parsed["truncated"] is True
+    assert parsed["intra_source_impact"]["total_callers"] == 24
+    assert len(parsed["intra_source_impact"]["callers"]) == 10
+    assert len(parsed["intra_source_impact"]["affected_files"]) == 10
+    assert parsed["updated_at"] == ts.isoformat()
+    assert parsed["score"] == "0.91"
+    assert parsed["tags"] == ["a", "z"]
+
+    big_list = [{"id": f"g{i}", "label": f"god_{i}", "summary": "x" * 400} for i in range(50)]
+    list_out = pb_mcp._compact_mcp_payload(big_list, max_chars=10000, max_items_per_list=25)
+    assert len(list_out) <= 10000
+    list_parsed = json.loads(list_out)
+    assert list_parsed["truncated"] is True
+    assert list_parsed["total_items"] == 50
+    assert len(list_parsed["items"]) <= 25
+
+
+@pytest.mark.asyncio
+async def test_all_five_heavy_mcp_tools_return_compact_valid_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import projectbrain.core.tenant_manager as tm_mod
+    import projectbrain.graphify_engine.kb_linker as kb_mod
+
+    monkeypatch.setenv("PB_MCP_MAX_RESPONSE_CHARS", "10000")
+    monkeypatch.setattr(pb_mcp, "is_pb_remote_mode", lambda: False)
+    monkeypatch.setattr(pb_mcp, "_resolve_mcp_project_root_branch", lambda proj: "main")
+
+    big_graph = _build_oversized_graph_payload(num_nodes=120, num_edges=250)
+    long_text = "Cross-source contract payload description for SpaAppointment. " * 10
+    big_rels = [
+        {
+            "id": f"rel_{i}",
+            "src_source_id": "web-frontend",
+            "dst_source_id": "backend-api",
+            "relation_type": "calls_api",
+            "contract_key": f"/api/v1/items/{i}",
+            "src_file_path": f"src/api/client_{i}.ts",
+            "status": "active" if i % 5 else "drifted",
+            "contract_metadata_json": long_text,
+        }
+        for i in range(80)
+    ]
+
+    # Shared resolver mock
+    fake_store = MagicMock()
+    fake_store.get_resolved_subgraph.return_value = {"nodes": big_graph["nodes"][:80]}
+    fake_resolver = MagicMock()
+    fake_resolver.store = fake_store
+    fake_resolver.query.return_value = {
+        **big_graph,
+        "cross_source_relations": big_rels,
+        "tier_breakdown": {"root": 120},
+    }
+    fake_resolver.get_impact_radius.return_value = {
+        "found": True,
+        "callers": [
+            {"id": f"caller_{i}", "label": f"Caller{i}", "file_path": f"src/c_{i}.py", "line": i, "snippet": long_text}
+            for i in range(60)
+        ],
+        "affected_files": [f"src/file_{i}.py" for i in range(40)],
+    }
+    monkeypatch.setattr(pb_mcp, "get_hybrid_resolver", lambda: fake_resolver)
+
+    # Shared GraphStore mock for codegraph fallback & trace_code_and_docs
+    fake_cg_store = MagicMock()
+    fake_cg_store.to_legacy_visjs.return_value = {
+        "nodes": big_graph["nodes"],
+        "edges": big_graph["edges"],
+    }
+    fake_cg_store.get_resolved_subgraph.return_value = {"nodes": big_graph["nodes"][:80]}
+    monkeypatch.setattr(pb_mcp, "_get_mcp_graph_store", lambda: fake_cg_store)
+
+    # Empty project_nodes cursor so codegraph triggers Graphify fallback
+    fake_cursor = MagicMock()
+    fake_cursor.fetchall.return_value = []
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value = fake_cursor
+    monkeypatch.setattr(pb_mcp.db, "connect", lambda: None)
+    monkeypatch.setattr(pb_mcp.db, "conn", fake_conn)
+
+    # TenantManager mocks
+    monkeypatch.setattr(tm_mod.tenant_manager, "list_cross_source_relations", lambda *a, **kw: big_rels)
+    monkeypatch.setattr(tm_mod.tenant_manager, "list_shared_doc_bindings", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        tm_mod.tenant_manager,
+        "analyze_cross_source_impact",
+        lambda **kw: {
+            "status": "ok",
+            "project_id": "hospital-suite",
+            "target": kw["target"],
+            "source_id": kw.get("source_id"),
+            "branch": "main",
+            "relation_depth": kw.get("relation_depth", 2),
+            "affected_sources": ["web-frontend", "backend-api"],
+            "direct_relations": big_rels,
+            "propagated_relations": big_rels,
+            "drifted_relations": [r for r in big_rels if r["status"] == "drifted"],
+            "shared_doc_bindings": [],
+        },
+    )
+
+    # Memory mock for hybrid_query
+    big_memories = [
+        {"id": f"mem_{i}", "score": 0.9, "content": long_text, "source_id": "backend-api", "embedding": [0.1] * 16}
+        for i in range(40)
+    ]
+    monkeypatch.setattr(pb_mcp.mem, "search", AsyncMock(return_value=big_memories))
+
+    # UnifiedKBBuilder mock for trace_code_and_docs
+    class _FakeKBBuilder:
+        def __init__(self, workspace_path: str = ".") -> None:
+            self.workspace_path = workspace_path
+            self.store = None
+
+        def trace_code_and_docs(self, **kwargs: Any) -> Dict[str, Any]:
+            return {
+                "target": kwargs["target"],
+                "matches": big_graph["nodes"][:80],
+                "callers": [
+                    {"id": f"tr_c_{i}", "label": f"TrCaller{i}", "file_path": f"src/tr_{i}.py", "line": i, "summary": long_text}
+                    for i in range(50)
+                ],
+                "callees": [],
+            }
+
+    monkeypatch.setattr(kb_mod, "UnifiedKBBuilder", _FakeKBBuilder)
+
+    # 1. projectbrain_query_graphify
+    gq_raw = await pb_mcp.projectbrain_query_graphify(
+        query="ContextForwarder", project_id="hospital-suite", action="query"
+    )
+    assert len(gq_raw) <= 10000
+    gq = json.loads(gq_raw)
+    assert gq["truncated"] is True
+    assert gq["total_nodes"] == 120
+    assert gq["total_edges"] == 250
+
+    # 2. projectbrain_query_codegraph
+    cg_raw = await pb_mcp.projectbrain_query_codegraph(
+        project_id="hospital-suite", query="ContextForwarder", follow_connections=True
+    )
+    assert len(cg_raw) <= 10000
+    cg = json.loads(cg_raw)
+    assert cg["project_id"] == "hospital-suite"
+    assert cg["nodes_count"] == 120
+    assert cg["edges_count"] == 250
+    assert cg["truncated"] is True
+    assert cg["total_nodes"] == 120
+    assert cg["total_edges"] == 250
+
+    # 3. projectbrain_cross_source_impact
+    imp_raw = await pb_mcp.projectbrain_cross_source_impact(
+        project_id="hospital-suite", target="SpaAppointment", source_id="web-frontend"
+    )
+    assert len(imp_raw) <= 10000
+    imp = json.loads(imp_raw)
+    assert imp["status"] == "ok"
+    assert imp["truncated"] is True
+    assert imp["total_direct_relations"] == 80
+    assert imp["total_propagated_relations"] == 80
+    assert imp["intra_source_impact"]["total_callers"] == 60
+    assert imp["intra_source_impact"]["total_affected_files"] == 40
+
+    # 4. projectbrain_hybrid_query
+    hyb_raw = await pb_mcp.projectbrain_hybrid_query(
+        query="SpaAppointment", project_id="hospital-suite"
+    )
+    assert len(hyb_raw) <= 10000
+    hyb = json.loads(hyb_raw)
+    assert hyb["project_id"] == "hospital-suite"
+    assert hyb["branch"] == "main"
+    assert hyb["truncated"] is True
+    assert hyb["total_matched_nodes"] == 120
+    assert hyb["cognitive_memories_count"] == 40
+    assert hyb["total_cognitive_memories"] == 40
+
+    # 5. projectbrain_trace_code_and_docs
+    tr_raw = await pb_mcp.projectbrain_trace_code_and_docs(
+        target="handler_function", project_id="hospital-suite"
+    )
+    assert len(tr_raw) <= 10000
+    tr = json.loads(tr_raw)
+    assert tr["project_id"] == "hospital-suite"
+    assert tr["branch"] == "main"
+    assert tr["truncated"] is True
+    assert tr["total_matches"] == 80
+    assert tr["total_callers"] == 50
+    assert tr["total_cross_source_relations"] == 80

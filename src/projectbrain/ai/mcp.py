@@ -52,6 +52,350 @@ def _json_default(obj: Any) -> Any:
     return str(obj)
 
 
+_MCP_COMPACT_HINT = (
+    "Compact MCP output applied; narrow query or pass source_id/limit for details."
+)
+_MCP_DROP_NOISY_KEYS = frozenset({
+    "embedding",
+    "embeddings",
+    "vector",
+    "vectors",
+    "dense_vector",
+    "sparse_vector",
+    "raw_embedding",
+})
+_MCP_PRESERVE_KEYS = frozenset({
+    "id",
+    "label",
+    "name",
+    "qualified_name",
+    "file_path",
+    "source_file",
+    "line",
+    "line_start",
+    "line_end",
+    "start_line",
+    "end_line",
+    "col",
+    "kind",
+    "type",
+    "file_type",
+    "language",
+    "source_id",
+    "src_source_id",
+    "dst_source_id",
+    "score",
+    "relation",
+    "relation_type",
+    "caller",
+    "callee",
+    "source",
+    "target",
+    "status",
+    "branch",
+    "project_id",
+    "scope",
+    "via_relation",
+    "via_contract",
+    "doc_key",
+    "contract_key",
+    "hop",
+})
+_MCP_TOP_LONG_TEXT_KEYS = frozenset({
+    "context_markdown",
+    "graph_summary",
+})
+
+
+def _mcp_max_response_chars() -> int:
+    """Read env-configured compact MCP JSON character budget (default 10000, clamped 2000..100000)."""
+    raw = os.getenv("PB_MCP_MAX_RESPONSE_CHARS") or os.getenv("OM_MCP_MAX_RESPONSE_CHARS") or "10000"
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        val = 10000
+    return max(2000, min(100000, val))
+
+
+def _truncate_str(value: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    if limit <= 3:
+        return value[:limit]
+    return value[: limit - 3] + "..."
+
+
+def _compact_mcp_payload(
+    data: Any,
+    *,
+    max_chars: Optional[int] = None,
+    max_items_per_list: int = 25,
+) -> str:
+    """Serialize MCP tool output as compact, strictly valid JSON within ``max_chars``."""
+    budget = _mcp_max_response_chars() if max_chars is None else max(256, int(max_chars))
+    base_items = max(1, int(max_items_per_list))
+
+    def _compact_node(
+        obj: Any,
+        *,
+        depth: int,
+        items_cap: int,
+        str_cap: int,
+        top_str_cap: int,
+        max_depth: int,
+        trim_preserve_strs: bool,
+        truncated_flag: List[bool],
+        key_hint: Optional[str] = None,
+    ) -> Any:
+        if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+            return obj.isoformat()
+        if isinstance(obj, bytes):
+            return _truncate_str(obj.decode("utf-8", errors="replace"), str_cap)
+        if isinstance(obj, (set, frozenset)):
+            ordered = sorted(obj, key=lambda x: str(x))
+            return _compact_node(
+                ordered,
+                depth=depth,
+                items_cap=items_cap,
+                str_cap=str_cap,
+                top_str_cap=top_str_cap,
+                max_depth=max_depth,
+                trim_preserve_strs=trim_preserve_strs,
+                truncated_flag=truncated_flag,
+                key_hint=key_hint,
+            )
+        if isinstance(obj, str):
+            if key_hint in _MCP_TOP_LONG_TEXT_KEYS and depth <= 1:
+                eff_cap = top_str_cap
+            elif key_hint in _MCP_PRESERVE_KEYS and not trim_preserve_strs:
+                return obj
+            else:
+                eff_cap = str_cap
+            if len(obj) > eff_cap:
+                truncated_flag[0] = True
+                return _truncate_str(obj, eff_cap)
+            return obj
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return obj
+        if isinstance(obj, (list, tuple)):
+            if depth >= max_depth and len(obj) > 0:
+                truncated_flag[0] = True
+                return []
+            if len(obj) > items_cap:
+                truncated_flag[0] = True
+                sliced = list(obj[:items_cap])
+            else:
+                sliced = list(obj)
+            return [
+                _compact_node(
+                    item,
+                    depth=depth + 1,
+                    items_cap=items_cap,
+                    str_cap=str_cap,
+                    top_str_cap=top_str_cap,
+                    max_depth=max_depth,
+                    trim_preserve_strs=trim_preserve_strs,
+                    truncated_flag=truncated_flag,
+                )
+                for item in sliced
+            ]
+        if isinstance(obj, dict):
+            if depth >= max_depth:
+                slim: Dict[str, Any] = {}
+                for k, v in obj.items():
+                    ks = str(k)
+                    if ks.lower() in _MCP_DROP_NOISY_KEYS:
+                        continue
+                    if ks in _MCP_PRESERVE_KEYS and (v is None or isinstance(v, (bool, int, float, str))):
+                        slim[ks] = _compact_node(
+                            v,
+                            depth=depth + 1,
+                            items_cap=items_cap,
+                            str_cap=str_cap,
+                            top_str_cap=top_str_cap,
+                            max_depth=max_depth,
+                            trim_preserve_strs=trim_preserve_strs,
+                            truncated_flag=truncated_flag,
+                            key_hint=ks,
+                        )
+                if len(slim) < len(obj):
+                    truncated_flag[0] = True
+                return slim
+
+            out: Dict[str, Any] = {}
+            totals_to_set: Dict[str, int] = {}
+            local_truncated = False
+
+            for k, v in obj.items():
+                ks = str(k)
+                if ks.lower() in _MCP_DROP_NOISY_KEYS:
+                    continue
+
+                if isinstance(v, (list, tuple, set, frozenset)):
+                    orig_len = len(v)
+                    if orig_len == 0:
+                        if depth == 0 or ks in _MCP_PRESERVE_KEYS:
+                            out[ks] = []
+                        continue
+                    sub_truncated = [False]
+                    compacted_list = _compact_node(
+                        v,
+                        depth=depth + 1,
+                        items_cap=items_cap,
+                        str_cap=str_cap,
+                        top_str_cap=top_str_cap,
+                        max_depth=max_depth,
+                        trim_preserve_strs=trim_preserve_strs,
+                        truncated_flag=sub_truncated,
+                        key_hint=ks,
+                    )
+                    out[ks] = compacted_list
+                    if orig_len > len(compacted_list):
+                        local_truncated = True
+                        truncated_flag[0] = True
+                        total_key = f"total_{ks}"
+                        existing_total = obj.get(total_key)
+                        if (
+                            isinstance(existing_total, int)
+                            and not isinstance(existing_total, bool)
+                            and existing_total >= orig_len
+                        ):
+                            totals_to_set[total_key] = existing_total
+                        else:
+                            totals_to_set[total_key] = orig_len
+                    elif sub_truncated[0]:
+                        truncated_flag[0] = True
+                    continue
+
+                compacted_val = _compact_node(
+                    v,
+                    depth=depth + 1,
+                    items_cap=items_cap,
+                    str_cap=str_cap,
+                    top_str_cap=top_str_cap,
+                    max_depth=max_depth,
+                    trim_preserve_strs=trim_preserve_strs,
+                    truncated_flag=truncated_flag,
+                    key_hint=ks,
+                )
+                if depth > 0 and ks not in _MCP_PRESERVE_KEYS:
+                    if compacted_val is None or compacted_val == "" or compacted_val == [] or compacted_val == {}:
+                        continue
+                out[ks] = compacted_val
+
+            for tk, tv in totals_to_set.items():
+                out[tk] = tv
+            if local_truncated:
+                out["truncated"] = True
+                out["hint"] = _MCP_COMPACT_HINT
+            return out
+
+        return _json_default(obj)
+
+    def _build_pass(
+        items_cap: int,
+        str_cap: int,
+        top_str_cap: int,
+        max_depth: int,
+        trim_preserve_strs: bool,
+    ) -> Any:
+        truncated_flag = [False]
+        if isinstance(data, (list, tuple)):
+            orig_len = len(data)
+            compacted = _compact_node(
+                data,
+                depth=0,
+                items_cap=items_cap,
+                str_cap=str_cap,
+                top_str_cap=top_str_cap,
+                max_depth=max_depth,
+                trim_preserve_strs=trim_preserve_strs,
+                truncated_flag=truncated_flag,
+            )
+            if orig_len > len(compacted):
+                return {
+                    "items": compacted,
+                    "total_items": orig_len,
+                    "truncated": True,
+                    "hint": _MCP_COMPACT_HINT,
+                }
+            return compacted
+
+        compacted = _compact_node(
+            data,
+            depth=0,
+            items_cap=items_cap,
+            str_cap=str_cap,
+            top_str_cap=top_str_cap,
+            max_depth=max_depth,
+            trim_preserve_strs=trim_preserve_strs,
+            truncated_flag=truncated_flag,
+        )
+        if isinstance(compacted, dict) and truncated_flag[0]:
+            compacted["truncated"] = True
+            compacted.setdefault("hint", _MCP_COMPACT_HINT)
+        return compacted
+
+    schedule: List[Tuple[int, int, int, int, bool]] = [
+        (base_items, 280, 1200, 6, False),
+        (min(base_items, 15), 280, 800, 5, False),
+        (min(base_items, 10), 160, 500, 4, False),
+        (min(base_items, 6), 100, 300, 3, False),
+        (min(base_items, 3), 80, 200, 3, True),
+        (1, 60, 120, 2, True),
+        (0, 40, 80, 2, True),
+    ]
+
+    for idx, (items_cap, str_cap, top_str_cap, max_depth, trim_preserve_strs) in enumerate(schedule):
+        candidate = _build_pass(items_cap, str_cap, top_str_cap, max_depth, trim_preserve_strs)
+        if idx == 0:
+            pretty = json.dumps(candidate, default=_json_default, indent=2, ensure_ascii=False)
+            if len(pretty) <= budget:
+                return pretty
+        compact = json.dumps(
+            candidate, default=_json_default, separators=(",", ":"), ensure_ascii=False
+        )
+        if len(compact) <= budget:
+            return compact
+
+    # Ultra-last-resort valid JSON summary preserving exact counts and scalar identifiers.
+    summary: Dict[str, Any] = {"truncated": True, "hint": _MCP_COMPACT_HINT}
+    if isinstance(data, dict):
+        for k in ("status", "project_id", "branch", "source_id", "query", "target", "nodes_count", "edges_count"):
+            if k in data and not isinstance(data[k], (dict, list, tuple, set, frozenset)):
+                val = (
+                    _json_default(data[k])
+                    if not isinstance(data[k], (bool, int, float, str, type(None)))
+                    else data[k]
+                )
+                summary[k] = _truncate_str(val, 120) if isinstance(val, str) else val
+        for k, v in data.items():
+            ks = str(k)
+            if isinstance(v, (list, tuple, set, frozenset)):
+                summary[f"total_{ks}"] = len(v)
+            elif ks.startswith("total_") and isinstance(v, int) and not isinstance(v, bool):
+                summary[ks] = v
+    elif isinstance(data, (list, tuple, set, frozenset)):
+        summary["total_items"] = len(data)
+    out = json.dumps(summary, default=_json_default, separators=(",", ":"), ensure_ascii=False)
+    if len(out) <= budget:
+        return out
+
+    minimal: Dict[str, Any] = {"truncated": True, "hint": _truncate_str(_MCP_COMPACT_HINT, 80)}
+    for k, v in summary.items():
+        if k in minimal:
+            continue
+        trial = dict(minimal)
+        trial[k] = v
+        encoded = json.dumps(trial, default=_json_default, separators=(",", ":"), ensure_ascii=False)
+        if len(encoded) > budget:
+            break
+        minimal = trial
+    return json.dumps(minimal, default=_json_default, separators=(",", ":"), ensure_ascii=False)
+
+
 def _resolve_mcp_project_root_branch(project_id: str) -> str:
     """Resolve canonical root branch via TenantManager API, master_projects, or env."""
     try:
@@ -1793,7 +2137,7 @@ async def projectbrain_query_codegraph(
             output["cross_source_relations"] = cross_source_relations
         if include_shared_docs and shared_doc_bindings:
             output["shared_doc_bindings"] = shared_doc_bindings
-        return json.dumps(output, default=_json_default, indent=2)
+        return _compact_mcp_payload(output, max_chars=_mcp_max_response_chars())
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error querying codegraph: {str(e)}"
@@ -2818,7 +3162,7 @@ async def projectbrain_query_graphify(
                 except Exception:
                     pass
 
-            return json.dumps(res, default=_json_default, indent=2)
+            return _compact_mcp_payload(res, max_chars=_mcp_max_response_chars())
         finally:
             if getattr(resolver, "store", None) is not None:
                 resolver.store.close()
@@ -2950,7 +3294,7 @@ async def projectbrain_hybrid_query(
                     headers=headers,
                 )
                 resp.raise_for_status()
-                return json.dumps(resp.json(), indent=2)
+                return _compact_mcp_payload(resp.json(), max_chars=_mcp_max_response_chars())
 
         graph_target = _format_graph_target(target_proj, target_source)
         resolver = get_hybrid_resolver()
@@ -3061,7 +3405,7 @@ async def projectbrain_hybrid_query(
         }
         if active_scope is not None:
             output["active_scope"] = active_scope
-        return json.dumps(output, default=_json_default, indent=2)
+        return _compact_mcp_payload(output, max_chars=_mcp_max_response_chars())
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_hybrid_query: {str(e)}"
@@ -3769,7 +4113,7 @@ async def projectbrain_trace_code_and_docs(
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.get(f"{server_url}/kb/trace", params=params, headers=headers)
                 resp.raise_for_status()
-                return json.dumps(resp.json(), indent=2)
+                return _compact_mcp_payload(resp.json(), max_chars=_mcp_max_response_chars())
         else:
             from ..graphify_engine.kb_linker import UnifiedKBBuilder
             from ..core.tenant_manager import tenant_manager
@@ -3843,7 +4187,7 @@ async def projectbrain_trace_code_and_docs(
                     out["shared_doc_bindings"] = bindings
                     out["shared_docs"] = shared_docs
 
-                return json.dumps(out, default=str, indent=2)
+                return _compact_mcp_payload(out, max_chars=_mcp_max_response_chars())
             finally:
                 store.close()
     except Exception as e:
@@ -5132,7 +5476,7 @@ async def projectbrain_cross_source_impact(
                     or (t_low and t_low in str(b.get("doc_key") or "").lower())
                 )
             ]
-            return json.dumps(
+            return _compact_mcp_payload(
                 {
                     "status": "ok",
                     "project_id": base_proj,
@@ -5147,8 +5491,7 @@ async def projectbrain_cross_source_impact(
                     "shared_doc_bindings": matching_bindings,
                     "intra_source_impact": None,
                 },
-                default=str,
-                indent=2,
+                max_chars=_mcp_max_response_chars(),
             )
 
         impact_res = tenant_manager.analyze_cross_source_impact(
@@ -5180,7 +5523,7 @@ async def projectbrain_cross_source_impact(
                 resolver.store.close()
 
         impact_res["intra_source_impact"] = intra_source_impact
-        return json.dumps(impact_res, default=str, indent=2)
+        return _compact_mcp_payload(impact_res, max_chars=_mcp_max_response_chars())
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_cross_source_impact: {str(e)}"

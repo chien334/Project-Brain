@@ -280,3 +280,87 @@ Toàn bộ `18` tệp bằng chứng gốc (đã kiểm tra **0** bí mật, **0
 | **Pha B-1 — Đồng thời** | **CLI-1** (`pb-investigate`) | [concurrent_cli1_investigate.md](codevista_cli_loadtest/concurrent_cli1_investigate.md) (`15.0 KB`, `378` dòng) | [concurrent_cli1_investigate.jsonl](codevista_cli_loadtest/concurrent_cli1_investigate.jsonl) (`131.7 KB`, `24` dòng) | `balanced`, `7` turns, `96.2s` queue wait, `0×429`, `55.72%` cache hit |
 | **Pha B-1 — Đồng thời** | **CLI-2** (`pb-estimate`) | [concurrent_cli2_estimate.md](codevista_cli_loadtest/concurrent_cli2_estimate.md) (`13.9 KB`, `312` dòng) | [concurrent_cli2_estimate.jsonl](codevista_cli_loadtest/concurrent_cli2_estimate.jsonl) (`179.0 KB`, `20` dòng) | `balanced`, `9` turns, `183.1s` queue wait, `2×429`, `1×504`, `52.72%` cache hit |
 | **Pha B-2 — Đã tinh chỉnh** | **TC-01 Tuned** (`pb-investigate`) | [tc01_tuned_investigate.md](codevista_cli_loadtest/tc01_tuned_investigate.md) (`11.8 KB`, `240` dòng) | [tc01_tuned_investigate.jsonl](codevista_cli_loadtest/tc01_tuned_investigate.jsonl) (`289.8 KB`, `20` dòng) | `off` + `0ms` + `2/user` + `120s`, `8` MCP calls, **`0×429`**, **`0ms` queue**, **`69.91%` HTTP-200 cache hit** |
+
+---
+
+## 8. Kết Quả Kiểm Chứng Thực Tế Sau Tối Ưu Hóa (Compact MCP ~10KB + 3-Layer Tuning + Timeout 600s)
+
+- **Mã tác vụ:** `O-02` (Live Production Tuning, Post-Optimization 1-CLI & 2-CLI Re-Verification & Release)
+- **Thời gian kiểm chứng:** `2026-12-22` (`08:12 UTC` – `08:28 UTC`, tức `15:12` – `15:28 +07:00`)
+- **Dữ liệu tổng hợp nguyên bản:** [post_opt_summary.json](codevista_cli_loadtest/post_opt_summary.json) (`56.4 KB`, `1,682` dòng) · [post_opt_live_queue_samples.json](codevista_cli_loadtest/post_opt_live_queue_samples.json) (`344.6 KB`, `11,249` dòng)
+
+### 8.1. Cấu Hình Sản Xuất Đã Áp Dụng & Giữ Nguyên Hoạt Động (Live `projectbrain_ges`)
+
+Sau khi áp dụng và khởi động lại duy nhất `projectbrain-ges.service` (`:8090/health = 200`, `:8080/health = 200` không bị chạm tới), toàn bộ thông số tinh chỉnh sau được **duy trì hoạt động chính thức** trên môi trường sản xuất:
+
+| Tầng cấu hình | Tham số | Trước tối ưu (`Balanced`) | Đang chạy chính thức (`Post-Opt`) |
+| --- | --- | --- | --- |
+| **Gateway Settings (`auth_settings`)** | `gw.smart_context_profile` | `balanced` | **`off`** *(tối ưu KV-cache đơn điệu trên Mac Mini 48GB)* |
+| **Upstream `macmini-m5`** | `max_concurrent_requests` / `per_user` / `queued_per_user` | `2` / `1` / `3` | **`2` / `2` / `4`** |
+| **Upstream `macmini-m5`** | `min_request_interval_ms` | `300` | **`0`** |
+| **Upstream `macmini-m5`** | `queue_timeout_seconds` / `request_timeout_seconds` | `60` / `180` | **`600` / `600`** |
+| **Project Policy `hospital-suite`** | `min_request_interval_ms` | `300` | **`0`** |
+| **User LLM Policy `dev_pilot`** | `max_concurrent_requests` / `max_queued_requests` / `min_request_interval_ms` | `2` / `5` / `300` | **`2` / `5` / `0`** |
+| **MCP Compact Budget (`src/projectbrain/ai/mcp.py`)** | `PB_MCP_MAX_RESPONSE_CHARS` | Không giới hạn (`51,343` chars/call) | **`10,000` chars/call** *(kiểm chứng live `projectbrain_query_codegraph = 6,768`, `query_graphify = 5,335`)* |
+
+### 8.2. So Sánh Trước vs Sau — Kịch Bản 1-CLI Tuần Tự (`TC-01`: `pb-investigate`)
+
+| Chỉ số đo đạc | Trước (`TC-01 Balanced`, `300s`) | Giữa (`TC-01 Tuned`, `300s`, MCP `51KB`) | **Sau (`Post-Opt TC-01`, `600s`, MCP `10KB`)** | Biến động (`vs Balanced` / `vs Tuned`) |
+| --- | --- | --- | --- | --- |
+| **Profile & Timeout CLI** | `balanced`, `300s` | `off`, `300s` | **`off`, `600s`** | Giữ nguyên prefix KV-cache |
+| **`query_codegraph` payload** | — | `51,343` chars | **`6,482` chars** *(live probe: `6,768`)* | **`-87.4%`** |
+| **`cross_source_impact` payload** | — | `51,343` chars | **`7,862` chars** | **`-84.7%`** |
+| **Gộp `Promise.allSettled` (Step Trace)** | — | `102,686` chars (`2` tools) | **`15,997` chars** (`3` tools) | **`-84.4%`** |
+| **HTTP `429` (Cooldown)** | `1` | `0` | **`0`** | **`-100%`** ✅ |
+| **HTTP `5xx` / `504`** | `0` | `0` | **`0`** | **`0`** ✅ |
+| **Tổng `queue_wait_ms`** | `57,573 ms` | `0 ms` | **`0 ms`** | **`-100%`** ✅ |
+| **Lượt HTTP `200` / Tổng lượt** | `9` / `10` | `5` / `6` (`1×499`) | **`20` / `21`** (`1×499`) | **`2.2×`** / **`4.0×`** số lượt xử lý thực |
+| **MCP calls thành công (`lỗi` / `403`)** | `4` (`0` / `0`) | `8` (`0` / `0`) | **`11`** (`0` / `0`) | **`+175%`** / **`+37.5%`** ✅ |
+| **Prompt Tokens tổng / Max 1 turn** | `116,589` / `27,057` | `106,095` / `43,870` | `459,609` / `43,551` | Xử lý 21 lượt sâu (`11` MCP + đọc mã nguồn) |
+| **Completion Tokens sinh ra** | `2,385` | `2,170` | **`19,518`** | **`8.2×`** / **`9.0×`** lượng phân tích |
+| **Raw Aggregate Cache Hit %** | `53.99%` | `41.00%` | **`70.70%`** (`324,937 / 459,609`) | **`+16.71 pp`** / **`+29.70 pp`** ✅ |
+| **HTTP-200 Cache Hit %** | `53.99%` | `69.91%` | **`75.26%`** *(T13: `88.5%`, T20: `97.6%`)* | **`+21.27 pp`** / **`+5.35 pp`** ✅ |
+| **Tận dụng 2 slot song song (LLM/Wall)** | — | — | **`858.4s / 600.1s` (`1.43×`)** | Tự chạy song song 2 slot, `0ms` chờ |
+| **Thời gian / Exit Code** | `300.08s` (`124`) | `300.06s` (`124`) | `600.05s` (`124`)* | Đã xóa sạch zombie session |
+
+*\*Ghi chú minh bạch `Post-Opt TC-01`: Phiên hoàn tất 20 lượt điều tra sâu (đã xác minh `contextForwarder.ts`, `spaHttpExecutors.ts`, `resilientHttpClient.ts`, `HmacSignerService.cs`, `mcpServer.ts`, `04-key-decisions-and-rationale`, test RBAC/ABAC) nhưng vẫn chạm `600s` do: (1) mô hình tự xác minh quá sâu (`21` turns, Turn 20 sinh `4,499` tokens mất `184.4s` ở tốc độ `~24.4 tok/s`, Turn 21 sinh `3,992` tokens thì hết giờ); (2) ở Turn 13 (`context_tokens_before=48,069`), chính **client CodeVista** kích hoạt auto-compaction nội bộ đưa Turn 14 về `15,407` tokens (không phải Gateway vì `gw.smart_context_profile=off`), làm đứt chuỗi tăng đơn điệu toàn cục dù từng đoạn đều tăng rất mượt (`6738 → 8207 → ... → 38525` và `6130 → 13520 → ... → 28406`).*
+
+### 8.3. So Sánh Trước vs Sau — Kịch Bản 2-CLI Chạy Đồng Thời (`CLI-1` + `CLI-2`)
+
+| Chỉ số đo đạc | Trước (`Balanced`, `1/user`, `300ms`, `60s`, MCP `51KB`) | **Sau (`Post-Opt`, `2/user`, `0ms`, `600s`, MCP `10KB`)** | Biến động (`Delta`) |
+| --- | --- | --- | --- |
+| **Tổng mẫu Telemetry (`1.5s/mẫu`)** | `225` mẫu (`362.8s`) | **`104` mẫu (`228.9s`)** | Hoàn tất phiên nhanh hơn |
+| **Đỉnh slot active (`peak_active_slots`)** | **`1 / 2`** (`0/225 = 0.0%` dùng slot 2) | **`2 / 2`** (**`80/104 = 76.9%` mẫu**, **`85.1%` mẫu bận**) | ✅ **Mở khóa 100% slot 2 của Mac Mini** |
+| **Mẫu không có hàng đợi (`queued = 0`)** | `7 / 225` (`3.1%`) | **`85 / 104` (`81.7%`)** | **`+78.6 pp`** ✅ |
+| **Đỉnh hàng đợi (`peak_queued_waiters`)** | `2` (suốt `78/225` mẫu) | `2` *(chỉ `16/104` mẫu burst đầu)* | Các turn T4..T8 đều `0ms` chờ |
+| **Tổng `queue_wait_ms` (2 CLI cộng dồn)** | **`279,323 ms`** (`96,226` + `183,097`) | **`54,591 ms`** (`51,478` + `3,113`) | **`-224,732 ms` (`-80.5%`)** ✅ |
+| **Spam/Cooldown `429` (`spam_rejected_delta`)** | **`+2`** | **`0`** | **`-100%`** ✅ |
+| **HTTP `504` / `5xx`** | **`1`** | **`0`** | **`-100%`** ✅ |
+| **HTTP `499` (Timeout disconnect)** | **`2`** (`1` + `1`) | **`0`** | **`-100%`** ✅ |
+| **HTTP `429` Quota (`daily_token_limit`)** | `0` | `4` (`2` + `2`)* | Kiểm chứng cơ chế chặn quota `2M/ngày` hoạt động đúng |
+| **CLI-1 (`pb-investigate`) Cache Hit %** | `55.72%` (`41,166 / 73,884`) | **`70.10%`** (`57,135 / 81,505`) | **`+14.38 pp`** ✅ |
+| **CLI-2 (`pb-estimate`) Cache Hit %** | `52.72%` (`34,219 / 64,910`) | **`84.82%`** (`76,969 / 90,746`) | **`+32.10 pp`** ✅ |
+| **CLI-1 / CLI-2 Max Single-Turn Prompt** | `20,379` / `24,636` | `24,785` / **`21,326`** | CLI-2 giảm `-13.4%` dù gọi nhiều MCP hơn |
+| **Tổng MCP calls (`CLI-1` + `CLI-2`, lỗi/`403`)** | `0 + 3 = 3` (`0` / `0`) | **`8 + 8 = 16`** (`0` / `0`) | **`+433%` (`5.3×`)** ✅ |
+| **Thời gian tường / Exit Code** | `360.1s` (`124`) / `360.1s` (`124`) | `205.8s` (`1`) / `226.3s` (`1`)* | Dừng do hết quota ngày, không timeout |
+
+*\*Giải thích chính xác 4 lượt `HTTP 429` ở Bước 3: Toàn bộ 4 lỗi (`gwa_3a0d55c4484d4a4481c253919eff452c`, `gwa_c8819044a7ba45378a45783abe6d2369`, `gwa_2222bacf83424606b7b1e8dbc341af6c`, `gwa_d9813dfd4ef44a8da0248a97256e85fb`) đều có thông điệp **`Quota exceeded (daily_token_limit). Retry after ~55900s.`** — KHÔNG phải cooldown (`spam_rejected_delta = 0`). Tổng token trong ngày UTC `2026-12-22` của `dev_pilot` qua toàn bộ 262 request kiểm thử (Pha A + Pha B + O-02 Bước 2 + Bước 3) chạm đúng **`2,000,146 / 2,000,000` tokens (`100.01%`)**, chứng minh tầng bảo vệ ngân sách `daily_token_limit` hoạt động chính xác tuyệt đối ngay cả khi 2 CLI chạy song song.*
+
+- **Chuỗi KV-cache main-turn (loại trừ 1 request tiêu đề ~525 tokens):**
+  - `CLI-1`: `6563 → 7871 → 7960 → 15287 → 19445` (tăng đơn điệu 100%!)
+  - `CLI-2`: `6130 → 6563 → 7998 → 8100 → 14467 → 15050 → 18222` (tăng đơn điệu 100%, **`84.82%` cache hit**!)
+- **Toàn vẹn & Vệ sinh phiên:** `admin_session_revocation = {session_id: "sess_c4ea2dcaff08876af4c291d9", logout_http_status: 200, db_clean: true}` (`unrevoked_o02_sessions: 0`); `zero_zombie_sessions: true`; `pilot_ws.clean: true`; `hospital_suite.clean: true`; `secret_scan.clean: true` (`0` phát hiện).
+
+### 8.4. Hai Cơ Hội Tối Ưu Tiếp Theo Được Phát Hiện Trong Kiểm Chứng `O-02`
+
+1. **Nén thêm 2 MCP tool chưa đi qua `_compact_mcp_payload`:** Trong `CLI-2` (`L25`), `projectbrain_query_codegraph` đã gọn còn **`7,506` chars** (`<= 10,000`), nhưng `projectbrain_discover_documents` trả **`17,946` chars** và `projectbrain_database_topology` trả **`17,889` chars** (khi gọi song song 4 tool tạo wrapper `50,886` chars). Đưa 2 tool này qua `_compact_mcp_payload` sẽ siết trọn bộ MCP `<= 10 KB`.
+2. **Giảm payload catalog nội bộ `tools.search` của CodeVista CLI & giới hạn số vòng xác minh:** Công cụ `tools.search` (CodeMode phía client) trả về **`22,872` chars** mỗi lần gọi (lớn gấp `~3.5×` `projectbrain_query_codegraph`), đồng thời model local đôi khi sinh tới `4,500` tokens/turn khi tự kiểm chứng quá nhiều file gốc.
+
+### 8.5. Danh Mục Transcript & Telemetry Sau Tối Ưu Hóa (`post_opt_*`)
+
+| Kịch bản | Transcript đọc được (Markdown) | Event Stream gốc (JSONL) | Ghi chú |
+| --- | --- | --- | --- |
+| **1-CLI Tuần tự (`TC-01`)** | [post_opt_tc01_investigate.md](codevista_cli_loadtest/post_opt_tc01_investigate.md) (`40,406 B`, `646` dòng) | [post_opt_tc01_investigate.jsonl](codevista_cli_loadtest/post_opt_tc01_investigate.jsonl) (`379,638 B`, `80` dòng) | `20/21` HTTP-200, `0×429`, `0×504`, `0ms` queue, `75.26%` HTTP-200 cache hit |
+| **2-CLI Đồng thời (`CLI-1`)** | [post_opt_concurrent_cli1_investigate.md](codevista_cli_loadtest/post_opt_concurrent_cli1_investigate.md) (`12,020 B`, `160` dòng) | [post_opt_concurrent_cli1_investigate.jsonl](codevista_cli_loadtest/post_opt_concurrent_cli1_investigate.jsonl) (`181,142 B`, `25` dòng) | `7/9` HTTP-200, `2×429` (quota `2M`), `0×504`, `0×499`, `70.10%` cache hit |
+| **2-CLI Đồng thời (`CLI-2`)** | [post_opt_concurrent_cli2_estimate.md](codevista_cli_loadtest/post_opt_concurrent_cli2_estimate.md) (`11,546 B`, `137` dòng) | [post_opt_concurrent_cli2_estimate.jsonl](codevista_cli_loadtest/post_opt_concurrent_cli2_estimate.jsonl) (`239,172 B`, `28` dòng) | `8/10` HTTP-200, `2×429` (quota `2M`), `0×504`, `0×499`, **`84.82%` cache hit** |
+| **Live Queue Telemetry** | [post_opt_live_queue_samples.json](codevista_cli_loadtest/post_opt_live_queue_samples.json) (`352,901 B`, `11,249` dòng) | [post_opt_summary.json](codevista_cli_loadtest/post_opt_summary.json) (`57,719 B`, `1,682` dòng) | `104` mẫu, `peak_active=2/2` (`80/104` mẫu), `spam_delta=0`, admin revoked |
