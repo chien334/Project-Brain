@@ -1218,7 +1218,10 @@ def test_sanitized_500_error_hides_internal_exception(monkeypatch: pytest.Monkey
 # =====================================================================
 
 
-def test_folder_scan_selective_ingest_and_security_guards(tmp_path: Path):
+def test_folder_scan_selective_ingest_and_security_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PB_PROJECT_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("PB_EXTRA_WORKSPACE_ROOTS", raising=False)
+
     app = create_app()
     client = TestClient(app)
     proj = "proj_folder_rag"
@@ -1236,9 +1239,9 @@ def test_folder_scan_selective_ingest_and_security_guards(tmp_path: Path):
     (sample_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
     (sample_dir / "node_modules" / "pkg" / "readme.md").write_text("Ignore vendor.\n", encoding="utf-8")
 
-    # 1. Security guards: path traversal & /etc blocked with 400
+    # 1. Security guards: path traversal -> 400; outside allowlist (/etc) -> 403
     assert client.post("/sources/folder-scan", json={"folder_path": "../escape"}).status_code == 400
-    assert client.post("/sources/folder-scan", json={"folder_path": "/etc"}).status_code == 400
+    assert client.post("/sources/folder-scan", json={"folder_path": "/etc"}).status_code == 403
 
     # 2. Scan existing directory
     r_scan = client.post(
@@ -1309,12 +1312,15 @@ def test_folder_scan_selective_ingest_and_security_guards(tmp_path: Path):
     )
     assert r_esc.status_code == 400
 
-    # 6. UI static wiring check for dual-mode RAG modal & checkboxes
+    # 6. UI static wiring check for server document picker, scaffolding & local webkitdirectory upload
     repo_root = Path(__file__).resolve().parent.parent
     dh_js = (repo_root / "src/projectbrain/server/static/modules/doc_hub.js").read_text(encoding="utf-8")
+    dsp_js = (repo_root / "src/projectbrain/server/static/modules/doc_server_picker.js").read_text(encoding="utf-8")
     idx_html = (repo_root / "src/projectbrain/server/static/index.html").read_text(encoding="utf-8")
-    assert "/sources/folder-scan" in dh_js
-    assert "/sources/ingest-folder" in dh_js
+    assert "doc_server_picker.js" in dh_js
+    assert "openServerDocPickerModal" in dh_js
+    assert "openFolderScaffoldModal" in dh_js
+    assert "/sources/workspace/import-docs" in dsp_js
     assert "webkitdirectory" in dh_js
     assert "dh-rag-file-cb" in dh_js
     assert "btnScanKbFolderRag" in idx_html

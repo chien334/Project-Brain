@@ -49,6 +49,7 @@ from ...gateway.config import (
     GatewaySettings,
     GatewaySettingsError,
     get_gateway_settings,
+    get_locked_setting_fields,
     is_odc_local_only,
     update_gateway_settings,
 )
@@ -696,6 +697,121 @@ def _serialize_settings(settings: GatewaySettings) -> Dict[str, Any]:
         "default_max_concurrent_per_user": settings.default_max_concurrent_per_user,
         "default_max_queued_per_user": settings.default_max_queued_per_user,
         "default_min_request_interval_ms": settings.default_min_request_interval_ms,
+        "smart_context_profile": settings.smart_context_profile,
+        "smart_context_target_tokens": settings.smart_context_target_tokens,
+        "smart_context_auto_enrich": settings.smart_context_auto_enrich,
+        "smart_context_enrich_max_tokens": settings.smart_context_enrich_max_tokens,
+    }
+
+
+def _compute_smart_context_stats(window_days: int = 7) -> Dict[str, Any]:
+    """Compute trailing window Smart Context distillation telemetry (SQLite + PG safe)."""
+    days = max(1, min(365, int(window_days or 7)))
+    cutoff_ts = int(time.time()) - (days * 86400)
+    empty = {
+        "window_days": days,
+        "total_requests": 0,
+        "distilled_requests": 0,
+        "tokens_before_total": 0,
+        "tokens_after_total": 0,
+        "tokens_saved_total": 0,
+        "avg_saved_pct": 0.0,
+        "deduped_tools_total": 0,
+        "enriched_requests": 0,
+        "prompt_tokens_total": 0,
+        "cached_tokens_total": 0,
+        "avg_cache_hit_pct": 0.0,
+    }
+    try:
+        row = fetchone(
+            """
+            SELECT
+                COUNT(*) AS total_requests,
+                COALESCE(SUM(
+                    CASE
+                        WHEN context_profile IS NOT NULL
+                         AND context_profile != 'off'
+                         AND (
+                             (context_tokens_before IS NOT NULL
+                              AND context_tokens_after IS NOT NULL
+                              AND context_tokens_after < context_tokens_before)
+                             OR COALESCE(context_deduped_tools, 0) > 0
+                         )
+                        THEN 1 ELSE 0
+                    END
+                ), 0) AS distilled_requests,
+                COALESCE(SUM(
+                    CASE
+                        WHEN context_profile IS NOT NULL AND context_profile != 'off'
+                        THEN COALESCE(context_tokens_before, 0) ELSE 0
+                    END
+                ), 0) AS tokens_before_total,
+                COALESCE(SUM(
+                    CASE
+                        WHEN context_profile IS NOT NULL AND context_profile != 'off'
+                        THEN COALESCE(context_tokens_after, 0) ELSE 0
+                    END
+                ), 0) AS tokens_after_total,
+                COALESCE(SUM(
+                    CASE
+                        WHEN context_tokens_before IS NOT NULL
+                         AND context_tokens_after IS NOT NULL
+                         AND context_tokens_before > context_tokens_after
+                        THEN context_tokens_before - context_tokens_after ELSE 0
+                    END
+                ), 0) AS tokens_saved_total,
+                COALESCE(SUM(COALESCE(context_deduped_tools, 0)), 0) AS deduped_tools_total,
+                COALESCE(SUM(
+                    CASE WHEN COALESCE(context_enriched, 0) != 0 THEN 1 ELSE 0 END
+                ), 0) AS enriched_requests,
+                COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS prompt_tokens_total,
+                COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cached_tokens_total
+            FROM gateway_audit_logs
+            WHERE created_at >= ?
+              AND endpoint = '/v1/chat/completions'
+            """,
+            (cutoff_ts,),
+        )
+    except Exception as exc:
+        logger.debug("Unable to compute smart_context_stats: %s", exc)
+        return empty
+
+    if not row:
+        return empty
+    total_requests = max(0, int(row.get("total_requests") or 0))
+    distilled_requests = max(0, int(row.get("distilled_requests") or 0))
+    tokens_before = max(0, int(row.get("tokens_before_total") or 0))
+    tokens_after = max(0, int(row.get("tokens_after_total") or 0))
+    tokens_saved = max(0, int(row.get("tokens_saved_total") or 0))
+    deduped_tools = max(0, int(row.get("deduped_tools_total") or 0))
+    enriched_requests = max(0, int(row.get("enriched_requests") or 0))
+    prompt_tokens_total = max(0, int(row.get("prompt_tokens_total") or 0))
+    cached_tokens_total = max(0, int(row.get("cached_tokens_total") or 0))
+    if prompt_tokens_total > 0 and cached_tokens_total > prompt_tokens_total:
+        cached_tokens_total = prompt_tokens_total
+    avg_saved_pct = (
+        round(min(100.0, (tokens_saved / tokens_before) * 100.0), 1)
+        if tokens_before > 0
+        else 0.0
+    )
+    avg_cache_hit_pct = (
+        round(min(100.0, 100.0 * cached_tokens_total / prompt_tokens_total), 1)
+        if prompt_tokens_total > 0
+        else 0.0
+    )
+    return {
+        "window_days": days,
+        "total_requests": total_requests,
+        "distilled_requests": distilled_requests,
+        "tokens_before_total": tokens_before,
+        "tokens_after_total": tokens_after,
+        "tokens_saved_total": tokens_saved,
+        "avg_saved_pct": avg_saved_pct,
+        "deduped_tools_total": deduped_tools,
+        "enriched_requests": enriched_requests,
+        "prompt_tokens_total": prompt_tokens_total,
+        "cached_tokens_total": cached_tokens_total,
+        "avg_cache_hit_pct": avg_cache_hit_pct,
     }
 
 
@@ -726,6 +842,15 @@ def _format_audit_row(row: Dict[str, Any]) -> Dict[str, Any]:
     rules = [
         str(r) for r in _safe_json_list(row.get("dlp_rules_json")) if r is not None
     ]
+    prompt_tokens = max(0, int(row.get("prompt_tokens") or 0))
+    cached_tokens = max(0, int(row.get("cached_tokens") or 0))
+    if prompt_tokens > 0 and cached_tokens > prompt_tokens:
+        cached_tokens = prompt_tokens
+    cache_hit_pct = (
+        round(min(100.0, (cached_tokens / prompt_tokens) * 100.0), 1)
+        if prompt_tokens > 0
+        else 0.0
+    )
     return {
         "id": row.get("id"),
         "trace_id": row.get("trace_id"),
@@ -740,7 +865,9 @@ def _format_audit_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "endpoint": row.get("endpoint"),
         "model_alias": row.get("model_alias"),
         "upstream_id": row.get("upstream_id"),
-        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_pct": cache_hit_pct,
         "completion_tokens": int(row.get("completion_tokens") or 0),
         "total_tokens": int(row.get("total_tokens") or 0),
         "latency_ms": int(row.get("latency_ms") or 0),
@@ -753,6 +880,19 @@ def _format_audit_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "input_json": row.get("input_json"),
         "output_json": row.get("output_json"),
         "error_message": row.get("error_message"),
+        "context_profile": row.get("context_profile"),
+        "context_tokens_before": (
+            int(row["context_tokens_before"])
+            if row.get("context_tokens_before") is not None
+            else None
+        ),
+        "context_tokens_after": (
+            int(row["context_tokens_after"])
+            if row.get("context_tokens_after") is not None
+            else None
+        ),
+        "context_deduped_tools": int(row.get("context_deduped_tools") or 0),
+        "context_enriched": bool(row.get("context_enriched")),
         "created_at": row.get("created_at"),
     }
 
@@ -2113,6 +2253,8 @@ async def get_settings(request: Request) -> Dict[str, Any]:
     return {
         "status": "success",
         "settings": _serialize_settings(get_gateway_settings()),
+        "locked_fields": get_locked_setting_fields(),
+        "smart_context_stats": _compute_smart_context_stats(7),
     }
 
 
@@ -2149,7 +2291,12 @@ async def put_settings(payload: Dict[str, Any], request: Request) -> Dict[str, A
         request=request,
         details={"keys": sorted(str(k) for k in payload.keys())},
     )
-    return {"status": "success", "settings": updated}
+    return {
+        "status": "success",
+        "settings": updated,
+        "locked_fields": get_locked_setting_fields(),
+        "smart_context_stats": _compute_smart_context_stats(7),
+    }
 
 
 # ---------------------------------------------------------------------------

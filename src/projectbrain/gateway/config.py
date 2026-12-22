@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 from ..core.config import env as core_env
 from ..core.db import db
@@ -15,6 +15,8 @@ from .db_tx import atomic_txn
 logger = logging.getLogger("gateway.config")
 
 _VALID_AUDIT_MODES = frozenset({"metadata_only", "masked_preview"})
+_VALID_SMART_CONTEXT_PROFILES = frozenset({"off", "balanced", "weak_local", "custom"})
+_SMART_CONTEXT_PROFILE_ALIASES: Dict[str, str] = {"low_vram": "weak_local"}
 _TRUTHY_STRS = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRS = frozenset({"0", "false", "no", "off"})
 
@@ -28,6 +30,12 @@ _MIN_QUEUED_PER_USER = 0
 _MAX_QUEUED_PER_USER = 100
 _MIN_REQUEST_INTERVAL_MS = 0
 _MAX_REQUEST_INTERVAL_MS = 60000
+_MIN_SMART_CONTEXT_TARGET_TOKENS = 4000
+_MAX_SMART_CONTEXT_TARGET_TOKENS = 60000
+_DEFAULT_SMART_CONTEXT_TARGET_TOKENS = 12000
+_MIN_SMART_CONTEXT_ENRICH_MAX_TOKENS = 250
+_MAX_SMART_CONTEXT_ENRICH_MAX_TOKENS = 2500
+_DEFAULT_SMART_CONTEXT_ENRICH_MAX_TOKENS = 1500
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,10 @@ class GatewaySettings:
     default_max_concurrent_per_user: int = 2
     default_max_queued_per_user: int = 5
     default_min_request_interval_ms: int = 0
+    smart_context_profile: str = "off"
+    smart_context_target_tokens: int = _DEFAULT_SMART_CONTEXT_TARGET_TOKENS
+    smart_context_auto_enrich: bool = False
+    smart_context_enrich_max_tokens: int = _DEFAULT_SMART_CONTEXT_ENRICH_MAX_TOKENS
 
 
 class GatewaySettingsError(ValueError):
@@ -76,6 +88,10 @@ GW_SETTING_KEYS: Dict[str, Tuple[str, type]] = {
     "gw.default_max_concurrent_per_user": ("default_max_concurrent_per_user", int),
     "gw.default_max_queued_per_user": ("default_max_queued_per_user", int),
     "gw.default_min_request_interval_ms": ("default_min_request_interval_ms", int),
+    "gw.smart_context_profile": ("smart_context_profile", str),
+    "gw.smart_context_target_tokens": ("smart_context_target_tokens", int),
+    "gw.smart_context_auto_enrich": ("smart_context_auto_enrich", bool),
+    "gw.smart_context_enrich_max_tokens": ("smart_context_enrich_max_tokens", int),
     "odc.local_only": ("local_only", bool),
 }
 
@@ -95,6 +111,10 @@ _KEY_TO_ENV_VAR: Dict[str, str] = {
     "gw.default_max_concurrent_per_user": "PB_GATEWAY_MAX_CONCURRENT_PER_USER",
     "gw.default_max_queued_per_user": "PB_GATEWAY_MAX_QUEUED_PER_USER",
     "gw.default_min_request_interval_ms": "PB_GATEWAY_MIN_REQUEST_INTERVAL_MS",
+    "gw.smart_context_profile": "PB_GATEWAY_SMART_CONTEXT_PROFILE",
+    "gw.smart_context_target_tokens": "PB_GATEWAY_SMART_CONTEXT_TARGET_TOKENS",
+    "gw.smart_context_auto_enrich": "PB_GATEWAY_SMART_CONTEXT_AUTO_ENRICH",
+    "gw.smart_context_enrich_max_tokens": "PB_GATEWAY_SMART_CONTEXT_ENRICH_MAX_TOKENS",
 }
 
 
@@ -226,6 +246,49 @@ def apply_odc_auth_locks(allow_registration: Any, require_rest_auth: Any) -> Tup
         _parse_bool(allow_registration, True),
         _parse_bool(require_rest_auth, False),
     )
+
+
+def normalize_smart_context_profile(raw: Any, *, default: str = "off") -> str:
+    """Normalize Smart Context profile string ('low_vram' -> 'weak_local'), failing closed to default."""
+    if not isinstance(raw, str):
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    normalized = _SMART_CONTEXT_PROFILE_ALIASES.get(cleaned, cleaned)
+    if normalized in _VALID_SMART_CONTEXT_PROFILES:
+        return normalized
+    return default
+
+
+def is_setting_env_locked(key_or_field: str) -> bool:
+    """True when the given gw.*/odc.* setting key or GatewaySettings field is pinned by a non-empty env var."""
+    setting_key = (
+        key_or_field
+        if key_or_field in GW_SETTING_KEYS
+        else _FIELD_TO_SETTING_KEY.get(key_or_field)
+    )
+    if not setting_key:
+        return False
+    env_var = _KEY_TO_ENV_VAR.get(setting_key)
+    if not env_var:
+        return False
+    env_val = os.getenv(env_var)
+    return env_val is not None and env_val.strip() != ""
+
+
+def get_locked_setting_fields() -> List[str]:
+    """Return GatewaySettings field names locked by environment variables (plus 'local_only' when active)."""
+    locked: set[str] = set()
+    for setting_key, (field_name, _) in GW_SETTING_KEYS.items():
+        env_var = _KEY_TO_ENV_VAR.get(setting_key)
+        if env_var:
+            env_val = os.getenv(env_var)
+            if env_val is not None and env_val.strip() != "":
+                locked.add(field_name)
+    if is_odc_local_only():
+        locked.add("local_only")
+    return sorted(locked)
 
 
 def _resolve_bool(
@@ -475,6 +538,55 @@ def get_gateway_settings() -> GatewaySettings:
         max_val=_MAX_REQUEST_INTERVAL_MS,
     )
 
+    raw_smart_context_profile = _resolve_str(
+        "PB_GATEWAY_SMART_CONTEXT_PROFILE",
+        "gw.smart_context_profile",
+        db_map,
+        str(getattr(core_env, "gateway_smart_context_profile", "off") or "off"),
+    )
+    smart_context_profile = normalize_smart_context_profile(
+        raw_smart_context_profile, default="off"
+    )
+
+    smart_context_target_tokens = _resolve_int(
+        "PB_GATEWAY_SMART_CONTEXT_TARGET_TOKENS",
+        "gw.smart_context_target_tokens",
+        db_map,
+        _parse_int(
+            getattr(
+                core_env,
+                "gateway_smart_context_target_tokens",
+                _DEFAULT_SMART_CONTEXT_TARGET_TOKENS,
+            ),
+            _DEFAULT_SMART_CONTEXT_TARGET_TOKENS,
+        ),
+        min_val=_MIN_SMART_CONTEXT_TARGET_TOKENS,
+        max_val=_MAX_SMART_CONTEXT_TARGET_TOKENS,
+    )
+
+    smart_context_auto_enrich = _resolve_bool(
+        "PB_GATEWAY_SMART_CONTEXT_AUTO_ENRICH",
+        "gw.smart_context_auto_enrich",
+        db_map,
+        bool(getattr(core_env, "gateway_smart_context_auto_enrich", False)),
+    )
+
+    smart_context_enrich_max_tokens = _resolve_int(
+        "PB_GATEWAY_SMART_CONTEXT_ENRICH_MAX_TOKENS",
+        "gw.smart_context_enrich_max_tokens",
+        db_map,
+        _parse_int(
+            getattr(
+                core_env,
+                "gateway_smart_context_enrich_max_tokens",
+                _DEFAULT_SMART_CONTEXT_ENRICH_MAX_TOKENS,
+            ),
+            _DEFAULT_SMART_CONTEXT_ENRICH_MAX_TOKENS,
+        ),
+        min_val=_MIN_SMART_CONTEXT_ENRICH_MAX_TOKENS,
+        max_val=_MAX_SMART_CONTEXT_ENRICH_MAX_TOKENS,
+    )
+
     return GatewaySettings(
         local_only=local_only,
         public_base_url=public_base_url,
@@ -499,6 +611,10 @@ def get_gateway_settings() -> GatewaySettings:
         default_max_concurrent_per_user=default_max_concurrent_per_user,
         default_max_queued_per_user=default_max_queued_per_user,
         default_min_request_interval_ms=default_min_request_interval_ms,
+        smart_context_profile=smart_context_profile,
+        smart_context_target_tokens=smart_context_target_tokens,
+        smart_context_auto_enrich=smart_context_auto_enrich,
+        smart_context_enrich_max_tokens=smart_context_enrich_max_tokens,
     )
 
 
@@ -527,6 +643,10 @@ def _settings_to_dict(settings: GatewaySettings) -> Dict[str, Any]:
         "default_max_concurrent_per_user": settings.default_max_concurrent_per_user,
         "default_max_queued_per_user": settings.default_max_queued_per_user,
         "default_min_request_interval_ms": settings.default_min_request_interval_ms,
+        "smart_context_profile": settings.smart_context_profile,
+        "smart_context_target_tokens": settings.smart_context_target_tokens,
+        "smart_context_auto_enrich": settings.smart_context_auto_enrich,
+        "smart_context_enrich_max_tokens": settings.smart_context_enrich_max_tokens,
     }
 
 
@@ -579,7 +699,11 @@ def update_gateway_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "Cannot disable ODC local-only air-gap lock via runtime settings API.",
                 )
             updates[setting_key] = "1"
-        elif setting_key in ("gw.block_secrets", "gw.allow_device_flow"):
+        elif setting_key in (
+            "gw.block_secrets",
+            "gw.allow_device_flow",
+            "gw.smart_context_auto_enrich",
+        ):
             coerced_bool = _parse_bool_strict(raw_val, setting_key)
             updates[setting_key] = "1" if coerced_bool else "0"
         elif setting_key == "gw.audit_mode":
@@ -621,6 +745,38 @@ def update_gateway_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif setting_key == "gw.default_min_request_interval_ms":
             val = _parse_int_strict(
                 raw_val, setting_key, _MIN_REQUEST_INTERVAL_MS, _MAX_REQUEST_INTERVAL_MS
+            )
+            updates[setting_key] = str(val)
+        elif setting_key == "gw.smart_context_profile":
+            if not isinstance(raw_val, str):
+                raise GatewaySettingsError(
+                    400,
+                    "invalid_setting",
+                    "Setting 'gw.smart_context_profile' must be one of: off, balanced, weak_local, custom.",
+                )
+            raw_clean = raw_val.strip().lower()
+            normalized = _SMART_CONTEXT_PROFILE_ALIASES.get(raw_clean, raw_clean)
+            if normalized not in _VALID_SMART_CONTEXT_PROFILES:
+                raise GatewaySettingsError(
+                    400,
+                    "invalid_setting",
+                    "Setting 'gw.smart_context_profile' must be one of: off, balanced, weak_local, custom.",
+                )
+            updates[setting_key] = normalized
+        elif setting_key == "gw.smart_context_target_tokens":
+            val = _parse_int_strict(
+                raw_val,
+                setting_key,
+                _MIN_SMART_CONTEXT_TARGET_TOKENS,
+                _MAX_SMART_CONTEXT_TARGET_TOKENS,
+            )
+            updates[setting_key] = str(val)
+        elif setting_key == "gw.smart_context_enrich_max_tokens":
+            val = _parse_int_strict(
+                raw_val,
+                setting_key,
+                _MIN_SMART_CONTEXT_ENRICH_MAX_TOKENS,
+                _MAX_SMART_CONTEXT_ENRICH_MAX_TOKENS,
             )
             updates[setting_key] = str(val)
 

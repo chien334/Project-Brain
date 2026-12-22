@@ -1,0 +1,10 @@
+# Project-Brain Windows 10/11 Client Runner Dependencies (Python 3.11+)
+# Install on employee Windows workstation ONLY (do NOT install playwright on Ubuntu server):
+#   pip install -r pb_runner/requirements-win.txt
+#   python -m playwright install chromium
+
+websockets>=12.0
+httpx>=0.27
+playwright>=1.48
+pystray>=0.19
+Pillow>=10.0

@@ -20,11 +20,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict
 
+from ...core.config import pb_getenv
 from ...core.db import db
 from ...core.tenant_manager import parse_tenant_spec, tenant_manager
+from ...graphify_engine.build_runner import (
+    BuildJobAlreadyTerminalError,
+    BuildJobForbiddenError,
+    BuildJobNotFoundError,
+    BuildLockConflictError,
+    get_build_runner,
+)
 from ...graphify_engine.cross_source_linker import CrossSourceLinker
 from ...graphify_engine.extractor import GraphifyExtractor
 from ...graphify_engine.hybrid_resolver import HybridResolver
@@ -36,6 +44,13 @@ from ...graphify_engine.models import (
     GraphNode,
 )
 from ...graphify_engine.store import get_graph_store
+from ...graphify_engine.workspace_guard import (
+    WorkspacePathError,
+    WorkspaceRootUnconfiguredError,
+    browse_directory,
+    get_allowed_workspace_roots,
+    preview_directory,
+)
 from ...memory.hsg import (
     hsg_query,
     invalidate_query_cache,
@@ -1497,3 +1512,570 @@ async def get_graphify_hardware(
     except Exception as e:
         logger.error(f"Failed to inspect hardware status: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to inspect hardware status: {str(e)}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Live Graph Builder, Server Workspace Browser & SSE Build Jobs
+# ---------------------------------------------------------------------------
+
+_GRAPH_BUILDER_ALLOWED_PRESETS = frozenset({"admin", "pm", "tech_lead"})
+_GRAPH_BUILDER_DISALLOWED_PRESETS = frozenset(
+    {"developer", "dev_fe", "dev_be", "ba", "qc", "trainee", "auditor", "client"}
+)
+_QUERY_TOKEN_PARAMS = ("token", "access_token", "api_key")
+_BUILD_SOURCE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_VALID_BUILD_MODES = frozenset({"full", "delta", "git_dirty"})
+
+
+class WorkspacePreviewRequest(BaseModel):
+    root_id: str = "primary"
+    rel_path: str = ""
+    project_id: Optional[str] = None
+    include_docs: bool = True
+    auto_split_docs: bool = True
+
+
+class BuildJobBatchItem(BaseModel):
+    source_id: str
+    root_id: str = "primary"
+    rel_path: str = ""
+    branch: str = "main"
+    mode: str = "full"
+    auto_split_docs: bool = True
+    auto_link_sources: bool = True
+    cluster_communities: bool = False
+    cluster: Optional[bool] = None
+
+
+class BuildJobCreateRequest(BaseModel):
+    project_id: str
+    source_id: Optional[str] = None
+    root_id: str = "primary"
+    rel_path: str = ""
+    branch: str = "main"
+    mode: str = "full"
+    auto_split_docs: bool = True
+    auto_link_sources: bool = True
+    cluster_communities: bool = False
+    cluster: Optional[bool] = None
+    items: Optional[List[BuildJobBatchItem]] = None
+
+
+class CancelBuildJobRequest(BaseModel):
+    reason: str = ""
+
+
+def _reject_query_token_params(request: Optional[Request]) -> None:
+    """Enforce INV-WF-12: reject bearer/API tokens passed in URL query string."""
+    if request is None:
+        return
+    if any(param in request.query_params for param in _QUERY_TOKEN_PARAMS):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "query_token_forbidden",
+                "message": "Use Authorization header instead of query token.",
+            },
+        )
+
+
+def _is_client_portal_account(account: Dict[str, Any]) -> bool:
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    caps = {str(c).strip() for c in (account.get("capabilities") or ())}
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    preset = str(account.get("role_preset") or "").strip().lower()
+    return "portal:only" in caps or persona == "client" or preset == "client"
+
+
+def _authenticate_header_or_cookie(request: Optional[Request]) -> Dict[str, Any]:
+    """Authenticate caller without enforcing project_id (for job_id-addressed routes)."""
+    from .auth import _resolve_token, ensure_auth_schema, extract_bearer_token
+
+    ensure_auth_schema()
+    token = extract_bearer_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    account = _resolve_token(token, allow_suspended=True, touch_timestamps=True)
+    if not account or account.get("status") == "disabled":
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+    if account.get("status") == "suspended":
+        raise HTTPException(status_code=403, detail="Account is suspended.")
+    return account
+
+
+def _require_graph_builder(
+    request: Optional[Request],
+    project_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Require authenticated admin/pm/tech_lead (or explicit graph:build) scoped to project_id."""
+    from .auth import _ROLE_RANK, _record_capability_denial, _require_capability
+
+    eff_project = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+    account = _require_capability(
+        request,
+        min_role="collaborator",
+        capability="graph:build",
+        project_id=eff_project,
+        require_auth=True,
+    )
+    if account is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    role = str(account.get("role") or "reader").strip().lower()
+    caps = {str(c).strip() for c in (account.get("capabilities") or ())}
+    preset = str(account.get("role_preset") or "").strip().lower()
+    persona = str(account.get("primary_persona") or "").strip().lower()
+
+    if _is_client_portal_account(account):
+        detail = "Permission denied: Client portal-only accounts cannot build graphs."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=eff_project,
+            source_id=None,
+            reason="client_portal_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    has_explicit_cap = "graph:build" in caps
+    is_allowed_preset = (
+        role == "admin"
+        or preset in _GRAPH_BUILDER_ALLOWED_PRESETS
+        or (not preset and persona in _GRAPH_BUILDER_ALLOWED_PRESETS)
+    )
+    if (
+        _ROLE_RANK.get(role, 0) < _ROLE_RANK.get("collaborator", 2)
+        or (role != "admin" and not has_explicit_cap)
+        or (
+            role != "admin"
+            and (preset in _GRAPH_BUILDER_DISALLOWED_PRESETS or not is_allowed_preset)
+        )
+    ):
+        detail = "Permission denied: Requires admin, pm, or tech_lead role with 'graph:build' capability."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=eff_project,
+            source_id=None,
+            reason="missing_graph_build_role",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    return account
+
+
+def _require_graph_viewer(
+    request: Optional[Request],
+    project_id: str,
+) -> Dict[str, Any]:
+    """Require authenticated internal member authorized to read the given project_id."""
+    from .auth import _record_capability_denial, _require_capability
+
+    eff_project = str(project_id or "").strip()
+    account = _require_capability(
+        request,
+        min_role="reader",
+        project_id=eff_project,
+        require_auth=True,
+    )
+    if account is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    if _is_client_portal_account(account):
+        detail = "Permission denied: Client portal-only accounts cannot access graph build jobs."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=eff_project,
+            source_id=None,
+            reason="client_portal_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    return account
+
+
+def _actor_fields(account: Dict[str, Any]) -> Tuple[str, str, str]:
+    actor_username = str(account.get("username") or "system")
+    actor_role = str(account.get("role") or "collaborator")
+    actor_persona = str(account.get("active_persona") or account.get("primary_persona") or "developer")
+    return actor_username, actor_role, actor_persona
+
+
+def _map_workspace_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, WorkspaceRootUnconfiguredError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": str(exc) or "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+    if isinstance(exc, WorkspacePathError):
+        status = 403 if exc.code in ("symlink_escape_blocked", "path_outside_root") else 400
+        return HTTPException(
+            status_code=status,
+            detail={
+                "error": exc.code,
+                "message": str(exc),
+            },
+        )
+    return HTTPException(status_code=400, detail={"error": "invalid_request", "message": str(exc)})
+
+
+def _normalize_build_mode(raw_mode: Optional[str]) -> str:
+    mode = str(raw_mode or "full").strip().lower()
+    if mode == "incremental":
+        return "delta"
+    if mode not in _VALID_BUILD_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_mode",
+                "message": f"Unsupported build mode '{mode}'. Expected one of: full, delta, git_dirty.",
+            },
+        )
+    return mode
+
+
+def _validate_build_source_id(raw_source_id: Optional[str]) -> str:
+    cleaned = str(raw_source_id or "").strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_source_id", "message": "source_id is required."},
+        )
+    if cleaned == "__default__":
+        return cleaned
+    if not _BUILD_SOURCE_ID_RE.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_source_id",
+                "message": "source_id must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$.",
+            },
+        )
+    return cleaned
+
+
+@router.get("/workspace-roots")
+async def list_workspace_roots(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+):
+    """List vetted server-side workspace root aliases (never leaks raw OS paths)."""
+    _require_graph_builder(request, project_id)
+    roots = await asyncio.to_thread(get_allowed_workspace_roots)
+    if not roots:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+    server_mode = str(pb_getenv("PB_SERVER_MODE") or "standard").strip().lower() or "standard"
+    engagement_name = str(pb_getenv("PB_ENGAGEMENT_NAME") or "").strip()
+    return {
+        "roots": [
+            {
+                "root_id": r.root_id,
+                "label": r.label,
+                "is_primary": r.is_primary,
+                "available": True,
+            }
+            for r in roots
+        ],
+        "server_mode": server_mode,
+        "engagement_name": engagement_name,
+    }
+
+
+@router.get("/workspace-browse")
+async def browse_workspace(
+    request: Request,
+    root_id: str = Query(default="primary"),
+    rel_path: Optional[str] = Query(default=None),
+    path: Optional[str] = Query(default=None),
+    project_id: str = Query(default="default"),
+    branch: str = Query(default="main"),
+):
+    """Browse immediate safe child directories under an allowed workspace root."""
+    _require_graph_builder(request, project_id)
+    eff_rel = rel_path if rel_path is not None else (path or "")
+    try:
+        return await asyncio.to_thread(
+            browse_directory,
+            root_id=root_id,
+            rel_path=eff_rel,
+            project_id=project_id,
+            branch=branch,
+        )
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_error(exc)
+
+
+@router.post("/workspace-preview")
+async def preview_workspace(req: WorkspacePreviewRequest, request: Request):
+    """Run a fast fail-closed dry-run scan on a candidate server directory."""
+    _require_graph_builder(request, req.project_id)
+    try:
+        return await asyncio.to_thread(
+            preview_directory,
+            root_id=req.root_id,
+            rel_path=req.rel_path,
+            include_docs=req.include_docs,
+            auto_split_docs=req.auto_split_docs,
+        )
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_error(exc)
+
+
+@router.post("/build-jobs", status_code=202)
+async def create_build_job(req: BuildJobCreateRequest, request: Request):
+    """Enqueue a single or multi-repo batch (1..20) async CodeGraph build job."""
+    account = _require_graph_builder(request, req.project_id)
+    _check_read_only()
+
+    base_proj, _, _ = _normalize_graph_route_spec(req.project_id)
+    actor_username, actor_role, actor_persona = _actor_fields(account)
+    runner = get_build_runner()
+
+    if req.items is not None:
+        if len(req.items) < 1 or len(req.items) > 20:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_batch_size",
+                    "message": "Batch items must contain between 1 and 20 repositories.",
+                },
+            )
+        normalized_items: List[Dict[str, Any]] = []
+        for item in req.items:
+            eff_source = _validate_build_source_id(item.source_id)
+            eff_mode = _normalize_build_mode(item.mode)
+            eff_cluster = bool(
+                item.cluster_communities if item.cluster is None else (item.cluster_communities or item.cluster)
+            )
+            normalized_items.append(
+                {
+                    "source_id": eff_source,
+                    "root_id": item.root_id,
+                    "rel_path": item.rel_path,
+                    "branch": (item.branch or "main").strip() or "main",
+                    "mode": eff_mode,
+                    "auto_split_docs": bool(item.auto_split_docs),
+                    "auto_link_sources": bool(item.auto_link_sources),
+                    "cluster_communities": eff_cluster,
+                }
+            )
+        try:
+            batch_res = await runner.submit_batch(
+                project_id=base_proj,
+                items=normalized_items,
+                actor_username=actor_username,
+                actor_role=actor_role,
+                actor_persona=actor_persona,
+            )
+            return JSONResponse(status_code=202, content=batch_res)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "invalid_request", "message": str(exc)},
+            )
+
+    eff_source = _validate_build_source_id(req.source_id)
+    eff_mode = _normalize_build_mode(req.mode)
+    eff_cluster = bool(
+        req.cluster_communities if req.cluster is None else (req.cluster_communities or req.cluster)
+    )
+    eff_branch = (req.branch or "main").strip() or "main"
+
+    try:
+        job = await runner.submit_job(
+            project_id=base_proj,
+            source_id=eff_source,
+            root_id=req.root_id,
+            rel_path=req.rel_path,
+            branch=eff_branch,
+            mode=eff_mode,
+            auto_split_docs=bool(req.auto_split_docs),
+            auto_link_sources=bool(req.auto_link_sources),
+            cluster_communities=eff_cluster,
+            actor_username=actor_username,
+            actor_role=actor_role,
+            actor_persona=actor_persona,
+        )
+        return JSONResponse(status_code=202, content=job)
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_error(exc)
+    except BuildLockConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "build_lock_conflict",
+                "active_job_id": exc.active_job_id,
+                "message": str(exc),
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": str(exc)},
+        )
+
+
+@router.get("/build-jobs")
+async def list_build_jobs(
+    request: Request,
+    project_id: str = Query(...),
+    source_id: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    """List recent graph build jobs for a project (read-only for authorized project members)."""
+    _require_graph_viewer(request, project_id)
+    base_proj, _, _ = _normalize_graph_route_spec(project_id)
+    runner = get_build_runner()
+    jobs = await asyncio.to_thread(
+        runner.list_jobs,
+        project_id=base_proj,
+        source_id=source_id,
+        status=status,
+        limit=limit,
+    )
+    return {"jobs": jobs, "project_id": base_proj}
+
+
+@router.get("/build-jobs/{job_id}")
+async def get_build_job(job_id: str, request: Request):
+    """Fetch full status metadata for a single build job."""
+    account = _authenticate_header_or_cookie(request)
+    if _is_client_portal_account(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Client portal-only accounts cannot access graph build jobs.",
+        )
+    runner = get_build_runner()
+    job = await asyncio.to_thread(runner.get_job, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "build_job_not_found", "message": f"Build job not found: {job_id}"},
+        )
+    _require_graph_viewer(request, job["project_id"])
+    return job
+
+
+@router.get("/build-jobs/{job_id}/stream")
+async def stream_build_job(job_id: str, request: Request):
+    """Stream live build progress & incremental preview snapshots via SSE (header auth only)."""
+    _reject_query_token_params(request)
+    account = _authenticate_header_or_cookie(request)
+    if _is_client_portal_account(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Client portal-only accounts cannot access graph build streams.",
+        )
+    runner = get_build_runner()
+    job = await asyncio.to_thread(runner.get_job, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "build_job_not_found", "message": f"Build job not found: {job_id}"},
+        )
+    _require_graph_viewer(request, job["project_id"])
+
+    raw_last_id = (request.headers.get("Last-Event-ID") or "").strip()
+    last_seq = 0
+    if raw_last_id:
+        try:
+            last_seq = max(0, int(raw_last_id))
+        except ValueError:
+            last_seq = 0
+
+    return StreamingResponse(
+        runner.subscribe(job_id, last_event_id=last_seq),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@router.post("/build-jobs/{job_id}/cancel")
+async def cancel_build_job(
+    job_id: str,
+    request: Request,
+    req: Optional[CancelBuildJobRequest] = None,
+):
+    """Cooperatively cancel a queued or running graph build job."""
+    account = _authenticate_header_or_cookie(request)
+    if _is_client_portal_account(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Client portal-only accounts cannot cancel graph build jobs.",
+        )
+    role = str(account.get("role") or "reader").strip().lower()
+    caps = {str(c).strip() for c in (account.get("capabilities") or ())}
+    preset = str(account.get("role_preset") or "").strip().lower()
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    is_allowed_preset = (
+        role == "admin"
+        or preset in _GRAPH_BUILDER_ALLOWED_PRESETS
+        or (not preset and persona in _GRAPH_BUILDER_ALLOWED_PRESETS)
+    )
+    if (
+        role != "admin"
+        and (
+            "graph:build" not in caps
+            or preset in _GRAPH_BUILDER_DISALLOWED_PRESETS
+            or not is_allowed_preset
+        )
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Requires admin, pm, or tech_lead role with 'graph:build' capability.",
+        )
+
+    runner = get_build_runner()
+    job = await asyncio.to_thread(runner.get_job, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "build_job_not_found", "message": f"Build job not found: {job_id}"},
+        )
+    builder_acct = _require_graph_builder(request, job["project_id"])
+    _check_read_only()
+
+    actor_username, _, _ = _actor_fields(builder_acct)
+    reason = req.reason if req is not None else ""
+    try:
+        return await runner.cancel_job(
+            job_id,
+            project_id=job["project_id"],
+            actor_username=actor_username,
+            reason=reason,
+        )
+    except BuildJobNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "build_job_not_found", "message": str(exc)},
+        )
+    except BuildJobForbiddenError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "build_job_forbidden", "message": str(exc)},
+        )
+    except BuildJobAlreadyTerminalError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "build_job_already_terminal", "message": str(exc)},
+        )

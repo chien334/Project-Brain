@@ -1,0 +1,151 @@
+{
+  "phase": "Phase 3 — Air-Gap Offline Assets + Dynamic Workflow Studio UI",
+  "task_id": "P3-08",
+  "agent": "test-engineer",
+  "timestamp": "2026-12-21T09:24:00Z",
+  "status": "PASS",
+  "environment": {
+    "service": "projectbrain-ges.service",
+    "base_url": "http://192.168.80.70:8090",
+    "project_id": "hospital-suite",
+    "ges_health_status": 200,
+    "legacy_8080_health_status": 200,
+    "workflows_route_status": 200,
+    "csp_header": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'self'; object-src 'none'; frame-ancestors 'none'",
+    "csp_zero_cdn_verified": true,
+    "csp_script_src_self_only": true
+  },
+  "gate_1_airgap_and_api": {
+    "command": ".venv/bin/pytest -q tests/test_wf_studio_airgap.py",
+    "passed": 40,
+    "failed": 0,
+    "duration_sec": 23.12,
+    "status": "PASS"
+  },
+  "gate_2_regression": {
+    "command": ".venv/bin/pytest -q tests/test_ges_ui_graph_builder.py tests/test_wf_dag_engine.py tests/test_pb_runner_mock.py",
+    "passed": 143,
+    "failed": 0,
+    "duration_sec": 27.3,
+    "status": "PASS"
+  },
+  "gate_3_live_airgap_chrome_e2e": {
+    "status": "PASS",
+    "airgap_network_trap": {
+      "total_requests": 262,
+      "external_non_lan_requests": 0,
+      "csp_violations": 0,
+      "console_errors": 0,
+      "uncaught_exceptions": 0,
+      "allowed_origins": [
+        "http://192.168.80.70:8090",
+        "ws://192.168.80.70:8090",
+        "data:",
+        "blob:",
+        "about:"
+      ]
+    },
+    "flow_a_pm": {
+      "account": "qa_p3_pm (ephemeral, cleaned)",
+      "mock_runner": {
+        "client_id": "qa-p3-win-01",
+        "transport": "outbound-only WebSocket (ws://192.168.80.70:8090/ws/clients/connect)",
+        "status": "approved",
+        "connection_state": "online",
+        "capabilities": [
+          "web_ae.open_and_execute"
+        ]
+      },
+      "palette": {
+        "builtin_server_graphify_present": true,
+        "client_web_ae_present": true,
+        "client_online_dot_present": true,
+        "web_ae_title": "Web AE Browser Action (🟢 online: 1)"
+      },
+      "template_clone_and_canvas": {
+        "template_id": "tpl_web_ae_extract_to_hub",
+        "node_count": 6,
+        "node_ids": [
+          "start",
+          "extract_web_ae",
+          "has_content",
+          "summarize_ae",
+          "save_doc",
+          "finish"
+        ],
+        "edge_count": 6,
+        "cubic_bezier_svg_edges": 6,
+        "node_clickable_and_selectable": true,
+        "canvas_transform_class": "wf-canvas-transform",
+        "canvas_overflow": "visible"
+      },
+      "schema_driven_inspector": {
+        "selected_node_id": "extract_web_ae",
+        "dynamic_inputs_rendered": true,
+        "target_url_value": "{{trigger.input.target_url}}",
+        "web_ae_action_steps_builder_rendered": true,
+        "action_rows_count": 3,
+        "upstream_expression_chips": [
+          "{{trigger.input.target_url}}"
+        ]
+      },
+      "live_sse_run_monitor": {
+        "observed_node_status_transitions": [
+          "leased",
+          "running",
+          "done"
+        ],
+        "final_banner_summary": "HOÀN TẤT · v1 · 6/6 bước · 6s",
+        "live_step_log_lines": 7,
+        "artifact_preview_button_text": "Xem ảnh chụp",
+        "artifact_img_loaded_via_blob_url": true,
+        "artifact_img_has_query_token": false
+      },
+      "responsive_and_theming": {
+        "viewport_1440x900_horizontal_overflow": false,
+        "viewport_1280x900_horizontal_overflow": false,
+        "dark_mode_toggled": true,
+        "screenshots": {
+          "light_1440x900": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/phase3_workflow_studio_light.png",
+          "dark_1440x900": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/phase3_workflow_studio_dark.png"
+        },
+        "visual_inspection": {
+          "verified": true,
+          "findings": "Clean Swiss 3-pane workbench in both Light and Dark Mode; Workflow Studio heading untruncated; all 6 DAG nodes with green Done rings and 6 SVG cubic-bezier edges centered above the fold; crisp offline SVG icons with zero tofu/broken glyphs; Palette and Inspector scroll independently with live step logs and blob: PNG preview visible."
+        }
+      }
+    },
+    "flow_b_devfe_rbac": {
+      "account": "qa_p3_devfe (dev_fe, ephemeral, cleaned)",
+      "sidebar_btnTabWorkflows_visible": false,
+      "direct_nav_app_workflows_redirected_to": "/app/copilot",
+      "studio_visible": false,
+      "post_workflows_http_status": 403
+    }
+  },
+  "cleanup_verification": {
+    "temp_accounts_verify_clean": true,
+    "remaining_mcp_accounts": [
+      "admin",
+      "dev_pilot"
+    ],
+    "workflow_tables_remaining_rows": {
+      "workflow_clients": 0,
+      "workflow_client_capabilities": 0,
+      "workflow_definitions": 0,
+      "workflow_versions": 0,
+      "workflow_runs": 0,
+      "workflow_step_runs": 0,
+      "workflow_approvals": 0,
+      "workflow_enrollment_tokens": 0,
+      "workflow_task_leases": 0,
+      "workflow_audit_logs": 0
+    },
+    "ephemeral_artifacts_deleted": true,
+    "clean": true
+  },
+  "defects_caught_and_resolved_during_gate_3": [
+    "Canvas inner transform container (.wf-canvas-root > .wf-canvas-viewport) collided with .wf-canvas-viewport { overflow: auto } causing width:0 clipping and unclickable nodes -> resolved by P3-FIX-CANVAS-CSS (.wf-canvas-transform + full Canvas/Inspector CSS alignment).",
+    "Unbounded pane heights caused 2400px Canvas stretch pushing fitView() nodes below 900px fold, and .wf-topbar-heading truncated to 'Wo...' -> resolved by P3-FIX-CANVAS-CSS bounded viewport heights + flex-shrink:0, verified visually in refreshed Light & Dark screenshots."
+  ]
+}

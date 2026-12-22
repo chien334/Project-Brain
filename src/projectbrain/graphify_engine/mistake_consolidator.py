@@ -27,6 +27,8 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import hashlib
 import inspect
 import json
@@ -48,6 +50,7 @@ from ..core.tenant_manager import (
     tenant_context,
     tenant_manager,
 )
+from ..gateway.dlp import mask_text
 from ..memory import decay
 from ..memory.hsg import (
     compute_simhash,
@@ -92,6 +95,7 @@ VALID_SIGNAL_SOURCES: Tuple[str, ...] = (
     "gateway_fallback",
     "contradiction",
     "mcp_agent",
+    "workflow_engine",
 )
 ALLOWED_REPORT_KINDS: Tuple[str, ...] = (
     "pb_test",
@@ -99,6 +103,11 @@ ALLOWED_REPORT_KINDS: Tuple[str, ...] = (
     "pb_security",
     "mcp_agent",
     "contradiction",
+)
+_INTERNAL_REPORT_KINDS: Tuple[str, ...] = ALLOWED_REPORT_KINDS + ("workflow_failure",)
+_WF_UNTRUSTED_OR_ECHO_TAG_RE = re.compile(
+    r"</?(?:pb_wf_untrusted_[a-zA-Z0-9_-]*|pb_memory_echo(?:[_-][a-zA-Z0-9_-]*)?)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
 )
 VALID_CLAIM_TYPES: Tuple[str, ...] = ("agent_claim", "verified_fact")
 VALID_SEVERITIES: Tuple[str, ...] = ("critical", "high", "medium", "low")
@@ -952,9 +961,10 @@ def ingest_mistake_report(
                     source_id=eff_source,
                 )
 
+        eff_signal_source = item_kind
         mid = observer.record_mistake_signal(
             project_id=proj,
-            signal_source=item_kind,
+            signal_source=eff_signal_source,
             summary=sanitized_summary,
             subject=subj,
             facet=facet,
@@ -986,6 +996,277 @@ def ingest_mistake_report(
         "mistake_ids": mistake_ids,
         "mistake_id": mistake_ids[0] if mistake_ids else None,
     }
+
+
+def _sanitize_workflow_mistake_field(
+    text: Any, *, max_len: int = 2000
+) -> Tuple[str, List[str]]:
+    """Apply DLP secret masking + M8 v2 anti-poisoning guards to workflow fields."""
+    raw = "" if text is None else str(text)
+    if not raw:
+        return "", []
+    masked, rules_before = mask_text(raw)
+    cleaned = strip_memory_echo_blocks(masked)
+    cleaned = strip_prompt_injection_delimiters(cleaned)
+    cleaned = _WF_UNTRUSTED_OR_ECHO_TAG_RE.sub("", cleaned)
+    cleaned = strip_external_markdown_images(cleaned)
+    cleaned, rules_after = mask_text(cleaned)
+    cleaned = cleaned.strip()
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip()
+    return cleaned, sorted(set(rules_before) | set(rules_after))
+
+
+def _run_workflow_pitfalls_consolidation(
+    project_id: str,
+    *,
+    branch: Optional[str] = None,
+    actor_username: str = "workflow_engine",
+) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    """Run deterministic Living Pitfalls consolidation safely from sync or async callers."""
+    try:
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+
+        if not in_running_loop:
+            res = asyncio.run(
+                consolidate_project_mistakes(
+                    project_id,
+                    use_llm=False,
+                    branch=branch,
+                    actor_username=actor_username,
+                )
+            )
+            return True, res, None
+
+        ctx = contextvars.copy_context()
+
+        def _worker() -> Dict[str, Any]:
+            return ctx.run(
+                lambda: asyncio.run(
+                    consolidate_project_mistakes(
+                        project_id,
+                        use_llm=False,
+                        branch=branch,
+                        actor_username=actor_username,
+                    )
+                )
+            )
+
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="pb-wf-pitfalls"
+        )
+        try:
+            fut = pool.submit(_worker)
+            res = fut.result(timeout=15.0)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return True, res, None
+    except Exception as exc:
+        logger.warning(
+            "Workflow Living Pitfalls consolidation failed gracefully for project %s: %s",
+            project_id,
+            exc,
+        )
+        return False, None, str(exc)
+
+
+def ingest_workflow_mistake_report(
+    *,
+    project_id: str,
+    workflow_id: str,
+    workflow_name: str,
+    node_id: str,
+    capability_id: str,
+    error_code: str,
+    error_summary: str,
+    failure_count_24h: int,
+    run_ids: list[str] | None = None,
+    actor_username: str = "workflow_engine",
+) -> dict[str, Any]:
+    """Ingest recurring workflow step failures into M8 v2 and update Living Pitfalls.
+
+    Anti-poisoning:
+    - Applies `gateway.dlp.mask_text()` AND `security_guards` echo/injection/image
+      strippers to ALL text fields (`error_summary`, `workflow_name`, `node_id`,
+      `capability_id`, plus IDs/metadata).
+    - Forces `source_surface="workflow_engine"`, `signal_source="workflow_engine"`,
+      `report_kind="workflow_failure"`, `claim_type="verified_fact"`, and
+      `visibility="internal"`.
+    - Handles persistence and consolidation errors gracefully so workflow execution
+      is never interrupted.
+    """
+    all_dlp_rules: Set[str] = set()
+
+    def _clean(val: Any, *, max_len: int) -> str:
+        text, rules = _sanitize_workflow_mistake_field(val, max_len=max_len)
+        if rules:
+            all_dlp_rules.update(rules)
+        return text
+
+    def _err_result(msg: str, *, proj_val: str = "") -> Dict[str, Any]:
+        return {
+            "status": "error",
+            "error": msg,
+            "project_id": proj_val,
+            "source_surface": "workflow_engine",
+            "signal_source": "workflow_engine",
+            "report_kind": "workflow_failure",
+            "claim_type": "verified_fact",
+            "visibility": "internal",
+            "ingested_count": 0,
+            "deduplicated_count": 0,
+            "mistake_ids": [],
+            "mistake_id": None,
+            "dlp_masked_rules": sorted(all_dlp_rules),
+            "consolidated": False,
+            "consolidation": None,
+            "page_version": 0,
+        }
+
+    raw_proj = str(project_id or "").strip()
+    if not raw_proj:
+        logger.warning("ingest_workflow_mistake_report skipped: project_id is required")
+        return _err_result("project_id is required")
+
+    try:
+        proj = _normalize_project_id(raw_proj)
+    except Exception as exc:
+        logger.warning("ingest_workflow_mistake_report invalid project_id %r: %s", raw_proj, exc)
+        return _err_result(str(exc), proj_val=raw_proj)
+
+    try:
+        clean_workflow_id = _clean(workflow_id, max_len=120)
+        clean_workflow_name = _clean(workflow_name, max_len=200)
+        clean_node_id = _clean(node_id, max_len=120)
+        clean_capability_id = _clean(capability_id, max_len=160)
+        clean_error_code = _clean(error_code, max_len=120)
+        clean_error_summary = _clean(error_summary, max_len=3000)
+        clean_actor = _clean(actor_username or "workflow_engine", max_len=120) or "workflow_engine"
+
+        clean_run_ids: List[str] = []
+        seen_runs: Set[str] = set()
+        for raw_rid in run_ids or ():
+            rid = _clean(raw_rid, max_len=120)
+            if rid and rid not in seen_runs:
+                seen_runs.add(rid)
+                clean_run_ids.append(rid)
+                if len(clean_run_ids) >= 50:
+                    break
+
+        try:
+            count_24h = max(1, int(failure_count_24h))
+        except (TypeError, ValueError):
+            count_24h = 1
+
+        wf_label = clean_workflow_name or clean_workflow_id or "unknown_workflow"
+        wf_id_label = clean_workflow_id or "unknown"
+        node_label = clean_node_id or "unknown_node"
+        cap_label = clean_capability_id or "unknown_capability"
+        err_label = clean_error_code or "workflow_error"
+
+        base_summary = (
+            f"Workflow '{wf_label}' (id={wf_id_label}) step '{node_label}' "
+            f"(capability={cap_label}) failed {count_24h} times in 24h "
+            f"with error_code '{err_label}'."
+        )
+        composed_summary = (
+            f"{base_summary} Detail: {clean_error_summary}"
+            if clean_error_summary
+            else base_summary
+        )
+        final_summary = _clean(composed_summary, max_len=4000)
+
+        subject = _clean(f"workflow:{wf_label}", max_len=200) or "workflow:unknown"
+        facet = _clean(f"{node_label}:{err_label}", max_len=120) or "workflow_failure"
+        doc_key = _clean(f"workflow:{wf_id_label}", max_len=200) or None
+
+        evidence_parts = [
+            "report_kind=workflow_failure",
+            f"workflow_id={wf_id_label}",
+            f"workflow_name={wf_label}",
+            f"node_id={node_label}",
+            f"capability_id={cap_label}",
+            f"error_code={err_label}",
+            f"failure_count_24h={count_24h}",
+        ]
+        if clean_run_ids:
+            evidence_parts.append(f"run_ids={','.join(clean_run_ids[:20])}")
+        if all_dlp_rules:
+            evidence_parts.append(f"dlp_masked_rules={','.join(sorted(all_dlp_rules))}")
+        final_evidence = _clean("; ".join(evidence_parts), max_len=8000)
+
+        eff_severity = "high" if count_24h >= 3 else "medium"
+        eff_branch = _resolve_project_root_branch(proj)
+
+        observer = get_mistake_signal_observer()
+        if isinstance(observer, NoOpMistakeSignalObserver):
+            observer = _DEFAULT_SQL_OBSERVER
+
+        mistake_id = observer.record_mistake_signal(
+            project_id=proj,
+            signal_source="workflow_engine",
+            summary=final_summary,
+            subject=subject,
+            facet=facet,
+            claim_type="verified_fact",
+            method_and_evidence=final_evidence,
+            rejected_alternative="",
+            source_memory_ids=[],
+            episode_id=None,
+            source_surface="workflow_engine",
+            source_id="__default__",
+            branch=eff_branch,
+            doc_key=doc_key,
+            severity=eff_severity,
+            visibility="internal",
+            actor_username=clean_actor,
+        )
+
+        consolidated_ok, consolidation_res, consolidation_err = (
+            _run_workflow_pitfalls_consolidation(
+                proj,
+                branch=eff_branch,
+                actor_username=clean_actor,
+            )
+        )
+        page_version = (
+            int(consolidation_res.get("page_version") or 0)
+            if isinstance(consolidation_res, dict)
+            else 0
+        )
+
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "project_id": proj,
+            "source_surface": "workflow_engine",
+            "signal_source": "workflow_engine",
+            "report_kind": "workflow_failure",
+            "claim_type": "verified_fact",
+            "visibility": "internal",
+            "ingested_count": 1 if mistake_id else 0,
+            "deduplicated_count": 0 if mistake_id else 1,
+            "mistake_ids": [mistake_id] if mistake_id else [],
+            "mistake_id": mistake_id,
+            "dlp_masked_rules": sorted(all_dlp_rules),
+            "consolidated": consolidated_ok,
+            "consolidation": consolidation_res,
+            "page_version": page_version,
+        }
+        if consolidation_err:
+            result["consolidation_error"] = consolidation_err
+        return result
+    except Exception as exc:
+        logger.warning(
+            "ingest_workflow_mistake_report failed gracefully for project %s workflow %s: %s",
+            proj,
+            workflow_id,
+            exc,
+        )
+        return _err_result(str(exc), proj_val=proj)
 
 
 # =========================================================================
@@ -2563,6 +2844,7 @@ __all__ = [
     "get_living_pitfalls_page",
     "get_project_pitfalls_page",
     "ingest_mistake_report",
+    "ingest_workflow_mistake_report",
     "list_ai_episodes",
     "list_mistake_observations",
     "mistake_consolidation_loop",

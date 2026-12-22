@@ -2,9 +2,10 @@
  * ProjectBrain — Role-First Sidebar Navigation, Persona Preview Switcher & Notification Bell
  *
  * Responsibilities:
- * - Organizes existing sidebar `.menu-link` elements into a calm, role-first core list
- *   (`#gesCoreNavList`: 1–6 essential links per role) plus a semantic disclosure panel
- *   (`#gesMoreNavToggle` + `#gesMoreNavList`) for secondary/legacy tools, strictly gated by role.
+ * - Organizes existing sidebar `.menu-link` elements into 3 core ODC sections inside
+ *   `#gesCoreNavList` (Knowledge Base, Automation, AI Gateway & IAM) plus a collapsed
+ *   disclosure drawer (`#gesMoreNavToggle` + `#gesMoreNavList`) for unused/specialized
+ *   tools, strictly gated by role.
  * - Renders Persona Preview Switcher inside `#personaSwitcherSlot` (hosted in the Avatar menu)
  *   backed by `POST /auth/me/active-persona` with labels for all 10 ODC roles + `client`.
  * - Enforces strict `/app/portal` isolation for `portal:only` (`client`) accounts.
@@ -17,6 +18,7 @@ import { PBWorkbench } from './workbench_bridge.js';
 import { getLocale, t } from './i18n.js';
 
 const ADMIN_PREVIEW_STORAGE_KEY = 'pb_admin_preview_persona';
+const MORE_NAV_STORAGE_KEY = 'pb_nav_more_expanded';
 const ALL_ODC_PREVIEW_ROLES = [
     'admin', 'pm', 'tech_lead', 'ba', 'developer',
     'dev_fe', 'dev_be', 'qc', 'trainee', 'auditor'
@@ -95,114 +97,87 @@ const PERSONA_META = {
 };
 
 /**
- * Core role-first sidebar entries (2–6 essential links per role; 1 for client).
- * Keys match existing `<a class="menu-link" id="...">` elements in `index.html`.
+ * Core ODC sidebar organized into 3 labeled primary sections inside `#gesCoreNavList`.
+ * Empty sections are hidden automatically per role/RBAC.
  */
-const ROLE_CORE_NAV = {
-    admin: [
-        { id: 'btnTabDashboard', vi: 'Trung tâm Điều hành', en: 'Command Center' },
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Kho Tri thức (Docs & Code)', en: 'Knowledge Hub' },
-        { id: 'btnTabPmTeam', vi: 'Đội ngũ & Phân quyền', en: 'Team & Permissions' },
-        { id: 'btnTabAdminGateway', vi: 'AI Gateway & 10 Role MCP', en: 'AI Gateway & 10 Role MCP' },
-        { id: 'btnTabAuditConsole', vi: 'Bảo mật & Audit', en: 'Security & Audit' }
-    ],
-    pm: [
-        { id: 'btnTabDashboard', vi: 'Tổng quan Dự án', en: 'Project Overview' },
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Kho Tri thức (Docs & Code)', en: 'Knowledge Hub' },
-        { id: 'btnTabPmTeam', vi: 'Đội ngũ & Quyền MCP', en: 'Team & MCP Access' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    developer: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Codebase Graph' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    dev_fe: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Codebase Graph' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    dev_be: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Codebase Graph' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    tech_lead: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Codebase Graph' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    ba: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabBaWorkspace', vi: 'Không gian BA & Spec', en: 'BA Workspace & Spec' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    qc: [
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu dự án', en: 'Project Docs' },
-        { id: 'btnTabQcWorkbench', vi: 'Kiểm thử & UAT', en: 'Testing & UAT' },
-        { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' }
-    ],
-    trainee: [
-        { id: 'btnTabOnboarding', vi: 'Nhập môn & CodeVista', en: 'Onboarding & CodeVista' },
-        { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu (Chỉ đọc)', en: 'Docs (Read-only)' }
-    ],
-    auditor: [
-        { id: 'btnTabAuditConsole', vi: 'Bảo mật & Audit', en: 'Security & Audit' },
-        { id: 'btnTabDocHub', vi: 'Tài liệu (Chỉ đọc)', en: 'Docs (Read-only)' }
-    ],
-    client: [
-        { id: 'btnTabClientPortal', vi: 'Cổng Khách hàng', en: 'Client Portal' }
-    ]
+const CORE_NAV_SECTIONS = [
+    {
+        key: 'knowledge_base',
+        vi: 'Tri thức cốt lõi',
+        en: 'Knowledge Base',
+        items: [
+            { id: 'btnTabCopilot', vi: 'Hỏi đáp AI', en: 'AI Copilot' },
+            { id: 'btnTabDocHub', vi: 'Kho Tri thức', en: 'Knowledge Hub' },
+            { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Codebase Graph' },
+            { id: 'btnTabSources', vi: 'Nguồn & Liên kết', en: 'Sources & Relations' },
+            { id: 'btnTabKb', vi: 'Unified KB & Trace', en: 'Unified KB & Trace' },
+            { id: 'btnTabLearningHub', vi: 'AI Learning Hub', en: 'AI Learning Hub' },
+            { id: 'btnTabDashboard', vi: 'Trung tâm Điều hành', en: 'Command Center' }
+        ]
+    },
+    {
+        key: 'automation',
+        vi: 'Tự động hóa',
+        en: 'Automation',
+        items: [
+            { id: 'btnTabWorkflows', vi: 'Quy trình tự động', en: 'Workflow Studio' }
+        ]
+    },
+    {
+        key: 'gateway_iam',
+        vi: 'AI Gateway & Phân quyền',
+        en: 'AI Gateway & IAM',
+        items: [
+            { id: 'btnTabAdminGateway', vi: 'AI Gateway & 10 Role MCP', en: 'AI Gateway & 10 Role MCP' },
+            { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' },
+            { id: 'btnTabPmTeam', vi: 'Đội ngũ & Phân quyền', en: 'Team & Permissions' },
+            { id: 'btnTabAuditConsole', vi: 'Bảo mật & Audit', en: 'Security & Audit' },
+            { id: 'btnTabProjectRegistry', vi: 'Dự án & Cơ sở dữ liệu', en: 'Projects & Databases' },
+            { id: 'btnTabProfile', vi: 'Tài khoản & API Keys', en: 'My Profile & Keys' }
+        ]
+    }
+];
+
+const CLIENT_STANDALONE_ITEM = {
+    id: 'btnTabClientPortal',
+    vi: 'Cổng Khách hàng',
+    en: 'Client Portal'
 };
 
+const AUDITOR_ALLOWED_IDS = new Set([
+    'btnTabAuditConsole',
+    'btnTabDocHub',
+    'btnTabProfile'
+]);
+
+const TRAINEE_ALLOWED_IDS = new Set([
+    'btnTabOnboarding',
+    'btnTabCopilot',
+    'btnTabDocHub',
+    'btnTabProfile'
+]);
+
 /**
- * Secondary/legacy tools placed behind the collapsed `#gesMoreNavList` disclosure.
+ * Specialized/infrequent tools placed inside the collapsed `#gesMoreNavList` disclosure.
+ * Exact order matches spec §3.2.
  */
 const SECONDARY_NAV_ORDER = [
-    { id: 'btnTabDashboard', vi: 'Tổng quan Hệ thống', en: 'System Overview' },
-    { id: 'btnTabOnboarding', vi: 'Kết nối CodeVista', en: 'Connect CodeVista' },
-    { id: 'btnTabSources', vi: 'Nguồn & Liên kết', en: 'Sources & Relations' },
-    { id: 'btnTabCodeGraph', vi: 'Mã nguồn (Codebase)', en: 'Graph Explorer' },
     { id: 'btnTabCompare', vi: 'So sánh Nhánh (Diff)', en: 'Branch Diff' },
-    { id: 'btnTabKb', vi: 'Unified KB & Trace', en: 'Unified KB & Trace' },
-    { id: 'btnTabProjectRegistry', vi: 'Dự án & Cơ sở dữ liệu', en: 'Projects & Databases' },
-    { id: 'btnTabBaWorkspace', vi: 'Không gian BA & Spec', en: 'BA Workspace' },
+    { id: 'btnTabClientPortal', vi: 'Cổng Khách hàng', en: 'Client Portal' },
+    { id: 'btnTabPmReleaseHub', vi: 'PM Release Hub', en: 'PM Release Hub' },
+    { id: 'btnTabBaWorkspace', vi: 'Không gian BA & Spec', en: 'BA Workspace & Spec' },
     { id: 'btnTabBaRtm', vi: 'Ma trận RTM', en: 'RTM Matrix' },
     { id: 'btnTabBaSpecStudio', vi: 'Spec Studio', en: 'Spec Studio' },
-    { id: 'btnTabQcWorkbench', vi: 'QC Workbench', en: 'QC Workbench' },
     { id: 'btnTabQcUat', vi: 'Chu kỳ UAT', en: 'UAT Cycles' },
-    { id: 'btnTabQcRca', vi: 'Phân loại RCA', en: 'RCA Triage' },
-    { id: 'btnTabPmReleaseHub', vi: 'PM Release Hub', en: 'PM Release Hub' },
-    { id: 'btnTabPmTeam', vi: 'Đội ngũ & Phân quyền', en: 'Team & Permissions' },
-    { id: 'btnTabLearningHub', vi: 'AI Learning Hub', en: 'AI Learning Hub' },
-    { id: 'btnTabPlugins', vi: 'Plugins & Phần cứng', en: 'Plugins & Hardware' },
-    { id: 'btnTabMcp', vi: 'MCP Clients (cũ)', en: 'MCP Clients (Legacy)' },
-    { id: 'btnTabAiSettings', vi: 'AI Settings (cũ)', en: 'AI Settings (Legacy)' },
-    { id: 'btnTabAuth', vi: 'Identity RBAC (cũ)', en: 'Identity & RBAC (Legacy)' },
-    { id: 'btnTabAdminGateway', vi: 'AI Gateway & 10 Role MCP', en: 'AI Gateway & 10 Role MCP' },
-    { id: 'btnTabAuditConsole', vi: 'Bảo mật & Audit', en: 'Security & Audit' },
-    { id: 'btnTabProfile', vi: 'Tài khoản & API Keys', en: 'My Profile & Keys' },
-    { id: 'btnTabClientPortal', vi: 'Cổng Khách hàng (Xem thử)', en: 'Client Portal (Preview)' }
+    { id: 'btnTabQcWorkbench', vi: 'Kiểm thử & UAT', en: 'Testing & UAT' },
+    { id: 'btnTabQcRca', vi: 'Phân loại RCA', en: 'RCA Triage' }
 ];
 
 const ALL_NAV_LINK_IDS = Array.from(new Set([
-    ...Object.values(ROLE_CORE_NAV).flat().map(item => item.id),
-    ...SECONDARY_NAV_ORDER.map(item => item.id),
-    'btnTabMemories',
-    'btnTabSearch',
-    'btnTabV3'
+    CLIENT_STANDALONE_ITEM.id,
+    ...CORE_NAV_SECTIONS.flatMap(sec => sec.items.map(item => item.id)),
+    ...SECONDARY_NAV_ORDER.map(item => item.id)
 ]));
-
-const REDUNDANT_HIDDEN_IDS = new Set(['btnTabMemories', 'btnTabSearch', 'btnTabV3']);
 
 let initialized = false;
 let notificationsOpen = false;
@@ -212,9 +187,28 @@ let bellDocumentClickBound = false;
 let moreToggleBound = false;
 let localeListenerBound = false;
 let moreNavExpanded = false;
-let userToggledMoreNav = false;
-let lastEffectiveRole = '';
 let previewBannerBound = false;
+
+function readMoreNavExpanded() {
+    try {
+        if (typeof localStorage !== 'undefined') {
+            return localStorage.getItem(MORE_NAV_STORAGE_KEY) === '1';
+        }
+    } catch (_) {
+        // Ignore storage errors
+    }
+    return false;
+}
+
+function writeMoreNavExpanded(expanded) {
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(MORE_NAV_STORAGE_KEY, expanded ? '1' : '0');
+        }
+    } catch (_) {
+        // Ignore storage errors
+    }
+}
 
 function readAdminPreviewPersona() {
     try {
@@ -348,44 +342,69 @@ export function enforcePortalRouteGuard(routePath) {
 }
 
 function canShowNavLink(linkId, account, effectiveRole) {
-    if (REDUNDANT_HIDDEN_IDS.has(linkId)) return false;
-
     const isPortalOnly = PBWorkbench.isPortalOnly() || effectiveRole === 'client';
     if (isPortalOnly) {
         return linkId === 'btnTabClientPortal';
     }
 
     const isAdmin = String(account?.role || '').trim().toLowerCase() === 'admin';
+    const isEffectiveAdmin = isAdmin && effectiveRole === 'admin';
     const isAuditor = effectiveRole === 'auditor';
+    const isTrainee = effectiveRole === 'trainee';
     const caps = Array.isArray(account?.capabilities) ? account.capabilities : [];
 
-    // Admin-only routes are NEVER visible to non-admin accounts
-    if (linkId === 'btnTabAuth' || linkId === 'btnTabAdminGateway') {
-        return isAdmin;
+    // Strict allow-lists for specialized restricted roles (INV-CLEAN-03)
+    if (isAuditor) {
+        if (!AUDITOR_ALLOWED_IDS.has(linkId)) return false;
+        if (linkId === 'btnTabAuditConsole') {
+            return (
+                isAdmin ||
+                PBWorkbench.hasCapability('audit:read') ||
+                PBWorkbench.hasCapability('audit:read_global') ||
+                PBWorkbench.hasCapability('audit:read_project')
+            );
+        }
+        return true;
+    }
+
+    if (isTrainee) {
+        return TRAINEE_ALLOWED_IDS.has(linkId);
+    }
+
+    // Admin-only routes are NEVER visible to non-admin accounts or non-admin role previews
+    if (linkId === 'btnTabAdminGateway') {
+        return isEffectiveAdmin;
     }
 
     if (linkId === 'btnTabPmTeam') {
-        return isAdmin || PBWorkbench.hasCapability('iam:manage_team');
+        return isEffectiveAdmin || PBWorkbench.hasCapability('iam:manage_team') || (isAdmin && effectiveRole === 'pm');
     }
 
     if (linkId === 'btnTabAuditConsole') {
         return (
-            isAdmin ||
+            isEffectiveAdmin ||
             PBWorkbench.hasCapability('audit:read') ||
             PBWorkbench.hasCapability('audit:read_global') ||
             PBWorkbench.hasCapability('audit:read_project')
         );
     }
 
+    if (linkId === 'btnTabWorkflows') {
+        const deniedWorkflowRoles = ['developer', 'dev_fe', 'dev_be', 'trainee', 'auditor', 'client'];
+        if (deniedWorkflowRoles.includes(effectiveRole)) return false;
+        if (isEffectiveAdmin) return true;
+        if (PBWorkbench.hasCapability('workflow:design') || PBWorkbench.hasCapability('workflow:run')) return true;
+        return ['pm', 'tech_lead', 'ba', 'qc'].includes(effectiveRole) && (caps.length === 0 || isAdmin);
+    }
+
     if (linkId === 'btnTabOnboarding') {
-        if (isAdmin) return true;
-        if (isAuditor) return false;
+        if (isEffectiveAdmin) return true;
         if (PBWorkbench.hasCapability('onboarding:read')) return true;
-        return caps.length === 0 && ['developer', 'dev_fe', 'dev_be', 'ba', 'pm', 'qc', 'tech_lead', 'trainee'].includes(effectiveRole);
+        return ['developer', 'dev_fe', 'dev_be', 'ba', 'pm', 'qc', 'tech_lead', 'trainee'].includes(effectiveRole) && (caps.length === 0 || isAdmin);
     }
 
     if (linkId === 'btnTabClientPortal') {
-        return isAdmin || effectiveRole === 'pm';
+        return isEffectiveAdmin || effectiveRole === 'pm';
     }
 
     return true;
@@ -417,8 +436,9 @@ function bindMoreNavToggleOnce() {
     if (!toggleBtn) return;
     moreToggleBound = true;
     toggleBtn.addEventListener('click', () => {
-        userToggledMoreNav = true;
-        setMoreNavExpanded(!moreNavExpanded);
+        const nextExpanded = !moreNavExpanded;
+        writeMoreNavExpanded(nextExpanded);
+        setMoreNavExpanded(nextExpanded);
     });
 }
 
@@ -447,7 +467,6 @@ function renderAdminPreviewBanner(account, effectiveRole) {
             exitBtn.addEventListener('click', () => {
                 const currentAcct = PBWorkbench.getAccount();
                 writeAdminPreviewPersona('');
-                userToggledMoreNav = false;
                 syncPersonaNav(currentAcct);
                 window.dispatchEvent(new CustomEvent('pb:persona-preview-changed', { detail: { persona: 'admin' } }));
                 PBWorkbench.showToast(
@@ -495,7 +514,7 @@ function updateLocalizedShellChrome() {
     const isEn = getUiLang() === 'en';
     const toggleText = document.getElementById('gesMoreNavToggleLabel');
     if (toggleText) {
-        toggleText.textContent = isEn ? 'More tools' : 'Mở rộng';
+        toggleText.textContent = isEn ? 'More (Unused)' : 'Mở rộng / Chưa dùng tới';
     }
     const searchLabel = document.getElementById('globalSearchLabel');
     if (searchLabel) {
@@ -561,11 +580,6 @@ export function applyPersonaNavVisibility(accountInput = null) {
     const effectiveRole = resolveEffectiveRole(account);
     const lang = getUiLang();
 
-    if (!account || (lastEffectiveRole && lastEffectiveRole !== effectiveRole)) {
-        userToggledMoreNav = false;
-    }
-    lastEffectiveRole = account ? effectiveRole : '';
-
     bindMoreNavToggleOnce();
     updateLocalizedShellChrome();
     updateQuickConnectAction(effectiveRole);
@@ -601,40 +615,75 @@ export function applyPersonaNavVisibility(accountInput = null) {
         const linkById = new Map();
         ALL_NAV_LINK_IDS.forEach(id => {
             const el = document.getElementById(id);
-            if (el) linkById.set(id, el);
-        });
-
-        const coreSpec = ROLE_CORE_NAV[effectiveRole] || ROLE_CORE_NAV.developer;
-        const placedIds = new Set();
-
-        // 1. Place core items in exact role order
-        coreSpec.forEach(item => {
-            const el = linkById.get(item.id);
-            if (!el) return;
-            if (!canShowNavLink(item.id, account, effectiveRole)) {
-                return;
+            if (el) {
+                linkById.set(id, el);
+                // Evacuate link nodes before clearing dynamic section containers
+                hiddenPool.appendChild(el);
             }
-            el.hidden = false;
-            el.style.display = '';
-            setLinkLabel(el, item[lang] || item.vi);
-            coreList.appendChild(el);
-            placedIds.add(item.id);
         });
 
-        // 2. Place secondary items (minimal for trainee/auditor, none for client)
-        const minimalRoleOnlyProfile = effectiveRole === 'trainee' || effectiveRole === 'auditor';
+        coreList.textContent = '';
+
+        const placedIds = new Set();
+        const isClient = isPortalOnly || effectiveRole === 'client';
+        const hideSecondaryDrawer = isClient || effectiveRole === 'trainee' || effectiveRole === 'auditor';
+
+        // 1. Client (portal:only) sees standalone Client Portal link in core; zero secondary drawer
+        if (isClient) {
+            const portalEl = linkById.get(CLIENT_STANDALONE_ITEM.id);
+            if (portalEl) {
+                portalEl.hidden = false;
+                portalEl.style.display = '';
+                setLinkLabel(portalEl, CLIENT_STANDALONE_ITEM[lang] || CLIENT_STANDALONE_ITEM.vi);
+                coreList.appendChild(portalEl);
+                placedIds.add(CLIENT_STANDALONE_ITEM.id);
+            }
+        } else {
+            // 1b. Place permitted core items grouped into 3 labeled sections (auto-hiding empty sections)
+            CORE_NAV_SECTIONS.forEach(section => {
+                const sectionEls = [];
+                section.items.forEach(item => {
+                    const el = linkById.get(item.id);
+                    if (!el) return;
+                    if (!canShowNavLink(item.id, account, effectiveRole)) {
+                        return;
+                    }
+                    el.hidden = false;
+                    el.style.display = '';
+                    setLinkLabel(el, item[lang] || item.vi);
+                    sectionEls.push(el);
+                    placedIds.add(item.id);
+                });
+
+                if (sectionEls.length === 0) return;
+
+                const headingId = `gesNavSectionHeading_${section.key}`;
+                const sectionWrap = document.createElement('div');
+                sectionWrap.className = 'ges-nav-section';
+                sectionWrap.setAttribute('role', 'group');
+                sectionWrap.setAttribute('aria-labelledby', headingId);
+                sectionWrap.dataset.navSection = section.key;
+
+                const headingEl = document.createElement('div');
+                headingEl.id = headingId;
+                headingEl.className = 'ges-nav-section-header';
+                headingEl.textContent = section[lang] || section.vi;
+                sectionWrap.appendChild(headingEl);
+
+                sectionEls.forEach(el => sectionWrap.appendChild(el));
+                coreList.appendChild(sectionWrap);
+            });
+        }
+
+        // 2. Place secondary items inside collapsed `#gesMoreNavList` (hidden for client/trainee/auditor)
         let moreCount = 0;
         let activeInMore = false;
 
-        if (!isPortalOnly && effectiveRole !== 'client') {
+        if (!hideSecondaryDrawer) {
             SECONDARY_NAV_ORDER.forEach(item => {
                 if (placedIds.has(item.id)) return;
                 const el = linkById.get(item.id);
                 if (!el) return;
-
-                if (minimalRoleOnlyProfile && item.id !== 'btnTabProfile') {
-                    return;
-                }
                 if (!canShowNavLink(item.id, account, effectiveRole)) {
                     return;
                 }
@@ -650,7 +699,7 @@ export function applyPersonaNavVisibility(accountInput = null) {
             });
         }
 
-        // 3. Move all remaining disallowed/redundant links to hiddenPool
+        // 3. Move all remaining disallowed links to hiddenPool
         linkById.forEach((el, id) => {
             if (!placedIds.has(id)) {
                 el.hidden = true;
@@ -660,14 +709,14 @@ export function applyPersonaNavVisibility(accountInput = null) {
         });
 
         if (moreWrap) {
-            const showMore = !isPortalOnly && effectiveRole !== 'client' && moreCount > 0;
+            const showMore = !hideSecondaryDrawer && moreCount > 0;
             moreWrap.hidden = !showMore;
             if (!showMore) {
                 setMoreNavExpanded(false);
             } else if (activeInMore) {
                 setMoreNavExpanded(true);
-            } else if (!userToggledMoreNav) {
-                setMoreNavExpanded(false);
+            } else {
+                setMoreNavExpanded(readMoreNavExpanded());
             }
         }
     }
@@ -773,7 +822,6 @@ function renderPersonaSwitcher(account) {
                 // Admin UI preview persists to localStorage without mutating/stripping backend Admin session role
                 if (baseRole === 'admin') {
                     writeAdminPreviewPersona(nextPersona === 'admin' ? '' : nextPersona);
-                    userToggledMoreNav = false;
                     syncPersonaNav(account);
                     window.dispatchEvent(new CustomEvent('pb:persona-preview-changed', { detail: { persona: nextPersona } }));
                     PBWorkbench.showToast(
@@ -1019,13 +1067,17 @@ export async function fetchNotificationsFeed() {
  * Expand `#gesMoreNavList` if the active link resides inside it (called on route change).
  */
 export function expandMoreNavIfContainsActive() {
+    const moreWrap = document.getElementById('gesMoreNavWrap');
     const moreList = document.getElementById('gesMoreNavList');
-    if (!moreList) return;
+    if (!moreList || (moreWrap && moreWrap.hidden)) {
+        setMoreNavExpanded(false);
+        return;
+    }
     const hasActiveRouteInMore = Array.from(moreList.querySelectorAll('.menu-link')).some(el => isLinkMatchingCurrentPath(el));
     if (hasActiveRouteInMore) {
         setMoreNavExpanded(true);
-    } else if (!userToggledMoreNav) {
-        setMoreNavExpanded(false);
+    } else {
+        setMoreNavExpanded(readMoreNavExpanded());
     }
 }
 

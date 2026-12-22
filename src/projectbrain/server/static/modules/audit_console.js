@@ -10,10 +10,13 @@
  *    base roles × managed_by × allowed_projects × status × active key counts.
  * 4. Token Usage & Telemetry (`GET /audit/usage?days=7|30`) daily, project, and
  *    model token breakdowns.
+ * 5. Global Auth & Security Policy (`GET/PUT /auth/settings`, Admin-only tab
+ *    `policy` — rendered and fetchable strictly when `account.role === 'admin'`).
  *
- * Security: calls ONLY `/audit/*` endpoints, escapes every dynamic value with
- * `PBWorkbench.escapeHTML`, uses delegated data-attribute actions (no inline
- * event-handler attributes), and renders nothing when an endpoint returns HTTP 403.
+ * Security: non-admin auditors call ONLY `/audit/*` endpoints and never see or
+ * fetch `/auth/settings`; every dynamic value is escaped with
+ * `PBWorkbench.escapeHTML`, actions use delegated listeners (no inline
+ * event-handler attributes), and `/audit/*` renders nothing on HTTP 403.
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
@@ -36,6 +39,7 @@ const LABELS = {
     'tab.dlp': { en: 'DLP Security Alerts', vi: 'Cảnh báo DLP' },
     'tab.matrix': { en: 'Access Matrix', vi: 'Ma trận Quyền' },
     'tab.usage': { en: 'Token Usage & Telemetry', vi: 'Thống kê Token' },
+    'tab.policy': { en: 'Global Auth Policy', vi: 'Chính sách Auth toàn hệ thống' },
     'hint.logs': {
         en: 'Every AI request through the Gateway with user, project, model alias, latency, status, and DLP findings.',
         vi: 'Ghi nhận từng lượt gọi AI qua Gateway: ai gọi, dự án nào, model nào, độ trễ, trạng thái và phát hiện DLP.'
@@ -51,6 +55,10 @@ const LABELS = {
     'hint.usage': {
         en: 'Aggregated request counts, blocked/error totals, and prompt/completion token usage by day, project, and model.',
         vi: 'Tổng hợp số lượt gọi, số lần bị chặn/lỗi và lượng token đã dùng theo ngày, theo dự án và theo model.'
+    },
+    'hint.policy': {
+        en: 'Admin-only server authentication & security policy: self-registration, default signup role, session TTL, and REST authentication enforcement.',
+        vi: 'Chính sách xác thực & bảo mật toàn hệ thống dành riêng cho Admin: tự đăng ký, vai trò mặc định, thời hạn phiên và bắt buộc xác thực REST.'
     },
     'filter.project': { en: 'Project', vi: 'Dự án' },
     'filter.projectPlaceholder': { en: 'e.g. ges-alpha', vi: 'VD: ges-alpha' },
@@ -141,7 +149,54 @@ const LABELS = {
     'err.logs': { en: 'Unable to load gateway audit logs.', vi: 'Không thể tải nhật ký kiểm toán gateway.' },
     'err.dlp': { en: 'Unable to load DLP security alerts.', vi: 'Không thể tải cảnh báo bảo mật DLP.' },
     'err.matrix': { en: 'Unable to load access matrix.', vi: 'Không thể tải ma trận quyền.' },
-    'err.usage': { en: 'Unable to load token usage telemetry.', vi: 'Không thể tải thống kê token.' }
+    'err.usage': { en: 'Unable to load token usage telemetry.', vi: 'Không thể tải thống kê token.' },
+    'policy.heading': { en: 'Global Auth & Security Policy', vi: 'Chính sách Xác thực & Bảo mật Toàn hệ thống' },
+    'policy.adminOnlyBadge': { en: 'Admin Only', vi: 'Chỉ Admin' },
+    'policy.allowRegistration': { en: 'Allow self-registration', vi: 'Cho phép tự đăng ký tài khoản' },
+    'policy.allowRegistrationHint': {
+        en: 'Permit new users to register accounts directly from the login screen.',
+        vi: 'Cho phép người dùng mới tự đăng ký tài khoản ngay tại màn hình đăng nhập.'
+    },
+    'policy.defaultRole': { en: 'Default Role', vi: 'Vai trò mặc định' },
+    'policy.defaultRoleHint': {
+        en: 'Base role assigned automatically to newly self-registered accounts.',
+        vi: 'Vai trò gốc được tự động gán cho các tài khoản mới tự đăng ký.'
+    },
+    'policy.roleReader': { en: 'reader', vi: 'reader (Chỉ đọc)' },
+    'policy.roleCollaborator': { en: 'collaborator', vi: 'collaborator (Cộng tác viên)' },
+    'policy.sessionTtl': { en: 'Session TTL (hours)', vi: 'Thời hạn phiên (giờ)' },
+    'policy.sessionTtlHint': {
+        en: 'Allowed range: 1 to 8760 hours (up to 1 year).',
+        vi: 'Khoảng hợp lệ: từ 1 đến 8760 giờ (tối đa 1 năm).'
+    },
+    'policy.requireRestAuth': { en: 'Require REST auth', vi: 'Bắt buộc xác thực REST auth' },
+    'policy.requireRestAuthHint': {
+        en: 'Require a valid session or API token on protected REST API endpoints.',
+        vi: 'Yêu cầu phiên đăng nhập hoặc API token hợp lệ trên các API REST được bảo vệ.'
+    },
+    'policy.save': { en: 'Save Policy', vi: 'Lưu chính sách' },
+    'policy.saving': { en: 'Saving...', vi: 'Đang lưu...' },
+    'policy.savedToast': {
+        en: 'Global auth & security policy updated.',
+        vi: 'Đã cập nhật chính sách xác thực & bảo mật toàn hệ thống.'
+    },
+    'policy.odcLockBadge': { en: 'Locked (ODC Local-Only)', vi: 'Đã khóa (ODC nội bộ)' },
+    'policy.odcLockBanner': {
+        en: 'ODC Local-Only mode (PB_ODC_LOCAL_ONLY=true) is active. Self-registration is locked OFF and REST authentication is locked ON.',
+        vi: 'Chế độ ODC Local-Only (PB_ODC_LOCAL_ONLY=true) đang hoạt động. Tự đăng ký bị khóa TẮT và bắt buộc xác thực REST bị khóa BẬT.'
+    },
+    'policy.invalidTtl': {
+        en: 'Session TTL must be an integer between 1 and 8760 hours.',
+        vi: 'Thời hạn phiên phải là số nguyên từ 1 đến 8760 giờ.'
+    },
+    'err.policyLoad': {
+        en: 'Unable to load global auth & security policy.',
+        vi: 'Không thể tải chính sách xác thực & bảo mật toàn hệ thống.'
+    },
+    'err.policySave': {
+        en: 'Failed to save global auth & security policy.',
+        vi: 'Không thể lưu chính sách xác thực & bảo mật toàn hệ thống.'
+    }
 };
 
 let lastEventLocale = '';
@@ -169,7 +224,7 @@ function tr(key) {
 }
 
 const state = {
-    activeTab: 'logs', // logs | dlp | matrix | usage
+    activeTab: 'logs', // logs | dlp | matrix | usage | policy (admin-only)
     logsFilters: {
         project: '',
         username: '',
@@ -181,11 +236,23 @@ const state = {
     matrixRows: [],
     usage: null,
     usageDays: 7,
+    policy: {
+        loaded: false,
+        saving: false,
+        saveError: '',
+        allow_registration: false,
+        default_signup_role: 'collaborator',
+        session_ttl_hours: 24,
+        require_rest_auth: true,
+        odcLocalOnly: false,
+        lockedFields: new Set()
+    },
     sections: {
         logs: { loading: false, error: '', forbidden: false },
         dlp: { loading: false, error: '', forbidden: false },
         matrix: { loading: false, error: '', forbidden: false },
-        usage: { loading: false, error: '', forbidden: false }
+        usage: { loading: false, error: '', forbidden: false },
+        policy: { loading: false, error: '', forbidden: false }
     }
 };
 
@@ -193,7 +260,8 @@ const fetchSeq = {
     logs: 0,
     dlp: 0,
     matrix: 0,
-    usage: 0
+    usage: 0,
+    policy: 0
 };
 
 let hostContainer = null;
@@ -300,8 +368,37 @@ function injectStyles() {
         .ges-aud-usage-toolbar { display: flex; align-items: end; gap: 0.6rem; flex-wrap: wrap; }
         .ges-aud-error-card { padding: 0.8rem; border-radius: var(--radius-md, 10px); border: 1px solid color-mix(in oklab, var(--danger, #dc2626) 35%, transparent); background: var(--danger-tint, rgba(220, 38, 38, 0.12)); display: flex; flex-direction: column; gap: 0.5rem; align-items: flex-start; }
         .ges-aud-error-text { color: var(--danger, #dc2626); font-size: 0.84rem; margin: 0; }
+        .ges-aud-policy-form { display: flex; flex-direction: column; gap: 0.9rem; }
+        .ges-aud-policy-grid {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 0.85rem; align-items: start;
+        }
+        .ges-aud-policy-card {
+            display: flex; flex-direction: column; gap: 0.4rem; padding: 0.75rem 0.85rem;
+            border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle, #d5dfe8);
+            background: var(--bg-canvas, #f4f7f9);
+        }
+        .ges-aud-checkbox-row {
+            display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
+            font-size: 0.85rem; font-weight: 600; color: var(--text-primary, #0f172a); cursor: pointer;
+        }
+        .ges-aud-checkbox-row.is-locked { opacity: 0.8; cursor: not-allowed; }
+        .ges-aud-checkbox-row input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--brand, #0f766e); }
+        .ges-aud-policy-hint { margin: 0; font-size: 0.76rem; color: var(--text-muted, #475569); line-height: 1.4; }
+        .ges-aud-lock-banner {
+            display: flex; align-items: flex-start; gap: 0.55rem; padding: 0.65rem 0.8rem;
+            border-radius: var(--radius-sm, 6px);
+            border: 1px solid color-mix(in oklab, var(--amber, #b45309) 40%, transparent);
+            background: var(--amber-tint, rgba(180, 83, 9, 0.12));
+            color: var(--amber, #b45309); font-size: 0.8rem; font-weight: 600;
+        }
+        .ges-aud-policy-footer {
+            display: flex; align-items: center; justify-content: flex-end; gap: 0.6rem; flex-wrap: wrap;
+            padding-top: 0.35rem; border-top: 1px solid var(--border-subtle, #d5dfe8);
+        }
         @media (max-width: 720px) {
             .ges-aud-filters { grid-template-columns: 1fr; }
+            .ges-aud-policy-grid { grid-template-columns: 1fr; }
         }
     `;
     document.head.appendChild(style);
@@ -432,8 +529,124 @@ function appendErrorQuery(params, filter) {
     if (model) params.set('model_alias', model);
 }
 
+function isAdminAccount() {
+    try {
+        const account = typeof PBWorkbench.getAccount === 'function' ? PBWorkbench.getAccount() : null;
+        return String(account?.role || '').trim().toLowerCase() === 'admin';
+    } catch (_) {
+        return false;
+    }
+}
+
+function toBoolValue(value, fallback = false) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+        if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+    }
+    return fallback;
+}
+
+function extractPolicyLocks(data, settings) {
+    const locked = new Set();
+    const addKey = (key) => {
+        if (key === null || key === undefined || key === '') return;
+        const normalized = String(key).trim().toLowerCase();
+        if (normalized) locked.add(normalized);
+    };
+
+    const odcLocalOnly = toBoolValue(
+        pick(data, ['odc_local_only', 'local_only'], null)
+        ?? pick(settings, ['odc_local_only', 'local_only'], false),
+        false
+    );
+
+    const lockSources = [
+        data?.locked_fields,
+        data?.odc_locked_fields,
+        data?.locks,
+        data?.env_locks,
+        settings?.locked_fields,
+        settings?.odc_locked_fields,
+        settings?.locks,
+        settings?.env_locks
+    ];
+    for (const src of lockSources) {
+        if (Array.isArray(src)) {
+            src.forEach(addKey);
+        } else if (src && typeof src === 'object') {
+            Object.entries(src).forEach(([k, v]) => {
+                if (Array.isArray(v)) v.forEach(addKey);
+                else if (v) addKey(k);
+            });
+        }
+    }
+
+    if (odcLocalOnly || locked.has('odc_local_only') || locked.has('local_only')) {
+        locked.add('allow_registration');
+        locked.add('require_rest_auth');
+    }
+
+    return {
+        odcLocalOnly: odcLocalOnly || locked.has('odc_local_only') || locked.has('local_only'),
+        lockedFields: locked
+    };
+}
+
+function isPolicyFieldLocked(fieldName) {
+    if (state.policy.lockedFields instanceof Set && state.policy.lockedFields.has(fieldName)) {
+        return true;
+    }
+    return Boolean(
+        state.policy.odcLocalOnly
+        && (fieldName === 'allow_registration' || fieldName === 'require_rest_auth')
+    );
+}
+
+function applyPolicyPayload(data) {
+    const settings = (data && typeof data === 'object' && data.settings && typeof data.settings === 'object')
+        ? data.settings
+        : (data && typeof data === 'object' ? data : {});
+    const { odcLocalOnly, lockedFields } = extractPolicyLocks(data, settings);
+
+    const rawRole = String(
+        pick(settings, ['default_signup_role', 'default_role'], 'collaborator')
+    ).trim().toLowerCase();
+    const defaultRole = rawRole === 'reader' ? 'reader' : 'collaborator';
+    const rawTtl = Math.trunc(asNumber(pick(settings, ['session_ttl_hours'], 24)));
+    const ttlHours = rawTtl >= 1 && rawTtl <= 8760 ? rawTtl : 24;
+
+    const allowReg = (odcLocalOnly || lockedFields.has('allow_registration'))
+        ? false
+        : toBoolValue(pick(settings, ['allow_registration'], false), false);
+    const requireRest = (odcLocalOnly || lockedFields.has('require_rest_auth'))
+        ? true
+        : toBoolValue(pick(settings, ['require_rest_auth'], true), true);
+
+    state.policy.allow_registration = allowReg;
+    state.policy.default_signup_role = defaultRole;
+    state.policy.session_ttl_hours = ttlHours;
+    state.policy.require_rest_auth = requireRest;
+    state.policy.odcLocalOnly = odcLocalOnly;
+    state.policy.lockedFields = lockedFields;
+    state.policy.loaded = true;
+}
+
+function resetPolicyState() {
+    state.policy.loaded = false;
+    state.policy.saving = false;
+    state.policy.saveError = '';
+    state.policy.odcLocalOnly = false;
+    state.policy.lockedFields = new Set();
+    state.sections.policy.loading = false;
+    state.sections.policy.error = '';
+    state.sections.policy.forbidden = false;
+}
+
 // ---------------------------------------------------------------------------
-// Section loaders (ONLY /audit/* endpoints)
+// Section loaders (/audit/* endpoints + Admin-only /auth/settings)
 // ---------------------------------------------------------------------------
 
 function markForbidden(section) {
@@ -568,6 +781,110 @@ async function loadUsage() {
             section.loading = false;
             render();
         }
+    }
+}
+
+async function loadPolicy() {
+    if (!isAdminAccount()) {
+        resetPolicyState();
+        if (state.activeTab === 'policy') state.activeTab = 'logs';
+        render();
+        return;
+    }
+
+    const seq = ++fetchSeq.policy;
+    const section = state.sections.policy;
+    section.loading = true;
+    section.error = '';
+    section.forbidden = false;
+    state.policy.saveError = '';
+    render();
+
+    try {
+        const data = await PBWorkbench.apiJson('/auth/settings');
+        if (seq !== fetchSeq.policy) return;
+        applyPolicyPayload(data);
+    } catch (err) {
+        if (seq !== fetchSeq.policy) return;
+        section.error = err?.message || tr('err.policyLoad');
+    } finally {
+        if (seq === fetchSeq.policy) {
+            section.loading = false;
+            render();
+        }
+    }
+}
+
+async function savePolicy() {
+    if (!isAdminAccount() || state.policy.saving || !hostContainer) return;
+
+    const allowEl = hostContainer.querySelector('#ges-aud-policy-allow-registration');
+    const roleEl = hostContainer.querySelector('#ges-aud-policy-default-role');
+    const ttlEl = hostContainer.querySelector('#ges-aud-policy-session-ttl');
+    const restAuthEl = hostContainer.querySelector('#ges-aud-policy-require-rest-auth');
+
+    const rawTtl = String(ttlEl?.value ?? state.policy.session_ttl_hours).trim();
+    const parsedTtl = /^\d+$/.test(rawTtl) ? Number.parseInt(rawTtl, 10) : NaN;
+    if (!Number.isInteger(parsedTtl) || parsedTtl < 1 || parsedTtl > 8760) {
+        const msg = tr('policy.invalidTtl');
+        state.policy.saveError = msg;
+        PBWorkbench.showToast(msg, 'warning');
+        render();
+        return;
+    }
+
+    const roleRaw = String(roleEl?.value || state.policy.default_signup_role || 'collaborator').trim().toLowerCase();
+    const defaultSignupRole = roleRaw === 'reader' ? 'reader' : 'collaborator';
+    const allowRegistration = isPolicyFieldLocked('allow_registration')
+        ? false
+        : Boolean(allowEl?.checked);
+    const requireRestAuth = isPolicyFieldLocked('require_rest_auth')
+        ? true
+        : Boolean(restAuthEl?.checked);
+
+    const payload = {
+        allow_registration: allowRegistration,
+        default_signup_role: defaultSignupRole,
+        session_ttl_hours: parsedTtl,
+        require_rest_auth: requireRestAuth
+    };
+
+    state.policy.allow_registration = payload.allow_registration;
+    state.policy.default_signup_role = payload.default_signup_role;
+    state.policy.session_ttl_hours = payload.session_ttl_hours;
+    state.policy.require_rest_auth = payload.require_rest_auth;
+    state.policy.saving = true;
+    state.policy.saveError = '';
+    render();
+
+    try {
+        const data = await PBWorkbench.apiJson('/auth/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        applyPolicyPayload(data);
+        state.policy.saveError = '';
+
+        const tabAuthRegister = typeof document !== 'undefined' ? document.getElementById('tabAuthRegister') : null;
+        if (tabAuthRegister) {
+            tabAuthRegister.hidden = !state.policy.allow_registration;
+        }
+        PBWorkbench.showToast(tr('policy.savedToast'), 'success');
+    } catch (err) {
+        const message = err?.message || tr('err.policySave');
+        if (err?.status === 403 && /odc\s*local[-_\s]?only/i.test(message)) {
+            state.policy.odcLocalOnly = true;
+            state.policy.lockedFields.add('allow_registration');
+            state.policy.lockedFields.add('require_rest_auth');
+            state.policy.allow_registration = false;
+            state.policy.require_rest_auth = true;
+        }
+        state.policy.saveError = message;
+        PBWorkbench.showToast(message, err?.status === 403 ? 'warning' : 'error');
+    } finally {
+        state.policy.saving = false;
+        render();
     }
 }
 
@@ -1086,6 +1403,92 @@ function renderUsageSection() {
     `;
 }
 
+function renderPolicySection() {
+    if (!isAdminAccount()) return '';
+
+    const policy = state.policy;
+    const allowLocked = isPolicyFieldLocked('allow_registration');
+    const restLocked = isPolicyFieldLocked('require_rest_auth');
+    const lockBadge = `<span class="ges-aud-badge ges-aud-badge-warning"><i class="fa-solid fa-lock" aria-hidden="true"></i> ${esc(tr('policy.odcLockBadge'))}</span>`;
+
+    return `
+        <div class="ges-aud-panel">
+            <h3 class="ges-aud-panel-title">
+                <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                ${esc(tr('policy.heading'))}
+                <span class="ges-aud-badge ges-aud-badge-muted">${esc(tr('policy.adminOnlyBadge'))}</span>
+            </h3>
+            ${policy.odcLocalOnly ? `
+                <div class="ges-aud-lock-banner" role="status">
+                    <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                    <span>${esc(tr('policy.odcLockBanner'))}</span>
+                </div>
+            ` : ''}
+            ${policy.saveError ? `
+                <div class="ges-aud-error-card" role="alert">
+                    <p class="ges-aud-error-text">${esc(policy.saveError)}</p>
+                </div>
+            ` : ''}
+            <form class="ges-aud-policy-form" id="ges-aud-policy-form">
+                <div class="ges-aud-policy-grid">
+                    <div class="ges-aud-policy-card">
+                        <label class="ges-aud-checkbox-row ${allowLocked ? 'is-locked' : ''}" for="ges-aud-policy-allow-registration">
+                            <input type="checkbox" id="ges-aud-policy-allow-registration" name="allow_registration"
+                                ${policy.allow_registration ? 'checked' : ''}
+                                ${allowLocked || policy.saving ? 'disabled' : ''}>
+                            <span>${esc(tr('policy.allowRegistration'))}</span>
+                            ${allowLocked ? lockBadge : ''}
+                        </label>
+                        <p class="ges-aud-policy-hint">${esc(tr('policy.allowRegistrationHint'))}</p>
+                    </div>
+
+                    <div class="ges-aud-policy-card">
+                        <label class="ges-aud-checkbox-row ${restLocked ? 'is-locked' : ''}" for="ges-aud-policy-require-rest-auth">
+                            <input type="checkbox" id="ges-aud-policy-require-rest-auth" name="require_rest_auth"
+                                ${policy.require_rest_auth ? 'checked' : ''}
+                                ${restLocked || policy.saving ? 'disabled' : ''}>
+                            <span>${esc(tr('policy.requireRestAuth'))}</span>
+                            ${restLocked ? lockBadge : ''}
+                        </label>
+                        <p class="ges-aud-policy-hint">${esc(tr('policy.requireRestAuthHint'))}</p>
+                    </div>
+
+                    <div class="ges-aud-policy-card">
+                        <div class="ges-aud-field">
+                            <label for="ges-aud-policy-default-role">${esc(tr('policy.defaultRole'))}</label>
+                            <select class="ges-aud-select" id="ges-aud-policy-default-role" name="default_signup_role"
+                                ${policy.saving ? 'disabled' : ''}>
+                                <option value="reader" ${policy.default_signup_role === 'reader' ? 'selected' : ''}>${esc(tr('policy.roleReader'))}</option>
+                                <option value="collaborator" ${policy.default_signup_role === 'collaborator' ? 'selected' : ''}>${esc(tr('policy.roleCollaborator'))}</option>
+                            </select>
+                        </div>
+                        <p class="ges-aud-policy-hint">${esc(tr('policy.defaultRoleHint'))}</p>
+                    </div>
+
+                    <div class="ges-aud-policy-card">
+                        <div class="ges-aud-field">
+                            <label for="ges-aud-policy-session-ttl">${esc(tr('policy.sessionTtl'))}</label>
+                            <input type="number" class="ges-aud-input ges-aud-mono" id="ges-aud-policy-session-ttl"
+                                name="session_ttl_hours" min="1" max="8760" step="1" required
+                                value="${esc(policy.session_ttl_hours)}"
+                                ${policy.saving ? 'disabled' : ''}>
+                        </div>
+                        <p class="ges-aud-policy-hint">${esc(tr('policy.sessionTtlHint'))}</p>
+                    </div>
+                </div>
+
+                <div class="ges-aud-policy-footer">
+                    <button type="submit" id="ges-aud-policy-save" class="btn btn-primary btn-sm"
+                        ${policy.saving ? 'disabled' : ''}>
+                        <i class="fa-solid ${policy.saving ? 'fa-spinner fa-spin' : 'fa-floppy-disk'}" aria-hidden="true"></i>
+                        ${esc(policy.saving ? tr('policy.saving') : tr('policy.save'))}
+                    </button>
+                </div>
+            </form>
+        </div>
+    `;
+}
+
 function renderSectionBody() {
     const tab = state.activeTab;
     const section = state.sections[tab];
@@ -1096,11 +1499,15 @@ function renderSectionBody() {
     if (tab === 'dlp') return renderDlpSection();
     if (tab === 'matrix') return renderMatrixSection();
     if (tab === 'usage') return renderUsageSection();
+    if (tab === 'policy') return isAdminAccount() ? renderPolicySection() : '';
     return '';
 }
 
 function render() {
     if (!hostContainer) return;
+    if (state.activeTab === 'policy' && !isAdminAccount()) {
+        state.activeTab = 'logs';
+    }
     const activeSection = state.sections[state.activeTab];
     // Plan GES-30..32: render nothing when the active audit endpoint returns 403.
     if (activeSection && activeSection.forbidden) {
@@ -1116,6 +1523,9 @@ function render() {
         { id: 'matrix', icon: 'fa-users-gear', labelKey: 'tab.matrix' },
         { id: 'usage', icon: 'fa-chart-column', labelKey: 'tab.usage' }
     ];
+    if (isAdminAccount()) {
+        tabs.push({ id: 'policy', icon: 'fa-sliders', labelKey: 'tab.policy' });
+    }
 
     const tabsHtml = tabs.map(tab => {
         const isActive = state.activeTab === tab.id;
@@ -1167,6 +1577,9 @@ function applyTabFromRoute(route) {
     if (last === 'dlp' || last === 'alerts' || last === 'dlp-alerts') state.activeTab = 'dlp';
     else if (last === 'access-matrix' || last === 'matrix') state.activeTab = 'matrix';
     else if (last === 'usage' || last === 'telemetry') state.activeTab = 'usage';
+    else if (last === 'policy' || last === 'auth-policy' || last === 'security-policy') {
+        if (isAdminAccount()) state.activeTab = 'policy';
+    }
     else if (last === 'gateway-logs' || last === 'logs') state.activeTab = 'logs';
 }
 
@@ -1177,11 +1590,21 @@ function normalizeTabParam(raw) {
     if (value === 'dlp' || value === 'alerts' || value === 'dlp-alerts') return 'dlp';
     if (value === 'matrix' || value === 'access-matrix' || value === 'access_matrix') return 'matrix';
     if (value === 'usage' || value === 'telemetry' || value === 'tokens') return 'usage';
+    if (value === 'policy' || value === 'auth-policy' || value === 'auth_policy' || value === 'security-policy' || value === 'settings') {
+        return isAdminAccount() ? 'policy' : '';
+    }
     return '';
 }
 
 function loadActiveTab() {
     if (!hostContainer) return Promise.resolve();
+    if (state.activeTab === 'policy') {
+        if (!isAdminAccount()) {
+            state.activeTab = 'logs';
+            return loadLogs();
+        }
+        return loadPolicy();
+    }
     if (state.activeTab === 'logs') return loadLogs();
     if (state.activeTab === 'dlp') return loadDlp();
     if (state.activeTab === 'matrix') return loadMatrix();
@@ -1209,21 +1632,43 @@ function handleClick(event) {
 
 function handleSubmit(event) {
     const form = event.target;
-    if (!form || form.id !== 'ges-aud-filter-form' || !hostContainer) return;
-    event.preventDefault();
-    state.logsFilters.project = String(hostContainer.querySelector('#ges-aud-filter-project')?.value || '').trim();
-    state.logsFilters.username = String(hostContainer.querySelector('#ges-aud-filter-username')?.value || '').trim();
-    state.logsFilters.status = String(hostContainer.querySelector('#ges-aud-filter-status')?.value || '').trim();
-    state.logsFilters.model = String(hostContainer.querySelector('#ges-aud-filter-model')?.value || '').trim();
-    loadLogs();
+    if (!form || !hostContainer) return;
+    if (form.id === 'ges-aud-filter-form') {
+        event.preventDefault();
+        state.logsFilters.project = String(hostContainer.querySelector('#ges-aud-filter-project')?.value || '').trim();
+        state.logsFilters.username = String(hostContainer.querySelector('#ges-aud-filter-username')?.value || '').trim();
+        state.logsFilters.status = String(hostContainer.querySelector('#ges-aud-filter-status')?.value || '').trim();
+        state.logsFilters.model = String(hostContainer.querySelector('#ges-aud-filter-model')?.value || '').trim();
+        loadLogs();
+    } else if (form.id === 'ges-aud-policy-form') {
+        event.preventDefault();
+        savePolicy();
+    }
 }
 
 function handleChange(event) {
     const target = event.target;
-    if (!target || target.id !== 'ges-aud-usage-days' || !hostContainer) return;
-    const days = Number(target.value);
-    state.usageDays = days === 30 ? 30 : 7;
-    loadUsage();
+    if (!target || !hostContainer) return;
+    if (target.id === 'ges-aud-usage-days') {
+        const days = Number(target.value);
+        state.usageDays = days === 30 ? 30 : 7;
+        loadUsage();
+        return;
+    }
+    if (!isAdminAccount()) return;
+    if (target.id === 'ges-aud-policy-allow-registration' && !isPolicyFieldLocked('allow_registration')) {
+        state.policy.allow_registration = Boolean(target.checked);
+    } else if (target.id === 'ges-aud-policy-require-rest-auth' && !isPolicyFieldLocked('require_rest_auth')) {
+        state.policy.require_rest_auth = Boolean(target.checked);
+    } else if (target.id === 'ges-aud-policy-default-role') {
+        const val = String(target.value || '').trim().toLowerCase();
+        state.policy.default_signup_role = val === 'reader' ? 'reader' : 'collaborator';
+    } else if (target.id === 'ges-aud-policy-session-ttl') {
+        const raw = String(target.value ?? '').trim();
+        if (/^\d+$/.test(raw)) {
+            state.policy.session_ttl_hours = Number.parseInt(raw, 10);
+        }
+    }
 }
 
 function attachContainer(container) {
@@ -1284,6 +1729,24 @@ export async function init({ workbench, container, route } = {}) {
 }
 
 PBWorkbench.registerTabHooks('auditConsoleTab', onActivate);
+
+if (typeof PBWorkbench.subscribeAccount === 'function') {
+    PBWorkbench.subscribeAccount(() => {
+        if (!isAdminAccount()) {
+            const wasPolicy = state.activeTab === 'policy';
+            resetPolicyState();
+            if (wasPolicy) {
+                state.activeTab = 'logs';
+                if (hostContainer) loadLogs();
+                return;
+            }
+        }
+        if (!hostContainer) return;
+        const activeSection = state.sections[state.activeTab];
+        if (activeSection && activeSection.forbidden) return;
+        render();
+    });
+}
 
 function rerenderForLocale(nextRaw) {
     const next = String(nextRaw || '').trim().toLowerCase();

@@ -76,8 +76,12 @@ STRUCTURED_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "projectbrain-token",
         re.compile(
-            r"\b(?:pb_tok|pb_pat|pb_sess|pb_gw|pbrt|pbac|pbdc)_[A-Za-z0-9_-]{12,}\b"
+            r"\b(?:pb_tok|pb_pat|pb_sess|pb_gw|pb_cli|pb_enr|pbrt|pbac|pbdc)_[A-Za-z0-9_-]{12,}\b"
         ),
+    ),
+    (
+        "workflow-lease-token",
+        re.compile(r"\bpblease\.v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
     ),
     ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b")),
     (
@@ -124,6 +128,7 @@ BLOCKING_SECRET_RULES: frozenset[str] = frozenset(
         "provider-sk-key",
         "codevista-token",
         "projectbrain-token",
+        "workflow-lease-token",
         "google-api-key",
     }
 )

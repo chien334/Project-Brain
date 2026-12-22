@@ -612,6 +612,25 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_doc_units_lookup ON document_units(project_id, doc_key, unit_sha256)",
     "CREATE INDEX IF NOT EXISTS idx_doc_units_version ON document_units(project_id, source_id, branch, doc_key, version, unit_index)",
     """
+    CREATE TABLE IF NOT EXISTS project_doc_folders (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        folder_path TEXT NOT NULL,
+        label TEXT,
+        doc_group TEXT,
+        is_standard INTEGER NOT NULL DEFAULT 0,
+        physical_root_id TEXT,
+        physical_rel_path TEXT,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, source_id, branch, folder_path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_proj_doc_folders_lookup ON project_doc_folders(project_id, source_id, branch, folder_path)",
+    """
     CREATE TABLE IF NOT EXISTS project_nodes (
         project_id TEXT NOT NULL,
         id TEXT NOT NULL,

@@ -8,6 +8,8 @@ import traceback
 import datetime
 import fnmatch
 import logging
+import re
+import urllib.parse
 from typing import Optional, List, Dict, Any, Union, Tuple
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -6798,6 +6800,298 @@ async def projectbrain_manage_working_set(
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_manage_working_set: {str(e)}"
+
+
+# ===========================================================================
+# Phase 4: Dynamic Workflows MCP Tools (RBAC + High-Risk Gate + DLP-Masked)
+# ===========================================================================
+
+_WF_MCP_TRIGGER_ALLOWED_PERSONAS = frozenset({"admin", "pm", "tech_lead", "ba", "qc"})
+_WF_MCP_VIEW_DENIED_PERSONAS = frozenset({"auditor", "client", "trainee"})
+_WF_MCP_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}\Z")
+
+
+def _check_mcp_workflow_trigger_rbac(
+    resolved_project_id: str,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Enforce workflow trigger RBAC (`admin`/`pm`/`tech_lead`/`ba`/`qc` + `workflow:run` + project scope)."""
+    write_err, auth_info = _check_mcp_write_rbac(resolved_project_id)
+    if write_err:
+        return write_err, auth_info
+
+    if not auth_info.get("authenticated"):
+        return (
+            "Permission denied: Authentication is required to trigger project workflows.",
+            auth_info,
+        )
+
+    raw_allowed = str(auth_info.get("allowed_projects") or "").strip()
+    if raw_allowed == "__none__":
+        return (
+            "Permission denied: Account has no allowed projects ('__none__').",
+            auth_info,
+        )
+
+    eff_role = str(auth_info.get("role") or "reader").strip().lower()
+    eff_persona = str(auth_info.get("primary_persona") or "").strip().lower()
+    eff_caps = {str(c).strip() for c in (auth_info.get("capabilities") or ())}
+
+    if eff_role != "admin":
+        if (
+            eff_persona in _WF_MCP_VIEW_DENIED_PERSONAS
+            or "portal:only" in eff_caps
+            or eff_role != "collaborator"
+            or "workflow:run" not in eff_caps
+            or eff_persona not in _WF_MCP_TRIGGER_ALLOWED_PERSONAS
+        ):
+            return (
+                "Permission denied: Requires admin, pm, tech_lead, ba, or qc "
+                "with 'workflow:run' capability to trigger workflows.",
+                auth_info,
+            )
+
+    return None, auth_info
+
+
+def _check_mcp_workflow_view_rbac(
+    resolved_project_id: str,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Enforce authenticated project viewer access (blocks auditor/client/trainee/cross-project)."""
+    raw_req_role = mcp_request_role.get() or os.getenv("PB_MCP_ROLE")
+    if raw_req_role is not None and str(raw_req_role).strip():
+        norm_req_role = str(raw_req_role).strip().lower()
+        if norm_req_role in _WF_MCP_VIEW_DENIED_PERSONAS:
+            return (
+                f"Permission denied: Role '{norm_req_role}' cannot access workflow runs.",
+                {},
+            )
+
+    auth_err, auth_info = _check_mcp_auth_context(
+        resolved_project_id, write=False, allow_portal=False
+    )
+    if auth_err:
+        return auth_err, auth_info
+
+    if not auth_info.get("authenticated"):
+        return (
+            "Permission denied: Authentication is required to view workflow runs.",
+            auth_info,
+        )
+
+    raw_allowed = str(auth_info.get("allowed_projects") or "").strip()
+    if raw_allowed == "__none__":
+        return (
+            "Permission denied: Account has no allowed projects ('__none__').",
+            auth_info,
+        )
+
+    eff_role = str(auth_info.get("role") or "reader").strip().lower()
+    eff_persona = str(auth_info.get("primary_persona") or "").strip().lower()
+    eff_caps = {str(c).strip() for c in (auth_info.get("capabilities") or ())}
+
+    if eff_role != "admin" and (
+        eff_persona in _WF_MCP_VIEW_DENIED_PERSONAS or "portal:only" in eff_caps
+    ):
+        return (
+            f"Permission denied: Persona '{eff_persona or 'restricted'}' cannot access workflow runs.",
+            auth_info,
+        )
+
+    return None, auth_info
+
+
+@mcp_server.tool(
+    name="projectbrain_trigger_workflow",
+    description="Trigger an active project workflow run under caller RBAC and high-risk approval gates.",
+    annotations=ToolAnnotations(readOnlyHint=False),
+)
+async def projectbrain_trigger_workflow(
+    project_id: str,
+    workflow_id: str,
+    trigger_input_json: str = "{}",
+    version: Optional[int] = None,
+) -> str:
+    """Start an active project workflow run (`trigger_type='mcp'`) with zero approval-gate bypass."""
+    from ..gateway.dlp import mask_object, mask_text
+
+    try:
+        if check_read_only():
+            return "Error: Operation not permitted. The ProjectBrain server is currently running in Read-Only mode."
+
+        clean_proj_raw = str(project_id or "").strip()
+        if not clean_proj_raw:
+            return "Error executing projectbrain_trigger_workflow: 'project_id' is required."
+        raw_wf_id = workflow_id if isinstance(workflow_id, str) else ""
+        if not _WF_MCP_SAFE_ID_RE.fullmatch(raw_wf_id):
+            return json.dumps({"error": "invalid_workflow_id"})
+        clean_wf_id = raw_wf_id
+
+        target_proj, _, _ = _resolve_dms_mcp_target(
+            clean_proj_raw, branch=None, default_branch=None
+        )
+        auth_err, auth_info = _check_mcp_workflow_trigger_rbac(target_proj)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if isinstance(trigger_input_json, dict):
+            trigger_input: Dict[str, Any] = dict(trigger_input_json)
+        elif trigger_input_json is None or not str(trigger_input_json).strip():
+            trigger_input = {}
+        else:
+            try:
+                parsed_input = json.loads(str(trigger_input_json))
+            except Exception as parse_exc:
+                safe_parse_err, _ = mask_text(str(parse_exc))
+                return (
+                    f"Error executing projectbrain_trigger_workflow: "
+                    f"Invalid trigger_input_json: {safe_parse_err}"
+                )
+            if not isinstance(parsed_input, dict):
+                return (
+                    "Error executing projectbrain_trigger_workflow: "
+                    "'trigger_input_json' must decode to a JSON object."
+                )
+            trigger_input = parsed_input
+
+        eff_version: Optional[int] = None
+        if version is not None:
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                return (
+                    "Error executing projectbrain_trigger_workflow: "
+                    "'version' must be a positive integer."
+                )
+            eff_version = int(version)
+
+        if is_pb_remote_mode():
+            body: Dict[str, Any] = {
+                "project_id": target_proj,
+                "trigger_input": trigger_input,
+                "trigger_type": "mcp",
+            }
+            if eff_version is not None:
+                body["version"] = eff_version
+            quoted_wf_id = urllib.parse.quote(clean_wf_id, safe="")
+            res = await _pb_remote_v3_request(
+                "POST", f"/workflows/{quoted_wf_id}/runs", json_body=body
+            )
+            if isinstance(res, dict) and res.get("run_id"):
+                ver_val = res.get("version_num")
+                if ver_val is None:
+                    ver_val = res.get("version", eff_version)
+                sanitized_remote = {
+                    "run_id": res.get("run_id"),
+                    "workflow_id": res.get("workflow_id", clean_wf_id),
+                    "version": int(ver_val) if ver_val is not None else eff_version,
+                    "status": res.get("status", "queued"),
+                    "project_id": res.get("project_id", target_proj),
+                }
+                masked_remote, _ = mask_object(sanitized_remote)
+                return json.dumps(masked_remote, default=str, indent=2)
+            masked_raw, _ = mask_object(res)
+            return json.dumps(masked_raw, default=str, indent=2)
+
+        from ..workflows.dag_engine import get_workflow_engine
+        from ..workflows.store import get_workflow
+
+        wf = get_workflow(clean_wf_id, target_proj)
+        wf_status = str(wf.get("status") or "").strip().lower()
+        if wf_status != "active":
+            return (
+                f"Error executing projectbrain_trigger_workflow: Workflow '{clean_wf_id}' "
+                f"has status '{wf_status}' and must be 'active' to trigger via MCP."
+            )
+
+        actor_username = str(auth_info.get("username") or "").strip() or "mcp"
+        actor_role = str(auth_info.get("role") or "collaborator").strip().lower() or "collaborator"
+        actor_persona = (
+            str(auth_info.get("primary_persona") or actor_role).strip().lower() or actor_role
+        )
+        actor_caps = tuple(str(c).strip() for c in (auth_info.get("capabilities") or ()))
+
+        run_summary = await get_workflow_engine().start_run(
+            clean_wf_id,
+            target_proj,
+            trigger_input=trigger_input,
+            version=eff_version,
+            trigger_type="mcp",
+            actor_username=actor_username,
+            actor_role=actor_role,
+            actor_persona=actor_persona,
+            actor_capabilities=actor_caps,
+        )
+
+        ver_num = run_summary.get("version_num")
+        if ver_num is None:
+            ver_num = run_summary.get("version", eff_version)
+        payload = {
+            "run_id": run_summary.get("run_id"),
+            "workflow_id": run_summary.get("workflow_id", clean_wf_id),
+            "version": int(ver_num) if ver_num is not None else eff_version,
+            "status": run_summary.get("status", "queued"),
+            "project_id": run_summary.get("project_id", target_proj),
+        }
+        masked_payload, _ = mask_object(payload)
+        return json.dumps(masked_payload, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        safe_err, _ = mask_text(str(e))
+        return f"Error executing projectbrain_trigger_workflow: {safe_err}"
+
+
+@mcp_server.tool(
+    name="projectbrain_get_workflow_run",
+    description="Inspect workflow run progress, step statuses, and DLP-masked outputs within an authorized project.",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def projectbrain_get_workflow_run(
+    project_id: str,
+    run_id: str,
+) -> str:
+    """Fetch a project-scoped workflow run and its step runs with DLP masking applied."""
+    from ..gateway.dlp import mask_object, mask_text
+
+    try:
+        clean_proj_raw = str(project_id or "").strip()
+        if not clean_proj_raw:
+            return "Error executing projectbrain_get_workflow_run: 'project_id' is required."
+        raw_run_id = run_id if isinstance(run_id, str) else ""
+        if not _WF_MCP_SAFE_ID_RE.fullmatch(raw_run_id):
+            return json.dumps({"error": "invalid_run_id"})
+        clean_run_id = raw_run_id
+
+        target_proj, _, _ = _resolve_dms_mcp_target(
+            clean_proj_raw, branch=None, default_branch=None
+        )
+        auth_err, _ = _check_mcp_workflow_view_rbac(target_proj)
+        if auth_err:
+            return f"Error: {auth_err}"
+
+        if is_pb_remote_mode():
+            quoted_run_id = urllib.parse.quote(clean_run_id, safe="")
+            res = await _pb_remote_v3_request("GET", f"/workflows/runs/{quoted_run_id}")
+            if isinstance(res, dict) and isinstance(res.get("run"), dict):
+                run_proj = str(res["run"].get("project_id") or "").strip()
+                if run_proj and run_proj != target_proj:
+                    return (
+                        "Error: Permission denied: Workflow run belongs to a different project."
+                    )
+                masked_remote, _ = mask_object(
+                    {"run": res["run"], "steps": res.get("steps") or []}
+                )
+                return json.dumps(masked_remote, default=str, indent=2)
+            masked_raw, _ = mask_object(res)
+            return json.dumps(masked_raw, default=str, indent=2)
+
+        from ..workflows.store import get_run, list_step_runs
+
+        run = get_run(clean_run_id, project_id=target_proj, include_steps=False)
+        steps = list_step_runs(clean_run_id, project_id=target_proj)
+        masked_payload, _ = mask_object({"run": run, "steps": steps})
+        return json.dumps(masked_payload, default=str, indent=2)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        safe_err, _ = mask_text(str(e))
+        return f"Error executing projectbrain_get_workflow_run: {safe_err}"
 
 
 # Dynamically register custom extensions

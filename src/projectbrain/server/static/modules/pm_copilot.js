@@ -41,8 +41,8 @@ function isAdminAccount() {
 function renderAiSettingsLinkHtml() {
     if (!isAdminAccount()) return '';
     return `
-        <a href="/app/settings/ai" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link title="Cài đặt AI (quản trị)">
-            <i class="fa-solid fa-sliders" aria-hidden="true"></i> Cài đặt AI
+        <a href="/app/admin/gateway" class="btn btn-secondary btn-sm" data-route="/app/admin/gateway" data-route-link title="AI Gateway &amp; Local LLM (quản trị)">
+            <i class="fa-solid fa-server" aria-hidden="true"></i> AI Gateway
         </a>
     `;
 }

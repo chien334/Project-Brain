@@ -142,7 +142,7 @@ def test_admin_role_crud_protections_and_reset_defaults(rc_client):
     # Non-admin (PM) rejected on /admin/gateway/roles.
     assert client.get("/admin/gateway/roles", headers=ctx["pm_headers"]).status_code == 403
 
-    # Permissions catalog exposes all 7 domains.
+    # Permissions catalog exposes all 8 domains.
     r_cat = client.get("/admin/gateway/roles/permissions-catalog", headers=admin_hdr)
     assert r_cat.status_code == 200, r_cat.text
     cat_body = r_cat.json()
@@ -155,6 +155,7 @@ def test_admin_role_crud_protections_and_reset_defaults(rc_client):
         "llm_gateway",
         "team_iam",
         "audit_security",
+        "workflow_automation",
     ]
     perm_ids = {p["id"] for p in cat_body["permission_catalog"]}
     assert {"export:download", "iam:admin", "gateway:admin", "audit:read_global"}.issubset(
@@ -556,8 +557,28 @@ def test_pm_custom_role_assignment_and_permission_anti_escalation(rc_client):
     assert r_gp.json()["is_customized"] is True
     assert r_gp.json()["removed_capabilities"] == ["export:download"]
 
-    # PM patches member capabilities (re-adds export:download, adds qa:run) -> 200.
+    # PM patches member capabilities (re-adds export:download, adds docs:import_server which PM holds) -> 200.
     r_patch = client.patch(
+        "/pm/team/users/de_member",
+        json={
+            "custom_capabilities": [
+                "doc:write",
+                "doc:comment",
+                "qa:etl",
+                "code:sync",
+                "export:download",
+                "docs:import_server",
+            ]
+        },
+        headers=pm_hdr,
+    )
+    assert r_patch.status_code == 200, r_patch.text
+    r_gp2 = client.get("/pm/team/users/de_member/permissions", headers=pm_hdr)
+    assert r_gp2.json()["added_capabilities"] == ["docs:import_server"]
+    assert r_gp2.json()["removed_capabilities"] == []
+
+    # INV-IAM-03: PM cannot grant unheld non-admin capability (qa:run) -> 403 role_escalation_denied.
+    r_unheld = client.patch(
         "/pm/team/users/de_member",
         json={
             "custom_capabilities": [
@@ -571,10 +592,8 @@ def test_pm_custom_role_assignment_and_permission_anti_escalation(rc_client):
         },
         headers=pm_hdr,
     )
-    assert r_patch.status_code == 200, r_patch.text
-    r_gp2 = client.get("/pm/team/users/de_member/permissions", headers=pm_hdr)
-    assert r_gp2.json()["added_capabilities"] == ["qa:run"]
-    assert r_gp2.json()["removed_capabilities"] == []
+    assert r_unheld.status_code == 403, r_unheld.text
+    assert "role_escalation_denied" in r_unheld.text
 
     # PM cannot escalate existing member with admin_only capability -> 403.
     r_patch_priv = client.patch(

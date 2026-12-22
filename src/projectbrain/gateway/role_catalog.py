@@ -1,7 +1,7 @@
 """DB-seeded ODC Role Catalog & per-user custom permissions engine.
 
 Provides:
-- Canonical ``PERMISSION_GROUPS`` and ``PERMISSION_CATALOG`` across 7 domains.
+- Canonical ``PERMISSION_GROUPS`` and ``PERMISSION_CATALOG`` across 8 domains.
 - Idempotent startup seeding from ``default_roles_seed.json`` into Master DB
   table ``role_definitions`` (strict dual-dialect SQLite + PostgreSQL 16).
 - Admin CRUD for custom roles with anti-lockout and system-role protections.
@@ -15,7 +15,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..core.db import db
 from .db_tx import _txn_state, atomic_txn, execute_rowcount, fetchall, fetchone
@@ -40,6 +40,9 @@ _KNOWN_AUTH_PERSONAS: FrozenSet[str] = frozenset(
     {"admin", "pm", "tech_lead", "ba", "developer", "qc", "trainee", "auditor", "client"}
 )
 _ADMIN_LOCKOUT_CAPABILITIES: Tuple[str, ...] = ("iam:admin", "gateway:admin")
+_FORBIDDEN_PM_CAPABILITY_NAMES: FrozenSet[str] = frozenset(
+    {"gateway:manage", "iam:manage_global"}
+)
 _MAX_QUOTA_VALUE = 1_000_000_000
 _MAX_INTERVAL_MS = 60_000
 _MAX_CONCURRENT = 128
@@ -56,6 +59,35 @@ _LEGACY_SEED_UPGRADE_ROLES: Dict[str, Tuple[str, ...]] = {
     "qc": ("*",),
     "trainee": ("*", _LEGACY_TRAINEE_ALLOWED_TOOLS),
 }
+_GRAPH_BUILD_SEED_ROLES: FrozenSet[str] = frozenset({"admin", "pm", "tech_lead"})
+_WORKFLOW_OPERATOR_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"admin", "pm", "tech_lead", "ba", "qc"}
+)
+_WORKFLOW_ADMIN_SEED_ROLES: FrozenSet[str] = frozenset({"admin", "pm"})
+_DOC_MGMT_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"admin", "pm", "tech_lead", "ba", "qc"}
+)
+_QC_DOC_WRITE_SEED_ROLES: FrozenSet[str] = frozenset({"qc"})
+_SEED_CAPABILITY_UPGRADES: Tuple[Tuple[str, FrozenSet[str]], ...] = (
+    ("graph:build", _GRAPH_BUILD_SEED_ROLES),
+    ("workflow:design", _WORKFLOW_OPERATOR_SEED_ROLES),
+    ("workflow:run", _WORKFLOW_OPERATOR_SEED_ROLES),
+    ("workflow:manage_clients", _WORKFLOW_ADMIN_SEED_ROLES),
+    ("workflow:approve_high_risk", _WORKFLOW_ADMIN_SEED_ROLES),
+    ("docs:import_server", _DOC_MGMT_SEED_ROLES),
+    ("docs:manage_folders", _DOC_MGMT_SEED_ROLES),
+    ("doc:write", _QC_DOC_WRITE_SEED_ROLES),
+)
+_WORKFLOW_MCP_TRIGGER_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"pm", "tech_lead", "ba", "qc"}
+)
+_WORKFLOW_MCP_VIEW_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"pm", "tech_lead", "ba", "qc", "developer", "dev_fe", "dev_be"}
+)
+_SEED_MCP_TOOL_UPGRADES: Tuple[Tuple[str, FrozenSet[str]], ...] = (
+    ("projectbrain_trigger_workflow", _WORKFLOW_MCP_TRIGGER_SEED_ROLES),
+    ("projectbrain_get_workflow_run", _WORKFLOW_MCP_VIEW_SEED_ROLES),
+)
 
 PERMISSION_GROUPS: Tuple[Dict[str, str], ...] = (
     {
@@ -92,6 +124,14 @@ PERMISSION_GROUPS: Tuple[Dict[str, str], ...] = (
         "id": "audit_security",
         "label": "Audit & Security / Kiểm toán & Bảo mật",
         "description": "Audit logs, DLP alerts, token usage telemetry, and security oversight.",
+    },
+    {
+        "id": "workflow_automation",
+        "label": "Tự động hóa Quy trình & Client / Workflow Automation & Clients",
+        "description": (
+            "Design and run dynamic project workflows, manage approved client runners, "
+            "and approve high-risk execution gates."
+        ),
     },
 )
 
@@ -144,6 +184,30 @@ PERMISSION_CATALOG: Tuple[Dict[str, Any], ...] = (
         "group": "knowledge_docs",
         "label": "Read Onboarding Hub / Xem trung tâm onboarding",
         "description": "View project onboarding packs, starter guides, and approved context.",
+        "admin_only": False,
+    },
+    {
+        "id": "docs:import_server",
+        "group": "knowledge_docs",
+        "label": "Import Server Docs / Nhập tài liệu từ máy chủ",
+        "description": (
+            "Browse vetted workspace roots, scan docs, run auto-classification, "
+            "and import selected files into Document Hub. / "
+            "Duyệt thư mục workspace an toàn, quét tài liệu, tự động phân loại "
+            "và nhập tệp đã chọn vào Document Hub."
+        ),
+        "admin_only": False,
+    },
+    {
+        "id": "docs:manage_folders",
+        "group": "knowledge_docs",
+        "label": "Manage Document Folders / Quản lý cây thư mục tài liệu",
+        "description": (
+            "Create custom virtual folders, scaffold the 11 standard SDLC/ODC folders "
+            "(virtual and optional physical), and remove empty virtual folders. / "
+            "Tạo thư mục ảo tùy chỉnh, khởi tạo 11 thư mục SDLC/ODC chuẩn "
+            "(ảo và vật lý tùy chọn) và xóa thư mục ảo rỗng."
+        ),
         "admin_only": False,
     },
     # 2. download_export
@@ -296,6 +360,17 @@ PERMISSION_CATALOG: Tuple[Dict[str, Any], ...] = (
         "description": "Build and rebuild knowledge base indexes and embeddings.",
         "admin_only": False,
     },
+    {
+        "id": "graph:build",
+        "group": "code_mcp",
+        "label": "Browse Server & Build CodeGraph / Duyệt thư mục Server & Build CodeGraph",
+        "description": (
+            "Browse server workspace roots, run dry-run previews, and start/cancel async "
+            "CodeGraph build jobs directly in the UI. / "
+            "Duyệt thư mục Server & Build CodeGraph trực tiếp trên UI."
+        ),
+        "admin_only": False,
+    },
     # 5. llm_gateway
     {
         "id": "copilot:ask",
@@ -388,6 +463,50 @@ PERMISSION_CATALOG: Tuple[Dict[str, Any], ...] = (
         "group": "audit_security",
         "label": "Project Usage Metrics / Xem thống kê token dự án",
         "description": "Read token and request usage scoped strictly to assigned projects.",
+        "admin_only": True,
+    },
+    # 8. workflow_automation
+    {
+        "id": "workflow:design",
+        "group": "workflow_automation",
+        "label": "Design Workflows / Thiết kế quy trình tự động",
+        "description": (
+            "Create, edit, clone, and publish workflow definitions and templates within "
+            "assigned projects. / Tạo, sửa, nhân bản và xuất bản quy trình tự động trong "
+            "dự án được phân công."
+        ),
+        "admin_only": False,
+    },
+    {
+        "id": "workflow:run",
+        "group": "workflow_automation",
+        "label": "Run Workflows / Thực thi quy trình tự động",
+        "description": (
+            "Trigger workflow runs, inspect live logs/screenshots, and cancel runs within "
+            "assigned projects. / Kích hoạt chạy quy trình, xem nhật ký/ảnh chụp và hủy "
+            "lượt chạy trong dự án được phân công."
+        ),
+        "admin_only": False,
+    },
+    {
+        "id": "workflow:manage_clients",
+        "group": "workflow_automation",
+        "label": "Manage Workflow Clients / Quản lý Client Runner",
+        "description": (
+            "Approve, revoke, configure allowed projects and URL prefixes, and trigger "
+            "Kill Switch on workflow client runners. / Phê duyệt, thu hồi, cấu hình dự án/"
+            "URL cho phép và kích hoạt Kill Switch trên Windows Client Runner."
+        ),
+        "admin_only": True,
+    },
+    {
+        "id": "workflow:approve_high_risk",
+        "group": "workflow_automation",
+        "label": "Approve High-Risk Steps / Phê duyệt bước rủi ro cao",
+        "description": (
+            "Approve or reject workflow steps marked with risk_level='high' at approval "
+            "gates. / Phê duyệt hoặc từ chối các bước quy trình có mức rủi ro cao tại cổng duyệt."
+        ),
         "admin_only": True,
     },
 )
@@ -812,7 +931,7 @@ MCP_TOOL_CATALOG: Tuple[Dict[str, Any], ...] = (
         "access": "admin",
         "admin_only": True,
     },
-    # 5. ba_pm_governance (3 read tools)
+    # 5. ba_pm_governance (4 read + 1 write tools)
     {
         "id": "projectbrain_query_rtm",
         "group": "ba_pm_governance",
@@ -834,6 +953,22 @@ MCP_TOOL_CATALOG: Tuple[Dict[str, Any], ...] = (
         "group": "ba_pm_governance",
         "label": "UAT Status / Trạng thái UAT",
         "description": "Inspect UAT and regression cycle metrics, blocked rates, and sign-offs.",
+        "access": "read",
+        "admin_only": False,
+    },
+    {
+        "id": "projectbrain_trigger_workflow",
+        "group": "ba_pm_governance",
+        "label": "Trigger Workflow / Kích hoạt quy trình tự động",
+        "description": "Trigger an active project workflow run under caller RBAC and high-risk approval gates.",
+        "access": "write",
+        "admin_only": False,
+    },
+    {
+        "id": "projectbrain_get_workflow_run",
+        "group": "ba_pm_governance",
+        "label": "Get Workflow Run / Xem tiến độ quy trình",
+        "description": "Inspect workflow run progress, step statuses, and DLP-masked outputs within an authorized project.",
         "access": "read",
         "admin_only": False,
     },
@@ -1625,6 +1760,99 @@ def _upgrade_untouched_seed_allowed_tools(
     return int(upgraded)
 
 
+def _upgrade_untouched_seed_mcp_tools(
+    seed_roles: Sequence[Dict[str, Any]], *, now: int
+) -> int:
+    """Idempotently grant newly seeded MCP tools to untouched system seed rows."""
+    upgraded = 0
+    for entry in seed_roles:
+        role_id = str(entry.get("role_id") or "").strip().lower()
+        seed_tools = set(parse_mcp_tools(entry.get("allowed_tools")))
+        target_tools = [
+            tool_id
+            for tool_id, allowed_roles in _SEED_MCP_TOOL_UPGRADES
+            if role_id in allowed_roles and tool_id in seed_tools
+        ]
+        if not target_tools:
+            continue
+        row = fetchone(
+            """
+            SELECT allowed_tools
+            FROM role_definitions
+            WHERE role_id = ?
+              AND is_system = 1
+              AND (updated_by IS NULL OR updated_by = 'system_seed')
+            """,
+            (role_id,),
+        )
+        if row is None:
+            continue
+        raw_existing = str(row.get("allowed_tools") or "").strip()
+        if raw_existing in ("", "*", "__none__"):
+            continue
+        existing_tools = parse_mcp_tools(raw_existing)
+        missing_tools = [t for t in target_tools if t not in existing_tools]
+        if not missing_tools:
+            continue
+        updated_tools = format_mcp_tools([*existing_tools, *missing_tools])
+        upgraded += execute_rowcount(
+            """
+            UPDATE role_definitions
+            SET allowed_tools = ?, updated_at = ?
+            WHERE role_id = ?
+              AND is_system = 1
+              AND (updated_by IS NULL OR updated_by = 'system_seed')
+            """,
+            (updated_tools, now, role_id),
+        )
+    return int(upgraded)
+
+
+def _upgrade_untouched_seed_capabilities(
+    seed_roles: Sequence[Dict[str, Any]], *, now: int
+) -> int:
+    """Idempotently grant newly seeded capabilities to untouched system seed rows."""
+    upgraded = 0
+    for entry in seed_roles:
+        role_id = str(entry.get("role_id") or "").strip().lower()
+        seed_caps = set(_safe_json_list(entry.get("capabilities")))
+        target_caps = [
+            cap
+            for cap, allowed_roles in _SEED_CAPABILITY_UPGRADES
+            if role_id in allowed_roles and cap in seed_caps
+        ]
+        if not target_caps:
+            continue
+        row = fetchone(
+            """
+            SELECT capabilities_json
+            FROM role_definitions
+            WHERE role_id = ?
+              AND is_system = 1
+              AND (updated_by IS NULL OR updated_by = 'system_seed')
+            """,
+            (role_id,),
+        )
+        if row is None:
+            continue
+        existing_caps = list(dict.fromkeys(_safe_json_list(row.get("capabilities_json"))))
+        missing_caps = [cap for cap in target_caps if cap not in existing_caps]
+        if not missing_caps:
+            continue
+        updated_caps = [*existing_caps, *missing_caps]
+        upgraded += execute_rowcount(
+            """
+            UPDATE role_definitions
+            SET capabilities_json = ?, updated_at = ?
+            WHERE role_id = ?
+              AND is_system = 1
+              AND (updated_by IS NULL OR updated_by = 'system_seed')
+            """,
+            (json.dumps(updated_caps), now, role_id),
+        )
+    return int(upgraded)
+
+
 def seed_default_roles(
     force_reset: bool = False,
     *,
@@ -1726,6 +1954,8 @@ def seed_default_roles(
                 )
         if not force_reset:
             affected += _upgrade_untouched_seed_allowed_tools(seed_roles, now=now)
+            affected += _upgrade_untouched_seed_mcp_tools(seed_roles, now=now)
+            affected += _upgrade_untouched_seed_capabilities(seed_roles, now=now)
     return int(affected)
 
 
@@ -2243,8 +2473,9 @@ def set_user_custom_permissions(
     mcp_tools: Optional[List[str]] = None,
     reset_mcp_tools_to_role: bool = False,
     actor_username: str,
-    actor_is_admin: bool,
+    actor_is_admin: bool = False,
     actor_projects: Set[str],
+    actor_capabilities: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Customize or reset a user's effective capabilities and MCP tools inside ``atomic_txn()``.
 
@@ -2324,6 +2555,25 @@ def set_user_custom_permissions(
         if reset_to_role_default:
             new_caps = list(dict.fromkeys(spec["capabilities"]))
         elif capabilities is not None:
+            if not actor_is_admin and isinstance(capabilities, (list, tuple)):
+                forbidden_requested = sorted(
+                    {
+                        item.strip()
+                        for item in capabilities
+                        if isinstance(item, str)
+                        and (
+                            item.strip() in ADMIN_ONLY_PERMISSION_IDS
+                            or item.strip() in _FORBIDDEN_PM_CAPABILITY_NAMES
+                            or item.strip().startswith("admin:")
+                        )
+                    }
+                )
+                if forbidden_requested:
+                    raise PolicyViolation(
+                        403,
+                        "admin_capability_forbidden",
+                        f"PM cannot grant admin-only capabilities: {', '.join(forbidden_requested)}.",
+                    )
             new_caps = _validate_capabilities_list(capabilities, role_id=eff_preset)
             if eff_preset == "client" and "portal:only" not in new_caps:
                 new_caps.insert(0, "portal:only")
@@ -2373,6 +2623,56 @@ def set_user_custom_permissions(
                     "admin_capability_forbidden",
                     f"PM cannot grant admin-only capabilities: {', '.join(forbidden_admin_caps)}.",
                 )
+            if actor_capabilities is not None:
+                actor_cap_set = {
+                    c.strip()
+                    for c in actor_capabilities
+                    if isinstance(c, str) and c.strip()
+                }
+                if reset_to_role_default:
+                    existing_raw_caps = (
+                        _safe_json_list(profile.get("capabilities_json"))
+                        if profile is not None
+                        else []
+                    )
+                    if existing_raw_caps:
+                        current_user_caps = set(existing_raw_caps)
+                    else:
+                        current_spec = (
+                            resolve_role_spec(current_preset)
+                            if switching_role and eff_preset != current_preset
+                            else spec
+                        )
+                        current_user_caps = set(current_spec.get("capabilities") or ())
+                    regranted_caps = sorted(cap_set - current_user_caps)
+                    unauthorized_caps = [c for c in regranted_caps if c not in actor_cap_set]
+                    if unauthorized_caps:
+                        raise PolicyViolation(
+                            403,
+                            "role_escalation_denied",
+                            f"PM cannot reset permissions to re-grant capabilities outside their own effective permissions: "
+                            f"{', '.join(unauthorized_caps)}.",
+                        )
+                elif capabilities is not None:
+                    default_caps = set(spec.get("capabilities") or ())
+                    if switching_role and eff_preset != current_preset:
+                        baseline_caps = default_caps
+                    else:
+                        existing_user_caps = (
+                            set(_safe_json_list(profile.get("capabilities_json")))
+                            if profile is not None
+                            else set(default_caps)
+                        )
+                        baseline_caps = default_caps | existing_user_caps
+                    newly_added = sorted(cap_set - baseline_caps)
+                    unauthorized_caps = [c for c in newly_added if c not in actor_cap_set]
+                    if unauthorized_caps:
+                        raise PolicyViolation(
+                            403,
+                            "role_escalation_denied",
+                            f"PM cannot grant capabilities outside their own effective permissions: "
+                            f"{', '.join(unauthorized_caps)}.",
+                        )
 
         # Safety boundaries across base roles (while allowing explicit admin overrides
         # such as granting export:download to a specific trainee or revoking it from a dev).

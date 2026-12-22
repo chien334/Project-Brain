@@ -1,0 +1,234 @@
+{
+  "benchmark_id": "ges-macmini-ab-20261222T045958Z",
+  "timestamp_utc": "2026-12-22T04:59:58.736890+00:00",
+  "gateway_url": "http://192.168.80.70:8090/v1/chat/completions",
+  "model_alias": "ges-coder-fast",
+  "upstream": "macmini-m5 (qwen4-coding)",
+  "project_id": "hospital-suite",
+  "original_profile": "off",
+  "baseline_smart_context_stats": {
+    "window_days": 7,
+    "total_requests": 114,
+    "distilled_requests": 8,
+    "tokens_before_total": 223980,
+    "tokens_after_total": 102252,
+    "tokens_saved_total": 121728,
+    "avg_saved_pct": 54.3,
+    "deduped_tools_total": 16,
+    "enriched_requests": 0,
+    "prompt_tokens_total": 824755,
+    "cached_tokens_total": 100924,
+    "avg_cache_hit_pct": 12.2
+  },
+  "modes": [
+    {
+      "mode": "Mode A",
+      "tag": "Bench-A3",
+      "profile": "off",
+      "turn1_cold": {
+        "http_status": 200,
+        "finish_reason": "length",
+        "latency_ms": 37303.0,
+        "headers": {
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Tokens-Before": 27943,
+          "X-PB-Context-Tokens-After": 27943,
+          "X-PB-Context-Saved-Pct": 0.0,
+          "X-PB-Context-Deduped-Tools": 0,
+          "X-PB-Context-Cached-Tokens": 0,
+          "X-PB-Context-Cache-Hit-Pct": 0.0
+        },
+        "usage": {
+          "prompt_tokens": 27430,
+          "completion_tokens": 128,
+          "total_tokens": 27558,
+          "cached_tokens": 0,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "reply": "Based on the latest revision (v3) of `services/booking_service.py`:\n\n1. **`MAX_RETRY_COUNT`** is exactly **`3`** (line 13).\n2. **`RETRY_BACKOFF_MS`** is exactly **`250`** (line 14).\n3. **The off-by-one bug** is on **line 103**:\n   ```python\n   while attempt < MAX_RETRY_COUNT - 1:\n   ```\n   Because `MAX_RETRY_COUNT` is `3`, the condition evaluates to `attempt < 2`. The",
+        "correctness": {
+          "has_max_retry_3": true,
+          "has_backoff_250": true,
+          "has_bug_line": true,
+          "passed": true
+        }
+      },
+      "turn2_warm": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "latency_ms": 847.2,
+        "headers": {
+          "X-PB-Context-Distilled": "false",
+          "X-PB-Context-Profile": "off",
+          "X-PB-Context-Tokens-Before": 28110,
+          "X-PB-Context-Tokens-After": 28110,
+          "X-PB-Context-Saved-Pct": 0.0,
+          "X-PB-Context-Deduped-Tools": 0,
+          "X-PB-Context-Cached-Tokens": 27557,
+          "X-PB-Context-Cache-Hit-Pct": 99.8
+        },
+        "usage": {
+          "prompt_tokens": 27601,
+          "completion_tokens": 13,
+          "total_tokens": 27614,
+          "cached_tokens": 27557,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 27557
+          }
+        },
+        "reply": "```python\nwhile attempt < MAX_RETRY_COUNT:\n```",
+        "correctness": {
+          "has_one_line_fix": true,
+          "passed": true
+        }
+      }
+    },
+    {
+      "mode": "Mode B",
+      "tag": "Bench-B3",
+      "profile": "balanced",
+      "turn1_cold": {
+        "http_status": 200,
+        "finish_reason": "length",
+        "latency_ms": 19586.4,
+        "headers": {
+          "X-PB-Context-Distilled": "true",
+          "X-PB-Context-Profile": "balanced",
+          "X-PB-Context-Tokens-Before": 27943,
+          "X-PB-Context-Tokens-After": 14143,
+          "X-PB-Context-Saved-Pct": 49.4,
+          "X-PB-Context-Deduped-Tools": 2,
+          "X-PB-Context-Cached-Tokens": 0,
+          "X-PB-Context-Cache-Hit-Pct": 0.0
+        },
+        "usage": {
+          "prompt_tokens": 12725,
+          "completion_tokens": 128,
+          "total_tokens": 12853,
+          "cached_tokens": 0,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "reply": "From the latest HEAD revision of `services/booking_service.py`:\n\n1. **`MAX_RETRY_COUNT`** = **`3`** (line 13)\n\n2. **`RETRY_BACKOFF_MS`** = **`250`** (line 14)\n\n3. **The off-by-one bug is on line 103:**\n\n```python\nwhile attempt < MAX_RETRY_COUNT - 1:\n```\n\nThe docstring on line 100 says the method should retry \"up to `MAX_RETRY_COUNT` total attempts\" (i.e., 3). But",
+        "correctness": {
+          "has_max_retry_3": true,
+          "has_backoff_250": true,
+          "has_bug_line": true,
+          "passed": true
+        }
+      },
+      "turn2_warm": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "latency_ms": 840.5,
+        "headers": {
+          "X-PB-Context-Distilled": "true",
+          "X-PB-Context-Profile": "balanced",
+          "X-PB-Context-Tokens-Before": 28109,
+          "X-PB-Context-Tokens-After": 14309,
+          "X-PB-Context-Saved-Pct": 49.1,
+          "X-PB-Context-Deduped-Tools": 2,
+          "X-PB-Context-Cached-Tokens": 12852,
+          "X-PB-Context-Cache-Hit-Pct": 99.7
+        },
+        "usage": {
+          "prompt_tokens": 12896,
+          "completion_tokens": 13,
+          "total_tokens": 12909,
+          "cached_tokens": 12852,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 12852
+          }
+        },
+        "reply": "```python\nwhile attempt < MAX_RETRY_COUNT:\n```",
+        "correctness": {
+          "has_one_line_fix": true,
+          "passed": true
+        }
+      }
+    },
+    {
+      "mode": "Mode C",
+      "tag": "Bench-C3",
+      "profile": "weak_local",
+      "turn1_cold": {
+        "http_status": 200,
+        "finish_reason": "length",
+        "latency_ms": 16103.6,
+        "headers": {
+          "X-PB-Context-Distilled": "true",
+          "X-PB-Context-Profile": "weak_local",
+          "X-PB-Context-Tokens-Before": 27943,
+          "X-PB-Context-Tokens-After": 11311,
+          "X-PB-Context-Saved-Pct": 59.5,
+          "X-PB-Context-Deduped-Tools": 2,
+          "X-PB-Context-Cached-Tokens": 0,
+          "X-PB-Context-Cache-Hit-Pct": 0.0
+        },
+        "usage": {
+          "prompt_tokens": 10093,
+          "completion_tokens": 128,
+          "total_tokens": 10221,
+          "cached_tokens": 0,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "reply": "From the latest HEAD of `services/booking_service.py`:\n\n1. **`MAX_RETRY_COUNT = 3`** (line 13)\n2. **`RETRY_BACKOFF_MS = 250`** (line 14)\n3. **The off-by-one bug is on line 103:**\n\n```python\nwhile attempt < MAX_RETRY_COUNT - 1:\n```\n\nThis evaluates to `while attempt < 2`, so the loop body executes only **twice** (attempt 1 and attempt 2) before falling through to the `raise` on line ",
+        "correctness": {
+          "has_max_retry_3": true,
+          "has_backoff_250": true,
+          "has_bug_line": true,
+          "passed": true
+        }
+      },
+      "turn2_warm": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "latency_ms": 819.6,
+        "headers": {
+          "X-PB-Context-Distilled": "true",
+          "X-PB-Context-Profile": "weak_local",
+          "X-PB-Context-Tokens-Before": 28114,
+          "X-PB-Context-Tokens-After": 11482,
+          "X-PB-Context-Saved-Pct": 59.2,
+          "X-PB-Context-Deduped-Tools": 2,
+          "X-PB-Context-Cached-Tokens": 10220,
+          "X-PB-Context-Cache-Hit-Pct": 99.6
+        },
+        "usage": {
+          "prompt_tokens": 10263,
+          "completion_tokens": 13,
+          "total_tokens": 10276,
+          "cached_tokens": 10220,
+          "raw_prompt_tokens_details": {
+            "cached_tokens": 10220
+          }
+        },
+        "reply": "```python\nwhile attempt < MAX_RETRY_COUNT:\n```",
+        "correctness": {
+          "has_one_line_fix": true,
+          "passed": true
+        }
+      }
+    }
+  ],
+  "post_benchmark_smart_context_stats": {
+    "window_days": 7,
+    "total_requests": 120,
+    "distilled_requests": 12,
+    "tokens_before_total": 336089,
+    "tokens_after_total": 153497,
+    "tokens_saved_total": 182592,
+    "avg_saved_pct": 54.3,
+    "deduped_tools_total": 24,
+    "enriched_requests": 0,
+    "prompt_tokens_total": 925763,
+    "cached_tokens_total": 151553,
+    "avg_cache_hit_pct": 16.4
+  }
+}

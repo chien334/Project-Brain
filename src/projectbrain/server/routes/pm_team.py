@@ -8,6 +8,8 @@ Implements spec §3.3, INV-01, INV-02, INV-03, INV-04, INV-05, and Plan §2.12:
 - ``PATCH  /pm/team/users/{username}/status``
 - ``POST   /pm/team/users/{username}/offboard``
 - ``POST   /pm/team/users/{username}/reset-password``
+- ``GET    /pm/team/users/{username}/permissions``
+- ``PUT    /pm/team/users/{username}/permissions``
 - ``GET    /pm/team/users/{username}/keys``
 - ``POST   /pm/team/users/{username}/keys`` (201)
 - ``DELETE /pm/team/users/{username}/keys/{key_id}``
@@ -76,6 +78,8 @@ _ADMIN_PRESET_ORDER: Tuple[str, ...] = (
     "tech_lead",
     "ba",
     "developer",
+    "dev_fe",
+    "dev_be",
     "qc",
     "trainee",
     "auditor",
@@ -166,6 +170,19 @@ class TeamOffboardRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = ""
+
+
+class TeamUserPermissionsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    capabilities: Optional[List[str]] = None
+    custom_capabilities: Optional[List[str]] = None
+    role_preset: Optional[str] = None
+    reset_to_role_default: bool = False
+    reset_capabilities_to_role: bool = False
+    allowed_tools: Optional[str] = None
+    mcp_tools: Optional[List[str]] = None
+    reset_mcp_tools_to_role: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +581,78 @@ def _count_other_active_admins(exclude_username: str) -> int:
     return int((row or {}).get("cnt") or 0)
 
 
+def _compute_capability_summary(
+    acct: Dict[str, Any],
+    profile: Optional[Dict[str, Any]],
+    role_preset: str,
+    *,
+    role_specs: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    spec: Optional[Dict[str, Any]] = None
+    if role_specs is not None:
+        spec = role_specs.get(role_preset)
+    if spec is None:
+        try:
+            spec = _resolve_preset_spec(role_preset)
+        except PolicyViolation:
+            spec = None
+
+    default_caps = (
+        list(dict.fromkeys(spec.get("capabilities") or [])) if spec is not None else []
+    )
+    if profile is not None:
+        parsed_caps = list(dict.fromkeys(_safe_json_list(profile.get("capabilities_json"))))
+        effective_caps = parsed_caps if parsed_caps else list(default_caps)
+    else:
+        effective_caps = list(default_caps)
+
+    default_set = set(default_caps)
+    effective_set = set(effective_caps)
+    added_caps = [c for c in effective_caps if c not in default_set]
+    removed_caps = [c for c in default_caps if c not in effective_set]
+
+    is_mcp_customized = False
+    if spec is not None:
+        default_allowed_tools = (
+            "__none__"
+            if role_preset in _HARD_DENY_LLM_PRESETS
+            else (str(spec.get("allowed_tools") or "*").strip() or "*")
+        )
+        raw_acct_tools = acct.get("allowed_tools")
+        effective_allowed_tools = (
+            "__none__"
+            if role_preset in _HARD_DENY_LLM_PRESETS
+            else (
+                str(raw_acct_tools).strip()
+                if (raw_acct_tools is not None and str(raw_acct_tools).strip())
+                else default_allowed_tools
+            )
+        )
+        d_norm = default_allowed_tools.strip() or "__none__"
+        e_norm = effective_allowed_tools.strip() or "__none__"
+        if d_norm == e_norm:
+            is_mcp_customized = False
+        elif d_norm == "*":
+            is_mcp_customized = not role_catalog.ALL_MCP_TOOL_IDS.issubset(
+                set(role_catalog.parse_mcp_tools(e_norm))
+            )
+        elif e_norm == "*":
+            is_mcp_customized = not role_catalog.ALL_MCP_TOOL_IDS.issubset(
+                set(role_catalog.parse_mcp_tools(d_norm))
+            )
+        else:
+            is_mcp_customized = set(role_catalog.parse_mcp_tools(d_norm)) != set(
+                role_catalog.parse_mcp_tools(e_norm)
+            )
+
+    return {
+        "effective_capabilities": effective_caps,
+        "added_capabilities": added_caps,
+        "removed_capabilities": removed_caps,
+        "is_customized": bool(added_caps or removed_caps or is_mcp_customized),
+    }
+
+
 def _format_user_response(
     acct: Dict[str, Any],
     profile: Optional[Dict[str, Any]],
@@ -571,6 +660,7 @@ def _format_user_response(
     actor: Dict[str, Any],
     *,
     pm_assignable_ids: Optional[Set[str]] = None,
+    role_specs: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     username = str(acct["username"])
     role_preset = _resolve_target_preset(acct, profile)
@@ -618,6 +708,10 @@ def _format_user_response(
             "updated_at": llm_policy.get("updated_at"),
         }
 
+    cap_summary = _compute_capability_summary(
+        acct, profile, role_preset, role_specs=role_specs
+    )
+
     return {
         "username": username,
         "display_name": acct.get("display_name"),
@@ -632,6 +726,10 @@ def _format_user_response(
         "can_manage": can_manage,
         "allowed_tools": acct.get("allowed_tools"),
         "mcp_tools": role_catalog.parse_mcp_tools(acct.get("allowed_tools")),
+        "effective_capabilities": cap_summary["effective_capabilities"],
+        "added_capabilities": cap_summary["added_capabilities"],
+        "removed_capabilities": cap_summary["removed_capabilities"],
+        "is_customized": cap_summary["is_customized"],
         "llm_policy": llm_obj,
         "disabled_at": acct.get("disabled_at"),
         "disabled_by": acct.get("disabled_by"),
@@ -728,6 +826,8 @@ async def list_assignable_presets(
         "mcp_tool_catalog": mcp_catalog,
         "mcp_tool_groups": mcp_groups,
     }
+    if is_admin:
+        out["legacy_roles"] = [role_catalog.resolve_role_spec("client")]
     if eff_policy is not None:
         out["project_policy"] = eff_policy
     return out
@@ -755,7 +855,7 @@ async def list_team_users(
         """
     )
     prof_rows = fetchall(
-        "SELECT username, primary_persona, default_route FROM account_persona_profiles"
+        "SELECT username, primary_persona, capabilities_json, default_route FROM account_persona_profiles"
     )
     prof_map = {str(r["username"]): r for r in prof_rows if r.get("username")}
     llm_rows = fetchall("SELECT * FROM user_llm_policies")
@@ -763,6 +863,11 @@ async def list_team_users(
 
     users_out: List[Dict[str, Any]] = []
     actor_projects: Set[str] = actor["actor_projects"]
+    all_roles = role_catalog.list_roles(pm_assignable_only=False)
+    role_specs: Dict[str, Dict[str, Any]] = {
+        str(r["role_id"]): r for r in all_roles if r.get("role_id")
+    }
+    role_specs["client"] = role_catalog.resolve_role_spec("client")
     pm_assignable_ids: Optional[Set[str]] = (
         None
         if actor["is_admin"]
@@ -798,6 +903,7 @@ async def list_team_users(
                 llm_map.get(uname),
                 actor,
                 pm_assignable_ids=pm_assignable_ids,
+                role_specs=role_specs,
             )
         )
 
@@ -849,7 +955,7 @@ async def create_team_user(req: TeamUserCreateRequest, request: Request) -> JSON
     base_role = spec["base_role"]
     preset_tools = str(spec.get("allowed_tools") or "__none__")
 
-    if role_preset == "auditor":
+    if role_preset in _HARD_DENY_LLM_PRESETS:
         eff_tools = "__none__"
     elif req.mcp_tools is not None or req.allowed_tools is not None:
         raw_tools_input: Any = req.mcp_tools if req.mcp_tools is not None else req.allowed_tools
@@ -1105,6 +1211,7 @@ async def create_team_user(req: TeamUserCreateRequest, request: Request) -> JSON
                     actor_username=str(actor["username"]),
                     actor_is_admin=is_admin,
                     actor_projects=actor["actor_projects"],
+                    actor_capabilities=set(actor.get("capabilities") or ()),
                 )
             if req.issue_pat and pat_ttl_days is not None:
                 raw_pat, pat_meta = _issue_pat_in_txn(
@@ -1243,7 +1350,7 @@ async def patch_team_user(
         or ("allowed_tools" in fields_set and req.allowed_tools is not None)
     )
     tools_changed = False
-    if new_preset == "auditor":
+    if new_preset in _HARD_DENY_LLM_PRESETS:
         eff_tools = "__none__"
         tools_changed = str(acct.get("allowed_tools") or "") != "__none__"
     elif req.reset_mcp_tools_to_role or (
@@ -1431,7 +1538,9 @@ async def patch_team_user(
                     username,
                 ),
             )
-            if new_spec is not None:
+            if new_spec is not None and (
+                new_preset != current_preset or bundle.get("profile") is None
+            ):
                 eff_persona = (
                     new_preset
                     if new_preset in PERSONA_CAPABILITIES
@@ -1486,6 +1595,7 @@ async def patch_team_user(
                     actor_username=str(actor["username"]),
                     actor_is_admin=is_admin,
                     actor_projects=actor["actor_projects"],
+                    actor_capabilities=set(actor.get("capabilities") or ()),
                 )
             db.execute(
                 """
@@ -1769,6 +1879,63 @@ async def get_team_user_permissions(username: str, request: Request) -> Dict[str
             _raise_policy(exc, actor=actor, target_username=username, request=request)
 
     return {"status": "success", **role_catalog.get_user_permissions(username)}
+
+
+@router.put("/users/{username}/permissions")
+async def put_team_user_permissions(
+    username: str, req: TeamUserPermissionsUpdateRequest, request: Request
+) -> Dict[str, Any]:
+    """Customize or reset a managed user's effective capabilities and MCP tools."""
+    actor = _require_team_actor(request)
+    is_admin = bool(actor["is_admin"])
+    bundle = _load_target_bundle(username)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Account '{username}' not found.")
+
+    _assert_actor_can_mutate_target(actor, bundle, request)
+
+    eff_reset = bool(req.reset_to_role_default or req.reset_capabilities_to_role)
+    eff_caps = (
+        None
+        if eff_reset
+        else (req.capabilities if req.capabilities is not None else req.custom_capabilities)
+    )
+    try:
+        result = role_catalog.set_user_custom_permissions(
+            username,
+            capabilities=eff_caps,
+            role_preset=req.role_preset,
+            reset_to_role_default=eff_reset,
+            allowed_tools=req.allowed_tools,
+            mcp_tools=req.mcp_tools,
+            reset_mcp_tools_to_role=bool(req.reset_mcp_tools_to_role),
+            actor_username=str(actor["username"]),
+            actor_is_admin=is_admin,
+            actor_projects=actor["actor_projects"],
+            actor_capabilities=set(actor.get("capabilities") or ()),
+        )
+    except PolicyViolation as exc:
+        _raise_policy(exc, actor=actor, target_username=username, request=request)
+
+    _log_audit(
+        "user_permissions_customized",
+        "success",
+        actor_username=actor["username"],
+        target_username=username,
+        request=request,
+        details={
+            "role_preset": result["role_preset"],
+            "reset_to_role_default": eff_reset,
+            "reset_mcp_tools_to_role": bool(req.reset_mcp_tools_to_role),
+            "added_capabilities": result["added_capabilities"],
+            "removed_capabilities": result["removed_capabilities"],
+            "added_mcp_tools": result["added_mcp_tools"],
+            "removed_mcp_tools": result["removed_mcp_tools"],
+            "is_customized": result["is_customized"],
+            "source": "pm_team_put_permissions",
+        },
+    )
+    return {"status": "success", **result}
 
 
 @router.get("/users/{username}/keys")

@@ -25,7 +25,8 @@ from ..graphify_engine.mistake_consolidator import (
     ensure_mistake_signal_observer_registered,
     mistake_consolidation_loop,
 )
-from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway
+from ..workflows.artifacts import purge_expired_artifacts
+from .routes import memory, health, sources, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
 from .routes.auth import (
     get_current_request_auth_context,
     request_allowed_projects_ctx,
@@ -151,6 +152,7 @@ _PROTECTED_REST_PREFIXES = (
     "/learning",
     "/notifications",
     "/client-kit/reports",
+    "/workflows",
 )
 
 _PROJECT_SCOPED_PREFIXES = (
@@ -167,6 +169,7 @@ _PROJECT_SCOPED_PREFIXES = (
     "/notifications",
     "/v3",
     "/client-kit/reports",
+    "/workflows",
 )
 
 _CLIENT_ALLOWED_GET_EXACT = frozenset(
@@ -212,6 +215,13 @@ _CLIENT_ALLOWED_SCOPE_MUTATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"^/dms/working-sets/[^/]+$"),
 )
 
+_WORKFLOW_RUNNER_POST_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/workflows/clients/register$"),
+    re.compile(r"^/workflows/clients/[^/]+/heartbeat$"),
+    re.compile(r"^/workflows/clients/[^/]+/poll$"),
+    re.compile(r"^/workflows/clients/[^/]+/tasks/[^/]+/(?:ack|log|artifact|complete)$"),
+)
+
 _CLIENT_SELF_SERVICE_POST_PATHS = frozenset(
     {
         "/auth/logout",
@@ -222,15 +232,28 @@ _CLIENT_SELF_SERVICE_POST_PATHS = frozenset(
 
 _client_write_rate_limiter = SlidingWindowRateLimiter()
 
-_DEFAULT_CSP_HEADER = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline' https://unpkg.com; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
-    "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
-    "img-src 'self' data:; "
-    "object-src 'none'; "
-    "frame-ancestors 'none'"
-)
+def _build_csp_header() -> str:
+    """Build air-gapped Content-Security-Policy with zero external CDNs or inline scripts."""
+    server_mode = str(os.getenv("PB_SERVER_MODE") or "standard").strip().lower()
+    if server_mode not in ("standard", "dedicated_project"):
+        server_mode = "standard"
+    # Zero inline <script> or inline event handlers remain in index.html/app.js/modules/,
+    # so script-src 'self' applies cleanly in both standard and dedicated_project modes.
+    _ = server_mode
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self' data:; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' ws: wss:; "
+        "base-uri 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'"
+    )
+
+
+_DEFAULT_CSP_HEADER = _build_csp_header()
 
 _V31_OPTIONAL_ROUTER_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("docs_governance", "", "docs-governance"),
@@ -1025,6 +1048,23 @@ class _McpAsgiMiddleware:
             logger.info(f"{method} {path} - {logged_status} ({process_time:.2f}ms)")
 
 
+async def workflow_artifact_purge_loop(interval_seconds: int = 21600) -> None:
+    """Periodic background task purging expired workflow artifacts."""
+    interval = max(60, int(interval_seconds))
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            deleted = await asyncio.to_thread(
+                purge_expired_artifacts, env.wf_artifact_retention_days
+            )
+            if deleted:
+                logger.info("Purged %d expired workflow artifact(s).", deleted)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Workflow artifact retention purge failed: %s", exc)
+
+
 def create_app() -> FastAPI:
     from ..ai.mcp import mcp_server
 
@@ -1075,12 +1115,31 @@ def create_app() -> FastAPI:
 
         ensure_mistake_signal_observer_registered()
 
+        try:
+            from ..graphify_engine.build_runner import get_build_runner
+
+            recovered_jobs = get_build_runner().recover_stale_build_jobs()
+            if recovered_jobs:
+                logger.info(f"Recovered {recovered_jobs} stale graph build job(s) on startup.")
+        except Exception as exc:
+            logger.info(f"Skipped stale graph build job recovery on startup: {exc}")
+
+        try:
+            from ..workflows.dag_engine import get_workflow_engine
+
+            recovered_runs = get_workflow_engine().recover_stale_runs()
+            if recovered_runs:
+                logger.info(f"Recovered {recovered_runs} stale workflow run(s) on startup.")
+        except Exception as exc:
+            logger.info(f"Skipped stale workflow run recovery on startup: {exc}")
+
         logger.info(
             f"ProjectBrain Server running (database: {_redact_database_url(getattr(env, 'database_url', None))})"
         )
 
         purge_task = asyncio.create_task(retention_purge_loop())
         consolidate_task = asyncio.create_task(mistake_consolidation_loop())
+        artifact_purge_task = asyncio.create_task(workflow_artifact_purge_loop())
         try:
             if session_mgr is not None and hasattr(session_mgr, "run"):
                 async with session_mgr.run():
@@ -1090,7 +1149,8 @@ def create_app() -> FastAPI:
         finally:
             purge_task.cancel()
             consolidate_task.cancel()
-            for task in (purge_task, consolidate_task):
+            artifact_purge_task.cancel()
+            for task in (purge_task, consolidate_task, artifact_purge_task):
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -1223,6 +1283,35 @@ def create_app() -> FastAPI:
 
         if not is_protected_route:
             return await call_next(request)
+
+        # Outbound runner enrollment/callbacks authenticate via single-use
+        # enrollment token or pb_cli_* Bearer + CIDR check inside workflows.py.
+        if method == "POST" and any(p.match(normalized_path) for p in _WORKFLOW_RUNNER_POST_PATTERNS):
+            return await call_next(request)
+
+        if (
+            method == "GET"
+            and (
+                (
+                    normalized_path.startswith("/graphify/build-jobs/")
+                    and normalized_path.endswith("/stream")
+                )
+                or (
+                    normalized_path.startswith("/workflows/runs/")
+                    and normalized_path.endswith("/stream")
+                )
+            )
+            and any(k in request.query_params for k in ("token", "access_token", "api_key"))
+        ):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": {
+                        "error": "query_token_forbidden",
+                        "message": "Use Authorization header instead of query token.",
+                    }
+                },
+            )
 
         require_rest = auth._is_rest_auth_required()
         raw_token = auth.extract_bearer_token(request)
@@ -1432,7 +1521,7 @@ def create_app() -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("Content-Security-Policy", _DEFAULT_CSP_HEADER)
+        response.headers.setdefault("Content-Security-Policy", _build_csp_header())
         return response
 
     @app.middleware("http")
@@ -1480,6 +1569,8 @@ def create_app() -> FastAPI:
     app.include_router(admin_gateway.router)
     app.include_router(admin_gateway.audit_router)
     app.include_router(client_kit.router)
+    app.include_router(workflows.router)
+    app.include_router(workflows.ws_router)
     mounted_v31 = _include_optional_v31_routers(app)
     if mounted_v31:
         logger.info(f"Mounted optional v3.1 routers: {mounted_v31}")

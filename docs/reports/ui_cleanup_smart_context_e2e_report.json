@@ -1,0 +1,232 @@
+{
+  "task_id": "S-10-E2E",
+  "timestamp_utc": "2026-12-22T04:15:28Z",
+  "target_url": "http://192.168.80.70:8090",
+  "viewport": "1440x900",
+  "pilot_8090_ok": true,
+  "legacy_8080_ok": true,
+  "pg_5_cols_verified": true,
+  "pg_smart_context_columns": {
+    "context_profile": {
+      "data_type": "text",
+      "default": null
+    },
+    "context_tokens_before": {
+      "data_type": "integer",
+      "default": null
+    },
+    "context_tokens_after": {
+      "data_type": "integer",
+      "default": null
+    },
+    "context_deduped_tools": {
+      "data_type": "integer",
+      "default": "0"
+    },
+    "context_enriched": {
+      "data_type": "integer",
+      "default": "0"
+    }
+  },
+  "api_gateway_settings": {
+    "status_code": 200,
+    "all_required_keys_present": true,
+    "missing_keys": [],
+    "smart_context_profile": "off",
+    "smart_context_target_tokens": 12000,
+    "smart_context_auto_enrich": false,
+    "smart_context_enrich_max_tokens": 1500,
+    "locked_fields": [
+      "access_token_ttl_seconds",
+      "allow_device_flow",
+      "audit_mode",
+      "audit_preview_chars",
+      "audit_retention_days",
+      "block_secrets",
+      "local_only",
+      "refresh_token_ttl_seconds"
+    ],
+    "smart_context_stats": {
+      "window_days": 7,
+      "total_requests": 99,
+      "distilled_requests": 0,
+      "tokens_before_total": 0,
+      "tokens_after_total": 0,
+      "tokens_saved_total": 0,
+      "avg_saved_pct": 0.0,
+      "deduped_tools_total": 0,
+      "enriched_requests": 0
+    }
+  },
+  "sidebar_cleanup": {
+    "overview_url": "/app/overview",
+    "docs_url": "/app/docs",
+    "core_section_count": 3,
+    "core_sections": [
+      {
+        "key": "knowledge_base",
+        "link_count": 7,
+        "links": [
+          "/app/copilot",
+          "/app/docs",
+          "/app/graph/explorer",
+          "/app/workspace/sources",
+          "/app/kb",
+          "/app/learning",
+          "/app/overview"
+        ]
+      },
+      {
+        "key": "automation",
+        "link_count": 1,
+        "links": [
+          "/app/workflows"
+        ]
+      },
+      {
+        "key": "gateway_iam",
+        "link_count": 6,
+        "links": [
+          "/app/admin/gateway",
+          "/app/onboarding",
+          "/app/pm/team",
+          "/app/admin/audit",
+          "/app/workspace/projects",
+          "/app/settings/profile"
+        ]
+      }
+    ],
+    "docs_core_section_count": 3,
+    "retired_links_found_overview": 0,
+    "retired_links_found_docs": 0,
+    "more_drawer_toggle_id": "#gesMoreNavToggle",
+    "more_drawer_label": "Mở rộng / Chưa dùng tới",
+    "more_drawer_default_collapsed": true,
+    "more_drawer_expanded_on_click": true,
+    "more_drawer_item_count": 9,
+    "more_drawer_items": [
+      "/app/graph/diff",
+      "/app/portal",
+      "/app/pm/release-hub",
+      "/app/ba/workspace",
+      "/app/ba/rtm",
+      "/app/ba/spec-studio",
+      "/app/qa/uat",
+      "/app/qa/workbench",
+      "/app/qa/rca"
+    ],
+    "more_drawer_recollapsed_cleanly": true,
+    "overview_overflow_px": 0,
+    "docs_overflow_px": 0
+  },
+  "retired_route_redirects": [
+    {
+      "from": "/app/platform/mcp",
+      "expected": "/app/onboarding",
+      "landed_path": "/app/onboarding",
+      "landed_url": "http://192.168.80.70:8090/app/onboarding",
+      "passed": true,
+      "overflow_px": 0
+    },
+    {
+      "from": "/app/settings/ai",
+      "expected": "/app/admin/gateway",
+      "landed_path": "/app/admin/gateway",
+      "landed_url": "http://192.168.80.70:8090/app/admin/gateway",
+      "passed": true,
+      "overflow_px": 0
+    },
+    {
+      "from": "/app/platform/plugins",
+      "expected": "/app/overview",
+      "landed_path": "/app/overview",
+      "landed_url": "http://192.168.80.70:8090/app/overview",
+      "passed": true,
+      "overflow_px": 0
+    }
+  ],
+  "all_redirects_verified": true,
+  "graph_explorer_static": {
+    "url": "http://192.168.80.70:8090/app/graph/explorer?project=hospital-suite&source=hospital-overview",
+    "selectedSource": "hospital-overview",
+    "btnExists": true,
+    "ariaPressed": "false",
+    "hasIsActiveClass": false,
+    "hudText": "300 nodes · 838 edges",
+    "hasCanvas": true,
+    "loaderVisible": false,
+    "emptyVisible": false,
+    "physics_defaults_off": true,
+    "overflow_px": 0
+  },
+  "gateway_smart_context_ui": {
+    "form_id": "#ges-gw-smart-context-form",
+    "kpi_strip_id": "#ges-gw-sc-kpi-strip",
+    "form_rendered": true,
+    "kpi_strip_rendered": true,
+    "status_badge": "Tắt · cứu hộ 60k",
+    "profile_value": "off",
+    "profile_options": [
+      "off",
+      "weak_local",
+      "balanced",
+      "custom"
+    ],
+    "target_tokens_input_present": true,
+    "enrich_max_tokens_input_present": true,
+    "auto_enrich_checkbox_present": true,
+    "save_button_present": true,
+    "kpi_header": "Thống kê tiết kiệm Token (7 ngày qua)",
+    "kpi_card_count": 5,
+    "kpi_cards": [
+      {
+        "key": "avg_saved_pct",
+        "name": "Giảm trung bình",
+        "val": "0.0%",
+        "sub": ""
+      },
+      {
+        "key": "tokens_saved_total",
+        "name": "Token tiết kiệm (7d)",
+        "val": "0",
+        "sub": ""
+      },
+      {
+        "key": "distilled_requests",
+        "name": "Lượt đã lọc",
+        "val": "0",
+        "sub": "/ 99 tổng lượt"
+      },
+      {
+        "key": "deduped_tools_total",
+        "name": "Tool trùng đã gộp",
+        "val": "0",
+        "sub": ""
+      },
+      {
+        "key": "enriched_requests",
+        "name": "Lượt bơm KB",
+        "val": "0",
+        "sub": ""
+      }
+    ],
+    "overflow_px": 0
+  },
+  "console_errors": 0,
+  "failed_api_calls": 0,
+  "external_requests": 0,
+  "csp_violations": 0,
+  "overflow_px": 0,
+  "screenshots": {
+    "ui_cleanup_sidebar_live": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/ui_cleanup_sidebar_live.png",
+    "gateway_smart_context_live": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/gateway_smart_context_live.png"
+  },
+  "ephemeral_session_revoked": true,
+  "logout_http_status": 200,
+  "verify_after_logout_http_status": 401,
+  "db_clean": true,
+  "observations": [
+    "Non-blocking HTML default note: src/projectbrain/server/static/index.html:1322 still has initial static attributes class='btn-icon-only is-active' aria-pressed='true' on #btnGraphPhysics prior to renderCodeGraph(). On any populated graph (verified live on hospital-suite/hospital-overview with 300 nodes · 838 edges), renderCodeGraph() syncs #btnGraphPhysics to inactive/OFF (aria-pressed='false', is-active=false)."
+  ],
+  "overall_status": "PASS"
+}

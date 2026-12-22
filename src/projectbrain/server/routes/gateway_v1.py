@@ -30,6 +30,7 @@ from ...gateway.proxy import (
 logger = logging.getLogger("projectbrain.gateway_v1")
 
 _MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+_ALLOWED_SMART_CONTEXT_HEADERS = frozenset({"enrich", "off", "no-enrich"})
 _HANDLED_PATHS = frozenset(
     {
         "/v1/models",
@@ -169,6 +170,15 @@ def _decode_headers(
         else:
             decoded[key] = val
     return decoded, auth_count, project_count
+
+
+def _extract_smart_context_header(headers: Dict[str, str]) -> Optional[str]:
+    """Extract and allowlist-sanitize ``X-PB-Smart-Context`` (never forwarded upstream)."""
+    raw = headers.get("x-pb-smart-context")
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    return cleaned if cleaned in _ALLOWED_SMART_CONTEXT_HEADERS else None
 
 
 def _decode_query(raw_query: bytes) -> Dict[str, str]:
@@ -366,6 +376,7 @@ class _GatewayAsgiMiddleware:
                     "Field 'stream' must be a boolean.",
                 )
 
+            smart_context_header = _extract_smart_context_header(headers)
             response_headers: Dict[str, str] = {}
             if not stream_flag:
                 result = await handle_chat_completions_json(
@@ -373,6 +384,7 @@ class _GatewayAsgiMiddleware:
                     payload,
                     client_ip=client_ip,
                     response_headers=response_headers,
+                    smart_context_header=smart_context_header,
                 )
                 extra_headers = [
                     (k.lower().encode("latin-1"), str(v).encode("latin-1"))
@@ -389,6 +401,7 @@ class _GatewayAsgiMiddleware:
                 receive,
                 client_ip=client_ip,
                 response_headers=response_headers,
+                smart_context_header=smart_context_header,
             )
             started_sse = False
             try:

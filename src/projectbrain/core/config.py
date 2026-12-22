@@ -732,7 +732,94 @@ class EnvConfig:
                 10,
             ),
         )
-        
+
+        # Dedicated Per-Project Server, Live Graph Builder & Dynamic Workflows
+        # (GES Live Graph & Workflows plan §2.1 — PB_SERVER_MODE / PB_GRAPH_* / PB_WF_*)
+        raw_server_mode = str(pb_getenv("PB_SERVER_MODE") or "standard").strip().lower()
+        self.server_mode: str = raw_server_mode or "standard"
+
+        self.engagement_name: str = str(pb_getenv("PB_ENGAGEMENT_NAME") or "").strip()
+
+        # Fail-closed workspace root (INV-WF-01): empty default is intentional —
+        # dedicated_project mode must never fall back to cwd/home.
+        self.project_workspace_root: str = str(pb_getenv("PB_PROJECT_WORKSPACE_ROOT") or "").strip()
+        self.extra_workspace_roots: str = str(pb_getenv("PB_EXTRA_WORKSPACE_ROOTS") or "").strip()
+
+        self.max_concurrent_graph_builds: int = max(
+            1,
+            min(
+                8,
+                _parse_int(pb_getenv("PB_MAX_CONCURRENT_GRAPH_BUILDS"), 2),
+            ),
+        )
+
+        self.graph_preview_max_nodes: int = max(
+            50,
+            min(
+                350,
+                _parse_int(pb_getenv("PB_GRAPH_PREVIEW_MAX_NODES"), 300),
+            ),
+        )
+
+        # Upper bound stays < MAX_VIS_EDGES (600).
+        self.graph_preview_max_edges: int = max(
+            50,
+            min(
+                599,
+                _parse_int(pb_getenv("PB_GRAPH_PREVIEW_MAX_EDGES"), 500),
+            ),
+        )
+
+        # HMAC-SHA256 signing key for single-use scoped task leases (INV-WF-07).
+        # Falls back to PB_SECRET_KEY; fail-closed (< 32 bytes) is enforced by
+        # dedicated_project mode at lease-issue time, not here.
+        self.wf_lease_signing_key: str = str(
+            pb_getenv("PB_WF_LEASE_SIGNING_KEY") or pb_getenv("PB_SECRET_KEY") or ""
+        )
+
+        self.wf_lease_max_ttl_seconds: int = max(
+            10,
+            min(
+                1800,
+                _parse_int(pb_getenv("PB_WF_LEASE_MAX_TTL_SECONDS"), 300),
+            ),
+        )
+
+        # End-to-end kill switch revocation budget (INV-WF-09, <= 2000ms).
+        self.wf_kill_switch_timeout_ms: int = max(
+            500,
+            min(
+                5000,
+                _parse_int(pb_getenv("PB_WF_KILL_SWITCH_TIMEOUT_MS"), 2000),
+            ),
+        )
+
+        self.wf_allowed_client_cidrs: str = str(
+            pb_getenv("PB_WF_ALLOWED_CLIENT_CIDRS") or "192.168.80.0/24,127.0.0.1/32"
+        )
+
+        self.wf_max_screenshot_bytes: int = _parse_int(pb_getenv("PB_WF_MAX_SCREENSHOT_BYTES"), 5242880)
+
+        self.wf_artifacts_root: str = str(
+            pb_getenv("PB_WF_ARTIFACTS_ROOT") or "./data/workflow_artifacts"
+        )
+
+        # Pending Spec Open Question #1 — configurable, default off.
+        self.wf_require_two_person_approval: bool = _parse_bool(
+            pb_getenv("PB_WF_REQUIRE_TWO_PERSON_APPROVAL"),
+            False,
+        )
+
+        # Pending Spec Open Question #3 — configurable artifact retention.
+        self.wf_artifact_retention_days: int = _parse_int(
+            pb_getenv("PB_WF_ARTIFACT_RETENTION_DAYS"), 30
+        )
+
+        self.wf_enable_session_vault: bool = _parse_bool(
+            pb_getenv("PB_WF_ENABLE_SESSION_VAULT"),
+            False,
+        )
+
     @property
     def database_url(self) -> str:
         return self.db_url

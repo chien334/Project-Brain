@@ -108,82 +108,115 @@ const PRESET_META = {
     }
 };
 const PM_PERM_GROUP_ORDER = [
-    'Knowledge & Docs',
-    'Download & Export',
-    'PM/BA/QC',
-    'Code & MCP',
-    'LLM Gateway',
-    'Team & IAM',
-    'Audit & Security'
+    'knowledge_docs',
+    'download_export',
+    'pm_ba_qc',
+    'code_mcp',
+    'llm_gateway',
+    'team_iam',
+    'audit_security',
+    'workflow_automation'
 ];
-const PM_PERM_GROUP_FALLBACK = {
-    doc: 'Knowledge & Docs',
-    req: 'Knowledge & Docs',
-    rtm: 'Knowledge & Docs',
-    kb: 'Knowledge & Docs',
-    memory: 'Knowledge & Docs',
-    onboarding: 'Knowledge & Docs',
-    learning: 'Knowledge & Docs',
-    portal: 'Knowledge & Docs',
-    export: 'Download & Export',
-    copilot: 'LLM Gateway',
-    release: 'PM/BA/QC',
-    uat: 'PM/BA/QC',
-    tracker: 'PM/BA/QC',
-    qa: 'PM/BA/QC',
-    adr: 'PM/BA/QC',
-    contract: 'PM/BA/QC',
-    code: 'Code & MCP',
-    mcp: 'Code & MCP',
-    tool: 'Code & MCP',
-    llm: 'LLM Gateway',
-    gateway: 'LLM Gateway',
-    model: 'LLM Gateway',
-    chat: 'LLM Gateway',
-    iam: 'Team & IAM',
-    team: 'Team & IAM',
-    user: 'Team & IAM',
-    audit: 'Audit & Security',
-    dlp: 'Audit & Security',
-    usage: 'Audit & Security',
-    security: 'Audit & Security'
+const PM_PERM_GROUP_DEFAULT_LABELS = {
+    knowledge_docs: 'Knowledge & Documents / Tri thức & Tài liệu',
+    download_export: 'Download & Export / Tải xuống & Xuất dữ liệu',
+    pm_ba_qc: 'PM / BA / QC Workflows / Quy trình PM, BA & QC',
+    code_mcp: 'Code Sync & MCP / Đồng bộ mã & MCP',
+    llm_gateway: 'LLM Gateway & Copilot / Cổng LLM & Copilot',
+    team_iam: 'Team & IAM / Quản lý nhóm & Phân quyền',
+    audit_security: 'Audit & Security / Kiểm toán & Bảo mật',
+    workflow_automation: 'Workflow Automation & Clients / Tự động hóa Quy trình & Client',
+    other: 'Other / Khác'
 };
-const PM_ADMIN_ONLY_CAPS = new Set(['iam:admin', 'gateway:admin', 'audit:read_global']);
+const PM_PERM_GROUP_FALLBACK = {
+    doc: 'knowledge_docs',
+    docs: 'knowledge_docs',
+    req: 'knowledge_docs',
+    rtm: 'knowledge_docs',
+    kb: 'code_mcp',
+    memory: 'knowledge_docs',
+    onboarding: 'knowledge_docs',
+    learning: 'pm_ba_qc',
+    portal: 'team_iam',
+    export: 'download_export',
+    copilot: 'llm_gateway',
+    release: 'pm_ba_qc',
+    uat: 'pm_ba_qc',
+    tracker: 'pm_ba_qc',
+    qa: 'pm_ba_qc',
+    adr: 'pm_ba_qc',
+    contract: 'pm_ba_qc',
+    code: 'code_mcp',
+    graph: 'code_mcp',
+    mcp: 'code_mcp',
+    tool: 'code_mcp',
+    llm: 'llm_gateway',
+    gateway: 'llm_gateway',
+    model: 'llm_gateway',
+    chat: 'llm_gateway',
+    iam: 'team_iam',
+    team: 'team_iam',
+    user: 'team_iam',
+    audit: 'audit_security',
+    dlp: 'audit_security',
+    usage: 'audit_security',
+    security: 'audit_security',
+    workflow: 'workflow_automation'
+};
+const PM_ADMIN_ONLY_CAPS = new Set([
+    'iam:admin',
+    'gateway:admin',
+    'iam:manage_team',
+    'iam:read',
+    'portal:only',
+    'audit:read_global',
+    'audit:read',
+    'audit:read_project',
+    'dlp:read',
+    'dlp:read_project',
+    'usage:read',
+    'usage:read_project',
+    'workflow:manage_clients',
+    'workflow:approve_high_risk'
+]);
 const PM_FALLBACK_PERMISSION_CATALOG = [
-    ['doc:write', 'Knowledge & Docs', 'Write documents'],
-    ['doc:read_approved', 'Knowledge & Docs', 'Read approved documents'],
-    ['doc:approve', 'Knowledge & Docs', 'Approve documents'],
-    ['doc:baseline', 'Knowledge & Docs', 'Baseline documents'],
-    ['doc:comment', 'Knowledge & Docs', 'Comment on documents'],
-    ['req:write', 'Knowledge & Docs', 'Write requirements'],
-    ['rtm:export', 'Knowledge & Docs', 'Export RTM'],
-    ['kb:build', 'Knowledge & Docs', 'Build knowledge base'],
-    ['learning:approve', 'Knowledge & Docs', 'Approve learning feedback'],
-    ['learning:submit_feedback', 'Knowledge & Docs', 'Submit learning feedback'],
-    ['onboarding:read', 'Knowledge & Docs', 'Read onboarding hub'],
-    ['export:download', 'Download & Export', 'Download/export artifacts'],
-    ['release:gate', 'PM/BA/QC', 'Run release gate'],
-    ['release:waive', 'PM/BA/QC', 'Waive release gate'],
-    ['uat:write', 'PM/BA/QC', 'Author UAT cases'],
-    ['uat:signoff', 'PM/BA/QC', 'Sign off UAT'],
-    ['uat:client_signoff', 'PM/BA/QC', 'Client UAT sign-off'],
-    ['tracker:sync', 'PM/BA/QC', 'Sync issue tracker'],
-    ['tracker:push', 'PM/BA/QC', 'Push to issue tracker'],
-    ['qa:etl', 'PM/BA/QC', 'Run QA ETL checks'],
-    ['qa:oracle', 'PM/BA/QC', 'Run QA oracle checks'],
-    ['qa:rca', 'PM/BA/QC', 'Run QA root-cause analysis'],
-    ['qa:run', 'PM/BA/QC', 'Run QA suites'],
-    ['adr:approve', 'PM/BA/QC', 'Approve ADRs'],
-    ['contract:approve', 'PM/BA/QC', 'Approve contracts'],
-    ['copilot:publish', 'PM/BA/QC', 'Publish copilot answers'],
-    ['code:sync', 'Code & MCP', 'Sync code graph'],
-    ['copilot:ask', 'LLM Gateway', 'Ask PM copilot / LLM'],
-    ['iam:read', 'Team & IAM', 'View team IAM'],
-    ['iam:manage_team', 'Team & IAM', 'Manage team users'],
-    ['audit:read', 'Audit & Security', 'Read project audit logs'],
-    ['dlp:read', 'Audit & Security', 'Read DLP findings'],
-    ['usage:read', 'Audit & Security', 'Read usage metrics']
-].map(([id, group, description]) => ({ id, group, label: id, description, admin_only: false }));
+    ['doc:read', 'knowledge_docs', 'Read documents'],
+    ['doc:read_approved', 'knowledge_docs', 'Read approved documents'],
+    ['doc:write', 'knowledge_docs', 'Write documents'],
+    ['doc:comment', 'knowledge_docs', 'Comment on documents'],
+    ['doc:approve', 'knowledge_docs', 'Approve documents'],
+    ['doc:baseline', 'knowledge_docs', 'Baseline documents'],
+    ['onboarding:read', 'knowledge_docs', 'Read onboarding hub'],
+    ['docs:import_server', 'knowledge_docs', 'Import server docs'],
+    ['docs:manage_folders', 'knowledge_docs', 'Manage document folders'],
+    ['export:download', 'download_export', 'Download/export artifacts'],
+    ['rtm:export', 'download_export', 'Export RTM'],
+    ['req:write', 'pm_ba_qc', 'Write requirements'],
+    ['copilot:publish', 'pm_ba_qc', 'Publish copilot answers'],
+    ['qa:run', 'pm_ba_qc', 'Run QA suites'],
+    ['qa:etl', 'pm_ba_qc', 'Run QA ETL checks'],
+    ['qa:oracle', 'pm_ba_qc', 'Run QA oracle checks'],
+    ['qa:rca', 'pm_ba_qc', 'Run QA root-cause analysis'],
+    ['uat:write', 'pm_ba_qc', 'Author UAT cases'],
+    ['uat:signoff', 'pm_ba_qc', 'Sign off UAT'],
+    ['uat:client_signoff', 'pm_ba_qc', 'Client UAT sign-off'],
+    ['release:gate', 'pm_ba_qc', 'Run release gate'],
+    ['release:waive', 'pm_ba_qc', 'Waive release gate'],
+    ['adr:approve', 'pm_ba_qc', 'Approve ADRs'],
+    ['contract:approve', 'pm_ba_qc', 'Approve contracts'],
+    ['learning:approve', 'pm_ba_qc', 'Approve learning feedback'],
+    ['learning:submit_feedback', 'pm_ba_qc', 'Submit learning feedback'],
+    ['tracker:sync', 'pm_ba_qc', 'Sync issue tracker'],
+    ['tracker:push', 'pm_ba_qc', 'Push to issue tracker'],
+    ['code:sync', 'code_mcp', 'Sync code graph'],
+    ['kb:build', 'code_mcp', 'Build knowledge base'],
+    ['graph:build', 'code_mcp', 'Browse server & build CodeGraph'],
+    ['copilot:ask', 'llm_gateway', 'Ask PM copilot / LLM'],
+    ['workflow:design', 'workflow_automation', 'Design workflows'],
+    ['workflow:run', 'workflow_automation', 'Run workflows'],
+    ['workflow:manage_clients', 'workflow_automation', 'Manage workflow clients'],
+    ['workflow:approve_high_risk', 'workflow_automation', 'Approve high-risk workflow gates']
+].map(([id, group, description]) => ({ id, group, label: id, description, admin_only: PM_ADMIN_ONLY_CAPS.has(id) }));
 
 const TR = {
     en: {
@@ -448,7 +481,45 @@ const TR = {
         liveColStream: 'Stream',
         liveElapsed: 'Elapsed',
         liveWait: 'Wait',
-        liveCancelled: 'Live call cancelled.'
+        liveCancelled: 'Live call cancelled.',
+        globalAuthPolicyLink: 'Global Auth Policy →',
+        customBadge: 'Custom (+{added}/-{removed})',
+        customBadgeTooltip: 'Customized overrides — Added: {added} · Removed: {removed}',
+        capsDiffBadge: '+{added} / -{removed} custom',
+        capsResetToDefault: 'Reset to Role Default',
+        inlineCapsHeading: 'Per-User Custom Capability Overrides',
+        inlineCapsHint: 'Default capabilities for the selected role are auto-checked. Toggle items to customize overrides for this user.',
+        inlineCapsSummary: 'Capabilities ({count} selected)',
+        inlineCapsPmLockNotice: 'Capabilities you do not personally hold (or Admin-only permissions) are locked to prevent privilege escalation.',
+        capLockedAdminOnly: 'Admin-only capability — PM cannot grant or override.',
+        capLockedNotHeld: 'Locked: you do not hold this capability and cannot grant it.',
+        capAdminTag: 'Admin',
+        legacyRolesHeading: 'Legacy Roles (Read-Only Reference)',
+        legacyRolesLabel: 'Legacy Roles',
+        legacyBadge: 'Legacy',
+        legacyRolesHint: 'Retained for backwards compatibility (e.g. client portal accounts). Isolated from MCP & LLM.',
+        rolePresetCreate: 'Create Role',
+        rolePresetResetDefaults: 'Reset Defaults',
+        rolePresetEdit: 'Edit',
+        rolePresetDelete: 'Delete',
+        roleModalCreateTitle: 'Create Custom Role Preset',
+        roleModalEditTitle: 'Edit Role Preset',
+        roleIdLabel: 'Role ID (slug)',
+        roleDisplayNameLabel: 'Display Name',
+        roleDescLabel: 'Description',
+        roleBaseLabel: 'Base Role',
+        roleDefaultRouteLabel: 'Default Route',
+        roleCreatableByPmLabel: 'PM can create / assign users with this role',
+        roleLlmEnabledLabel: 'Enable LLM Gateway access',
+        roleSaved: 'Role preset saved.',
+        roleDeleted: 'Custom role deleted.',
+        roleDeleteConfirm: 'Delete custom role "{id}"? This cannot be undone.',
+        roleResetConfirm: 'Reset all 10 system default roles back to seed defaults?',
+        roleResetDone: 'System default roles restored.',
+        roleIdRequired: 'Role ID must match ^[a-z][a-z0-9_-]{1,31}$.',
+        roleDisplayNameRequired: 'Display name is required.',
+        rolePreviewCaps: 'Default capabilities',
+        roleLegacyNote: 'Legacy isolated role: MCP tools and LLM access remain disabled.'
     },
     vi: {
         title: 'Quản lý Đội ngũ & MCP',
@@ -712,7 +783,45 @@ const TR = {
         liveColStream: 'Luồng',
         liveElapsed: 'Thời gian',
         liveWait: 'Chờ',
-        liveCancelled: 'Đã hủy cuộc gọi trực tiếp.'
+        liveCancelled: 'Đã hủy cuộc gọi trực tiếp.',
+        globalAuthPolicyLink: 'Chính sách Auth toàn hệ thống →',
+        customBadge: 'Tùy biến (+{added}/-{removed})',
+        customBadgeTooltip: 'Quyền đã tùy biến — Thêm: {added} · Gỡ: {removed}',
+        capsDiffBadge: '+{added} / -{removed} tùy biến',
+        capsResetToDefault: 'Đặt lại theo Role mặc định',
+        inlineCapsHeading: 'Ghi đè quyền năng tùy biến theo người dùng',
+        inlineCapsHint: 'Các quyền mặc định của vai trò được tự động chọn. Bật/tắt từng quyền để tùy biến riêng cho người dùng này.',
+        inlineCapsSummary: 'Quyền năng ({count} đã chọn)',
+        inlineCapsPmLockNotice: 'Các quyền bạn không sở hữu (hoặc chỉ dành cho Admin) đã bị khóa để chống leo thang quyền.',
+        capLockedAdminOnly: 'Quyền chỉ dành cho Admin — PM không thể cấp hoặc ghi đè.',
+        capLockedNotHeld: 'Đã khóa: bạn không sở hữu quyền này nên không thể cấp cho người khác.',
+        capAdminTag: 'Admin',
+        legacyRolesHeading: 'Vai trò kế thừa (Legacy — Chỉ tham chiếu)',
+        legacyRolesLabel: 'Vai trò kế thừa (Legacy)',
+        legacyBadge: 'Kế thừa',
+        legacyRolesHint: 'Giữ lại để tương thích ngược (ví dụ tài khoản Client Portal). Đã cô lập khỏi MCP & LLM.',
+        rolePresetCreate: 'Tạo Vai trò',
+        rolePresetResetDefaults: 'Đặt lại mặc định',
+        rolePresetEdit: 'Sửa',
+        rolePresetDelete: 'Xóa',
+        roleModalCreateTitle: 'Tạo Vai trò tùy chỉnh',
+        roleModalEditTitle: 'Sửa Vai trò',
+        roleIdLabel: 'Mã vai trò (slug)',
+        roleDisplayNameLabel: 'Tên hiển thị',
+        roleDescLabel: 'Mô tả',
+        roleBaseLabel: 'Vai trò gốc',
+        roleDefaultRouteLabel: 'Trang mặc định',
+        roleCreatableByPmLabel: 'Cho phép PM tạo / gán người dùng với vai trò này',
+        roleLlmEnabledLabel: 'Bật truy cập LLM Gateway',
+        roleSaved: 'Đã lưu cấu hình vai trò.',
+        roleDeleted: 'Đã xóa vai trò tùy chỉnh.',
+        roleDeleteConfirm: 'Xóa vai trò tùy chỉnh "{id}"? Thao tác này không thể hoàn tác.',
+        roleResetConfirm: 'Đặt lại toàn bộ 10 vai trò hệ thống về mặc định ban đầu?',
+        roleResetDone: 'Đã khôi phục vai trò mặc định.',
+        roleIdRequired: 'Mã vai trò phải theo định dạng ^[a-z][a-z0-9_-]{1,31}$.',
+        roleDisplayNameRequired: 'Tên hiển thị là bắt buộc.',
+        rolePreviewCaps: 'Quyền mặc định',
+        roleLegacyNote: 'Vai trò kế thừa bị cô lập: MCP và LLM luôn bị tắt.'
     }
 };
 
@@ -756,9 +865,49 @@ function tr(key, vars) {
     return text;
 }
 
+function isAdminAccount() {
+    const acct = PBWorkbench && typeof PBWorkbench.getAccount === 'function'
+        ? PBWorkbench.getAccount()
+        : null;
+    return String(acct?.role || '').trim().toLowerCase() === 'admin';
+}
+
+function getActorCapabilitySet() {
+    const acct = PBWorkbench && typeof PBWorkbench.getAccount === 'function'
+        ? PBWorkbench.getAccount()
+        : null;
+    const raw = Array.isArray(acct?.capabilities) ? acct.capabilities : [];
+    return new Set(raw.map(c => String(c || '').trim()).filter(Boolean));
+}
+
+function isCapLockedForActor(item) {
+    if (isAdminAccount()) return { locked: false, reason: '' };
+    const id = typeof item === 'string' ? item : String(item?.id || '').trim();
+    const adminOnly = typeof item === 'object' && item !== null
+        ? Boolean(item.admin_only || PM_ADMIN_ONLY_CAPS.has(id))
+        : PM_ADMIN_ONLY_CAPS.has(id);
+    if (adminOnly) return { locked: true, reason: tr('capLockedAdminOnly') };
+    const actorCaps = getActorCapabilitySet();
+    if (!actorCaps.has(id)) return { locked: true, reason: tr('capLockedNotHeld') };
+    return { locked: false, reason: '' };
+}
+
+function findRoleSpec(name) {
+    const key = String(name || '').trim().toLowerCase();
+    if (!key) return null;
+    const fromPresets = (state.presets || []).find(p => (
+        String(p?.role_preset || p?.role_id || '').trim().toLowerCase() === key
+    ));
+    if (fromPresets) return fromPresets;
+    const fromLegacy = (state.legacyRoles || []).find(p => (
+        String(p?.role_preset || p?.role_id || '').trim().toLowerCase() === key
+    ));
+    return fromLegacy || null;
+}
+
 function presetDisplay(name) {
     const key = String(name || '').trim().toLowerCase();
-    const match = (state.presets || []).find(p => String(p?.role_preset || '').trim().toLowerCase() === key);
+    const match = findRoleSpec(key);
     const dynamicLabel = String(match?.display_name || '').trim();
     if (dynamicLabel) return dynamicLabel;
     const meta = PRESET_META[key];
@@ -820,25 +969,51 @@ function pmUniqueStrings(list) {
 
 function pmPermGroupFallback(capId) {
     const prefix = String(capId || '').split(':')[0].trim().toLowerCase();
-    return PM_PERM_GROUP_FALLBACK[prefix] || 'Other';
+    return PM_PERM_GROUP_FALLBACK[prefix] || 'other';
+}
+
+function pmNormalizePermGroups(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    raw.forEach((item) => {
+        if (!item || typeof item !== 'object') return;
+        const id = String(item.id || '').trim().toLowerCase();
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        out.push({
+            id,
+            label: String(item.label || PM_PERM_GROUP_DEFAULT_LABELS[id] || id).trim(),
+            description: String(item.description || '').trim()
+        });
+    });
+    return out;
 }
 
 function pmNormalizePermGroup(rawGroup, capId) {
     const raw = String(rawGroup || '').trim();
     if (raw) {
-        const canonical = PM_PERM_GROUP_ORDER.find(g => g.toLowerCase() === raw.toLowerCase());
-        if (canonical) return canonical;
         const lower = raw.toLowerCase();
-        if (lower.includes('knowledge') || lower.includes('doc')) return 'Knowledge & Docs';
-        if (lower.includes('download') || lower.includes('export')) return 'Download & Export';
-        if (lower.includes('pm') || lower.includes('ba') || lower.includes('qc')) return 'PM/BA/QC';
-        if (lower.includes('code') || lower.includes('mcp')) return 'Code & MCP';
-        if (lower.includes('llm') || lower.includes('gateway')) return 'LLM Gateway';
-        if (lower.includes('team') || lower.includes('iam')) return 'Team & IAM';
-        if (lower.includes('audit') || lower.includes('security')) return 'Audit & Security';
-        return raw;
+        if (PM_PERM_GROUP_ORDER.includes(lower)) return lower;
+        if (lower.includes('workflow')) return 'workflow_automation';
+        if (lower.includes('knowledge') || lower.includes('doc')) return 'knowledge_docs';
+        if (lower.includes('download') || lower.includes('export')) return 'download_export';
+        if (lower.includes('pm') || lower.includes('ba') || lower.includes('qc')) return 'pm_ba_qc';
+        if (lower.includes('code') || lower.includes('mcp') || lower.includes('graph')) return 'code_mcp';
+        if (lower.includes('llm') || lower.includes('gateway')) return 'llm_gateway';
+        if (lower.includes('team') || lower.includes('iam')) return 'team_iam';
+        if (lower.includes('audit') || lower.includes('security')) return 'audit_security';
+        return lower;
     }
     return pmPermGroupFallback(capId);
+}
+
+function pmGetPermGroupLabel(groupId) {
+    const key = String(groupId || 'other').trim().toLowerCase();
+    const match = (state.permissionGroups || []).find(g => g.id === key);
+    if (match && match.label) return localizeBilingualLabel(match.label);
+    const fallback = PM_PERM_GROUP_DEFAULT_LABELS[key] || groupId || 'Other';
+    return localizeBilingualLabel(fallback);
 }
 
 function pmNormalizeCatalogItem(item) {
@@ -913,22 +1088,36 @@ function pmBuildCatalogWithExtras(catalogRaw, extraIds) {
     return catalog;
 }
 
-function pmGroupPermissions(catalog) {
+function pmGroupPermissions(catalog, { includeAdminOnly = false } = {}) {
     const map = new Map();
     (Array.isArray(catalog) ? catalog : [])
-        .filter(item => !item.admin_only)
+        .filter(item => includeAdminOnly || !item.admin_only)
         .forEach((item) => {
-            const group = item.group || 'Other';
+            const group = item.group || 'other';
             if (!map.has(group)) map.set(group, []);
             map.get(group).push(item);
         });
+    const order = (state.permissionGroups && state.permissionGroups.length)
+        ? state.permissionGroups.map(g => g.id)
+        : PM_PERM_GROUP_ORDER;
     const rank = (group) => {
-        const idx = PM_PERM_GROUP_ORDER.findIndex(g => g.toLowerCase() === String(group).toLowerCase());
-        return idx === -1 ? PM_PERM_GROUP_ORDER.length : idx;
+        const idx = order.findIndex(g => g.toLowerCase() === String(group).toLowerCase());
+        if (idx !== -1) return idx;
+        const fbIdx = PM_PERM_GROUP_ORDER.findIndex(g => g.toLowerCase() === String(group).toLowerCase());
+        return fbIdx === -1 ? PM_PERM_GROUP_ORDER.length + 10 : fbIdx;
     };
     return Array.from(map.entries())
         .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
-        .map(([group, items]) => ({ group, items }));
+        .map(([group, items]) => ({ group, label: pmGetPermGroupLabel(group), items }));
+}
+
+function pmComputeCapsDiff(defaultCaps, selectedSet) {
+    const defaults = pmUniqueStrings(defaultCaps || []);
+    const defaultSet = new Set(defaults);
+    const sel = selectedSet instanceof Set ? selectedSet : new Set(selectedSet || []);
+    const added = Array.from(sel).filter(id => id && !defaultSet.has(id));
+    const removed = defaults.filter(id => !sel.has(id));
+    return { added, removed, customized: added.length > 0 || removed.length > 0 };
 }
 
 function pmParseMcpList(value) {
@@ -1177,7 +1366,9 @@ const state = {
     forbiddenDetail: '',
     unlocking: false,
     presets: [],
+    legacyRoles: [],
     permissionCatalog: [],
+    permissionGroups: [],
     mcpToolCatalog: [],
     mcpToolGroups: [],
     projectPolicy: null,
@@ -1413,7 +1604,27 @@ function injectStyles() {
             font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.45;
             overflow-x: auto; max-height: 220px; white-space: pre; user-select: all;
         }
-        .ges-pmt-dialog-wide { width: min(720px, 95vw); }
+        .ges-pmt-dialog-wide { width: min(760px, 95vw); }
+        .ges-pmt-preset-card-wrap { display: flex; flex-direction: column; gap: 0.35rem; }
+        .ges-pmt-preset-card-wrap .ges-pmt-preset-card { flex: 1 1 auto; }
+        .ges-pmt-preset-actions { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; justify-content: flex-end; }
+        .ges-pmt-legacy-section { display: flex; flex-direction: column; gap: 0.55rem; margin-top: 0.35rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-subtle); }
+        .ges-badge-custom { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.14rem 0.5rem; border-radius: 999px; font-size: 0.7rem; font-weight: 700; background: var(--amber-tint); color: var(--amber); border: 1px solid color-mix(in oklab, var(--amber) 45%, transparent); }
+        .ges-badge-system { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.14rem 0.5rem; border-radius: 999px; font-size: 0.7rem; font-weight: 700; background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border-subtle); }
+        .ges-perm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.65rem; }
+        .ges-perm-group { margin: 0; padding: 0.6rem 0.7rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-canvas); display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
+        .ges-perm-group > legend.ges-perm-group-title { font-size: 0.75rem; font-weight: 700; color: var(--text-primary); padding: 0 0.25rem; }
+        .ges-perm-item { display: flex; align-items: flex-start; gap: 0.45rem; padding: 0.32rem 0.45rem; border-radius: var(--radius-sm); border: 1px solid transparent; font-size: 0.78rem; line-height: 1.35; cursor: pointer; }
+        .ges-perm-item:hover:not(.is-locked) { background: var(--bg-elevated); }
+        .ges-perm-item input[type="checkbox"] { margin: 0.15rem 0 0; width: 15px; height: 15px; flex: 0 0 15px; accent-color: var(--brand); }
+        .ges-perm-item.is-added { border-color: color-mix(in oklab, var(--success) 45%, transparent); background: var(--success-tint); }
+        .ges-perm-item.is-removed { border-color: color-mix(in oklab, var(--danger) 40%, transparent); background: var(--danger-tint); }
+        .ges-perm-item.is-locked { opacity: 0.62; cursor: not-allowed; }
+        .ges-pmt-caps-scroll { max-height: 290px; overflow-y: auto; padding-right: 0.2rem; }
+        .ges-pmt-caps-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .ges-pmt-lock-icon { color: var(--text-muted); font-size: 0.68rem; margin-left: 0.25rem; }
+        .ges-pmt-admin-tag { display: inline-flex; align-items: center; padding: 0.05rem 0.35rem; border-radius: 999px; font-size: 0.64rem; font-weight: 700; background: var(--danger-tint); color: var(--danger); border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent); margin-left: 0.2rem; }
+        .ges-pmt-custom-pill { margin-top: 0.2rem; }
         .ges-pmt-denied { padding: 2rem 1rem; display: flex; align-items: center; justify-content: center; }
         .ges-pmt-denied-card {
             max-width: 480px; width: 100%; text-align: center; padding: 1.5rem 1.35rem;
@@ -1695,6 +1906,20 @@ async function loadPresets() {
                 };
             })
             .filter(role => role.role_preset);
+        const rawLegacy = Array.isArray(data?.legacy_roles) ? data.legacy_roles : [];
+        state.legacyRoles = rawLegacy
+            .filter(role => role && typeof role === 'object')
+            .map((role) => {
+                const rolePreset = String(role.role_preset || role.role_id || role.id || '').trim();
+                return {
+                    ...role,
+                    role_preset: rolePreset,
+                    role_id: String(role.role_id || rolePreset).trim(),
+                    is_legacy: true
+                };
+            })
+            .filter(role => role.role_preset);
+        state.permissionGroups = pmNormalizePermGroups(data?.permission_groups ?? data?.groups ?? []);
         const catalogRaw = data?.permission_catalog ?? data?.catalog ?? data?.permissions_catalog ?? null;
         if (catalogRaw) {
             const normalized = pmNormalizeCatalog(catalogRaw);
@@ -1724,6 +1949,7 @@ async function loadPresets() {
         }
         state.errors.presets = err?.message || tr('errorGeneric');
         state.presets = [];
+        state.legacyRoles = [];
         state.projectPolicy = null;
     } finally {
         state.loading.presets = false;
@@ -2107,7 +2333,9 @@ function renderCeilingInlineHtml(policy) {
 
 function renderPresetsPanelHtml() {
     const presets = Array.isArray(state.presets) ? state.presets : [];
+    const legacyRoles = isAdminAccount() && Array.isArray(state.legacyRoles) ? state.legacyRoles : [];
     const policy = state.projectPolicy;
+    const isAdmin = isAdminAccount();
     const cardsHtml = presets.length === 0
         ? `<div class="ges-pmt-placeholder">${esc(state.loading.presets ? tr('loading') : tr('empty'))}</div>`
         : presets.map(preset => {
@@ -2124,38 +2352,88 @@ function renderPresetsPanelHtml() {
             const llmBadge = preset.llm_enabled
                 ? `<span class="ges-pmt-pill ges-pmt-pill-ok">${esc(tr('llmEnabled'))}</span>`
                 : `<span class="ges-pmt-pill ges-pmt-pill-warn">${esc(tr('llmDisabled'))}</span>`;
+            const adminActionsHtml = isAdmin
+                ? `<div class="ges-pmt-preset-actions">
+                        <button type="button" class="ges-pmt-btn ges-pmt-btn-sm" data-ges-pmt-action="edit-role" data-role-id="${esc(name)}">
+                            <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> ${esc(tr('rolePresetEdit'))}
+                        </button>
+                        ${isCustomRole ? `
+                        <button type="button" class="ges-pmt-btn ges-pmt-btn-sm ges-pmt-btn-danger" data-ges-pmt-action="delete-role" data-role-id="${esc(name)}">
+                            <i class="fa-solid fa-trash" aria-hidden="true"></i> ${esc(tr('rolePresetDelete'))}
+                        </button>` : ''}
+                    </div>`
+                : '';
             return `
-                <button type="button" class="ges-pmt-preset-card ${selected ? 'is-selected' : ''}"
-                    data-ges-pmt-action="preset-card" data-preset="${esc(name)}"
-                    aria-label="${esc(tr('presetCardHint'))}: ${esc(label)}">
-                    <div class="ges-pmt-preset-head">
-                        <span class="ges-pmt-preset-title">
-                            <i class="fa-solid ${esc(presetIcon(name))}" aria-hidden="true" style="color:var(--brand);"></i>
-                            ${esc(label)}
-                        </span>
-                        ${llmBadge}
-                    </div>
-                    ${presetDescription(preset) ? `<div class="ges-pmt-hint">${esc(presetDescription(preset))}</div>` : ''}
-                    <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
-                        <span class="ges-pmt-chip">${esc(String(preset.role_preset || ''))}</span>
-                        <span class="ges-pmt-pill">${esc(tr('baseRole'))}: ${esc(String(preset.base_role || tr('notSet')))}</span>
-                        ${isCustomRole ? `<span class="ges-badge-custom">${esc(tr('customRole'))}</span>` : `<span class="ges-badge-system">${esc(tr('systemRole'))}</span>`}
-                        ${creatableByPm ? `<span class="ges-pmt-pill ges-pmt-pill-info">${esc(tr('creatableByPm'))}</span>` : ''}
-                        ${pmPresetMcpBadgeHtml(preset)}
-                    </div>
-                    <div>
-                        <div class="ges-pmt-policy-label" style="margin-bottom:0.25rem;">${esc(tr('capabilities'))} (${esc(caps.length)})</div>
-                        <div class="ges-pmt-chip-row">
-                            ${caps.length ? caps.map(cap => `<span class="ges-pmt-chip">${esc(cap)}</span>`).join('') : `<span class="ges-pmt-hint">${esc(tr('notSet'))}</span>`}
+                <div class="ges-pmt-preset-card-wrap">
+                    <button type="button" class="ges-pmt-preset-card ${selected ? 'is-selected' : ''}"
+                        data-ges-pmt-action="preset-card" data-preset="${esc(name)}"
+                        aria-label="${esc(tr('presetCardHint'))}: ${esc(label)}">
+                        <div class="ges-pmt-preset-head">
+                            <span class="ges-pmt-preset-title">
+                                <i class="fa-solid ${esc(presetIcon(name))}" aria-hidden="true" style="color:var(--brand);"></i>
+                                ${esc(label)}
+                            </span>
+                            ${llmBadge}
                         </div>
-                    </div>
-                    ${renderCeilingInlineHtml(policy)}
-                    <div class="ges-pmt-hint">
-                        <i class="fa-solid fa-bolt" aria-hidden="true"></i> ${esc(tr('presetCardHint'))}
-                    </div>
-                </button>
+                        ${presetDescription(preset) ? `<div class="ges-pmt-hint">${esc(presetDescription(preset))}</div>` : ''}
+                        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                            <span class="ges-pmt-chip">${esc(String(preset.role_preset || ''))}</span>
+                            <span class="ges-pmt-pill">${esc(tr('baseRole'))}: ${esc(String(preset.base_role || tr('notSet')))}</span>
+                            ${isCustomRole ? `<span class="ges-badge-custom">${esc(tr('customRole'))}</span>` : `<span class="ges-badge-system">${esc(tr('systemRole'))}</span>`}
+                            ${creatableByPm ? `<span class="ges-pmt-pill ges-pmt-pill-info">${esc(tr('creatableByPm'))}</span>` : ''}
+                            ${pmPresetMcpBadgeHtml(preset)}
+                        </div>
+                        <div>
+                            <div class="ges-pmt-policy-label" style="margin-bottom:0.25rem;">${esc(tr('capabilities'))} (${esc(caps.length)})</div>
+                            <div class="ges-pmt-chip-row">
+                                ${caps.length ? caps.map(cap => `<span class="ges-pmt-chip">${esc(cap)}</span>`).join('') : `<span class="ges-pmt-hint">${esc(tr('notSet'))}</span>`}
+                            </div>
+                        </div>
+                        ${renderCeilingInlineHtml(policy)}
+                        <div class="ges-pmt-hint">
+                            <i class="fa-solid fa-bolt" aria-hidden="true"></i> ${esc(tr('presetCardHint'))}
+                        </div>
+                    </button>
+                    ${adminActionsHtml}
+                </div>
             `;
         }).join('');
+
+    const legacySectionHtml = legacyRoles.length === 0 ? '' : `
+        <div class="ges-pmt-legacy-section">
+            <div>
+                <h4 class="ges-pmt-section-title"><i class="fa-solid fa-box-archive" aria-hidden="true" style="color:var(--text-muted);"></i> ${esc(tr('legacyRolesHeading'))}</h4>
+                <p class="ges-pmt-hint" style="margin:0.15rem 0 0 0;">${esc(tr('legacyRolesHint'))}</p>
+            </div>
+            <div class="ges-pmt-preset-grid">
+                ${legacyRoles.map((role) => {
+                    const name = String(role.role_preset || role.role_id || '').trim().toLowerCase();
+                    const caps = Array.isArray(role.capabilities) ? role.capabilities : [];
+                    return `
+                        <div class="ges-pmt-card">
+                            <div class="ges-pmt-preset-head">
+                                <span class="ges-pmt-preset-title">
+                                    <i class="fa-solid ${esc(presetIcon(name))}" aria-hidden="true" style="color:var(--text-muted);"></i>
+                                    ${esc(presetCardLabel(role))}
+                                </span>
+                                <span class="ges-pmt-pill ges-pmt-pill-warn">${esc(tr('legacyBadge'))}</span>
+                            </div>
+                            ${presetDescription(role) ? `<div class="ges-pmt-hint">${esc(presetDescription(role))}</div>` : ''}
+                            <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                                <span class="ges-pmt-chip">${esc(name)}</span>
+                                <span class="ges-pmt-pill">${esc(tr('baseRole'))}: ${esc(String(role.base_role || tr('notSet')))}</span>
+                                <span class="ges-pmt-pill ges-pmt-pill-danger">${esc(tr('llmDisabled'))}</span>
+                                ${pmPresetMcpBadgeHtml(role)}
+                            </div>
+                            <div class="ges-pmt-chip-row">
+                                ${caps.length ? caps.map(cap => `<span class="ges-pmt-chip">${esc(cap)}</span>`).join('') : `<span class="ges-pmt-hint">${esc(tr('notSet'))}</span>`}
+                            </div>
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+        </div>
+    `;
 
     return `
         <div class="ges-pmt-panel">
@@ -2164,20 +2442,31 @@ function renderPresetsPanelHtml() {
                     <h3 class="ges-pmt-section-title">${esc(tr('presetsHeading'))}</h3>
                     <p class="description-text" style="margin:0.2rem 0 0 0;">${esc(tr('presetsHint'))}</p>
                 </div>
-                <form id="ges-pmt-presets-form" class="ges-pmt-toolbar" style="padding:0.55rem 0.65rem;">
-                    <div class="ges-pmt-field">
-                        <label for="ges-pmt-presets-project">${esc(tr('presetsProject'))}</label>
-                        <input id="ges-pmt-presets-project" class="ges-pmt-input" type="text"
-                            value="${esc(state.presetsProjectId)}" placeholder="${esc(tr('project'))}" autocomplete="off" />
-                    </div>
-                    <button type="submit" class="ges-pmt-btn ges-pmt-btn-primary ges-pmt-btn-sm">
-                        <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> ${esc(tr('loadPresets'))}
+                <div style="display:flex;align-items:flex-end;gap:0.5rem;flex-wrap:wrap;">
+                    ${isAdmin ? `
+                    <button type="button" class="ges-pmt-btn ges-pmt-btn-primary ges-pmt-btn-sm" data-ges-pmt-action="create-role">
+                        <i class="fa-solid fa-plus" aria-hidden="true"></i> ${esc(tr('rolePresetCreate'))}
                     </button>
-                </form>
+                    <button type="button" class="ges-pmt-btn ges-pmt-btn-sm" data-ges-pmt-action="reset-roles">
+                        <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> ${esc(tr('rolePresetResetDefaults'))}
+                    </button>
+                    ` : ''}
+                    <form id="ges-pmt-presets-form" class="ges-pmt-toolbar" style="padding:0.55rem 0.65rem;">
+                        <div class="ges-pmt-field">
+                            <label for="ges-pmt-presets-project">${esc(tr('presetsProject'))}</label>
+                            <input id="ges-pmt-presets-project" class="ges-pmt-input" type="text"
+                                value="${esc(state.presetsProjectId)}" placeholder="${esc(tr('project'))}" autocomplete="off" />
+                        </div>
+                        <button type="submit" class="ges-pmt-btn ges-pmt-btn-primary ges-pmt-btn-sm">
+                            <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> ${esc(tr('loadPresets'))}
+                        </button>
+                    </form>
+                </div>
             </div>
             ${errorHtml(state.errors.presets)}
             ${state.loading.presets && presets.length === 0 ? loadingHtml() : renderPolicyCeilingHtml(policy)}
             <div class="ges-pmt-preset-grid">${cardsHtml}</div>
+            ${legacySectionHtml}
         </div>
     `;
 }
@@ -2229,6 +2518,7 @@ function renderQuotaCell(user) {
 function renderDirectoryPanelHtml() {
     const presetOptions = Array.from(new Set([
         ...(state.presets || []).map(p => p.role_preset).filter(Boolean),
+        ...(isAdminAccount() ? (state.legacyRoles || []).map(p => p.role_preset).filter(Boolean) : []),
         ...state.users.map(u => u.role_preset).filter(Boolean),
         ...FALLBACK_PRESETS
     ]));
@@ -2264,6 +2554,15 @@ function renderDirectoryPanelHtml() {
                     <td>
                         <span class="ges-pmt-pill">${esc(presetDisplay(preset))}</span>
                         <div class="ges-pmt-hint" style="margin-top:0.2rem;">${esc(preset || tr('notSet'))}</div>
+                        ${user.is_customized ? (() => {
+                            const addedList = Array.isArray(user.added_capabilities) ? user.added_capabilities : [];
+                            const removedList = Array.isArray(user.removed_capabilities) ? user.removed_capabilities : [];
+                            const tooltip = tr('customBadgeTooltip', {
+                                added: addedList.length ? addedList.join(', ') : '0',
+                                removed: removedList.length ? removedList.join(', ') : '0'
+                            });
+                            return `<div class="ges-pmt-custom-pill"><span class="ges-badge-custom" title="${esc(tooltip)}">${esc(tr('customBadge', { added: addedList.length, removed: removedList.length }))}</span></div>`;
+                        })() : ''}
                     </td>
                     <td>${statusPillHtml(status)}</td>
                     <td>
@@ -2772,6 +3071,11 @@ function renderMain() {
                     <p class="description-text">${esc(tr('subtitle'))}</p>
                 </div>
                 <div class="ges-pmt-header-actions">
+                    ${isAdminAccount() ? `
+                    <a href="/app/admin/audit?tab=policy" data-route="/app/admin/audit?tab=policy" class="ges-pmt-btn ges-pmt-btn-sm">
+                        <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                        ${esc(tr('globalAuthPolicyLink'))}
+                    </a>` : ''}
                     <span class="ges-pmt-pill">${esc(tr('project'))}: <code>${esc(projectLabel)}</code></span>
                 </div>
             </div>
@@ -2900,15 +3204,79 @@ function bindModalDialog(dlg) {
             await submitResetPermissions();
         } else if (action === 'reset-mcp') {
             await submitResetMcpPermissions();
+        } else if (action === 'create-reset-caps' || action === 'edit-reset-caps') {
+            const prefix = action === 'create-reset-caps' ? 'create' : 'edit';
+            if (!state.modal || state.modal.type !== prefix) return;
+            const defaults = Array.isArray(state.modal.capsDefault) ? state.modal.capsDefault : [];
+            state.modal.capsSelected = new Set(defaults);
+            state.modal.capsDirty = false;
+            state.modal.capsReset = prefix === 'edit';
+            syncInlineCapsDom(dlg, prefix, state.modal);
         }
     });
 
     dlg.addEventListener('change', (e) => {
+        if (state.modal && (state.modal.type === 'role-create' || state.modal.type === 'role-edit')) {
+            const roleCapCb = e.target?.closest?.('[data-ges-pmt-role-cap-checkbox]');
+            if (roleCapCb) {
+                const capId = String(roleCapCb.getAttribute('data-cap-id') || '').trim();
+                if (!capId) return;
+                const sel = state.modal.capabilities instanceof Set
+                    ? state.modal.capabilities
+                    : new Set(state.modal.capabilities || []);
+                if (roleCapCb.checked) sel.add(capId);
+                else sel.delete(capId);
+                state.modal.capabilities = sel;
+                const countEl = dlg.querySelector('[data-ges-pmt-role-caps-count]');
+                if (countEl) countEl.textContent = String(sel.size);
+            }
+            return;
+        }
+        if (state.modal && (state.modal.type === 'create' || state.modal.type === 'edit')) {
+            const inlineCapCb = e.target?.closest?.('[data-ges-pmt-inline-cap-checkbox]');
+            if (inlineCapCb) {
+                const prefix = String(inlineCapCb.getAttribute('data-prefix') || '');
+                const capId = String(inlineCapCb.getAttribute('data-cap-id') || '').trim();
+                if (!capId || prefix !== state.modal.type) return;
+                if (inlineCapCb.disabled || isCapLockedForActor((state.permissionCatalog || []).find(c => c.id === capId) || capId).locked) {
+                    inlineCapCb.checked = state.modal.capsSelected instanceof Set && state.modal.capsSelected.has(capId);
+                    return;
+                }
+                const sel = state.modal.capsSelected instanceof Set
+                    ? state.modal.capsSelected
+                    : new Set(state.modal.capsSelected || []);
+                if (inlineCapCb.checked) sel.add(capId);
+                else sel.delete(capId);
+                state.modal.capsSelected = sel;
+                state.modal.capsDirty = true;
+                state.modal.capsReset = false;
+                syncInlineCapsDom(dlg, prefix, state.modal);
+                return;
+            }
+            if (state.modal.type === 'edit' && e.target?.id === 'ges-pmt-edit-preset') {
+                const nextPreset = String(e.target.value || '').trim().toLowerCase();
+                state.modal.preset = nextPreset;
+                const defaults = pmRolePresetCapabilities(nextPreset);
+                state.modal.capsDefault = defaults;
+                state.modal.capsSelected = new Set(defaults);
+                state.modal.capsDirty = false;
+                state.modal.capsReset = false;
+                updateRolePresetPreviewDom(dlg, 'edit', nextPreset);
+                syncInlineCapsDom(dlg, 'edit', state.modal);
+                return;
+            }
+        }
         if (state.modal && state.modal.type === 'create') {
             if (e.target?.id === 'ges-pmt-create-preset') {
                 const nextPreset = String(e.target.value || '').trim().toLowerCase();
                 state.modal.preset = nextPreset;
+                const defaults = pmRolePresetCapabilities(nextPreset);
+                state.modal.capsDefault = defaults;
+                state.modal.capsSelected = new Set(defaults);
+                state.modal.capsDirty = false;
+                state.modal.capsReset = false;
                 updateCreatePresetPreviewDom(dlg, nextPreset);
+                syncInlineCapsDom(dlg, 'create', state.modal);
                 if (!state.modal.mcpDirty) {
                     const scope = resolvePresetMcpScope(nextPreset);
                     state.modal.mcpMode = scope.mode;
@@ -2961,6 +3329,10 @@ function bindModalDialog(dlg) {
         if (!cb) return;
         const capId = String(cb.getAttribute('data-cap-id') || '').trim();
         if (!capId) return;
+        if (cb.disabled || isCapLockedForActor((state.permissionCatalog || []).find(c => c.id === capId) || capId).locked) {
+            cb.checked = state.modal.selected instanceof Set && state.modal.selected.has(capId);
+            return;
+        }
         const selected = state.modal.selected instanceof Set
             ? state.modal.selected
             : new Set(state.modal.selected || []);
@@ -2991,7 +3363,8 @@ function renderModal() {
         if (dlg.open) dlg.close();
         return;
     }
-    dlg.classList.toggle('ges-pmt-dialog-wide', m.type === 'secret' || m.type === 'permissions');
+    const wideTypes = new Set(['secret', 'permissions', 'create', 'edit', 'role-create', 'role-edit']);
+    dlg.classList.toggle('ges-pmt-dialog-wide', wideTypes.has(m.type));
     dlg.innerHTML = renderModalInnerHtml(m);
     if (!dlg.open) {
         dlg.showModal();
@@ -3022,8 +3395,7 @@ function clearModalError() {
 }
 
 function resolvePresetMcpScope(presetName) {
-    const key = String(presetName || '').trim().toLowerCase();
-    const match = (state.presets || []).find(p => String(p?.role_preset || '').trim().toLowerCase() === key);
+    const match = findRoleSpec(presetName);
     if (!match) return { mode: 'none', selected: [] };
     return pmRoleMcpScopeFromRaw(match.effective_mcp_tools ?? match.mcp_tools, match.allowed_tools ?? match.allowed_mcp_tools);
 }
@@ -3056,12 +3428,27 @@ function renderPresetSelectOptions(selected) {
             options.push({ name, label: presetDisplay(name) });
         });
     }
+    const legacyOptions = [];
+    if (isAdminAccount() && Array.isArray(state.legacyRoles) && state.legacyRoles.length > 0) {
+        state.legacyRoles.forEach((p) => {
+            const name = String(p?.role_preset || p?.role_id || '').trim().toLowerCase();
+            if (!name || seen.has(name)) return;
+            seen.add(name);
+            legacyOptions.push({ name, label: `${presetCardLabel(p)} (${tr('legacyBadge')})` });
+        });
+    }
     if (current && !seen.has(current)) {
         options.push({ name: current, label: presetDisplay(current) });
     }
-    return options.map(opt => `
+    const mainHtml = options.map(opt => `
         <option value="${esc(opt.name)}" ${opt.name === current ? 'selected' : ''}>${esc(opt.label)}</option>
     `).join('');
+    const legacyHtml = legacyOptions.length > 0
+        ? `<optgroup label="${esc(tr('legacyRolesLabel'))}">${legacyOptions.map(opt => `
+            <option value="${esc(opt.name)}" ${opt.name === current ? 'selected' : ''}>${esc(opt.label)}</option>
+        `).join('')}</optgroup>`
+        : '';
+    return mainHtml + legacyHtml;
 }
 
 function generateTempPassword(length = 14) {
@@ -3190,15 +3577,147 @@ function buildCodeVistaHandoverKit({ username, tempPassword, rolePreset, project
     };
 }
 
-function updateCreatePresetPreviewDom(dlg, presetName) {
-    if (!dlg) return;
-    const el = dlg.querySelector('[data-ges-pmt-create-preset-preview]');
-    if (!el) return;
+function buildPresetPreviewInnerHtml(presetName) {
     const key = String(presetName || '').trim().toLowerCase();
-    const match = (state.presets || []).find(p => String(p?.role_preset || '').trim().toLowerCase() === key);
+    const match = findRoleSpec(key);
     const desc = match ? presetDescription(match) : (PRESET_META[key]?.[activeLocale() === 'vi' ? 'descVi' : 'descEn'] || '');
     const badge = match ? pmPresetMcpBadgeHtml(match) : '';
-    el.innerHTML = `${badge}${desc ? `<span>${esc(desc)}</span>` : ''}`;
+    const isLegacy = Boolean(match?.is_legacy || key === 'client');
+    const defaultCaps = match ? pmStringList(match.capabilities) : [];
+    const legacyTag = isLegacy ? `<span class="ges-pmt-pill ges-pmt-pill-warn">${esc(tr('legacyBadge'))}</span>` : '';
+    const capsPreview = defaultCaps.length
+        ? `<span class="ges-pmt-hint">${esc(tr('rolePreviewCaps'))}: ${esc(defaultCaps.slice(0, 6).join(', '))}${defaultCaps.length > 6 ? ` +${esc(String(defaultCaps.length - 6))}` : ''}</span>`
+        : '';
+    return `${badge}${legacyTag}${desc ? `<span>${esc(desc)}</span>` : ''}${isLegacy ? `<span class="ges-pmt-hint">${esc(tr('roleLegacyNote'))}</span>` : ''}${capsPreview}`;
+}
+
+function updateRolePresetPreviewDom(dlg, prefix, presetName) {
+    if (!dlg) return;
+    const el = dlg.querySelector(`[data-ges-pmt-${prefix}-preset-preview]`);
+    if (!el) return;
+    el.innerHTML = buildPresetPreviewInnerHtml(presetName);
+}
+
+function updateCreatePresetPreviewDom(dlg, presetName) {
+    updateRolePresetPreviewDom(dlg, 'create', presetName);
+}
+
+function renderInlineCapsPanelHtml(prefix, m) {
+    const defaults = pmUniqueStrings(m.capsDefault || []);
+    const selected = m.capsSelected instanceof Set ? m.capsSelected : new Set(m.capsSelected || []);
+    const diff = pmComputeCapsDiff(defaults, selected);
+    const addedSet = new Set(diff.added);
+    const removedSet = new Set(diff.removed);
+    const isAdmin = isAdminAccount();
+    const catalog = pmBuildCatalogWithExtras(state.permissionCatalog, [
+        ...defaults,
+        ...Array.from(selected)
+    ]);
+    const groups = pmGroupPermissions(catalog, { includeAdminOnly: isAdmin });
+    const diffBadgeHtml = diff.customized
+        ? `<span class="ges-badge-custom" data-ges-pmt-caps-diff="${esc(prefix)}">${esc(tr('capsDiffBadge', { added: diff.added.length, removed: diff.removed.length }))}</span>`
+        : `<span class="ges-badge-system" data-ges-pmt-caps-diff="${esc(prefix)}">${esc(tr('permissionsRoleDefault'))}</span>`;
+    const addedChips = diff.added.map(id => `<span class="ges-pmt-pill ges-pmt-pill-ok">+${esc(id)}</span>`).join('');
+    const removedChips = diff.removed.map(id => `<span class="ges-pmt-pill ges-pmt-pill-danger">-${esc(id)}</span>`).join('');
+    const gridHtml = groups.length === 0
+        ? `<div class="ges-pmt-placeholder">${esc(tr('permissionsNoItems'))}</div>`
+        : `<div class="ges-perm-grid">${groups.map(({ label, items }) => `
+            <fieldset class="ges-perm-group">
+                <legend class="ges-perm-group-title">${esc(label)} (${esc(String(items.length))})</legend>
+                ${items.map((item) => {
+                    const checked = selected.has(item.id);
+                    const isAdded = addedSet.has(item.id);
+                    const isRemoved = removedSet.has(item.id);
+                    const lock = isCapLockedForActor(item);
+                    const itemCls = `ges-perm-item${isAdded ? ' is-added' : ''}${isRemoved ? ' is-removed' : ''}${lock.locked ? ' is-locked' : ''}`;
+                    const badgeText = isAdded
+                        ? `+${tr('permissionsAdded')}`
+                        : (isRemoved ? `-${tr('permissionsRemoved')}` : '');
+                    const titleAttr = lock.locked ? ` title="${esc(lock.reason)}"` : '';
+                    return `
+                        <label class="${itemCls}" data-ges-pmt-inline-cap-item="${esc(item.id)}" data-prefix="${esc(prefix)}"${titleAttr}>
+                            <input type="checkbox" data-ges-pmt-inline-cap-checkbox data-prefix="${esc(prefix)}" data-cap-id="${esc(item.id)}" ${checked ? 'checked' : ''} ${lock.locked ? 'disabled' : ''}>
+                            <span class="ges-pmt-perm-text">
+                                <span>
+                                    ${esc(item.label || item.id)}
+                                    ${item.admin_only ? `<span class="ges-pmt-admin-tag">${esc(tr('capAdminTag'))}</span>` : ''}
+                                    ${lock.locked ? `<i class="fa-solid fa-lock ges-pmt-lock-icon" aria-hidden="true"></i>` : ''}
+                                </span>
+                                <span class="ges-pmt-mono">${esc(item.id)}</span>
+                                <span class="ges-pmt-pill ges-pmt-pill-info" data-ges-pmt-inline-cap-badge="${esc(item.id)}"${badgeText ? '' : ' hidden'}>${esc(badgeText)}</span>
+                            </span>
+                        </label>
+                    `;
+                }).join('')}
+            </fieldset>
+        `).join('')}</div>`;
+    return `
+        <details id="ges-pmt-${esc(prefix)}-caps-panel" class="ges-advanced-fieldset" open>
+            <summary>
+                <span>${esc(tr('inlineCapsHeading'))}</span>
+                <span class="ges-pmt-count-badge" data-ges-pmt-caps-count="${esc(prefix)}">${esc(String(selected.size))}</span>
+                ${diffBadgeHtml}
+            </summary>
+            <div class="ges-advanced-body">
+                <div class="ges-pmt-caps-head">
+                    <span class="ges-pmt-hint">${esc(tr('inlineCapsHint'))}</span>
+                    <button type="button" class="ges-pmt-btn ges-pmt-btn-sm" data-ges-pmt-modal-action="${esc(prefix)}-reset-caps">
+                        <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> ${esc(tr('capsResetToDefault'))}
+                    </button>
+                </div>
+                ${!isAdmin ? `<div class="ges-pmt-alert-info"><i class="fa-solid fa-lock" aria-hidden="true"></i> ${esc(tr('inlineCapsPmLockNotice'))}</div>` : ''}
+                <div class="ges-pmt-chip-row" data-ges-pmt-caps-diff-chips="${esc(prefix)}"${diff.customized ? '' : ' hidden'}>
+                    ${addedChips}${removedChips}
+                </div>
+                <div class="ges-pmt-caps-scroll">${gridHtml}</div>
+            </div>
+        </details>
+    `;
+}
+
+function syncInlineCapsDom(dlg, prefix, m) {
+    if (!dlg || !m) return;
+    const defaults = pmUniqueStrings(m.capsDefault || []);
+    const selected = m.capsSelected instanceof Set ? m.capsSelected : new Set(m.capsSelected || []);
+    const diff = pmComputeCapsDiff(defaults, selected);
+    const addedSet = new Set(diff.added);
+    const removedSet = new Set(diff.removed);
+
+    dlg.querySelectorAll(`[data-ges-pmt-inline-cap-checkbox][data-prefix="${prefix}"]`).forEach((cb) => {
+        const capId = String(cb.getAttribute('data-cap-id') || '').trim();
+        cb.checked = selected.has(capId);
+    });
+    dlg.querySelectorAll(`[data-ges-pmt-inline-cap-item][data-prefix="${prefix}"]`).forEach((label) => {
+        const capId = String(label.getAttribute('data-ges-pmt-inline-cap-item') || '').trim();
+        const isAdded = addedSet.has(capId);
+        const isRemoved = removedSet.has(capId);
+        label.classList.toggle('is-added', isAdded);
+        label.classList.toggle('is-removed', isRemoved);
+        const badge = label.querySelector('[data-ges-pmt-inline-cap-badge]');
+        if (badge) {
+            const text = isAdded ? `+${tr('permissionsAdded')}` : (isRemoved ? `-${tr('permissionsRemoved')}` : '');
+            badge.textContent = text;
+            if (text) badge.removeAttribute('hidden');
+            else badge.setAttribute('hidden', '');
+        }
+    });
+    const countEl = dlg.querySelector(`[data-ges-pmt-caps-count="${prefix}"]`);
+    if (countEl) countEl.textContent = String(selected.size);
+    const diffEl = dlg.querySelector(`[data-ges-pmt-caps-diff="${prefix}"]`);
+    if (diffEl) {
+        diffEl.className = diff.customized ? 'ges-badge-custom' : 'ges-badge-system';
+        diffEl.textContent = diff.customized
+            ? tr('capsDiffBadge', { added: diff.added.length, removed: diff.removed.length })
+            : tr('permissionsRoleDefault');
+    }
+    const chipsEl = dlg.querySelector(`[data-ges-pmt-caps-diff-chips="${prefix}"]`);
+    if (chipsEl) {
+        const addedChips = diff.added.map(id => `<span class="ges-pmt-pill ges-pmt-pill-ok">+${esc(id)}</span>`).join('');
+        const removedChips = diff.removed.map(id => `<span class="ges-pmt-pill ges-pmt-pill-danger">-${esc(id)}</span>`).join('');
+        chipsEl.innerHTML = addedChips + removedChips;
+        if (diff.customized) chipsEl.removeAttribute('hidden');
+        else chipsEl.setAttribute('hidden', '');
+    }
 }
 
 function syncCreateMcpDom(dlg, m) {
@@ -3242,8 +3761,6 @@ function renderCreateModalHtml(m) {
     const selectedPreset = m.preset || state.selectedPreset || 'developer';
     const defaultProjects = m.allowedProjects ?? defaultProjectValue();
     const policy = state.projectPolicy;
-    const presetObj = (state.presets || []).find(p => String(p?.role_preset || '').trim().toLowerCase() === String(selectedPreset).toLowerCase());
-    const presetDesc = presetObj ? presetDescription(presetObj) : (PRESET_META[String(selectedPreset).toLowerCase()]?.[activeLocale() === 'vi' ? 'descVi' : 'descEn'] || '');
     const ph = (key) => {
         if (!policy) return '';
         const val = policy[key];
@@ -3310,8 +3827,7 @@ function renderCreateModalHtml(m) {
                             ${renderPresetSelectOptions(selectedPreset)}
                         </select>
                         <div class="ges-pmt-preset-preview" data-ges-pmt-create-preset-preview>
-                            ${presetObj ? pmPresetMcpBadgeHtml(presetObj) : ''}
-                            ${presetDesc ? `<span>${esc(presetDesc)}</span>` : ''}
+                            ${buildPresetPreviewInnerHtml(selectedPreset)}
                         </div>
                     </div>
                     <div class="ges-pmt-field" style="grid-column:1 / -1;">
@@ -3333,6 +3849,7 @@ function renderCreateModalHtml(m) {
                         </label>
                     </div>
                 </div>
+                ${renderInlineCapsPanelHtml('create', m)}
                 <details id="ges-pmt-create-advanced" class="ges-advanced-fieldset"${!defaultProjects ? ' open' : ''}>
                     <summary>${esc(tr('advancedSectionSummary'))}</summary>
                     <div class="ges-advanced-body">
@@ -3431,6 +3948,7 @@ function renderCreateModalHtml(m) {
 function renderEditModalHtml(m) {
     const u = m.user || {};
     const lp = u.llm_policy || {};
+    const selectedPreset = m.preset || u.role_preset || '';
     const projectsText = Array.isArray(u.allowed_projects) ? u.allowed_projects.join(', ') : String(u.allowed_projects || '');
     const modelsText = Array.isArray(lp.allowed_models) ? lp.allowed_models.join(', ') : '';
     const valAttr = (v) => (v === null || v === undefined ? '' : String(v));
@@ -3454,11 +3972,14 @@ function renderEditModalHtml(m) {
                         <label for="ges-pmt-edit-email">${esc(tr('email'))}</label>
                         <input id="ges-pmt-edit-email" class="ges-pmt-input" type="email" value="${esc(u.email || '')}" />
                     </div>
-                    <div class="ges-pmt-field">
+                    <div class="ges-pmt-field" style="grid-column:1 / -1;">
                         <label for="ges-pmt-edit-preset">${esc(tr('rolePreset'))}</label>
                         <select id="ges-pmt-edit-preset" class="ges-pmt-select">
-                            ${renderPresetSelectOptions(u.role_preset || '')}
+                            ${renderPresetSelectOptions(selectedPreset)}
                         </select>
+                        <div class="ges-pmt-preset-preview" data-ges-pmt-edit-preset-preview>
+                            ${buildPresetPreviewInnerHtml(selectedPreset)}
+                        </div>
                     </div>
                     <div class="ges-pmt-field" style="grid-column:1 / -1;">
                         <label for="ges-pmt-edit-projects">${esc(tr('allowedProjects'))}</label>
@@ -3466,6 +3987,7 @@ function renderEditModalHtml(m) {
                         <span class="ges-pmt-hint">${esc(tr('allowedProjectsHint'))}</span>
                     </div>
                 </div>
+                ${renderInlineCapsPanelHtml('edit', m)}
                 <h4 class="ges-pmt-section-title">${esc(tr('quotaLimits'))}</h4>
                 <div class="ges-pmt-form-grid">
                     <div class="ges-pmt-field">
@@ -3502,6 +4024,90 @@ function renderEditModalHtml(m) {
                     <button type="button" class="ges-pmt-btn" data-ges-pmt-modal-action="close">${esc(tr('cancel'))}</button>
                     <button type="submit" class="ges-pmt-btn ges-pmt-btn-primary">
                         <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> ${esc(tr('editSubmit'))}
+                    </button>
+                </div>
+            </form>
+        </div>
+    `;
+}
+
+function renderRoleFormModalHtml(m) {
+    const isEdit = m.type === 'role-edit';
+    const r = m.role || {};
+    const selCaps = m.capabilities instanceof Set ? m.capabilities : new Set(m.capabilities || []);
+    const catalog = pmBuildCatalogWithExtras(state.permissionCatalog, Array.from(selCaps));
+    const groups = pmGroupPermissions(catalog, { includeAdminOnly: true });
+    const baseRole = String(r.base_role || 'collaborator');
+    return `
+        <div class="ges-pmt-modal-inner">
+            <div class="ges-pmt-modal-head">
+                <h3 class="ges-pmt-modal-title">${esc(isEdit ? `${tr('roleModalEditTitle')} — ${r.role_id || ''}` : tr('roleModalCreateTitle'))}</h3>
+                <button type="button" class="ges-pmt-btn ges-pmt-btn-sm" data-ges-pmt-modal-action="close" aria-label="${esc(tr('close'))}">
+                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+            <div data-ges-pmt-modal-error></div>
+            <form id="ges-pmt-role-form" data-ges-pmt-modal-form="true" class="ges-pmt-modal-form" autocomplete="off">
+                <div class="ges-pmt-form-grid">
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-role-id">${esc(tr('roleIdLabel'))}</label>
+                        <input id="ges-pmt-role-id" class="ges-pmt-input" type="text" value="${esc(r.role_id || '')}" ${isEdit ? 'disabled' : 'required'} pattern="[a-z][a-z0-9_-]{1,31}" placeholder="security_lead" />
+                    </div>
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-role-display-name">${esc(tr('roleDisplayNameLabel'))}</label>
+                        <input id="ges-pmt-role-display-name" class="ges-pmt-input" type="text" value="${esc(r.display_name || '')}" required placeholder="Security Lead" />
+                    </div>
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-role-base">${esc(tr('roleBaseLabel'))}</label>
+                        <select id="ges-pmt-role-base" class="ges-pmt-select">
+                            <option value="reader" ${baseRole === 'reader' ? 'selected' : ''}>reader</option>
+                            <option value="collaborator" ${baseRole === 'collaborator' ? 'selected' : ''}>collaborator</option>
+                            <option value="admin" ${baseRole === 'admin' ? 'selected' : ''}>admin</option>
+                        </select>
+                    </div>
+                    <div class="ges-pmt-field">
+                        <label for="ges-pmt-role-default-route">${esc(tr('roleDefaultRouteLabel'))}</label>
+                        <input id="ges-pmt-role-default-route" class="ges-pmt-input" type="text" value="${esc(r.default_route || '/app/overview')}" />
+                    </div>
+                    <div class="ges-pmt-field" style="grid-column:1 / -1;">
+                        <label for="ges-pmt-role-description">${esc(tr('roleDescLabel'))}</label>
+                        <input id="ges-pmt-role-description" class="ges-pmt-input" type="text" value="${esc(r.description || '')}" />
+                    </div>
+                    <label class="ges-pmt-check-row" for="ges-pmt-role-pm-creatable">
+                        <input id="ges-pmt-role-pm-creatable" type="checkbox" ${r.creatable_by_pm ? 'checked' : ''} />
+                        <span>${esc(tr('roleCreatableByPmLabel'))}</span>
+                    </label>
+                    <label class="ges-pmt-check-row" for="ges-pmt-role-llm-enabled">
+                        <input id="ges-pmt-role-llm-enabled" type="checkbox" ${r.llm_enabled !== false ? 'checked' : ''} />
+                        <span>${esc(tr('roleLlmEnabledLabel'))}</span>
+                    </label>
+                </div>
+                <div class="ges-pmt-caps-head">
+                    <h4 class="ges-pmt-section-title">${esc(tr('capabilities'))}</h4>
+                    <span class="ges-pmt-count-badge" data-ges-pmt-role-caps-count>${esc(String(selCaps.size))}</span>
+                </div>
+                <div class="ges-pmt-caps-scroll">
+                    <div class="ges-perm-grid">
+                        ${groups.map(({ label, items }) => `
+                            <fieldset class="ges-perm-group">
+                                <legend class="ges-perm-group-title">${esc(label)} (${esc(String(items.length))})</legend>
+                                ${items.map(item => `
+                                    <label class="ges-perm-item">
+                                        <input type="checkbox" data-ges-pmt-role-cap-checkbox data-cap-id="${esc(item.id)}" ${selCaps.has(item.id) ? 'checked' : ''}>
+                                        <span class="ges-pmt-perm-text">
+                                            <span>${esc(item.label || item.id)} ${item.admin_only ? `<span class="ges-pmt-admin-tag">${esc(tr('capAdminTag'))}</span>` : ''}</span>
+                                            <span class="ges-pmt-mono">${esc(item.id)}</span>
+                                        </span>
+                                    </label>
+                                `).join('')}
+                            </fieldset>
+                        `).join('')}
+                    </div>
+                </div>
+                <div class="ges-pmt-form-actions">
+                    <button type="button" class="ges-pmt-btn" data-ges-pmt-modal-action="close">${esc(tr('cancel'))}</button>
+                    <button type="submit" class="ges-pmt-btn ges-pmt-btn-primary">
+                        <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> ${esc(tr('save'))}
                     </button>
                 </div>
             </form>
@@ -3697,9 +4303,7 @@ function renderSecretModalHtml(m) {
 }
 
 function pmRolePresetCapabilities(rolePreset) {
-    const key = String(rolePreset || '').trim().toLowerCase();
-    if (!key) return [];
-    const match = (state.presets || []).find(p => String(p?.role_preset || '').trim().toLowerCase() === key);
+    const match = findRoleSpec(rolePreset);
     return match ? pmStringList(match.capabilities) : [];
 }
 
@@ -3778,9 +4382,7 @@ function pmNormalizeUserPermissionsPayload(data, username, fallbackRolePreset) {
         customized = customizedFlag === null ? computedCustomized : customizedFlag;
     }
 
-    const presetMatch = (state.presets || []).find(p => (
-        String(p?.role_preset || '').trim().toLowerCase() === rolePreset.toLowerCase()
-    ));
+    const presetMatch = findRoleSpec(rolePreset);
     const mcpDefaultRaw = pickList(['default_mcp_tools', 'role_default_mcp_tools', 'mcp_role_default']);
     const mcpEffectiveRaw = pickList(['effective_mcp_tools', 'mcp_tools', 'allowed_mcp_tools']);
     const allowedToolsRaw = String(src.allowed_tools ?? '').trim();
@@ -3851,28 +4453,31 @@ function renderPermissionsModalHtml(m) {
             ...(m.effective || []),
             ...Array.from(selected)
         ]);
-        const groups = pmGroupPermissions(catalog);
+        const groups = pmGroupPermissions(catalog, { includeAdminOnly: isAdminAccount() });
         const permGrid = groups.length === 0
             ? `<div class="ges-pmt-placeholder">${esc(tr('permissionsNoItems'))}</div>`
-            : `<div class="ges-perm-grid">${groups.map(({ group, items }) => `
-                <div class="ges-perm-group">
-                    <div class="ges-pmt-preset-head">
-                        <h4 class="ges-pmt-section-title">${esc(group)}</h4>
-                        <span class="ges-pmt-count-badge">${esc(String(items.length))}</span>
-                    </div>
+            : `<div class="ges-perm-grid">${groups.map(({ label, items }) => `
+                <fieldset class="ges-perm-group">
+                    <legend class="ges-perm-group-title">${esc(label)} (${esc(String(items.length))})</legend>
                     ${items.map((item) => {
                         const checked = selected.has(item.id);
                         const isAdded = addedSet.has(item.id);
                         const isRemoved = removedSet.has(item.id);
-                        const itemCls = `ges-perm-item${isAdded ? ' is-added' : ''}${isRemoved ? ' is-removed' : ''}`;
+                        const lock = isCapLockedForActor(item);
+                        const itemCls = `ges-perm-item${isAdded ? ' is-added' : ''}${isRemoved ? ' is-removed' : ''}${lock.locked ? ' is-locked' : ''}`;
                         const badgeText = isAdded
                             ? `+${tr('permissionsAdded')}`
                             : (isRemoved ? `-${tr('permissionsRemoved')}` : '');
+                        const titleAttr = lock.locked ? ` title="${esc(lock.reason)}"` : '';
                         return `
-                            <label class="${itemCls}" data-ges-pmt-perm-item="${esc(item.id)}">
-                                <input type="checkbox" data-ges-pmt-perm-checkbox data-cap-id="${esc(item.id)}" ${checked ? 'checked' : ''}>
+                            <label class="${itemCls}" data-ges-pmt-perm-item="${esc(item.id)}"${titleAttr}>
+                                <input type="checkbox" data-ges-pmt-perm-checkbox data-cap-id="${esc(item.id)}" ${checked ? 'checked' : ''} ${lock.locked ? 'disabled' : ''}>
                                 <span class="ges-pmt-perm-text">
-                                    <span>${esc(item.label || item.id)}</span>
+                                    <span>
+                                        ${esc(item.label || item.id)}
+                                        ${item.admin_only ? `<span class="ges-pmt-admin-tag">${esc(tr('capAdminTag'))}</span>` : ''}
+                                        ${lock.locked ? `<i class="fa-solid fa-lock ges-pmt-lock-icon" aria-hidden="true"></i>` : ''}
+                                    </span>
                                     <span class="ges-pmt-mono">${esc(item.id)}</span>
                                     ${item.description ? `<span class="ges-pmt-hint">${esc(item.description)}</span>` : ''}
                                     <span class="ges-pmt-pill ges-pmt-pill-info" data-ges-pmt-perm-badge="${esc(item.id)}"${badgeText ? '' : ' hidden'}>${esc(badgeText)}</span>
@@ -3880,7 +4485,7 @@ function renderPermissionsModalHtml(m) {
                             </label>
                         `;
                     }).join('')}
-                </div>
+                </fieldset>
             `).join('')}</div>`;
         const addedChips = (m.added || []).map(id => `<span class="ges-pmt-pill ges-pmt-pill-ok">+${esc(String(id))}</span>`).join('');
         const removedChips = (m.removed || []).map(id => `<span class="ges-pmt-pill ges-pmt-pill-danger">-${esc(String(id))}</span>`).join('');
@@ -4018,12 +4623,14 @@ function renderModalInnerHtml(m) {
     if (m.type === 'offboard-result') return renderOffboardResultModalHtml(m);
     if (m.type === 'secret') return renderSecretModalHtml(m);
     if (m.type === 'permissions') return renderPermissionsModalHtml(m);
+    if (m.type === 'role-create' || m.type === 'role-edit') return renderRoleFormModalHtml(m);
     return '';
 }
 
 function openCreateModal(preset = state.selectedPreset) {
     state.selectedPreset = String(preset || 'developer');
     const scope = resolvePresetMcpScope(state.selectedPreset);
+    const capsDefault = pmRolePresetCapabilities(state.selectedPreset);
     state.modal = {
         type: 'create',
         preset: state.selectedPreset,
@@ -4033,7 +4640,11 @@ function openCreateModal(preset = state.selectedPreset) {
         mcpSelected: new Set(
             scope.mode === 'all' ? pmVisibleMcpCatalog().map(i => i.id) : scope.selected
         ),
-        mcpDirty: false
+        mcpDirty: false,
+        capsDefault,
+        capsSelected: new Set(capsDefault),
+        capsDirty: false,
+        capsReset: false
     };
     renderModal();
 }
@@ -4044,7 +4655,57 @@ function openEditModal(username) {
         PBWorkbench.showToast(tr('errorGeneric'), 'error');
         return;
     }
-    state.modal = { type: 'edit', username: user.username, user };
+    const rolePreset = String(user.role_preset || '').trim().toLowerCase();
+    const capsDefault = pmRolePresetCapabilities(rolePreset);
+    const initialEffective = Array.isArray(user.effective_capabilities) && user.effective_capabilities.length > 0
+        ? pmUniqueStrings(user.effective_capabilities)
+        : capsDefault;
+    state.modal = {
+        type: 'edit',
+        username: user.username,
+        user,
+        preset: rolePreset,
+        capsDefault,
+        capsSelected: new Set(initialEffective),
+        capsDirty: false,
+        capsReset: false
+    };
+    renderModal();
+}
+
+function openRoleCreateModal() {
+    if (!isAdminAccount()) return;
+    state.modal = {
+        type: 'role-create',
+        role: {
+            role_id: '',
+            display_name: '',
+            description: '',
+            base_role: 'collaborator',
+            default_route: '/app/overview',
+            creatable_by_pm: false,
+            llm_enabled: true
+        },
+        capabilities: new Set(['doc:read_approved', 'copilot:ask'])
+    };
+    renderModal();
+}
+
+function openRoleEditModal(roleId) {
+    if (!isAdminAccount()) return;
+    const role = (state.presets || []).find(p => (
+        String(p?.role_preset || p?.role_id || '').trim().toLowerCase() === String(roleId || '').trim().toLowerCase()
+    ));
+    if (!role) {
+        PBWorkbench.showToast(tr('errorGeneric'), 'error');
+        return;
+    }
+    state.modal = {
+        type: 'role-edit',
+        roleId: String(role.role_id || role.role_preset),
+        role: { ...role },
+        capabilities: new Set(pmStringList(role.capabilities))
+    };
     renderModal();
 }
 
@@ -4256,6 +4917,90 @@ async function handleModalSubmit() {
         await submitOffboard();
     } else if (m.type === 'permissions') {
         await submitPermissions();
+    } else if (m.type === 'role-create' || m.type === 'role-edit') {
+        await submitRoleForm();
+    }
+}
+
+async function submitRoleForm() {
+    const m = state.modal;
+    if (!m || !isAdminAccount()) return;
+    const isEdit = m.type === 'role-edit';
+    const roleId = isEdit
+        ? String(m.roleId || '').trim().toLowerCase()
+        : USERNAME_FROM_DOM('ges-pmt-role-id').toLowerCase();
+    const displayName = USERNAME_FROM_DOM('ges-pmt-role-display-name');
+    const description = USERNAME_FROM_DOM('ges-pmt-role-description');
+    const baseRoleEl = document.getElementById('ges-pmt-role-base');
+    const defaultRoute = USERNAME_FROM_DOM('ges-pmt-role-default-route') || '/app/overview';
+    const pmCreatable = Boolean(document.getElementById('ges-pmt-role-pm-creatable')?.checked);
+    const llmEnabled = Boolean(document.getElementById('ges-pmt-role-llm-enabled')?.checked);
+    const capabilities = pmUniqueStrings(Array.from(m.capabilities || []));
+
+    if (!isEdit && !/^[a-z][a-z0-9_-]{1,31}$/.test(roleId)) {
+        setModalError(tr('roleIdRequired'));
+        return;
+    }
+    if (!displayName) {
+        setModalError(tr('roleDisplayNameRequired'));
+        return;
+    }
+    const payload = {
+        display_name: displayName,
+        description,
+        base_role: baseRoleEl ? String(baseRoleEl.value || 'collaborator') : 'collaborator',
+        default_route: defaultRoute,
+        creatable_by_pm: pmCreatable,
+        llm_enabled: llmEnabled,
+        capabilities
+    };
+    if (!isEdit) payload.role_id = roleId;
+    try {
+        await PBWorkbench.apiJson(
+            isEdit ? `/admin/gateway/roles/${encodeURIComponent(roleId)}` : '/admin/gateway/roles',
+            {
+                method: isEdit ? 'PATCH' : 'POST',
+                headers: JSON_HEADERS,
+                body: JSON.stringify(payload)
+            }
+        );
+        PBWorkbench.showToast(tr('roleSaved'), 'success', 3000);
+        await Promise.allSettled([loadPresets(), loadUsers()]);
+        closeModal();
+    } catch (err) {
+        const msg = err?.status === 403 ? formatForbiddenMessage(err) : (err?.message || tr('errorGeneric'));
+        setModalError(msg);
+        PBWorkbench.showToast(msg, err?.status === 403 ? 'warning' : 'error');
+    }
+}
+
+async function deleteRolePreset(roleId) {
+    if (!isAdminAccount()) return;
+    const cleanId = String(roleId || '').trim().toLowerCase();
+    if (!cleanId) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm(tr('roleDeleteConfirm', { id: cleanId }))) return;
+    }
+    try {
+        await PBWorkbench.apiJson(`/admin/gateway/roles/${encodeURIComponent(cleanId)}`, { method: 'DELETE' });
+        PBWorkbench.showToast(tr('roleDeleted'), 'success', 3000);
+        await Promise.allSettled([loadPresets(), loadUsers()]);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || tr('errorGeneric'), 'error');
+    }
+}
+
+async function resetDefaultRolePresets() {
+    if (!isAdminAccount()) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm(tr('roleResetConfirm'))) return;
+    }
+    try {
+        await PBWorkbench.apiJson('/admin/gateway/roles/reset-defaults', { method: 'POST' });
+        PBWorkbench.showToast(tr('roleResetDone'), 'success', 3000);
+        await Promise.allSettled([loadPresets(), loadUsers()]);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || tr('errorGeneric'), 'error');
     }
 }
 
@@ -4308,6 +5053,10 @@ async function submitCreateUser() {
     if (m && m.type === 'create' && m.mcpDirty) {
         const mcpSelected = m.mcpSelected instanceof Set ? Array.from(m.mcpSelected) : [];
         payload.mcp_tools = pmMcpPayloadList(m.mcpMode, mcpSelected);
+    }
+    if (m && m.type === 'create' && m.capsDirty) {
+        const capsSelected = m.capsSelected instanceof Set ? Array.from(m.capsSelected) : [];
+        payload.custom_capabilities = pmUniqueStrings(capsSelected);
     }
     if (!readQuotaPayload(payload, 'ges-pmt-create')) {
         const adv = document.getElementById('ges-pmt-create-advanced');
@@ -4384,6 +5133,12 @@ async function submitEditUser() {
         role_preset: rolePreset,
         allowed_projects: projects
     };
+    if (m.capsReset) {
+        payload.reset_capabilities_to_role = true;
+    } else if (m.capsDirty) {
+        const capsSelected = m.capsSelected instanceof Set ? Array.from(m.capsSelected) : [];
+        payload.custom_capabilities = pmUniqueStrings(capsSelected);
+    }
     if (!readQuotaPayload(payload, 'ges-pmt-edit')) {
         setModalError(tr('validationNumber'));
         return;
@@ -5109,6 +5864,14 @@ function bindEvents(container) {
             await loadUsers();
         } else if (action === 'cancel-live-call') {
             await cancelLiveCall(btn.getAttribute('data-request-id') || '');
+        } else if (action === 'create-role') {
+            openRoleCreateModal();
+        } else if (action === 'edit-role') {
+            openRoleEditModal(btn.getAttribute('data-role-id') || '');
+        } else if (action === 'delete-role') {
+            await deleteRolePreset(btn.getAttribute('data-role-id') || '');
+        } else if (action === 'reset-roles') {
+            await resetDefaultRolePresets();
         }
     });
 }
@@ -5162,6 +5925,7 @@ async function onActivate(payload = {}) {
         state.filters.projectId = validCtxProject;
         state.usageProjectId = validCtxProject;
         state.presets = [];
+        state.legacyRoles = [];
         state.projectPolicy = null;
         state.users = [];
         state.usage = null;
@@ -5249,6 +6013,7 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.filters.projectId = validCtxProject;
     state.usageProjectId = validCtxProject;
     state.presets = [];
+    state.legacyRoles = [];
     state.projectPolicy = null;
     state.users = [];
     state.usage = null;
@@ -5297,6 +6062,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         state.forbiddenDetail = '';
         state.unlocking = false;
         state.presets = [];
+        state.legacyRoles = [];
         state.users = [];
         contextDirty = true;
         if (hostContainer && hostContainer.classList.contains('active')) {

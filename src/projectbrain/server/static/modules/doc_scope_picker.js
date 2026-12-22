@@ -11,17 +11,81 @@
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
+import {
+    DEFAULT_TAXONOMY,
+    buildRoleSelectOptionsHtml,
+    resolveDocGroupFromTaxonomy
+} from './doc_server_picker.js';
 
 const STYLE_ID = 'docScopePickerStyles';
 const DIALOG_ID = 'docScopePickerDialog';
 const SLOT_ID = 'docScopePickerSlot';
 
-const DOC_ROLES = [
-    '', 'general', 'prd', 'srs', 'brd', 'adr', 'architecture',
-    'api_contract', 'spec', 'test_plan', 'release_notes', 'runbook'
-];
-
 const esc = (val) => PBWorkbench.escapeHTML(val);
+
+function getPickerLocale() {
+    const i18nLoc = (typeof window !== 'undefined' && window.PB_I18N && typeof window.PB_I18N.getLocale === 'function')
+        ? window.PB_I18N.getLocale()
+        : '';
+    let stored = '';
+    try {
+        stored = typeof localStorage !== 'undefined' ? (localStorage.getItem('pb_locale') || '') : '';
+    } catch (_) {
+        stored = '';
+    }
+    const raw = i18nLoc || stored || 'vi';
+    return String(raw || 'vi').toLowerCase().startsWith('en') ? 'en' : 'vi';
+}
+
+function getTaxonomyGroups(tax = null) {
+    const src = (tax && Array.isArray(tax.groups) && tax.groups.length > 0) ? tax : DEFAULT_TAXONOMY;
+    return [...src.groups].sort((a, b) => Number(a.sort_order ?? 99) - Number(b.sort_order ?? 99));
+}
+
+function getTaxonomyTypes(tax = null) {
+    const src = (tax && Array.isArray(tax.types) && tax.types.length > 0) ? tax : DEFAULT_TAXONOMY;
+    return src.types;
+}
+
+function getGroupMeta(groupId, tax = null) {
+    const id = String(groupId || '').trim();
+    return getTaxonomyGroups(tax).find(g => g.id === id) || null;
+}
+
+function formatGroupChipLabel(group) {
+    const isEn = getPickerLocale() === 'en';
+    const num = String(group.id || '').match(/^(\d{2})-/)?.[1] || '';
+    const label = isEn ? (group.label_en || group.id) : (group.label_vi || group.label_en || group.id);
+    return num ? `${num}. ${label}` : label;
+}
+
+function formatGroupShortBadge(groupId, tax = null) {
+    const meta = getGroupMeta(groupId, tax);
+    if (!meta) return groupId || '11-general';
+    const isEn = getPickerLocale() === 'en';
+    return isEn ? (meta.label_en || meta.id) : (meta.label_vi || meta.label_en || meta.id);
+}
+
+function buildFilteredRoleOptionsHtml(selectedRole, tax, selectedGroups) {
+    const groups = getTaxonomyGroups(tax);
+    const types = getTaxonomyTypes(tax);
+    const aliases = (tax && tax.aliases && typeof tax.aliases === 'object') ? tax.aliases : DEFAULT_TAXONOMY.aliases;
+    const isEn = getPickerLocale() === 'en';
+    const activeGroupSet = selectedGroups instanceof Set ? selectedGroups : new Set();
+    const scopedTax = activeGroupSet.size > 0
+        ? {
+            groups: groups.filter(g => activeGroupSet.has(g.id)),
+            types: types.filter(t => activeGroupSet.has(t.group_id)),
+            aliases
+        }
+        : { groups, types, aliases };
+    return buildRoleSelectOptionsHtml(selectedRole, scopedTax, {
+        includeBlank: true,
+        blankLabel: isEn
+            ? (activeGroupSet.size > 0 ? 'All roles in selected groups' : 'All roles')
+            : (activeGroupSet.size > 0 ? 'Tất cả loại trong nhóm đã chọn' : 'Tất cả loại tài liệu')
+    });
+}
 
 function formatVersionTag(v) {
     const raw = String(v ?? '').trim();
@@ -36,13 +100,18 @@ let lastHydratedKey = '';
 let activeTab = 'discover'; // 'discover' | 'sets' | 'acl'
 
 const state = {
+    taxonomy: DEFAULT_TAXONOMY,
+    taxonomyLoaded: false,
+    knownFolders: [],
     query: '',
+    docGroups: new Set(),
     docRole: '',
     folderPrefix: '',
     discoverLoading: false,
     discoverError: '',
     discoverSearchedCount: null,
     discoverTotalCount: null,
+    filteredAccessibleCount: null,
     discoverMatches: [],
     draftSelectedKeys: new Set(),
     workingSets: [],
@@ -54,6 +123,48 @@ const state = {
     enforceDocAcl: false,
     policySaving: false
 };
+
+async function ensureTaxonomyLoaded() {
+    if (state.taxonomyLoaded) return state.taxonomy;
+    try {
+        const data = await PBWorkbench.apiJson('/sources/taxonomy');
+        if (data && Array.isArray(data.groups) && data.groups.length > 0) {
+            state.taxonomy = data;
+            state.taxonomyLoaded = true;
+            return state.taxonomy;
+        }
+    } catch (_) {
+        // Fallback silently to DEFAULT_TAXONOMY
+    }
+    state.taxonomy = DEFAULT_TAXONOMY;
+    return state.taxonomy;
+}
+
+async function loadKnownFolders() {
+    try {
+        const ctx = PBWorkbench.getContext();
+        const params = new URLSearchParams({
+            project_id: ctx.projectId || 'default',
+            branch: ctx.branch && ctx.branch !== '%' ? ctx.branch : 'main',
+            include_shared: 'true'
+        });
+        const data = await PBWorkbench.apiJson(`/sources/folders?${params.toString()}`);
+        state.knownFolders = Array.isArray(data?.folders) ? data.folders : [];
+    } catch (_) {
+        state.knownFolders = [];
+    }
+}
+
+function getScopedFilterSummary() {
+    const parts = [];
+    const groupsArr = Array.from(state.docGroups);
+    if (groupsArr.length > 0) {
+        parts.push(groupsArr.join(' + '));
+    }
+    if (state.docRole) parts.push(`role:${state.docRole}`);
+    if (state.folderPrefix.trim()) parts.push(`folder:${state.folderPrefix.trim()}`);
+    return parts.join(' · ');
+}
 
 function isAclManager(accountInput = null) {
     const account = accountInput ?? PBWorkbench.getAccount();
@@ -161,6 +272,47 @@ function injectStyles() {
             .doc-scope-filter-grid { grid-template-columns: 1fr; }
         }
         .doc-scope-filter-grid label { display: block; font-size: 0.74rem; font-weight: 600; color: var(--text-muted); margin-bottom: 0.2rem; }
+        .doc-scope-group-chips-row {
+            display: flex; align-items: center; gap: 0.32rem; flex-wrap: wrap;
+            flex-shrink: 0;
+        }
+        .doc-scope-group-chips-label {
+            font-size: 0.72rem; font-weight: 600; color: var(--text-muted);
+            margin-right: 0.15rem; white-space: nowrap;
+        }
+        .doc-scope-group-chip {
+            display: inline-flex; align-items: center; gap: 0.25rem;
+            padding: 0.18rem 0.52rem; border-radius: 999px;
+            border: 1px solid var(--border-subtle); background: var(--bg-elevated);
+            color: var(--text-muted); font: inherit; font-size: 0.72rem; font-weight: 600;
+            cursor: pointer; transition: border-color var(--transition), background var(--transition), color var(--transition);
+        }
+        .doc-scope-group-chip:hover { border-color: var(--brand); color: var(--text-primary); }
+        .doc-scope-group-chip.is-active {
+            border-color: var(--brand); background: var(--brand-tint); color: var(--brand);
+        }
+        .doc-scope-group-chip.is-clear {
+            border-style: dashed; color: var(--danger);
+        }
+        .doc-scope-group-badge {
+            display: inline-flex; align-items: center; gap: 0.22rem;
+            padding: 0.08rem 0.42rem; border-radius: 999px; font-size: 0.69rem; font-weight: 600;
+            background: var(--brand-tint); color: var(--brand); border: 1px solid var(--border-subtle);
+        }
+        .doc-scope-group-badge[data-doc-group="10-client-qa"] {
+            background: rgba(245, 158, 11, 0.14); color: #b45309; border-color: rgba(245, 158, 11, 0.35);
+        }
+        .doc-scope-group-badge[data-doc-group="05-testing-qa"] {
+            background: rgba(16, 185, 129, 0.14); color: #047857; border-color: rgba(16, 185, 129, 0.35);
+        }
+        .doc-scope-group-badge[data-doc-group="08-security-compliance"] {
+            background: rgba(239, 68, 68, 0.12); color: #b91c1c; border-color: rgba(239, 68, 68, 0.32);
+        }
+        @media (prefers-color-scheme: dark) {
+            .doc-scope-group-badge[data-doc-group="10-client-qa"] { color: #fbbf24; }
+            .doc-scope-group-badge[data-doc-group="05-testing-qa"] { color: #6ee7b7; }
+            .doc-scope-group-badge[data-doc-group="08-security-compliance"] { color: #fca5a5; }
+        }
         .doc-scope-filter-grid input, .doc-scope-filter-grid select,
         .doc-scope-acl-form input, .doc-scope-acl-form select,
         .doc-scope-save-row input {
@@ -355,6 +507,8 @@ async function hydrateScopeForContext({ force = false } = {}) {
         state.discoverMatches = [];
         state.discoverSearchedCount = null;
         state.discoverTotalCount = null;
+        state.filteredAccessibleCount = null;
+        state.knownFolders = [];
         state.workingSets = [];
         state.draftSelectedKeys.clear();
         PBWorkbench.setDocScope({
@@ -457,22 +611,45 @@ async function hydrateScopeForContext({ force = false } = {}) {
 
 async function runDiscoverSearch() {
     const ctx = PBWorkbench.getContext();
+    const projectId = ctx.projectId || 'default';
+    const branch = ctx.branch && ctx.branch !== '%' ? ctx.branch : 'main';
+    const groupsArr = Array.from(state.docGroups);
+    const folderPrefixVal = state.folderPrefix.trim() || null;
+    const hasCriteria = groupsArr.length > 0 || Boolean(state.docRole) || Boolean(folderPrefixVal);
+
     state.discoverLoading = true;
     state.discoverError = '';
     renderModalBody();
 
     try {
-        const res = await PBWorkbench.apiFetch('/dms/discover', {
+        const discoverReq = PBWorkbench.apiFetch('/dms/discover', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                project_id: ctx.projectId || 'default',
+                project_id: projectId,
+                branch,
                 query: state.query.trim(),
+                doc_group: groupsArr.length === 1 ? groupsArr[0] : null,
+                doc_groups: groupsArr.length > 0 ? groupsArr : null,
                 doc_role: state.docRole || null,
-                folder_prefix: state.folderPrefix.trim() || null,
+                folder_prefix: folderPrefixVal,
                 limit: 30
             })
         });
+
+        let accessPromise = null;
+        if (hasCriteria) {
+            const accessParams = new URLSearchParams({ project_id: projectId, branch });
+            groupsArr.forEach(g => accessParams.append('doc_groups', g));
+            if (state.docRole) accessParams.set('doc_role', state.docRole);
+            if (folderPrefixVal) accessParams.set('folder_prefix', folderPrefixVal);
+            accessPromise = PBWorkbench.apiFetch(`/dms/my-accessible-docs?${accessParams.toString()}`, { silentAuth: true });
+        }
+
+        const [res, accessRes] = await Promise.all([
+            discoverReq,
+            accessPromise ? accessPromise.catch(() => null) : Promise.resolve(null)
+        ]);
         if (!res.ok) {
             throw new Error(await PBWorkbench.extractApiError(res, `Discovery failed (${res.status})`));
         }
@@ -481,6 +658,18 @@ async function runDiscoverSearch() {
             ? data.matches
             : (Array.isArray(data?.results) ? data.results : (Array.isArray(data?.documents) ? data.documents : (Array.isArray(data?.items) ? data.items : [])));
         state.discoverMatches = rawMatches;
+
+        if (accessRes && accessRes.ok) {
+            try {
+                const accessData = await accessRes.json();
+                const filteredCnt = accessData?.filtered_docs_count ?? (Array.isArray(accessData?.documents) ? accessData.documents.length : null);
+                state.filteredAccessibleCount = filteredCnt !== null && filteredCnt !== undefined ? Number(filteredCnt) || 0 : null;
+            } catch (_) {
+                state.filteredAccessibleCount = null;
+            }
+        } else {
+            state.filteredAccessibleCount = null;
+        }
 
         const searched = data?.searched_docs_count ?? data?.authorized_docs_count ?? data?.authorized_count ?? ctx.authorizedDocsCount;
         const total = data?.total_project_docs ?? data?.total_docs ?? ctx.totalProjectDocs ?? searched;
@@ -496,6 +685,7 @@ async function runDiscoverSearch() {
     } catch (err) {
         state.discoverError = err?.message || 'Could not search documents.';
         state.discoverMatches = [];
+        state.filteredAccessibleCount = null;
     } finally {
         state.discoverLoading = false;
         renderModalBody();
@@ -560,22 +750,42 @@ async function fetchAclData() {
 
 function renderDiscoverTabHtml() {
     const ctx = PBWorkbench.getContext();
+    const isEn = getPickerLocale() === 'en';
     const searchedCount = state.discoverSearchedCount ?? ctx.authorizedDocsCount ?? 0;
     const totalCount = state.discoverTotalCount ?? ctx.totalProjectDocs ?? searchedCount;
+    const hasFilter = state.docGroups.size > 0 || Boolean(state.docRole) || Boolean(state.folderPrefix.trim());
+    const filterSummary = getScopedFilterSummary();
 
-    const roleOptions = DOC_ROLES.map(r => {
-        const label = r ? r : 'All roles';
-        const sel = state.docRole === r ? ' selected' : '';
-        return `<option value="${esc(r)}"${sel}>${esc(label)}</option>`;
-    }).join('');
+    const groups = getTaxonomyGroups(state.taxonomy);
+    const groupChipsHtml = [
+        `<button type="button" class="doc-scope-group-chip${state.docGroups.size === 0 ? ' is-active' : ''}" data-ds-group="" aria-pressed="${state.docGroups.size === 0 ? 'true' : 'false'}">${esc(isEn ? 'All groups' : 'Tất cả nhóm')}</button>`,
+        ...groups.map((g) => {
+            const active = state.docGroups.has(g.id);
+            const title = `${g.id} · ${isEn ? g.label_en : g.label_vi}`;
+            return `<button type="button" class="doc-scope-group-chip${active ? ' is-active' : ''}" data-ds-group="${esc(g.id)}" aria-pressed="${active ? 'true' : 'false'}" title="${esc(title)}">${esc(formatGroupChipLabel(g))}</button>`;
+        }),
+        hasFilter
+            ? `<button type="button" class="doc-scope-group-chip is-clear" id="btnDsClearFilters">${esc(isEn ? 'Clear filters' : 'Xóa bộ lọc')}</button>`
+            : ''
+    ].join('');
+
+    const roleOptions = buildFilteredRoleOptionsHtml(state.docRole, state.taxonomy, state.docGroups);
+
+    const folderSuggestions = Array.from(new Set([
+        ...groups.map(g => g.folder_path || `/${g.id}`),
+        ...(state.knownFolders || []).map(f => String(f?.folder_path || '').trim()).filter(Boolean)
+    ])).filter(fp => fp && fp !== '/').sort();
+    const folderDatalistHtml = `<datalist id="dsKnownFoldersList">${folderSuggestions.map(fp => `<option value="${esc(fp)}"></option>`).join('')}</datalist>`;
 
     let matchesHtml = '';
     if (state.discoverLoading) {
-        matchesHtml = `<div class="placeholder-item"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang tìm tài liệu...</div>`;
+        matchesHtml = `<div class="placeholder-item"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(isEn ? 'Searching documents...' : 'Đang tìm tài liệu...')}</div>`;
     } else if (state.discoverError) {
         matchesHtml = `<div class="status-tag danger">${esc(state.discoverError)}</div>`;
     } else if (state.discoverMatches.length === 0) {
-        matchesHtml = `<div class="placeholder-item">Nhập từ khóa hoặc lọc theo role / folder rồi nhấn <strong>Tìm kiếm</strong> để lọc tập tài liệu phù hợp.</div>`;
+        matchesHtml = `<div class="placeholder-item">${isEn
+            ? 'Enter keywords or filter by doc_group / role / folder prefix, then click <strong>Search</strong>.'
+            : 'Nhập từ khóa hoặc chọn <strong>Nhóm tài liệu</strong> / role / folder rồi nhấn <strong>Tìm kiếm</strong> để lọc tập tài liệu phù hợp.'}</div>`;
     } else {
         matchesHtml = state.discoverMatches.map((item) => {
             const docKey = String(item.doc_key || '');
@@ -583,6 +793,8 @@ function renderDiscoverTabHtml() {
             const keyVersion = versionTag ? `${docKey}@${versionTag}` : docKey;
             const title = item.title || docKey || 'Untitled Document';
             const folderPath = item.folder_path || '/';
+            const docGroup = String(item.doc_group || resolveDocGroupFromTaxonomy(item.doc_role, state.taxonomy) || '11-general');
+            const groupBadgeLabel = formatGroupShortBadge(docGroup, state.taxonomy);
             const rawPct = item.relevance_pct ?? (typeof item.score === 'number' ? Math.round(item.score * 100) : (typeof item.relevance === 'number' ? Math.round(item.relevance * 100) : 0));
             const pct = Math.max(0, Math.min(100, Number(rawPct) || 0));
             const unitTitles = Array.isArray(item.matched_unit_titles) ? item.matched_unit_titles : [];
@@ -600,12 +812,13 @@ function renderDiscoverTabHtml() {
                                     <div class="doc-scope-rel-bar"><div class="doc-scope-rel-fill" style="width:${esc(pct)}%;"></div></div>
                                     <span class="mono-num" style="font-size:0.74rem;font-weight:600;">${esc(pct)}%</span>
                                 </div>
-                            ` : `<span class="status-tag muted" style="font-size:0.71rem;">Sẵn có</span>`}
+                            ` : `<span class="status-tag muted" style="font-size:0.71rem;">${esc(isEn ? 'Available' : 'Sẵn có')}</span>`}
                         </div>
                         <div class="doc-scope-match-meta">
                             <span class="status-tag info code-font">${esc(keyVersion)}</span>
-                            <span class="code-font"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(folderPath)}</span>
+                            <span class="doc-scope-group-badge" data-doc-group="${esc(docGroup)}" title="${esc(docGroup)}">${esc(groupBadgeLabel)}</span>
                             ${item.doc_role ? `<span class="status-tag muted">${esc(item.doc_role)}</span>` : ''}
+                            <span class="code-font"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(folderPath)}</span>
                         </div>
                         ${unitTitles.length > 0 ? `
                             <div class="doc-scope-unit-chips">
@@ -620,34 +833,46 @@ function renderDiscoverTabHtml() {
     }
 
     const selectedCount = state.draftSelectedKeys.size;
+    const matchCount = state.discoverMatches.length;
+    const filterCountNote = state.filteredAccessibleCount !== null && hasFilter
+        ? ` · ${esc(isEn ? 'Matching scope' : 'Khớp bộ lọc')}: <strong>${esc(state.filteredAccessibleCount)}</strong>`
+        : '';
+
     return `
+        <div class="doc-scope-group-chips-row" role="group" aria-label="${esc(isEn ? 'Filter by document group' : 'Lọc theo nhóm tài liệu (doc_group)')}">
+            <span class="doc-scope-group-chips-label">${esc(isEn ? 'Doc Groups:' : 'Nhóm tài liệu:')}</span>
+            ${groupChipsHtml}
+        </div>
+
         <form id="docScopeDiscoverForm" class="doc-scope-filter-grid">
             <div>
-                <label for="dsQueryInput">Từ khóa tìm kiếm</label>
-                <input type="text" id="dsQueryInput" value="${esc(state.query)}" placeholder="Tìm theo tên, yêu cầu, module...">
+                <label for="dsQueryInput">${esc(isEn ? 'Search Keywords' : 'Từ khóa tìm kiếm')}</label>
+                <input type="text" id="dsQueryInput" value="${esc(state.query)}" placeholder="${esc(isEn ? 'Search title, requirements, module...' : 'Tìm theo tên, yêu cầu, module...')}">
             </div>
             <div>
-                <label for="dsRoleSelect">Doc Role</label>
+                <label for="dsRoleSelect">${esc(isEn ? 'Doc Role' : 'Loại tài liệu (doc_role)')}</label>
                 <select id="dsRoleSelect">${roleOptions}</select>
             </div>
             <div>
-                <label for="dsFolderInput">Folder Prefix</label>
-                <input type="text" id="dsFolderInput" value="${esc(state.folderPrefix)}" placeholder="/specs/">
+                <label for="dsFolderInput">${esc(isEn ? 'Folder Prefix' : 'Thư mục (folder_prefix)')}</label>
+                <input type="text" id="dsFolderInput" list="dsKnownFoldersList" value="${esc(state.folderPrefix)}" placeholder="/05-testing-qa">
+                ${folderDatalistHtml}
             </div>
             <div>
                 <button type="submit" class="btn btn-primary btn-sm" id="btnDsDiscoverSubmit">
-                    <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Tìm kiếm
+                    <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> ${esc(isEn ? 'Search' : 'Tìm kiếm')}
                 </button>
             </div>
         </form>
 
         <div class="doc-scope-toolbar">
-            <span>Đang tìm trên <strong>${esc(searchedCount)} / ${esc(totalCount)}</strong> tài liệu bạn có quyền</span>
+            <span>${isEn ? 'Searching' : 'Đang tìm trên'} <strong>${esc(searchedCount)} / ${esc(totalCount)}</strong> ${isEn ? 'accessible docs' : 'tài liệu bạn có quyền'}${filterCountNote}${filterSummary ? ` <span class="code-font">(${esc(filterSummary)})</span>` : ''}</span>
             <div class="doc-scope-toolbar-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btnDsSelectTop5">Chọn Top 5</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnDsSelectTop10">Chọn Top 10</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnDsDeselectAll">Bỏ chọn</button>
-                <span class="status-tag info mono-num">Đã chọn: ${esc(selectedCount)}</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnDsSelectAll" ${matchCount === 0 ? 'disabled' : ''}>${esc(isEn ? `Select All (${matchCount})` : `Chọn tất cả (${matchCount})`)}</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnDsSelectTop5">${esc(isEn ? 'Top 5' : 'Chọn Top 5')}</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnDsSelectTop10">${esc(isEn ? 'Top 10' : 'Chọn Top 10')}</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnDsDeselectAll">${esc(isEn ? 'Deselect' : 'Bỏ chọn')}</button>
+                <span class="status-tag info mono-num">${esc(isEn ? 'Selected' : 'Đã chọn')}: ${esc(selectedCount)}</span>
             </div>
         </div>
 
@@ -655,12 +880,12 @@ function renderDiscoverTabHtml() {
 
         <div class="doc-scope-footer-actions">
             <button type="button" class="btn btn-secondary btn-sm" id="btnDsApplyAdhoc" ${selectedCount === 0 ? 'disabled' : ''}>
-                🎯 Áp dụng ngay (Ad-hoc Focus)
+                🎯 ${esc(isEn ? 'Apply Now (Ad-hoc Focus)' : 'Áp dụng ngay (Ad-hoc Focus)')}
             </button>
             <div class="doc-scope-save-row">
-                <input type="text" id="dsWorkingSetNameInput" placeholder="Tên Working Set (vd: Sprint 15 Payments)">
+                <input type="text" id="dsWorkingSetNameInput" placeholder="${esc(isEn ? 'Working Set name (e.g. QA + Client Q&A)' : 'Tên Working Set (vd: QA + Hỏi đáp KH)')}">
                 <button type="button" class="btn btn-primary btn-sm" id="btnDsSaveWorkingSet" ${selectedCount === 0 ? 'disabled' : ''}>
-                    Lưu &amp; Kích hoạt Working Set
+                    ${esc(isEn ? 'Save & Activate Working Set' : 'Lưu & Kích hoạt Working Set')}
                 </button>
             </div>
         </div>
@@ -831,13 +1056,46 @@ function bindModalEvents(dlg) {
     });
 
     // Tab 1 events
+    dlg.querySelectorAll('[data-ds-group]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const gid = String(btn.getAttribute('data-ds-group') || '').trim();
+            if (!gid) {
+                state.docGroups.clear();
+            } else if (state.docGroups.has(gid)) {
+                state.docGroups.delete(gid);
+            } else {
+                state.docGroups.add(gid);
+            }
+            if (state.docRole && state.docGroups.size > 0) {
+                const roleGrp = resolveDocGroupFromTaxonomy(state.docRole, state.taxonomy);
+                if (!state.docGroups.has(roleGrp)) {
+                    state.docRole = '';
+                }
+            }
+            runDiscoverSearch();
+        });
+    });
+
+    const btnClearFilters = dlg.querySelector('#btnDsClearFilters');
+    if (btnClearFilters) {
+        btnClearFilters.addEventListener('click', () => {
+            state.docGroups.clear();
+            state.docRole = '';
+            state.folderPrefix = '';
+            runDiscoverSearch();
+        });
+    }
+
     const discoverForm = dlg.querySelector('#docScopeDiscoverForm');
     if (discoverForm) {
         const qInput = dlg.querySelector('#dsQueryInput');
         const roleSelect = dlg.querySelector('#dsRoleSelect');
         const folderInput = dlg.querySelector('#dsFolderInput');
         if (qInput) qInput.addEventListener('input', (e) => { state.query = e.target.value; });
-        if (roleSelect) roleSelect.addEventListener('change', (e) => { state.docRole = e.target.value; });
+        if (roleSelect) roleSelect.addEventListener('change', (e) => {
+            state.docRole = e.target.value;
+            runDiscoverSearch();
+        });
         if (folderInput) folderInput.addEventListener('input', (e) => { state.folderPrefix = e.target.value; });
         discoverForm.addEventListener('submit', (e) => {
             e.preventDefault();
@@ -865,6 +1123,8 @@ function bindModalEvents(dlg) {
         });
         renderModalBody();
     };
+    const btnSelectAll = dlg.querySelector('#btnDsSelectAll');
+    if (btnSelectAll) btnSelectAll.addEventListener('click', () => selectTopN(state.discoverMatches.length));
     const btnTop5 = dlg.querySelector('#btnDsSelectTop5');
     if (btnTop5) btnTop5.addEventListener('click', () => selectTopN(5));
     const btnTop10 = dlg.querySelector('#btnDsSelectTop10');
@@ -1143,6 +1403,8 @@ export async function openModal(tab = null) {
     if (!dlg.open) {
         dlg.showModal();
     }
+    await Promise.allSettled([ensureTaxonomyLoaded(), loadKnownFolders()]);
+    renderModalBody();
     if (activeTab === 'discover' && state.discoverMatches.length === 0) {
         await runDiscoverSearch();
     } else if (activeTab === 'sets') {

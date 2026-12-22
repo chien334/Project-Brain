@@ -30,14 +30,22 @@ from typing import (
 
 import httpx
 
-from .config import GatewaySettings, get_gateway_settings
+from .config import GatewaySettings, get_gateway_settings, is_setting_env_locked
 from .context_compactor import (
     CompactionResult,
     compact_chat_payload,
     compaction_headers,
+    estimate_tokens,
     get_compact_reserve_output,
     is_auto_compact_enabled,
     resolve_max_context_tokens,
+)
+from .context_distiller import (
+    DistillationResult,
+    _compute_saved_pct,
+    distill_chat_payload,
+    distillation_headers,
+    is_enrichment_eligible,
 )
 from .db_tx import atomic_txn, execute_rowcount, fetchall, fetchone
 from .dlp import (
@@ -87,6 +95,7 @@ STRIPPED_REQUEST_HEADERS: FrozenSet[str] = frozenset(
         "content-length",
         "connection",
         "x-pb-project-id",
+        "x-pb-smart-context",
         "x-codevista-session",
         "x-codevista-client",
     }
@@ -201,6 +210,7 @@ class GatewayIdentity:
     client_type: Optional[str] = None
     allowed_projects: str = "*"
     device_id: Optional[str] = None
+    capabilities: Tuple[str, ...] = ()
 
 
 def _default_error_type(status_code: int) -> str:
@@ -303,6 +313,55 @@ def _resolve_role_preset(account_row: Mapping[str, Any]) -> str:
     if base_role == "reader":
         return "client"
     return "developer"
+
+
+def _resolve_identity_capabilities(
+    username: str, role: str, persona: str
+) -> Tuple[str, ...]:
+    """Resolve effective capability strings for ACL checks (fail-closed for client/portal-only/auditor)."""
+    norm_role = (role or "").strip().lower()
+    norm_persona = (persona or "").strip().lower()
+    if norm_persona == "client" or (
+        norm_role == "reader" and norm_persona in ("", "reader")
+    ):
+        return ("portal:only",)
+    if norm_persona == "auditor":
+        preset = ODC_ROLE_PRESETS.get("auditor")
+        return tuple(preset.capabilities) if preset is not None else ()
+    if username:
+        try:
+            prof = fetchone(
+                "SELECT capabilities_json FROM account_persona_profiles WHERE username = ?",
+                (username,),
+            )
+            raw = prof.get("capabilities_json") if prof else None
+            if raw:
+                parsed = json.loads(str(raw))
+                if isinstance(parsed, list) and parsed:
+                    caps = tuple(str(c).strip() for c in parsed if str(c).strip())
+                    if any(c.lower() == "portal:only" for c in caps):
+                        return ("portal:only",)
+                    return caps
+        except Exception:
+            pass
+    try:
+        from .role_catalog import resolve_role_spec
+
+        spec = resolve_role_spec(norm_persona)
+        caps = spec.get("capabilities")
+        if isinstance(caps, (list, tuple)) and caps:
+            resolved = tuple(str(c).strip() for c in caps if str(c).strip())
+            if any(c.lower() == "portal:only" for c in resolved):
+                return ("portal:only",)
+            return resolved
+    except Exception:
+        pass
+    preset = ODC_ROLE_PRESETS.get(norm_persona)
+    if preset is not None:
+        return tuple(preset.capabilities)
+    if norm_role == "reader":
+        return ("portal:only",)
+    return ()
 
 
 def _is_llm_permitted(persona: str, user_policy: Mapping[str, Any]) -> bool:
@@ -549,6 +608,7 @@ def authenticate_gateway_request(
     ) or safe_correlation_header(key_row.get("client_type"))
     device_id = safe_correlation_header(key_row.get("device_id"))
 
+    capabilities = _resolve_identity_capabilities(username, role, persona)
     return GatewayIdentity(
         username=username,
         role=role,
@@ -563,6 +623,7 @@ def authenticate_gateway_request(
         client_type=client_type,
         allowed_projects=allowed_projects,
         device_id=device_id,
+        capabilities=capabilities,
     )
 
 
@@ -1050,6 +1111,51 @@ def _extract_usage_counts(
     return p, c, p + c
 
 
+def _extract_cached_tokens(payload_obj: Any, usage_obj: Any = None) -> int:
+    """Extract cached prompt token count across OpenAI and local LM Server formats.
+
+    Checks in priority order:
+    1. ``usage.prompt_tokens_details.cached_tokens`` (OpenAI / LM Studio / vLLM / MLX)
+    2. ``usage.cached_tokens`` (llama.cpp / OpenAI-compat)
+    3. ``usage.prompt_cache_hit_tokens`` (DeepSeek / SGLang)
+    4. ``timings.cache_n`` (llama.cpp / LM Studio native timings)
+
+    Clamped to ``0 <= cached_tokens <= prompt_tokens`` when ``prompt_tokens > 0``.
+    """
+    payload = payload_obj if isinstance(payload_obj, Mapping) else {}
+    usage = usage_obj if isinstance(usage_obj, Mapping) else payload.get("usage")
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    details = usage_map.get("prompt_tokens_details")
+    details_map = details if isinstance(details, Mapping) else {}
+    timings = payload.get("timings")
+    timings_map = timings if isinstance(timings, Mapping) else {}
+
+    candidates = (
+        details_map.get("cached_tokens"),
+        usage_map.get("cached_tokens"),
+        usage_map.get("prompt_cache_hit_tokens"),
+        timings_map.get("cache_n"),
+    )
+    cached = 0
+    for raw in candidates:
+        parsed = _to_opt_int(raw, min_val=0)
+        if parsed is not None and parsed > 0:
+            cached = parsed
+            break
+
+    prompt_tokens = _to_opt_int(usage_map.get("prompt_tokens"), min_val=0)
+    if prompt_tokens is not None and prompt_tokens > 0 and cached > prompt_tokens:
+        cached = prompt_tokens
+    return cached
+
+
+def _cache_hit_pct(cached_tokens: int, prompt_tokens: int) -> float:
+    """Return KV / prompt cache hit percentage rounded to 1 decimal place."""
+    if prompt_tokens <= 0 or cached_tokens <= 0:
+        return 0.0
+    return round(min(100.0, (cached_tokens / prompt_tokens) * 100.0), 1)
+
+
 def _extract_delta_text_len(obj: Mapping[str, Any]) -> Tuple[int, str]:
     choices = obj.get("choices")
     if not isinstance(choices, list):
@@ -1211,6 +1317,25 @@ def write_audit(row: Dict[str, Any], *, settings: GatewaySettings) -> None:
     http_status = (
         int(row["http_status"]) if row.get("http_status") is not None else None
     )
+    context_profile = (
+        str(row["context_profile"]) if row.get("context_profile") is not None else None
+    )
+    context_tokens_before = (
+        max(0, int(row["context_tokens_before"]))
+        if row.get("context_tokens_before") is not None
+        else None
+    )
+    context_tokens_after = (
+        max(0, int(row["context_tokens_after"]))
+        if row.get("context_tokens_after") is not None
+        else None
+    )
+    context_deduped_tools = max(0, int(row.get("context_deduped_tools") or 0))
+    context_enriched = 1 if row.get("context_enriched") else 0
+    prompt_tokens = max(0, int(row.get("prompt_tokens") or 0))
+    cached_tokens = max(0, int(row.get("cached_tokens") or 0))
+    if prompt_tokens > 0 and cached_tokens > prompt_tokens:
+        cached_tokens = prompt_tokens
 
     with atomic_txn():
         execute_rowcount(
@@ -1221,8 +1346,10 @@ def write_audit(row: Dict[str, Any], *, settings: GatewaySettings) -> None:
                 model_alias, upstream_id, prompt_tokens, completion_tokens,
                 total_tokens, latency_ms, queue_wait_ms, status, http_status,
                 dlp_findings_count, dlp_rules_json, input_json, output_json,
-                error_message, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                error_message, context_profile, context_tokens_before,
+                context_tokens_after, context_deduped_tools, context_enriched,
+                cached_tokens, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 audit_id,
@@ -1237,7 +1364,7 @@ def write_audit(row: Dict[str, Any], *, settings: GatewaySettings) -> None:
                 str(row.get("endpoint") or "/v1/chat/completions"),
                 row.get("model_alias"),
                 row.get("upstream_id"),
-                max(0, int(row.get("prompt_tokens") or 0)),
+                prompt_tokens,
                 max(0, int(row.get("completion_tokens") or 0)),
                 max(0, int(row.get("total_tokens") or 0)),
                 max(0, int(row.get("latency_ms") or 0)),
@@ -1249,6 +1376,12 @@ def write_audit(row: Dict[str, Any], *, settings: GatewaySettings) -> None:
                 input_json,
                 output_json,
                 error_message,
+                context_profile,
+                context_tokens_before,
+                context_tokens_after,
+                context_deduped_tools,
+                context_enriched,
+                cached_tokens,
                 created_at,
             ),
         )
@@ -1774,6 +1907,255 @@ async def handle_embeddings(
             active_streams.unregister(stream_id)
 
 
+def _effective_identity_capabilities(identity: GatewayIdentity) -> Tuple[str, ...]:
+    if identity.capabilities:
+        return tuple(identity.capabilities)
+    return _resolve_identity_capabilities(
+        identity.username, identity.role, identity.persona
+    )
+
+
+def _extract_symbol_search_terms(query: str, max_terms: int = 6) -> List[str]:
+    terms: List[str] = []
+    seen: Set[str] = set()
+    cur: List[str] = []
+    for ch in str(query or ""):
+        if ch.isalnum() or ch in ("_", "."):
+            cur.append(ch)
+        elif cur:
+            tok = "".join(cur).strip(".").lower()
+            cur = []
+            if len(tok) >= 3 and tok not in seen:
+                seen.add(tok)
+                terms.append(tok)
+                if len(terms) >= max_terms:
+                    return terms
+    if cur:
+        tok = "".join(cur).strip(".").lower()
+        if len(tok) >= 3 and tok not in seen:
+            terms.append(tok)
+    return terms[:max_terms]
+
+
+def _is_code_symbol_node(hit: Mapping[str, Any]) -> bool:
+    """Return True strictly for non-document code symbol nodes (SEC-03)."""
+    meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
+    file_type = str(hit.get("file_type") or meta.get("file_type") or "").strip().lower()
+    source_type = str(hit.get("source_type") or meta.get("source_type") or "").strip().lower()
+    kind = str(hit.get("kind") or meta.get("kind") or "").strip().lower()
+    if file_type in ("document", "doc", "markdown", "md", "prd", "spec", "note", "memory"):
+        return False
+    if source_type in ("document", "doc", "docs", "markdown", "md", "memory", "wiki", "upload"):
+        return False
+    if kind in ("document", "doc", "doc_section", "section", "heading"):
+        return False
+    if hit.get("doc_key") or meta.get("doc_key") or meta.get("doc_scope"):
+        return False
+    if str(hit.get("source_id") or "").strip().lower() == "__shared__":
+        return False
+    node_id = str(hit.get("id") or "").strip().lower()
+    if node_id.startswith(("doc_", "doc:", "mem_", "memory:")):
+        return False
+    src_file = str(hit.get("source_file") or "").strip().lower().replace("\\", "/")
+    if src_file.startswith(("doc:", "docs:", "__doc__/", "memory:", "wiki:")):
+        return False
+    if src_file.endswith((".md", ".markdown", ".mdx")):
+        return False
+    return True
+
+
+def _build_kb_enrichment_fn(
+    identity: GatewayIdentity,
+    custom_patterns: Sequence[CustomPattern],
+    capabilities: Tuple[str, ...],
+) -> Callable[[str, int], Tuple[str, int]]:
+    """Build ACL-enforced, DLP-masked Project-Brain KB + CodeGraph snippet adapter."""
+
+    cap_set = {
+        str(c or "").strip().lower()
+        for c in (capabilities or ())
+        if str(c or "").strip()
+    }
+    norm_role = str(identity.role or "").strip().lower()
+    approved_only = (
+        norm_role != "admin"
+        and "doc:read_approved" in cap_set
+        and "doc:read" not in cap_set
+        and "doc:write" not in cap_set
+    )
+
+    def _enrich(query: str, max_tokens: int) -> Tuple[str, int]:
+        eligible, _ = is_enrichment_eligible(
+            project_id=identity.project_id,
+            role=identity.role,
+            persona=identity.persona,
+            capabilities=capabilities,
+            authenticated=True,
+        )
+        if not eligible or not identity.project_id or max_tokens <= 0:
+            return "", 0
+
+        from ..graphify_engine.doc_scope_engine import discover_relevant_documents
+
+        lines: List[str] = []
+        used_tokens = 0
+        proj_id = str(identity.project_id)
+
+        try:
+            doc_res = discover_relevant_documents(
+                proj_id,
+                query,
+                username=identity.username,
+                role=identity.role,
+                persona=identity.persona,
+                approved_only=approved_only,
+                top_k=5,
+            )
+            candidates = doc_res.get("candidates") if isinstance(doc_res, Mapping) else None
+            if isinstance(candidates, list):
+                for cand in candidates:
+                    if not isinstance(cand, Mapping):
+                        continue
+                    doc_key = str(cand.get("doc_key") or "").strip()
+                    title = str(cand.get("title") or doc_key).strip()
+                    snippet = str(cand.get("matched_snippet") or "").strip()
+                    if not doc_key and not snippet:
+                        continue
+                    entry = (
+                        f"- [{doc_key}] {title}: {snippet}"
+                        if snippet
+                        else f"- [{doc_key}] {title}"
+                    )
+                    entry_tok = estimate_tokens(entry)
+                    if lines and used_tokens + entry_tok > max_tokens:
+                        break
+                    lines.append(entry)
+                    used_tokens += entry_tok
+        except Exception as exc:
+            logger.debug("Smart context doc discovery failed (fail-open): %s", exc)
+
+        remaining = max_tokens - used_tokens
+        if remaining >= 60:
+            terms = _extract_symbol_search_terms(query)
+            if terms:
+                try:
+                    from ..graphify_engine.store import get_graph_store
+
+                    gstore = get_graph_store(project_id=proj_id)
+                    hits = gstore.search_nodes(proj_id, terms, limit=15)
+                    injected_symbols = 0
+                    for hit in hits or ():
+                        if not isinstance(hit, Mapping):
+                            continue
+                        if not _is_code_symbol_node(hit):
+                            continue
+                        label = str(hit.get("label") or "").strip()
+                        kind = str(hit.get("kind") or "symbol").strip()
+                        src_file = str(hit.get("source_file") or "").strip()
+                        if not label:
+                            continue
+                        entry = (
+                            f"- [symbol:{kind}] {label} ({src_file})"
+                            if src_file
+                            else f"- [symbol:{kind}] {label}"
+                        )
+                        entry_tok = estimate_tokens(entry)
+                        if lines and used_tokens + entry_tok > max_tokens:
+                            break
+                        lines.append(entry)
+                        used_tokens += entry_tok
+                        injected_symbols += 1
+                        if injected_symbols >= 5:
+                            break
+                except Exception as exc:
+                    logger.debug(
+                        "Smart context CodeGraph lookup skipped (fail-open): %s", exc
+                    )
+
+        if not lines:
+            return "", 0
+        raw_block = "\n".join(lines)
+        masked_block, _ = mask_text(raw_block, custom=custom_patterns)
+        masked_block = masked_block.strip()
+        if not masked_block:
+            return "", 0
+        return masked_block, estimate_tokens(masked_block)
+
+    return _enrich
+
+
+def _distillation_audit_fields(
+    result: Optional[DistillationResult],
+) -> Dict[str, Any]:
+    if result is None:
+        return {}
+    return {
+        "context_profile": result.profile,
+        "context_tokens_before": max(0, int(result.before_tokens)),
+        "context_tokens_after": max(0, int(result.after_tokens)),
+        "context_deduped_tools": max(0, int(result.deduped_tools)),
+        "context_enriched": 1 if result.enriched else 0,
+    }
+
+
+def _apply_context_distillation(
+    outbound: Dict[str, Any],
+    *,
+    identity: GatewayIdentity,
+    settings: GatewaySettings,
+    custom_patterns: Sequence[CustomPattern],
+    smart_context_header: Optional[str],
+    alias_id: str,
+    upstream_id: str,
+    trace_id: str,
+    response_headers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], DistillationResult]:
+    """Run Smart Context Distillation strictly post-DLP and pre-compaction."""
+    capabilities = _effective_identity_capabilities(identity)
+    env_auto_enrich_pinned_false = (
+        is_setting_env_locked("smart_context_auto_enrich")
+        and not bool(settings.smart_context_auto_enrich)
+    )
+    enrich_fn = _build_kb_enrichment_fn(identity, custom_patterns, capabilities)
+    distilled_outbound, result = distill_chat_payload(
+        outbound,
+        profile=settings.smart_context_profile,
+        target_input_tokens=settings.smart_context_target_tokens,
+        auto_enrich_kb=bool(settings.smart_context_auto_enrich),
+        enrich_max_tokens=settings.smart_context_enrich_max_tokens,
+        enrich_fn=enrich_fn,
+        request_header=smart_context_header,
+        env_auto_enrich_pinned_false=env_auto_enrich_pinned_false,
+        project_id=identity.project_id,
+        username=identity.username,
+        role=identity.role,
+        persona=identity.persona,
+        capabilities=capabilities,
+        authenticated=True,
+        custom_dlp_patterns=custom_patterns,
+    )
+    if response_headers is not None:
+        response_headers.update(distillation_headers(result))
+    if result.distilled or result.enriched:
+        logger.info(
+            "Context distilled trace_id=%s model=%s upstream=%s profile=%s "
+            "before_tokens=%d after_tokens=%d saved_pct=%.1f deduped_tools=%d "
+            "pruned_messages=%d enriched=%s enriched_tokens=%d",
+            trace_id,
+            alias_id,
+            upstream_id,
+            result.profile,
+            result.before_tokens,
+            result.after_tokens,
+            result.saved_pct,
+            result.deduped_tools,
+            result.pruned_messages,
+            result.enriched,
+            result.enriched_tokens,
+        )
+    return distilled_outbound, result
+
+
 def _apply_context_compaction(
     outbound: Dict[str, Any],
     *,
@@ -1784,6 +2166,7 @@ def _apply_context_compaction(
     upstream_id: str,
     trace_id: str,
     response_headers: Optional[Dict[str, str]] = None,
+    prior_distill_result: Optional[DistillationResult] = None,
 ) -> Tuple[Dict[str, Any], Optional[CompactionResult]]:
     """Compact an outbound chat payload post-DLP to fit local context limits."""
     if not is_auto_compact_enabled():
@@ -1802,6 +2185,16 @@ def _apply_context_compaction(
     if result.compacted:
         hdrs = compaction_headers(result)
         if response_headers is not None and hdrs:
+            if (
+                prior_distill_result is not None
+                and "X-PB-Context-Tokens-Before" in response_headers
+            ):
+                orig_before = max(0, int(prior_distill_result.before_tokens))
+                final_after = max(0, int(result.after_tokens))
+                saved_pct = _compute_saved_pct(orig_before, final_after)
+                hdrs["X-PB-Context-Tokens-Before"] = str(orig_before)
+                hdrs["X-PB-Context-Tokens-After"] = str(final_after)
+                hdrs["X-PB-Context-Saved-Pct"] = f"{saved_pct:.1f}"
             response_headers.update(hdrs)
         logger.info(
             "Context compacted trace_id=%s model=%s upstream=%s stage=%d "
@@ -1828,6 +2221,7 @@ async def _handle_chat_json_impl(
     client_ip: Optional[str] = None,
     timeout_override: Optional[float] = None,
     response_headers: Optional[Dict[str, str]] = None,
+    smart_context_header: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise GatewayError(400, "invalid_request", "Request body must be a JSON object.")
@@ -1873,7 +2267,20 @@ async def _handle_chat_json_impl(
         scan_payload=outbound,
     )
 
-    outbound, _ = _apply_context_compaction(
+    outbound, distill_result = _apply_context_distillation(
+        outbound,
+        identity=identity,
+        settings=settings,
+        custom_patterns=custom_patterns,
+        smart_context_header=smart_context_header,
+        alias_id=alias_id,
+        upstream_id=upstream_id,
+        trace_id=trace_id,
+        response_headers=response_headers,
+    )
+    distill_audit = _distillation_audit_fields(distill_result)
+
+    outbound, compact_result = _apply_context_compaction(
         outbound,
         model_row=model_row,
         upstream_base_url=base_url,
@@ -1882,7 +2289,10 @@ async def _handle_chat_json_impl(
         upstream_id=upstream_id,
         trace_id=trace_id,
         response_headers=response_headers,
+        prior_distill_result=distill_result,
     )
+    if compact_result is not None and compact_result.compacted and distill_audit:
+        distill_audit["context_tokens_after"] = max(0, int(compact_result.after_tokens))
 
     scan_input = _build_scan_payload(outbound, endpoint=endpoint)
     est_tokens = estimate_prompt_tokens(outbound)
@@ -2160,6 +2570,14 @@ async def _handle_chat_json_impl(
         p_tok, c_tok, t_tok = _extract_usage_counts(
             resp_data.get("usage"), est_tokens, fallback_comp
         )
+        cached_tok = _extract_cached_tokens(resp_data, resp_data.get("usage"))
+        if p_tok > 0 and cached_tok > p_tok:
+            cached_tok = p_tok
+        if response_headers is not None and (p_tok > 0 or cached_tok > 0):
+            response_headers["X-PB-Context-Cached-Tokens"] = str(cached_tok)
+            response_headers["X-PB-Context-Cache-Hit-Pct"] = (
+                f"{_cache_hit_pct(cached_tok, p_tok):.1f}"
+            )
         reconcile_tpm(tpm_key, est_tokens, t_tok)
         reconciled = True
         _safe_record_usage(
@@ -2188,6 +2606,7 @@ async def _handle_chat_json_impl(
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
                 "total_tokens": t_tok,
+                "cached_tokens": cached_tok,
                 "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
                 "queue_wait_ms": ticket.waited_ms,
                 "status": "ok",
@@ -2197,6 +2616,7 @@ async def _handle_chat_json_impl(
                 "input_json": scan_input,
                 "output_json": resp_data,
                 "custom_dlp_patterns": custom_patterns,
+                **distill_audit,
             },
             settings=settings,
         )
@@ -2333,6 +2753,7 @@ async def handle_chat_completions_json(
     payload: Dict[str, Any],
     client_ip: Optional[str] = None,
     response_headers: Optional[Dict[str, str]] = None,
+    smart_context_header: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Handle non-streaming ``POST /v1/chat/completions`` JSON responses."""
     return await _handle_chat_json_impl(
@@ -2340,6 +2761,7 @@ async def handle_chat_completions_json(
         payload,
         client_ip=client_ip,
         response_headers=response_headers,
+        smart_context_header=smart_context_header,
     )
 
 
@@ -2404,6 +2826,7 @@ async def stream_chat_completions(
     receive: Callable[[], Awaitable[Dict[str, Any]]],
     client_ip: Optional[str] = None,
     response_headers: Optional[Dict[str, str]] = None,
+    smart_context_header: Optional[str] = None,
 ) -> AsyncIterator[bytes]:
     """Stream SSE chunks from upstream with model alias rewriting & cancellation.
 
@@ -2451,7 +2874,20 @@ async def stream_chat_completions(
         scan_payload=outbound,
     )
 
-    outbound, _ = _apply_context_compaction(
+    outbound, distill_result = _apply_context_distillation(
+        outbound,
+        identity=identity,
+        settings=settings,
+        custom_patterns=custom_patterns,
+        smart_context_header=smart_context_header,
+        alias_id=alias_id,
+        upstream_id=upstream_id,
+        trace_id=trace_id,
+        response_headers=response_headers,
+    )
+    distill_audit = _distillation_audit_fields(distill_result)
+
+    outbound, compact_result = _apply_context_compaction(
         outbound,
         model_row=model_row,
         upstream_base_url=base_url,
@@ -2460,7 +2896,10 @@ async def stream_chat_completions(
         upstream_id=upstream_id,
         trace_id=trace_id,
         response_headers=response_headers,
+        prior_distill_result=distill_result,
     )
+    if compact_result is not None and compact_result.compacted and distill_audit:
+        distill_audit["context_tokens_after"] = max(0, int(compact_result.after_tokens))
 
     scan_input = _build_scan_payload(outbound, endpoint=endpoint)
     est_tokens = estimate_prompt_tokens(outbound)
@@ -2521,6 +2960,7 @@ async def stream_chat_completions(
     final_error: Optional[str] = None
     stream_chars = 0
     captured_usage: Optional[Dict[str, Any]] = None
+    captured_timings: Optional[Dict[str, Any]] = None
     preview_limit = (
         max(0, min(_MAX_PREVIEW_CHARS, int(settings.audit_preview_chars)))
         if settings.audit_mode == "masked_preview"
@@ -2686,6 +3126,11 @@ async def stream_chat_completions(
                     if isinstance(resp_data.get("usage"), dict)
                     else None
                 )
+                captured_timings = (
+                    resp_data.get("timings")
+                    if isinstance(resp_data.get("timings"), dict)
+                    else None
+                )
                 delta_len, delta_text = _extract_delta_text_len(resp_data)
                 stream_chars += delta_len
                 if preview_limit > 0 and delta_text:
@@ -2740,6 +3185,8 @@ async def stream_chat_completions(
                         chunk_obj["model"] = alias_id
                         if isinstance(chunk_obj.get("usage"), dict):
                             captured_usage = chunk_obj["usage"]
+                        if isinstance(chunk_obj.get("timings"), dict):
+                            captured_timings = chunk_obj["timings"]
                         delta_len, delta_text = _extract_delta_text_len(chunk_obj)
                         stream_chars += delta_len
                         if preview_limit > 0 and delta_text and preview_len < preview_limit:
@@ -2839,17 +3286,23 @@ async def stream_chat_completions(
         if not reconciled:
             fallback_comp = math.ceil(stream_chars / 4) if stream_chars > 0 else 0
             if final_status == "error" and not yielded_any:
-                p_tok, c_tok, t_tok = 0, 0, 0
+                p_tok, c_tok, t_tok, cached_tok = 0, 0, 0, 0
             elif final_status == "cancelled" and not yielded_any:
-                p_tok, c_tok, t_tok = 0, 0, 0
+                p_tok, c_tok, t_tok, cached_tok = 0, 0, 0, 0
             else:
                 p_tok, c_tok, t_tok = _extract_usage_counts(
                     captured_usage, est_tokens, fallback_comp
                 )
+                cached_tok = _extract_cached_tokens(
+                    {"timings": captured_timings} if captured_timings else None,
+                    captured_usage,
+                )
+                if p_tok > 0 and cached_tok > p_tok:
+                    cached_tok = p_tok
             reconcile_tpm(tpm_key, est_tokens, t_tok)
             reconciled = True
         else:
-            p_tok, c_tok, t_tok = 0, 0, 0
+            p_tok, c_tok, t_tok, cached_tok = 0, 0, 0, 0
 
         if not usage_recorded:
             _safe_record_usage(
@@ -2881,6 +3334,7 @@ async def stream_chat_completions(
                     "prompt_tokens": p_tok,
                     "completion_tokens": c_tok,
                     "total_tokens": t_tok,
+                    "cached_tokens": cached_tok,
                     "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
                     "queue_wait_ms": ticket.waited_ms if ticket else 0,
                     "status": final_status,
@@ -2891,6 +3345,7 @@ async def stream_chat_completions(
                     "output_json": output_preview,
                     "error_message": final_error,
                     "custom_dlp_patterns": custom_patterns,
+                    **distill_audit,
                 },
                 settings=settings,
             )
@@ -2944,6 +3399,7 @@ async def invoke_internal_chat(
         project_policy=project_policy,
         client_type="internal",
         allowed_projects=allowed_projects,
+        capabilities=_resolve_identity_capabilities(clean_user, role, persona),
     )
     payload: Dict[str, Any] = {
         "model": model_alias,

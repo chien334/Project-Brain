@@ -42,6 +42,12 @@ GATEWAY_EXTRA_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("user_llm_policies", "max_concurrent_requests", "INTEGER"),
     ("user_llm_policies", "max_queued_requests", "INTEGER"),
     ("user_llm_policies", "min_request_interval_ms", "INTEGER"),
+    ("gateway_audit_logs", "context_profile", "TEXT"),
+    ("gateway_audit_logs", "context_tokens_before", "INTEGER"),
+    ("gateway_audit_logs", "context_tokens_after", "INTEGER"),
+    ("gateway_audit_logs", "context_deduped_tools", "INTEGER DEFAULT 0"),
+    ("gateway_audit_logs", "context_enriched", "INTEGER DEFAULT 0"),
+    ("gateway_audit_logs", "cached_tokens", "INTEGER DEFAULT 0"),
 )
 
 _schema_lock = threading.Lock()
@@ -271,6 +277,12 @@ _GATEWAY_DDL_STATEMENTS: Tuple[str, ...] = (
         input_json TEXT,
         output_json TEXT,
         error_message TEXT,
+        context_profile TEXT,
+        context_tokens_before INTEGER,
+        context_tokens_after INTEGER,
+        context_deduped_tools INTEGER DEFAULT 0,
+        context_enriched INTEGER DEFAULT 0,
+        cached_tokens INTEGER DEFAULT 0,
         created_at BIGINT NOT NULL
     )
     """,

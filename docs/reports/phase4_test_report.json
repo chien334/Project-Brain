@@ -1,0 +1,125 @@
+{
+  "phase": "Phase 4 — Enterprise Governance, Encrypted Session Vault, CodeVista, MCP RBAC & M8 v2 Self-Learning",
+  "task_id": "P4-09",
+  "agent": "test-engineer",
+  "timestamp": "2026-12-21T10:00:30Z",
+  "status": "PASS",
+  "environment": {
+    "service": "projectbrain-ges.service",
+    "base_url": "http://192.168.80.70:8090",
+    "project_id": "hospital-suite",
+    "ges_health_status": 200,
+    "legacy_8080_health_status": 200,
+    "legacy_8080_untouched": true,
+    "csp_header": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'self'; object-src 'none'; frame-ancestors 'none'",
+    "csp_zero_cdn_verified": true,
+    "csp_script_src_self_only": true
+  },
+  "gate_1_phase4_suite_and_pg_role_seed": {
+    "pytest_command": ".venv/bin/pytest -q tests/test_wf_phase4_enterprise.py",
+    "passed": 15,
+    "failed": 0,
+    "duration_sec": 20.06,
+    "pg_role_seed_sync": {
+      "database": "projectbrain_ges",
+      "force_reset": false,
+      "trigger_workflow_roles_verified": [
+        "pm",
+        "tech_lead",
+        "ba",
+        "qc"
+      ],
+      "get_workflow_run_roles_verified": [
+        "pm",
+        "tech_lead",
+        "ba",
+        "qc",
+        "developer",
+        "dev_fe",
+        "dev_be"
+      ],
+      "admin_wildcard_preserved": true,
+      "trainee_excluded": true,
+      "auditor_none_preserved": true
+    },
+    "status": "PASS"
+  },
+  "gate_2_full_program_regression": {
+    "command": ".venv/bin/pytest -q tests/test_ges_*.py tests/test_m8_v2_*.py tests/test_wf_*.py tests/test_pb_runner_mock.py",
+    "passed": 586,
+    "failed": 0,
+    "duration_sec": 400.46,
+    "status": "PASS"
+  },
+  "gate_3_live_chrome_e2e": {
+    "status": "PASS",
+    "viewport": "1440x900",
+    "target_url": "http://192.168.80.70:8090/app/workflows?view=approvals",
+    "airgap_network_trap": {
+      "total_requests": 157,
+      "external_non_lan_requests": 0,
+      "csp_violations": 0,
+      "console_errors": 0,
+      "uncaught_exceptions": 0
+    },
+    "approval_gate_flow": {
+      "trigger_account": "qa_p4_qc (qc, ephemeral, cleaned)",
+      "approver_account": "qa_p4_pm (pm, ephemeral, cleaned)",
+      "workflow_name": "QA P4 Web AE High-Risk Approval Gate",
+      "initial_run_status": "waiting_approval",
+      "initial_pending_count": 1,
+      "approvals_module_mounted": true,
+      "card_workflow_name_visible": true,
+      "risk_badge_text": "HIGH",
+      "status_badge_text": "Chờ duyệt",
+      "pending_count_badge_before": "1",
+      "native_wf_modal_dialog_opened": true,
+      "pending_count_badge_after": "0",
+      "pending_count_badge_hidden_after": true,
+      "final_approval_status": "approved",
+      "decided_by": "qa_p4_pm",
+      "final_run_status": "done",
+      "horizontal_overflow": false,
+      "scroll_width": 1425,
+      "inner_width": 1440,
+      "screenshot": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/phase4_approvals_inbox.png",
+      "screenshot_bytes": 114214,
+      "visual_inspection": {
+        "verified": true,
+        "findings": "Clean 1440x900 Light Mode layout in Vietnamese (hospital-suite): Workflow Studio header and active 'Phê duyệt 1' pill badge render cleanly; 'HỘP THƯ PHÊ DUYỆT HIGH-RISK' displays the pending card with workflow title ('QA P4 Web AE High-Risk Approval Gate'), HIGH risk badge, 'Chờ duyệt' badge, run/step/capability/requester/countdown metadata, DLP-safe target URL & Web AE action summary, and primary Approve ('✅ Duyệt') / Reject ('⛔ Từ chối') buttons with zero horizontal overflow or clipping. Minor non-blocking cosmetic note: filter tabs (.wf-tab) and Run link (.wf-link) use default button chrome; fully legible and interactive."
+      }
+    },
+    "session_vault_fail_closed": {
+      "endpoint": "GET /workflows/session-secrets?project_id=hospital-suite",
+      "qa_p4_pm_status": 400,
+      "qa_p4_pm_error": "feature_not_enabled",
+      "qa_p4_qc_status": 403,
+      "passed": true
+    },
+    "mcp_rbac_live": {
+      "transport": "POST /mcp-http (initialize + tools/list) & role_catalog",
+      "qc": {
+        "tool_count": 31,
+        "has_projectbrain_trigger_workflow": true,
+        "has_projectbrain_get_workflow_run": true
+      },
+      "developer_preset_matching_dev_pilot": {
+        "dev_pilot_role_preset": "developer",
+        "tool_count": 31,
+        "has_projectbrain_trigger_workflow": false,
+        "has_projectbrain_get_workflow_run": true,
+        "note": "Verified live via ephemeral qa_p4_dev (preset=developer) and role_catalog without touching dev_pilot credentials; existing pre-Phase-4 dev_pilot row remains untouched per safety rules."
+      },
+      "passed": true
+    },
+    "cleanup": {
+      "ephemeral_creds_removed": true,
+      "workflow_tables_remaining_rows": 0,
+      "temp_accounts_verify_clean": true,
+      "remaining_mcp_accounts": [
+        "admin",
+        "dev_pilot"
+      ]
+    }
+  }
+}

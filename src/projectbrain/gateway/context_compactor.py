@@ -53,8 +53,13 @@ _SCHEMA_FIELDS: Tuple[str, ...] = (
     "response_format",
 )
 
-# Linear non-greedy block match; safe against catastrophic backtracking.
-_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_OPEN_THINK = "<think>"
+_CLOSE_THINK = "</think>"
+_OPEN_THINK_LEN = len(_OPEN_THINK)
+_CLOSE_THINK_LEN = len(_CLOSE_THINK)
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
 _INTERNAL_TLDS = frozenset({"local", "internal", "lan"})
 
 
@@ -380,11 +385,40 @@ def _compact_content_value(
     return content, False
 
 
+def _strip_think_blocks(text: str) -> str:
+    """Strip ``<think>...</think>`` blocks in guaranteed O(n) time (no regex backtracking)."""
+    if not text:
+        return text
+    folded = text.translate(_ASCII_LOWER_TABLE)
+    if _OPEN_THINK not in folded:
+        return text
+    parts: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = folded.find(_OPEN_THINK, pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        end = folded.find(_CLOSE_THINK, start + _OPEN_THINK_LEN)
+        if end == -1:
+            # Preserve unclosed tail cleanly without quadratic scanning.
+            parts.append(text[pos:])
+            break
+        if start > pos:
+            parts.append(text[pos:start])
+        after_close = end + _CLOSE_THINK_LEN
+        while after_close < n and text[after_close].isspace():
+            after_close += 1
+        pos = after_close
+    return "".join(parts)
+
+
 def _strip_think_from_content(content: Any) -> Tuple[Any, bool]:
     if isinstance(content, str):
-        if "<think>" not in content.lower():
+        if _OPEN_THINK not in content.translate(_ASCII_LOWER_TABLE):
             return content, False
-        cleaned = _THINK_BLOCK_RE.sub("", content).strip()
+        cleaned = _strip_think_blocks(content).strip()
         if cleaned != content.strip():
             return cleaned, True
         return content, False
@@ -396,9 +430,9 @@ def _strip_think_from_content(content: Any) -> Tuple[Any, bool]:
                 isinstance(part, Mapping)
                 and str(part.get("type") or "") == "text"
                 and isinstance(part.get("text"), str)
-                and "<think>" in part["text"].lower()
+                and _OPEN_THINK in part["text"].translate(_ASCII_LOWER_TABLE)
             ):
-                cleaned = _THINK_BLOCK_RE.sub("", part["text"]).strip()
+                cleaned = _strip_think_blocks(part["text"]).strip()
                 if cleaned != part["text"].strip():
                     updated = dict(part)
                     updated["text"] = cleaned

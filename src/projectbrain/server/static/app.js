@@ -8,10 +8,10 @@ import {
     getPersonaDefaultRoute,
     getPersonaLabel,
     expandMoreNavIfContainsActive
-} from './modules/persona_nav.js?v=3.3.3';
+} from './modules/persona_nav.js?v=3.5.0';
 import { getLocale, setLocale } from './modules/i18n.js';
 
-const PB_MODULE_VERSION = '3.3.5';
+const PB_MODULE_VERSION = '3.5.0';
 
 async function copyTextToClipboard(text, containerEl = null) {
     const str = String(text ?? '');
@@ -390,6 +390,7 @@ function bootWorkbenchApp() {
     const btnTabPmTeam = document.getElementById('btnTabPmTeam');
     const btnTabAuditConsole = document.getElementById('btnTabAuditConsole');
     const btnTabOnboarding = document.getElementById('btnTabOnboarding');
+    const btnTabWorkflows = document.getElementById('btnTabWorkflows');
     const btnTabProfile = document.getElementById('btnTabProfile');
 
     // Overview Dashboard
@@ -583,19 +584,7 @@ function bootWorkbenchApp() {
     const btnRevokeOtherSessions = document.getElementById('btnRevokeOtherSessions');
     const activeSessionsList = document.getElementById('activeSessionsList');
 
-    // Identity & RBAC Admin
-    const authPolicyForm = document.getElementById('authPolicyForm');
-    const settingAllowRegistration = document.getElementById('settingAllowRegistration');
-    const settingDefaultRole = document.getElementById('settingDefaultRole');
-    const settingSessionTtl = document.getElementById('settingSessionTtl');
-    const settingRequireRestAuth = document.getElementById('settingRequireRestAuth');
-    const btnSaveAuthSettings = document.getElementById('btnSaveAuthSettings');
-    const authAccountForm = document.getElementById('authAccountForm');
-    const authAccountsList = document.getElementById('authAccountsList');
-    const auditLogEventFilter = document.getElementById('auditLogEventFilter');
-    const auditLogUserFilter = document.getElementById('auditLogUserFilter');
-    const btnRefreshAuditLogs = document.getElementById('btnRefreshAuditLogs');
-    const authAuditLogsTable = document.getElementById('authAuditLogsTable');
+    // Dead legacy #authAdminTab DOM handlers removed (IAM unified under /app/pm/team and /app/admin/audit)
 
     // Native Dialogs & Popover Toast Containers
     const confirmDialog = document.getElementById('confirmDialog');
@@ -714,9 +703,15 @@ function bootWorkbenchApp() {
     let lastHardwareStatus = null;
     let currentAiSettings = null;
     let cgNetwork = null;
+    let cgNodesDataSet = null;
+    let cgEdgesDataSet = null;
+    let cgPreviewMode = false;
+    let graphBuilderModPromise = null;
+    let graphBuilderMod = null;
     let cgNodesList = [];
     let cgEdgesList = [];
-    let cgPhysicsEnabled = true;
+    let cgPhysicsEnabled = false;
+    let cgPendingStabilizeHandler = null;
     let cgResizeObserver = null;
     let cgResizeTimer = null;
     const pendingToasts = [];
@@ -726,8 +721,8 @@ function bootWorkbenchApp() {
         ba: { slug: 'ba', label: 'BA & Specs', defaultPath: '/app/ba/workspace' },
         delivery: { slug: 'delivery', label: 'Delivery & AI Learning', defaultPath: '/app/pm/release-hub' },
         graph: { slug: 'graph', label: 'Code & Knowledge', defaultPath: '/app/graph/explorer' },
-        platform: { slug: 'platform', label: 'Platform & QA', defaultPath: '/app/platform/plugins' },
-        settings: { slug: 'settings', label: 'Settings & IAM', defaultPath: '/app/settings/ai' },
+        platform: { slug: 'platform', label: 'Platform & QA', defaultPath: '/app/qa/workbench' },
+        settings: { slug: 'settings', label: 'Settings & IAM', defaultPath: '/app/settings/profile' },
         portal: { slug: 'portal', label: 'Client Portal', defaultPath: '/app/portal' }
     };
 
@@ -736,8 +731,8 @@ function bootWorkbenchApp() {
         'BA & Specs': '/app/ba/workspace',
         'Delivery & AI Learning': '/app/pm/release-hub',
         'Code & Knowledge': '/app/graph/explorer',
-        'Platform & QA': '/app/platform/plugins',
-        'Settings & IAM': '/app/settings/ai',
+        'Platform & QA': '/app/qa/workbench',
+        'Settings & IAM': '/app/settings/profile',
         'Client Portal': '/app/portal'
     };
 
@@ -748,8 +743,8 @@ function bootWorkbenchApp() {
         { path: '/app/docs', tabId: 'docHubTab', title: 'Document Hub', icon: 'fa-file-lines', domainSlug: 'workspace', domainLabel: 'Workspace', modulePath: './modules/doc_hub.js' },
         { path: '/app/workspace/projects', tabId: 'projectRegistryTab', title: 'Projects & Databases', icon: 'fa-folder-tree', domainSlug: 'workspace', domainLabel: 'Workspace' },
         { path: '/app/workspace/sources', tabId: 'sourcesHubTab', title: 'Sources & Relations', icon: 'fa-sitemap', domainSlug: 'workspace', domainLabel: 'Workspace' },
-        { path: '/app/workspace/memories', tabId: 'memoriesTab', title: 'Memories & Docs', icon: 'fa-layer-group', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true },
-        { path: '/app/workspace/search', tabId: 'searchTab', title: 'Semantic Search', icon: 'fa-magnifying-glass', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true },
+        { path: '/app/workspace/memories', tabId: 'memoriesTab', title: 'Memories & Docs', icon: 'fa-layer-group', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true, redirectTo: '/app/docs' },
+        { path: '/app/workspace/search', tabId: 'searchTab', title: 'Semantic Search', icon: 'fa-magnifying-glass', domainSlug: 'workspace', domainLabel: 'Workspace', hiddenFromNav: true, redirectTo: '/app/copilot' },
 
         { path: '/app/ba/workspace', tabId: 'baWorkspaceTab', title: 'BA Workspace', icon: 'fa-list-check', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/ba_workspace.js' },
         { path: '/app/ba/rtm', tabId: 'baRtmTab', title: 'RTM Matrix', icon: 'fa-table-cells', domainSlug: 'ba', domainLabel: 'BA & Specs', modulePath: './modules/ba_rtm.js' },
@@ -757,22 +752,23 @@ function bootWorkbenchApp() {
 
         { path: '/app/pm/release-hub', tabId: 'pmReleaseHubTab', title: 'PM Release Hub', icon: 'fa-rocket', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/pm_release_hub.js' },
         { path: '/app/pm/team', tabId: 'pmTeamWorkbenchTab', title: 'PM Team Management', icon: 'fa-users-gear', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', requiredCapabilities: ['iam:manage_team'], modulePath: './modules/pm_team_workbench.js' },
+        { path: '/app/workflows', tabId: 'workflowStudioTab', title: 'Workflow Studio', icon: 'fa-diagram-project', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', requiredCapabilities: ['workflow:design', 'workflow:run'], denyPersonas: ['developer', 'dev_fe', 'dev_be', 'trainee', 'auditor', 'client'], allowEmptyCapsPersonas: ['pm', 'tech_lead', 'ba', 'qc'], modulePath: './modules/workflow_studio.js' },
         { path: '/app/learning', tabId: 'learningHubTab', title: 'AI Learning Hub', icon: 'fa-brain', domainSlug: 'delivery', domainLabel: 'Delivery & AI Learning', modulePath: './modules/learning_hub.js' },
 
         { path: '/app/graph/explorer', tabId: 'codeGraphTab', title: 'Graph Explorer', icon: 'fa-circle-nodes', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
         { path: '/app/graph/diff', tabId: 'compareTab', title: 'Branch Diff', icon: 'fa-code-compare', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
         { path: '/app/kb', tabId: 'kbTab', title: 'Unified KB & Trace', icon: 'fa-book-atlas', domainSlug: 'graph', domainLabel: 'Code & Knowledge' },
 
-        { path: '/app/platform/plugins', tabId: 'pluginsTab', title: 'Plugins & Hardware', icon: 'fa-cubes', domainSlug: 'platform', domainLabel: 'Platform & QA' },
-        { path: '/app/platform/qa', tabId: 'v3TestingTab', title: 'v3.0 QA Layer 1', icon: 'fa-vial-circle-check', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true },
+        { path: '/app/platform/plugins', tabId: 'pluginsTab', title: 'Plugins & Hardware', icon: 'fa-cubes', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/overview' },
+        { path: '/app/platform/qa', tabId: 'v3TestingTab', title: 'v3.0 QA Layer 1', icon: 'fa-vial-circle-check', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/qa/workbench' },
         { path: '/app/qa/workbench', tabId: 'qcWorkbenchTab', title: 'QC Workbench', icon: 'fa-flask-vial', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_workbench.js' },
         { path: '/app/qa/uat', tabId: 'qcUatTab', title: 'UAT Cycles', icon: 'fa-clipboard-check', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_uat.js' },
         { path: '/app/qa/rca', tabId: 'qcRcaTab', title: 'RCA Triage', icon: 'fa-bug-slash', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_rca.js' },
-        { path: '/app/platform/mcp', tabId: 'mcpTab', title: 'MCP Clients', icon: 'fa-network-wired', domainSlug: 'platform', domainLabel: 'Platform & QA' },
+        { path: '/app/platform/mcp', tabId: 'mcpTab', title: 'MCP Clients', icon: 'fa-network-wired', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/onboarding' },
 
-        { path: '/app/settings/ai', tabId: 'aiSettingsTab', title: 'AI & LLM Settings', icon: 'fa-wand-magic-sparkles', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
+        { path: '/app/settings/ai', tabId: 'aiSettingsTab', title: 'AI & LLM Settings', icon: 'fa-wand-magic-sparkles', domainSlug: 'settings', domainLabel: 'Settings & IAM', hiddenFromNav: true, redirectTo: '/app/admin/gateway' },
         { path: '/app/settings/profile', tabId: 'profileTab', title: 'My Profile & Keys', icon: 'fa-id-badge', domainSlug: 'settings', domainLabel: 'Settings & IAM' },
-        { path: '/app/settings/iam', tabId: 'authAdminTab', title: 'Identity & RBAC', icon: 'fa-user-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true },
+        { path: '/app/settings/iam', tabId: 'authAdminTab', title: 'Identity & RBAC', icon: 'fa-user-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true, hiddenFromNav: true, redirectTo: '/app/pm/team' },
         { path: '/app/admin/gateway', tabId: 'adminGatewayConsoleTab', title: 'Gateway Console', icon: 'fa-server', domainSlug: 'settings', domainLabel: 'Settings & IAM', adminOnly: true, modulePath: './modules/admin_gateway_console.js' },
         { path: '/app/admin/audit', tabId: 'auditConsoleTab', title: 'Security & Audit Console', icon: 'fa-file-shield', domainSlug: 'settings', domainLabel: 'Settings & IAM', requiredCapabilities: ['audit:read', 'audit:read_global', 'audit:read_project'], modulePath: './modules/audit_console.js' },
 
@@ -893,12 +889,14 @@ function bootWorkbenchApp() {
                         await loadedMod.init({
                             workbench: PBWorkbench,
                             container: targetContent,
+                            context: PBWorkbench.getContext(),
                             route
                         });
                     } else if (loadedMod && typeof loadedMod.default === 'function') {
                         await loadedMod.default({
                             workbench: PBWorkbench,
                             container: targetContent,
+                            context: PBWorkbench.getContext(),
                             route
                         });
                     }
@@ -1615,26 +1613,20 @@ function bootWorkbenchApp() {
         '/app/docs': 'tài liệu kho tri thức document hub văn bản đặc tả tải lên upload',
         '/app/workspace/projects': 'dự án cơ sở dữ liệu project database kho dự án',
         '/app/workspace/sources': 'nguồn liên kết sub-source shared docs tài liệu dùng chung quan hệ',
-        '/app/workspace/memories': 'bộ nhớ tri thức memories tài liệu',
-        '/app/workspace/search': 'tìm kiếm ngữ nghĩa semantic search tra cứu',
         '/app/ba/workspace': 'không gian ba spec nghiệp vụ yêu cầu requirement',
         '/app/ba/rtm': 'ma trận rtm truy vết yêu cầu',
         '/app/ba/spec-studio': 'spec studio thiết kế đặc tả kỹ thuật',
         '/app/pm/release-hub': 'phát hành release hub tiến độ pm ghi chú phát hành',
         '/app/pm/team': 'đội ngũ phân quyền nhân sự thành viên team quản lý nhóm pm',
+        '/app/workflows': 'quy trình tự động hóa workflow studio automation client web ae dag',
         '/app/learning': 'học tập ai learning hub phản hồi quy tắc rút kinh nghiệm',
         '/app/graph/explorer': 'mã nguồn codebase đồ thị codegraph graph explorer kiến trúc',
         '/app/graph/diff': 'so sánh nhánh branch diff thay đổi mã nguồn',
         '/app/kb': 'tri thức hợp nhất unified kb trace đồ thị kiến thức',
-        '/app/platform/plugins': 'plugin phần cứng gpu mở rộng',
-        '/app/platform/qa': 'kiểm thử qa layer 1',
         '/app/qa/workbench': 'kiểm thử uat test case qc workbench',
         '/app/qa/uat': 'chu kỳ uat nghiệm thu',
         '/app/qa/rca': 'phân loại rca nguyên nhân lỗi bug triage',
-        '/app/platform/mcp': 'mcp client kết nối codevista công cụ',
-        '/app/settings/ai': 'cài đặt ai llm model provider api key',
         '/app/settings/profile': 'tài khoản hồ sơ cá nhân api key mật khẩu profile',
-        '/app/settings/iam': 'vai trò phân quyền danh tính identity rbac người dùng',
         '/app/admin/gateway': 'ai gateway vai trò role mcp codevista mô hình llm upstream phiên live',
         '/app/admin/audit': 'bảo mật kiểm toán audit dlp nhật ký an toàn',
         '/app/portal': 'cổng khách hàng client portal'
@@ -1653,7 +1645,7 @@ function bootWorkbenchApp() {
         const portalOnly = PBWorkbench.isPortalOnly();
         const isEn = isEnglishLocale();
         const viewCommands = ROUTES
-            .filter(route => canAccessRoute(route))
+            .filter(route => !route.redirectTo && !route.hiddenFromNav && canAccessRoute(route))
             .map(route => {
                 const navEl = (route.btnId ? document.getElementById(route.btnId) : null)
                     || document.querySelector(`.menu-link[data-tab="${route.tabId}"]`)
@@ -1676,14 +1668,6 @@ function bootWorkbenchApp() {
         }
 
         const actionCommands = [
-            {
-                id: 'action:ai-settings-modal',
-                title: isEn ? 'Quick Modal: AI & LLM Provider Settings' : 'Mở nhanh: Cài đặt AI & Nhà cung cấp LLM',
-                subtitle: '/app/settings/ai',
-                keywords: 'ai llm settings gemini openai ollama minimax local rag provider api key model modal cài đặt ai mô hình',
-                icon: 'fa-sliders',
-                run: () => openAiSettingsModal()
-            },
             {
                 id: 'action:sources-hub',
                 title: isEn ? 'Manage Sub-Sources, Shared Docs & Cross-Source Relations' : 'Quản lý Nguồn phụ, Tài liệu dùng chung & Liên kết',
@@ -2932,6 +2916,11 @@ function bootWorkbenchApp() {
             btnTabOnboarding.hidden = !allowOnboarding;
             btnTabOnboarding.style.display = allowOnboarding ? 'flex' : 'none';
         }
+        if (btnTabWorkflows) {
+            const allowWorkflows = canAccessRoute(getRouteByPath('/app/workflows'));
+            btnTabWorkflows.hidden = !allowWorkflows;
+            btnTabWorkflows.style.display = allowWorkflows ? 'flex' : 'none';
+        }
         if (btnTabProfile) {
             btnTabProfile.hidden = false;
             btnTabProfile.style.display = 'flex';
@@ -3762,6 +3751,7 @@ function bootWorkbenchApp() {
                     }
                 }
             }
+            ensureGraphBuilderLoaded({ refreshHistory: true });
             setTimeout(() => loadCodeGraph({ skipUrlSync: true }), 40);
         } else if (targetTabId === 'compareTab') {
             if (queryContext) {
@@ -3801,12 +3791,86 @@ function bootWorkbenchApp() {
             loadAiSettings({ probeOllama: true });
         } else if (targetTabId === 'profileTab') {
             loadProfileView();
-        } else if (targetTabId === 'authAdminTab') {
-            loadAuthAdminView();
         }
 
         // Lazy-load optional v3.1 ES module and invoke registered tab activation hooks
         activateModularTab(route, targetContent, queryContext);
+    }
+
+    function getSafeRedirectFallback() {
+        const candidate = getDefaultHomePath(currentAccount);
+        if (candidate && candidate !== '/app/settings/ai' && canAccessRoute(getRouteByPath(candidate))) {
+            return candidate;
+        }
+        return '/app/overview';
+    }
+
+    function resolveRetiredRouteRedirect(normPath) {
+        if (PBWorkbench.isPortalOnly()) return null;
+        const isEn = isEnglishLocale();
+        const pickSafeTarget = (preferredPath) => (
+            canAccessRoute(getRouteByPath(preferredPath)) ? preferredPath : getSafeRedirectFallback()
+        );
+        if (normPath === '/app/platform/mcp') {
+            return {
+                targetPath: pickSafeTarget('/app/onboarding'),
+                toastMessage: isEn
+                    ? 'Legacy MCP Clients moved to Onboarding & CodeVista Kit.'
+                    : 'MCP Clients (cũ) đã chuyển sang Kết nối CodeVista.'
+            };
+        }
+        if (normPath === '/app/settings/ai') {
+            const isAdmin = userRole === 'admin';
+            return {
+                targetPath: isAdmin ? '/app/admin/gateway' : getSafeRedirectFallback(),
+                toastMessage: isAdmin
+                    ? (isEn ? 'AI & LLM Settings moved to AI Gateway Console.' : 'Cài đặt AI (cũ) đã gộp vào AI Gateway Console.')
+                    : (isEn ? 'AI & LLM Settings are managed by administrators in AI Gateway Console.' : 'Cài đặt AI (cũ) chỉ dành cho quản trị viên tại AI Gateway Console.')
+            };
+        }
+        if (normPath === '/app/platform/plugins') {
+            return {
+                targetPath: pickSafeTarget('/app/overview'),
+                toastMessage: isEn
+                    ? 'Plugins & Hardware is retired; redirected to Overview.'
+                    : 'Plugins & Phần cứng đã được rút gọn; đã chuyển về Tổng quan.'
+            };
+        }
+        if (normPath === '/app/workspace/memories') {
+            return {
+                targetPath: pickSafeTarget('/app/docs'),
+                toastMessage: isEn
+                    ? 'Legacy Memories moved to Knowledge Hub (Docs).'
+                    : 'Memories (cũ) đã chuyển sang Kho Tri thức (Docs).'
+            };
+        }
+        if (normPath === '/app/workspace/search') {
+            return {
+                targetPath: pickSafeTarget('/app/copilot'),
+                toastMessage: isEn
+                    ? 'Legacy Search moved to AI Copilot.'
+                    : 'Tìm kiếm (cũ) đã gộp vào Hỏi đáp AI (Copilot).'
+            };
+        }
+        if (normPath === '/app/platform/qa') {
+            return {
+                targetPath: pickSafeTarget('/app/qa/workbench'),
+                toastMessage: isEn
+                    ? 'Legacy QA Layer 1 moved to QC Workbench.'
+                    : 'QA Layer 1 (cũ) đã chuyển sang QC Workbench.'
+            };
+        }
+        return null;
+    }
+
+    function notifyLegacyIamRedirect() {
+        showToast(
+            isEnglishLocale()
+                ? 'Identity RBAC is now unified under Team & Members.'
+                : 'Đã gộp Identity RBAC vào Đội ngũ & Phân quyền.',
+            'info',
+            3600
+        );
     }
 
     function navigateTo(rawUrl, { replace = false, skipTransition = false, skipFocus = false, autoRunQuery = true } = {}) {
@@ -3819,6 +3883,17 @@ function bootWorkbenchApp() {
 
         const guardedPathname = enforcePortalRouteGuard(parsed.pathname);
         const normPath = normalizePathname(guardedPathname);
+        if (normPath === '/app/settings/iam' && !PBWorkbench.isPortalOnly()) {
+            notifyLegacyIamRedirect();
+            navigateTo(`/app/pm/team${parsed.search || ''}`, { replace: true, skipTransition, skipFocus, autoRunQuery });
+            return;
+        }
+        const retiredRedirect = resolveRetiredRouteRedirect(normPath);
+        if (retiredRedirect) {
+            showToast(retiredRedirect.toastMessage, 'info', 3600);
+            navigateTo(`${retiredRedirect.targetPath}${parsed.search || ''}`, { replace: true, skipTransition, skipFocus, autoRunQuery });
+            return;
+        }
         if (normPath === '/login' || normPath === '/register') {
             const nextFull = normPath + parsed.search;
             if (nextFull !== window.location.pathname + window.location.search) {
@@ -3884,9 +3959,21 @@ function bootWorkbenchApp() {
 
         const cleanRawPath = String(rawPath || '/').trim().replace(/\/+$/, '') || '/';
         const isBareRoot = cleanRawPath === '/' || cleanRawPath === '/app';
+        const isLegacyIamRedirect = !PBWorkbench.isPortalOnly() && normPath === '/app/settings/iam';
+        const retiredRedirect = isLegacyIamRedirect ? null : resolveRetiredRouteRedirect(normPath);
+        const effectiveReplaceHistory = replaceHistory || isLegacyIamRedirect || Boolean(retiredRedirect);
         let route = getRouteByPath(
-            isBareRoot ? getDefaultHomePath(currentAccount) : enforcePortalRouteGuard(normPath)
+            isBareRoot
+                ? getDefaultHomePath(currentAccount)
+                : (isLegacyIamRedirect
+                    ? '/app/pm/team'
+                    : (retiredRedirect ? retiredRedirect.targetPath : enforcePortalRouteGuard(normPath)))
         );
+        if (isLegacyIamRedirect) {
+            notifyLegacyIamRedirect();
+        } else if (retiredRedirect) {
+            showToast(retiredRedirect.toastMessage, 'info', 3600);
+        }
         let redirectedFromUnauthorized = false;
         if (PBWorkbench.isPortalOnly() && !route.portalAllowed) {
             route = getRouteByPath('/app/portal');
@@ -3905,7 +3992,7 @@ function bootWorkbenchApp() {
         const qs = mergedParams.toString();
         const canonicalUrl = qs ? `${route.path}?${qs}` : route.path;
 
-        if (replaceHistory && canonicalUrl !== rawPath + rawSearch) {
+        if (effectiveReplaceHistory && canonicalUrl !== rawPath + rawSearch) {
             window.history.replaceState({ route: route.path }, '', canonicalUrl);
         }
 
@@ -4116,6 +4203,7 @@ function bootWorkbenchApp() {
         const cgTab = document.getElementById('codeGraphTab');
         if (cgTab && cgTab.classList.contains('active')) {
             loadCodeGraph({ skipUrlSync: true });
+            ensureGraphBuilderLoaded({ refreshHistory: true });
         }
         const pluginsTab = document.getElementById('pluginsTab');
         if (pluginsTab && pluginsTab.classList.contains('active')) {
@@ -4235,7 +4323,18 @@ function bootWorkbenchApp() {
         document.addEventListener('click', (e) => {
             const trigger = e.target.closest('[data-open-ai-settings="true"]');
             if (trigger) {
-                navigateTo(buildContextualHref('/app/settings/ai'));
+                if (userRole === 'admin') {
+                    navigateTo(buildContextualHref('/app/admin/gateway'));
+                } else {
+                    showToast(
+                        isEnglishLocale()
+                            ? 'AI & LLM settings are managed by administrators in AI Gateway Console.'
+                            : 'Cài đặt AI & LLM do quản trị viên quản lý tại AI Gateway Console.',
+                        'info',
+                        3600
+                    );
+                    navigateTo(buildContextualHref(getSafeRedirectFallback()));
+                }
             }
         });
 
@@ -4294,7 +4393,7 @@ function bootWorkbenchApp() {
                 if (!cgNetwork) return;
                 cgNetwork.moveTo({
                     scale: cgNetwork.getScale() * 1.25,
-                    animation: { duration: 200, easingFunction: 'easeInOutQuad' }
+                    animation: false
                 });
             });
         }
@@ -4303,7 +4402,7 @@ function bootWorkbenchApp() {
                 if (!cgNetwork) return;
                 cgNetwork.moveTo({
                     scale: cgNetwork.getScale() * 0.8,
-                    animation: { duration: 200, easingFunction: 'easeInOutQuad' }
+                    animation: false
                 });
             });
         }
@@ -4369,6 +4468,7 @@ function bootWorkbenchApp() {
                 loadStats();
                 loadMemories();
                 loadCodeGraph({ skipUrlSync: true });
+                ensureGraphBuilderLoaded({ refreshHistory: true });
             });
         }
 
@@ -4424,24 +4524,7 @@ function bootWorkbenchApp() {
         if (createApiKeyForm) createApiKeyForm.addEventListener('submit', submitCreateApiKey);
         if (btnRevokeOtherSessions) btnRevokeOtherSessions.addEventListener('click', revokeOtherSessions);
 
-        // Auth Admin Listeners
-        if (authPolicyForm) authPolicyForm.addEventListener('submit', saveAuthSettings);
-        if (authAccountForm) authAccountForm.addEventListener('submit', saveAccount);
-        const allowedToolsInput = document.getElementById('authAllowedTools');
-        if (allowedToolsInput) {
-            allowedToolsInput.addEventListener('input', updateActiveToolTags);
-        }
-        if (btnRefreshAuditLogs) btnRefreshAuditLogs.addEventListener('click', loadAuditLogs);
-        if (auditLogEventFilter) {
-            auditLogEventFilter.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') loadAuditLogs();
-            });
-        }
-        if (auditLogUserFilter) {
-            auditLogUserFilter.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') loadAuditLogs();
-            });
-        }
+        // Dead legacy #authAdminTab listeners removed (IAM unified under /app/pm/team and /app/admin/audit)
 
         // Project Registry & Storage Topology Listeners
         const projectRegForm = document.getElementById('projectRegistryForm');
@@ -4575,8 +4658,8 @@ function bootWorkbenchApp() {
                         tagSpan.textContent = `${tagName}${tagCount}`;
                         tagSpan.addEventListener('click', () => {
                             if (searchQuery) searchQuery.value = `tag:${tagName}`;
-                            navigateTo(buildContextualHref('/app/workspace/search', {
-                                extraParams: { q: `tag:${tagName}`, mode: 'rag' }
+                            navigateTo(buildContextualHref('/app/copilot', {
+                                extraParams: { q: `tag:${tagName}` }
                             }));
                         });
                         activeTags.appendChild(tagSpan);
@@ -6172,7 +6255,7 @@ function bootWorkbenchApp() {
         cgNetwork.redraw();
         const nodeIds = cgNodesList.map(n => n.id);
         cgNetwork.fit({
-            animation: { duration: 250, easingFunction: 'easeInOutQuad' },
+            animation: false,
             nodes: nodeIds.length ? nodeIds : undefined
         });
     }
@@ -6213,7 +6296,7 @@ function bootWorkbenchApp() {
                 if (!cgNetwork) return;
                 const nodeIds = cgNodesList.map(n => n.id);
                 cgNetwork.fit({
-                    animation: { duration: 250, easingFunction: 'easeInOutQuad' },
+                    animation: false,
                     nodes: nodeIds.length ? nodeIds : undefined
                 });
             }, 60);
@@ -6398,6 +6481,10 @@ function bootWorkbenchApp() {
                 if (cgNetwork) {
                     cgNetwork.destroy();
                     cgNetwork = null;
+                    cgNodesDataSet = null;
+                    cgEdgesDataSet = null;
+                    cgPreviewMode = false;
+                    cgPendingStabilizeHandler = null;
                 }
                 return;
             }
@@ -6414,13 +6501,7 @@ function bootWorkbenchApp() {
         }
     }
 
-    function renderCodeGraph(nodes, edges) {
-        const networkContainer = document.getElementById('codegraphNetwork');
-        if (!networkContainer || typeof vis === 'undefined') return;
-
-        updateGraphHudStats(nodes.length, edges.length);
-        syncGraphPhysicsButton();
-
+    function buildCodeGraphVisTheme() {
         const isDark = getRenderedScheme() === 'dark';
         const nodeFontColor = isDark ? '#f1f5f9' : '#0f172a';
         const nodeStrokeColor = isDark ? '#0b1120' : '#ffffff';
@@ -6428,7 +6509,6 @@ function bootWorkbenchApp() {
         const edgeColor = isDark ? 'rgba(148, 163, 184, 0.45)' : 'rgba(71, 85, 105, 0.35)';
         const edgeFontColor = isDark ? '#94a3b8' : '#475569';
         const brandAccent = isDark ? '#2dd4bf' : '#0f766e';
-
         const kindColors = {
             class: {
                 background: isDark ? '#0f766e' : '#14b8a6',
@@ -6478,7 +6558,6 @@ function bootWorkbenchApp() {
             client: { background: '#0369a1', border: '#38bdf8', highlight: { background: '#075985', border: '#7dd3fc' } }
         };
         const defaultColor = { background: '#1f2937', border: '#64748b', highlight: { background: '#334155', border: '#94a3b8' } };
-
         const kindSizes = {
             class: 24,
             file: 22,
@@ -6488,87 +6567,88 @@ function bootWorkbenchApp() {
             function: 16,
             method: 16
         };
+        return { nodeFontColor, nodeStrokeColor, nodeFontBg, edgeColor, edgeFontColor, brandAccent, kindColors, defaultColor, kindSizes };
+    }
 
-        const visNodes = nodes.map(n => {
-            const nodeKind = (n.kind || n.group || 'code').toLowerCase();
-            const nodeName = n.name || n.label || n.id;
-            const nodeSrc = toDisplayText(n.source_id || n.metadata?.source_id, '').trim();
-            const colors = kindColors[nodeKind] || defaultColor;
-            const isFile = nodeKind === 'file';
-            return {
-                id: n.id,
-                label: nodeName,
-                title: `${n.qualified_name || nodeName} (${nodeKind})${nodeSrc ? ` [${nodeSrc}]` : ''}`,
-                shape: isFile ? 'box' : 'dot',
-                size: kindSizes[nodeKind] || 16,
-                borderWidth: 2,
-                margin: isFile ? { top: 8, right: 12, bottom: 8, left: 12 } : undefined,
-                color: colors,
-                font: isFile
-                    ? {
-                        color: '#ffffff',
-                        size: 13.5,
-                        face: 'IBM Plex Sans',
-                        strokeWidth: 2,
-                        strokeColor: '#78350f'
-                    }
-                    : {
-                        color: nodeFontColor,
-                        size: 13.5,
-                        face: 'IBM Plex Sans',
-                        strokeWidth: 3,
-                        strokeColor: nodeStrokeColor,
-                        background: nodeFontBg
-                    }
-            };
-        });
-
-        const MAX_VIS_EDGES = 600;
-        const cappedEdges = Array.isArray(edges) && edges.length > MAX_VIS_EDGES ? edges.slice(0, MAX_VIS_EDGES) : (edges || []);
-        const visEdges = cappedEdges.map(e => {
-            const isCross = Boolean(
-                e.isCrossSource ||
-                e.cross_source ||
-                e.metadata?.cross_source ||
-                e.kind === 'CROSS_SOURCE' ||
-                e.relation === 'CROSS_SOURCE'
-            );
-            const driftStatus = String(e.driftStatus || e.metadata?.drift_status || e.status || 'active').toLowerCase();
-            const isDrifted = driftStatus === 'drifted';
-            const crossColor = isDrifted ? '#ef4444' : '#f59e0b';
-            const relLabel = isCross
-                ? (() => {
-                    const rt = toDisplayText(e.relation_type || e.metadata?.relation_type || e.relation || e.kind, 'CROSS_SOURCE');
-                    const ck = toDisplayText(e.contract_key || e.metadata?.contract_key, '').trim();
-                    return ck ? `${rt} (${ck})` : rt;
-                })()
-                : (e.kind || e.type || e.label || e.relation || '');
-            return {
-                id: e.id,
-                from: e.source || e.from,
-                to: e.target || e.to,
-                label: relLabel,
-                arrows: 'to',
-                dashes: isCross,
-                width: isCross ? 2.2 : 1,
-                color: isCross
-                    ? { color: crossColor, highlight: crossColor, hover: crossColor }
-                    : { color: edgeColor, highlight: brandAccent, hover: '#10b981' },
-                font: { size: 9, color: isCross ? crossColor : edgeFontColor, strokeWidth: 0, face: 'JetBrains Mono' },
-                smooth: { type: 'continuous' }
-            };
-        });
-
-        const visData = {
-            nodes: new vis.DataSet(visNodes),
-            edges: new vis.DataSet(visEdges)
+    function mapCodeGraphNodeToVis(n, theme) {
+        const nodeKind = String(n.kind || n.group || 'code').toLowerCase();
+        const nodeName = n.name || n.label || n.id;
+        const nodeSrc = toDisplayText(n.source_id || n.metadata?.source_id, '').trim();
+        const colors = theme.kindColors[nodeKind] || theme.defaultColor;
+        const isFile = nodeKind === 'file';
+        return {
+            id: n.id,
+            label: nodeName,
+            title: `${n.qualified_name || nodeName} (${nodeKind})${nodeSrc ? ` [${nodeSrc}]` : ''}`,
+            shape: isFile ? 'box' : 'dot',
+            size: theme.kindSizes[nodeKind] || 16,
+            borderWidth: 2,
+            margin: isFile ? { top: 8, right: 12, bottom: 8, left: 12 } : undefined,
+            color: colors,
+            font: isFile
+                ? {
+                    color: '#ffffff',
+                    size: 13.5,
+                    face: 'IBM Plex Sans',
+                    strokeWidth: 2,
+                    strokeColor: '#78350f'
+                }
+                : {
+                    color: theme.nodeFontColor,
+                    size: 13.5,
+                    face: 'IBM Plex Sans',
+                    strokeWidth: 3,
+                    strokeColor: theme.nodeStrokeColor,
+                    background: theme.nodeFontBg
+                }
         };
+    }
 
-        const options = {
+    function mapCodeGraphEdgeToVis(e, theme, idx = 0) {
+        const isCross = Boolean(
+            e.isCrossSource ||
+            e.cross_source ||
+            e.metadata?.cross_source ||
+            e.kind === 'CROSS_SOURCE' ||
+            e.relation === 'CROSS_SOURCE'
+        );
+        const driftStatus = String(e.driftStatus || e.metadata?.drift_status || e.status || 'active').toLowerCase();
+        const isDrifted = driftStatus === 'drifted';
+        const crossColor = isDrifted ? '#ef4444' : '#f59e0b';
+        const relLabel = isCross
+            ? (() => {
+                const rt = toDisplayText(e.relation_type || e.metadata?.relation_type || e.relation || e.kind, 'CROSS_SOURCE');
+                const ck = toDisplayText(e.contract_key || e.metadata?.contract_key, '').trim();
+                return ck ? `${rt} (${ck})` : rt;
+            })()
+            : (e.kind || e.type || e.label || e.relation || '');
+        const fromId = e.source || e.from;
+        const toId = e.target || e.to;
+        const edgeId = e.id !== undefined && e.id !== null && String(e.id) !== ''
+            ? String(e.id)
+            : `${fromId}->${toId}:${relLabel || idx}`;
+        return {
+            id: edgeId,
+            from: fromId,
+            to: toId,
+            label: relLabel,
+            arrows: 'to',
+            dashes: isCross,
+            width: isCross ? 2.2 : 1,
+            color: isCross
+                ? { color: crossColor, highlight: crossColor, hover: crossColor }
+                : { color: theme.edgeColor, highlight: theme.brandAccent, hover: '#10b981' },
+            font: { size: 9, color: isCross ? crossColor : theme.edgeFontColor, strokeWidth: 0, face: 'JetBrains Mono' },
+            smooth: { type: 'continuous' }
+        };
+    }
+
+    function buildCodeGraphVisOptions(physicsEnabled = false, stabilizationIterations = 60) {
+        return {
             autoResize: false,
             physics: {
-                enabled: cgPhysicsEnabled,
-                stabilization: { enabled: true, iterations: 150, updateInterval: 25 },
+                enabled: Boolean(physicsEnabled),
+                stabilization: { enabled: true, iterations: stabilizationIterations, updateInterval: 25, fit: true },
                 barnesHut: {
                     gravitationalConstant: -5500,
                     centralGravity: 0.16,
@@ -6585,34 +6665,345 @@ function bootWorkbenchApp() {
                 navigationButtons: false
             }
         };
+    }
+
+    function attachSilentStabilizationFinalize(network, fitNodes) {
+        if (!network) return;
+        if (cgPendingStabilizeHandler) {
+            network.off('stabilizationIterationsDone', cgPendingStabilizeHandler);
+            network.off('stabilized', cgPendingStabilizeHandler);
+            cgPendingStabilizeHandler = null;
+        }
+        let finalized = false;
+        const finalize = () => {
+            if (finalized || !cgNetwork || cgNetwork !== network) return;
+            finalized = true;
+            if (cgPendingStabilizeHandler === finalize) {
+                cgPendingStabilizeHandler = null;
+            }
+            cgPhysicsEnabled = false;
+            syncGraphPhysicsButton();
+            cgNetwork.setOptions({ physics: { enabled: false } });
+            cgNetwork.setSize('100%', '100%');
+            cgNetwork.redraw();
+            cgNetwork.fit({
+                animation: false,
+                nodes: Array.isArray(fitNodes) && fitNodes.length ? fitNodes : undefined
+            });
+        };
+        cgPendingStabilizeHandler = finalize;
+        network.once('stabilizationIterationsDone', finalize);
+        network.once('stabilized', finalize);
+    }
+
+    function bindCodeGraphNetworkEvents(networkContainer) {
+        if (!cgNetwork) return;
+        cgNetwork.on('click', (params) => {
+            if (params.nodes.length > 0) {
+                const nodeId = params.nodes[0];
+                const node = cgNodesList.find(n => String(n.id) === String(nodeId));
+                if (node) showNodeDetails(node);
+            } else if (nodeDetailsPanel) {
+                nodeDetailsPanel.style.display = 'none';
+            }
+        });
+        setupGraphResizeObserver(networkContainer);
+    }
+
+    function renderCodeGraph(nodes, edges) {
+        const networkContainer = document.getElementById('codegraphNetwork');
+        if (!networkContainer || typeof vis === 'undefined') return;
+
+        cgPreviewMode = false;
+        cgPhysicsEnabled = false;
+        cgPendingStabilizeHandler = null;
+        updateGraphHudStats(nodes.length, edges.length);
+        syncGraphPhysicsButton();
+
+        const theme = buildCodeGraphVisTheme();
+        const visNodes = nodes.map(n => mapCodeGraphNodeToVis(n, theme));
+
+        const MAX_VIS_EDGES = 600;
+        const cappedEdges = Array.isArray(edges) && edges.length > MAX_VIS_EDGES ? edges.slice(0, MAX_VIS_EDGES) : (edges || []);
+        const visEdges = cappedEdges.map((e, idx) => mapCodeGraphEdgeToVis(e, theme, idx));
+
+        cgNodesDataSet = new vis.DataSet(visNodes);
+        cgEdgesDataSet = new vis.DataSet(visEdges);
+        const visData = { nodes: cgNodesDataSet, edges: cgEdgesDataSet };
+        const visNodeIds = visNodes.map(n => n.id);
+        const shouldStabilize = visNodes.length > 1;
+        const options = buildCodeGraphVisOptions(shouldStabilize, 60);
 
         if (cgNetwork) {
             cgNetwork.destroy();
         }
 
         cgNetwork = new vis.Network(networkContainer, visData, options);
-        const visNodeIds = visNodes.map(n => n.id);
-        cgNetwork.once('stabilizationIterationsDone', () => {
-            if (!cgNetwork) return;
+        if (shouldStabilize) {
+            attachSilentStabilizationFinalize(cgNetwork, visNodeIds);
+        } else {
             cgNetwork.setSize('100%', '100%');
             cgNetwork.redraw();
             cgNetwork.fit({
-                animation: { duration: 250, easingFunction: 'easeInOutQuad' },
-                nodes: visNodeIds
+                animation: false,
+                nodes: visNodeIds.length ? visNodeIds : undefined
             });
+        }
+
+        bindCodeGraphNetworkEvents(networkContainer);
+    }
+
+    function applyIncrementalPreview(snapshot) {
+        const networkContainer = document.getElementById('codegraphNetwork');
+        if (!networkContainer || typeof vis === 'undefined') return;
+
+        const rawNodes = Array.isArray(snapshot?.nodes) ? snapshot.nodes : [];
+        const rawEdges = Array.isArray(snapshot?.edges) ? snapshot.edges : [];
+        cgNodesList = rawNodes;
+        cgEdgesList = rawEdges;
+        cgPreviewMode = true;
+
+        if (graphLoader) graphLoader.style.display = 'none';
+        if (graphEmptyState) graphEmptyState.style.display = 'none';
+
+        const totalNodes = Number(snapshot?.total_nodes ?? rawNodes.length);
+        const totalEdges = Number(snapshot?.total_edges ?? rawEdges.length);
+        updateGraphHudStats(totalNodes, totalEdges);
+
+        const theme = buildCodeGraphVisTheme();
+        const nodeIdsSeen = new Set();
+        const visNodes = [];
+        rawNodes.forEach(n => {
+            if (!n || n.id === undefined || n.id === null) return;
+            const idStr = String(n.id);
+            if (nodeIdsSeen.has(idStr)) return;
+            nodeIdsSeen.add(idStr);
+            visNodes.push(mapCodeGraphNodeToVis(n, theme));
         });
 
-        cgNetwork.on('click', (params) => {
-            if (params.nodes.length > 0) {
-                const nodeId = params.nodes[0];
-                const node = cgNodesList.find(n => n.id === nodeId);
-                if (node) showNodeDetails(node);
+        const edgeIdsSeen = new Set();
+        const visEdges = [];
+        rawEdges.forEach((e, idx) => {
+            if (!e) return;
+            const mapped = mapCodeGraphEdgeToVis(e, theme, idx);
+            if (!mapped.from || !mapped.to || edgeIdsSeen.has(mapped.id)) return;
+            edgeIdsSeen.add(mapped.id);
+            visEdges.push(mapped);
+        });
+
+        const shouldEnablePhysics = false;
+        if (!cgNetwork || !cgNodesDataSet || !cgEdgesDataSet) {
+            cgPhysicsEnabled = shouldEnablePhysics;
+            cgPendingStabilizeHandler = null;
+            syncGraphPhysicsButton();
+            cgNodesDataSet = new vis.DataSet(visNodes);
+            cgEdgesDataSet = new vis.DataSet(visEdges);
+            const shouldStabilize = visNodes.length > 1;
+            const options = buildCodeGraphVisOptions(shouldStabilize, 60);
+            cgNetwork = new vis.Network(
+                networkContainer,
+                { nodes: cgNodesDataSet, edges: cgEdgesDataSet },
+                options
+            );
+            if (shouldStabilize) {
+                attachSilentStabilizationFinalize(cgNetwork, undefined);
             } else {
-                nodeDetailsPanel.style.display = 'none';
+                cgNetwork.setSize('100%', '100%');
+                cgNetwork.redraw();
+                cgNetwork.fit({ animation: false });
             }
-        });
+            bindCodeGraphNetworkEvents(networkContainer);
+            return;
+        }
 
-        setupGraphResizeObserver(networkContainer);
+        // Incremental DataSet diff without destroying cgNetwork
+        const prevNodeIds = cgNodesDataSet.getIds();
+        const prevNodeIdSet = new Set(prevNodeIds.map(id => String(id)));
+        const hasNewNodes = visNodes.some(n => !prevNodeIdSet.has(String(n.id)));
+        const staleNodeIds = prevNodeIds.filter(id => !nodeIdsSeen.has(String(id)));
+        if (staleNodeIds.length > 0) {
+            cgNodesDataSet.remove(staleNodeIds);
+        }
+        if (visNodes.length > 0) {
+            cgNodesDataSet.update(visNodes);
+        }
+
+        const staleEdgeIds = cgEdgesDataSet.getIds().filter(id => !edgeIdsSeen.has(String(id)));
+        if (staleEdgeIds.length > 0) {
+            cgEdgesDataSet.remove(staleEdgeIds);
+        }
+        if (visEdges.length > 0) {
+            cgEdgesDataSet.update(visEdges);
+        }
+
+        if (!shouldEnablePhysics && cgPhysicsEnabled) {
+            cgPhysicsEnabled = false;
+            syncGraphPhysicsButton();
+            cgNetwork.setOptions({
+                physics: {
+                    enabled: false,
+                    stabilization: { enabled: true, iterations: 60, updateInterval: 25, fit: true }
+                }
+            });
+        }
+        if (hasNewNodes && visNodes.length > 1) {
+            attachSilentStabilizationFinalize(cgNetwork, undefined);
+            cgNetwork.stabilize(60);
+        } else {
+            cgNetwork.redraw();
+        }
+    }
+
+    async function finishLivePreviewAndReload({ projectId, sourceId, branch } = {}) {
+        cgPreviewMode = false;
+        const targetProject = String(projectId || getActiveProjectIdOrFallback() || '').trim();
+        const rawSource = String(sourceId || '').trim();
+        const targetSource = rawSource === '__default__' ? '' : rawSource;
+        const targetBranch = String(branch || 'main').trim() || 'main';
+
+        try {
+            await loadProjects();
+        } catch (err) {
+            console.warn('[CodeGraph] Failed to refresh projects after live build:', err);
+        }
+
+        if (targetProject) {
+            if (currentProjectSelect) {
+                if (!Array.from(currentProjectSelect.options).some(o => o.value === targetProject)) {
+                    const optP = document.createElement('option');
+                    optP.value = targetProject;
+                    optP.textContent = targetProject;
+                    currentProjectSelect.appendChild(optP);
+                }
+                currentProjectSelect.value = targetProject;
+                localStorage.setItem('activeProject', targetProject);
+            }
+            if (typeof updateSourceDropdown === 'function') {
+                updateSourceDropdown(targetProject);
+            }
+            if (currentSourceSelect) {
+                if (targetSource && !Array.from(currentSourceSelect.options).some(o => o.value === targetSource)) {
+                    const optS = document.createElement('option');
+                    optS.value = targetSource;
+                    optS.textContent = targetSource;
+                    currentSourceSelect.appendChild(optS);
+                }
+                currentSourceSelect.value = targetSource;
+                activeSource = targetSource;
+                localStorage.setItem(`source_${targetProject}`, targetSource);
+            }
+            if (typeof updateBranchDropdown === 'function') {
+                updateBranchDropdown(targetProject);
+            }
+            if (currentBranchSelect) {
+                if (!Array.from(currentBranchSelect.options).some(o => o.value === targetBranch)) {
+                    const optB = document.createElement('option');
+                    optB.value = targetBranch;
+                    optB.textContent = targetBranch;
+                    currentBranchSelect.appendChild(optB);
+                }
+                currentBranchSelect.value = targetBranch;
+                localStorage.setItem(`branch_${targetProject}`, targetBranch);
+            }
+
+            const compositeSpec = targetSource
+                ? `${targetProject}@${targetSource}:${targetBranch}`
+                : `${targetProject}:${targetBranch}`;
+            activeUser = compositeSpec;
+            if (cgProjectSelect) {
+                if (!Array.from(cgProjectSelect.options).some(o => o.value === compositeSpec)) {
+                    const optCg = document.createElement('option');
+                    optCg.value = compositeSpec;
+                    optCg.textContent = `${compositeSpec} (Server)`;
+                    cgProjectSelect.appendChild(optCg);
+                }
+                cgProjectSelect.value = compositeSpec;
+            }
+        }
+
+        await loadCodeGraph({ skipUrlSync: true });
+
+        if (cgNodesList.length === 0 && targetProject) {
+            try {
+                const params = new URLSearchParams({
+                    project_id: targetProject,
+                    branch: targetBranch,
+                    limit: '500'
+                });
+                if (targetSource) params.set('source_id', targetSource);
+                const res = await PBWorkbench.apiFetch(`/graphify/graph?${params.toString()}`);
+                if (res.ok) {
+                    const data = await res.json();
+                    const gNodes = Array.isArray(data?.nodes) ? data.nodes : [];
+                    const gEdges = Array.isArray(data?.edges) ? data.edges : [];
+                    if (gNodes.length > 0) {
+                        cgNodesList = gNodes;
+                        cgEdgesList = gEdges;
+                        if (graphEmptyState) graphEmptyState.style.display = 'none';
+                        renderCodeGraph(cgNodesList, cgEdgesList);
+                    }
+                }
+            } catch (err) {
+                console.warn('[CodeGraph] Fallback /graphify/graph reload skipped:', err);
+            }
+        }
+    }
+
+    function syncGraphBuilderButton(mod) {
+        const btn = document.getElementById('btnOpenGraphBuilder');
+        if (!btn) return;
+        const allowed = Boolean(mod && typeof mod.canBuildGraph === 'function' && mod.canBuildGraph(PBWorkbench.getAccount()));
+        btn.hidden = !allowed;
+        btn.disabled = !allowed;
+        if (mod && typeof mod.openSourcePickerModal === 'function' && !btn.dataset.gbBound) {
+            btn.dataset.gbBound = '1';
+            btn.addEventListener('click', () => mod.openSourcePickerModal());
+        }
+    }
+
+    async function ensureGraphBuilderLoaded({ refreshHistory = true } = {}) {
+        if (PBWorkbench.isPortalOnly()) return null;
+        try {
+            if (!graphBuilderMod) {
+                if (!graphBuilderModPromise) {
+                    graphBuilderModPromise = import(`/static/modules/graph_builder.js?v=${PB_MODULE_VERSION}`)
+                        .then(mod => {
+                            graphBuilderMod = mod;
+                            if (typeof mod.initGraphBuilder === 'function') {
+                                mod.initGraphBuilder({
+                                    getAuthHeaders: () => {
+                                        const tok = getStoredToken();
+                                        return tok ? { Authorization: `Bearer ${tok}` } : {};
+                                    },
+                                    apiFetch: (url, opts) => PBWorkbench.apiFetch(url, opts),
+                                    getActiveProjectId: () => getActiveProjectIdOrFallback(),
+                                    getAccount: () => PBWorkbench.getAccount(),
+                                    onPreviewSnapshot: (snapshot) => applyIncrementalPreview(snapshot),
+                                    onBuildComplete: (info) => finishLivePreviewAndReload(info),
+                                    onToast: (msg, type) => showToast(msg, type)
+                                });
+                            }
+                            syncGraphBuilderButton(mod);
+                            return mod;
+                        })
+                        .catch(err => {
+                            graphBuilderModPromise = null;
+                            console.warn('[CodeGraph] Failed to load graph_builder module:', err);
+                            return null;
+                        });
+                }
+                const loaded = await graphBuilderModPromise;
+                return loaded;
+            }
+            syncGraphBuilderButton(graphBuilderMod);
+            if (refreshHistory && typeof graphBuilderMod.refreshBuildHistory === 'function') {
+                graphBuilderMod.refreshBuildHistory(getActiveProjectIdOrFallback());
+            }
+            return graphBuilderMod;
+        } catch (err) {
+            console.warn('[CodeGraph] Graph builder initialization skipped:', err);
+            return null;
+        }
     }
 
     function showNodeDetails(node) {
@@ -9305,450 +9696,7 @@ function bootWorkbenchApp() {
         }
     }
 
-    // =========================================================================
-    // 21. Identity & RBAC Administration (Admin Only)
-    // =========================================================================
-    async function loadAuthAdminView() {
-        await Promise.all([
-            loadAuthSettings(),
-            loadAccounts(),
-            loadAvailableTools(),
-            loadAuditLogs()
-        ]);
-    }
-
-    async function loadAuthSettings() {
-        try {
-            const res = await fetch('/auth/settings');
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to load auth settings.'));
-            const data = await res.json();
-            const settings = data.settings || data;
-            if (settingAllowRegistration) settingAllowRegistration.checked = Boolean(settings.allow_registration);
-            if (settingDefaultRole) settingDefaultRole.value = settings.default_signup_role || 'collaborator';
-            if (settingSessionTtl) settingSessionTtl.value = String(settings.session_ttl_hours || 24);
-            if (settingRequireRestAuth) settingRequireRestAuth.checked = Boolean(settings.require_rest_auth);
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
-    }
-
-    async function saveAuthSettings(e) {
-        e.preventDefault();
-        if (btnSaveAuthSettings) btnSaveAuthSettings.disabled = true;
-        try {
-            const payload = {
-                allow_registration: Boolean(settingAllowRegistration?.checked),
-                default_signup_role: settingDefaultRole?.value || 'collaborator',
-                session_ttl_hours: Math.max(1, parseInt(settingSessionTtl?.value || '24', 10) || 24),
-                require_rest_auth: Boolean(settingRequireRestAuth?.checked)
-            };
-            const res = await fetch('/auth/settings', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to save auth policy.'));
-            if (tabAuthRegister) {
-                tabAuthRegister.hidden = !payload.allow_registration;
-            }
-            showToast('Global auth & security policy updated.', 'success');
-        } catch (err) {
-            showToast(err.message, 'error');
-        } finally {
-            if (btnSaveAuthSettings) btnSaveAuthSettings.disabled = false;
-        }
-    }
-
-    async function loadAccounts() {
-        if (!authAccountsList) return;
-        authAccountsList.innerHTML = '<div class="loader"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Loading accounts...</div>';
-
-        try {
-            const res = await fetch('/auth/accounts');
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to fetch accounts'));
-            const data = await res.json();
-            const accounts = data.accounts || [];
-
-            authAccountsList.innerHTML = '';
-            if (accounts.length === 0) {
-                authAccountsList.innerHTML = '<div class="placeholder-item">No accounts registered yet.</div>';
-                return;
-            }
-
-            const table = document.createElement('table');
-            table.className = 'data-table';
-            table.innerHTML = `
-                <thead>
-                    <tr>
-                        <th>Account</th>
-                        <th>Role &amp; Status</th>
-                        <th>Token</th>
-                        <th>Scopes</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody></tbody>
-            `;
-            const tbody = table.querySelector('tbody');
-
-            accounts.forEach(acc => {
-                const tr = document.createElement('tr');
-                const status = (acc.status || 'active').toLowerCase();
-                const isSuspended = status === 'suspended';
-                const pwBadge = acc.has_password
-                    ? '<span class="status-tag success">Password</span>'
-                    : '<span class="status-tag warning">Token Only</span>';
-
-                tr.innerHTML = `
-                    <th>
-                        <div>${escapeHTML(acc.username)}</div>
-                        ${acc.display_name ? `<div class="hint">${escapeHTML(acc.display_name)}</div>` : ''}
-                        ${acc.email ? `<div class="hint mono-num">${escapeHTML(acc.email)}</div>` : ''}
-                    </th>
-                    <td>
-                        <div style="display:flex; flex-direction:column; gap:0.25rem; align-items:flex-start;">
-                            <span class="account-role-badge ${escapeHTML(acc.role)}">${escapeHTML(acc.role)}</span>
-                            <span class="status-tag ${isSuspended ? 'danger' : 'success'}">${escapeHTML(status)}</span>
-                            ${pwBadge}
-                        </div>
-                    </td>
-                    <td>
-                        <div class="account-token-wrapper">
-                            <span class="account-token">${escapeHTML(acc.token || '')}</span>
-                            <button type="button" class="btn-copy-token" title="Copy Token" aria-label="Copy token for ${escapeHTML(acc.username)}">
-                                <i class="fa-solid fa-copy" aria-hidden="true"></i>
-                            </button>
-                        </div>
-                    </td>
-                    <td class="code-font" style="font-size:0.75rem;">
-                        <div>Projects: <strong>${escapeHTML(acc.allowed_projects || '*')}</strong></div>
-                        <div>Tools: <strong>${escapeHTML(acc.allowed_tools || '*')}</strong></div>
-                    </td>
-                    <td>
-                        <div class="action-buttons-group" style="flex-wrap:wrap;">
-                            <button type="button" class="btn btn-secondary btn-sm btn-edit-account">Edit</button>
-                            <button type="button" class="btn btn-secondary btn-sm btn-rotate-token">Rotate</button>
-                            <button type="button" class="btn btn-secondary btn-sm btn-toggle-status" ${acc.username === 'admin' ? 'disabled' : ''}>${isSuspended ? 'Activate' : 'Suspend'}</button>
-                            <button type="button" class="btn btn-danger btn-sm btn-delete-account" ${acc.username === 'admin' ? 'disabled' : ''}>Delete</button>
-                        </div>
-                    </td>
-                `;
-
-                const copyBtn = tr.querySelector('.btn-copy-token');
-                if (copyBtn) {
-                    copyBtn.addEventListener('click', async () => {
-                        const ok = await copyTextToClipboard(acc.token || '', copyBtn.closest('dialog'));
-                        if (ok) {
-                            showToast(`Copied token for '${acc.username}'.`, 'success', 2500);
-                        } else {
-                            showToast('Copy failed: clipboard unavailable or blocked.', 'error');
-                        }
-                    });
-                }
-
-                const editBtn = tr.querySelector('.btn-edit-account');
-                if (editBtn) {
-                    editBtn.addEventListener('click', () => populateAccountForm(acc));
-                }
-
-                const rotateBtn = tr.querySelector('.btn-rotate-token');
-                if (rotateBtn) {
-                    rotateBtn.addEventListener('click', () => rotateAccountToken(acc.username));
-                }
-
-                const statusBtn = tr.querySelector('.btn-toggle-status');
-                if (statusBtn && acc.username !== 'admin') {
-                    statusBtn.addEventListener('click', () => toggleAccountStatus(acc.username, isSuspended ? 'active' : 'suspended'));
-                }
-
-                const deleteBtn = tr.querySelector('.btn-delete-account');
-                if (deleteBtn && acc.username !== 'admin') {
-                    deleteBtn.addEventListener('click', () => deleteAccount(acc.username));
-                }
-
-                tbody.appendChild(tr);
-            });
-
-            authAccountsList.appendChild(table);
-        } catch (err) {
-            authAccountsList.innerHTML = `<div class="error-msg" style="display:block;">Error: ${escapeHTML(err.message)}</div>`;
-        }
-    }
-
-    function populateAccountForm(acc) {
-        const setVal = (id, val) => {
-            const el = document.getElementById(id);
-            if (el) el.value = val ?? '';
-        };
-        setVal('authUsername', acc.username);
-        setVal('authDisplayName', acc.display_name || '');
-        setVal('authEmail', acc.email || '');
-        setVal('authPassword', '');
-        setVal('authToken', acc.token || '');
-        setVal('authRole', acc.role || 'collaborator');
-        const statusSel = document.getElementById('authStatus');
-        if (statusSel) {
-            const norm = (acc.status || 'active').toLowerCase();
-            statusSel.value = norm === 'suspended' ? 'disabled' : 'active';
-        }
-        setVal('authAllowedProjects', acc.allowed_projects || '*');
-        setVal('authAllowedTools', acc.allowed_tools || '*');
-        updateActiveToolTags();
-        showToast(`Loaded '${acc.username}' into editor.`, 'info', 2000);
-    }
-
-    async function saveAccount(e) {
-        e.preventDefault();
-        const username = (document.getElementById('authUsername')?.value || '').trim();
-        const display_name = (document.getElementById('authDisplayName')?.value || '').trim() || null;
-        const email = (document.getElementById('authEmail')?.value || '').trim() || null;
-        const password = document.getElementById('authPassword')?.value || null;
-        const token = (document.getElementById('authToken')?.value || '').trim() || null;
-        const role = document.getElementById('authRole')?.value || 'collaborator';
-        const rawStatus = document.getElementById('authStatus')?.value || 'active';
-        const status = rawStatus === 'disabled' ? 'suspended' : rawStatus;
-        const allowed_projects = (document.getElementById('authAllowedProjects')?.value || '*').trim() || '*';
-        const allowed_tools = (document.getElementById('authAllowedTools')?.value || '*').trim() || '*';
-
-        try {
-            const res = await fetch('/auth/accounts', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    username,
-                    display_name,
-                    email,
-                    password: password || null,
-                    token,
-                    role,
-                    status,
-                    allowed_projects,
-                    allowed_tools
-                })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to save account.'));
-            const result = await res.json();
-
-            document.getElementById('authAccountForm')?.reset();
-            const allowedToolsEl = document.getElementById('authAllowedTools');
-            const allowedProjectsEl = document.getElementById('authAllowedProjects');
-            if (allowedToolsEl) allowedToolsEl.value = '*';
-            if (allowedProjectsEl) allowedProjectsEl.value = '*';
-            updateActiveToolTags();
-
-            await loadAccounts();
-            await loadAuditLogs();
-            showToast(`Account '${username}' saved.`, 'success');
-
-            if (!token && result.token) {
-                showSecretReveal({
-                    title: `Token for ${username}`,
-                    subtitle: 'Account token provisioned. Copy or store this credential securely.',
-                    secret: result.token
-                });
-            }
-        } catch (err) {
-            showToast('Error saving account: ' + err.message, 'error');
-        }
-    }
-
-    async function rotateAccountToken(username) {
-        const ok = await confirmAction({
-            title: 'Rotate Account Token',
-            message: `Generate a new primary token for '${username}'? The previous primary token will stop working immediately.`,
-            confirmLabel: 'Rotate Token',
-            danger: true
-        });
-        if (!ok) return;
-
-        try {
-            const res = await fetch(`/auth/accounts/${encodeURIComponent(username)}/rotate-token`, {
-                method: 'POST'
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to rotate token.'));
-            const data = await res.json();
-            await loadAccounts();
-            await loadAuditLogs();
-            if (currentAccount && currentAccount.username === username) {
-                const wasDefaultSeedToken = Boolean(currentAccount.has_default_token);
-                if (data.token && isLegacyAccountTokenSession(currentAccount)) {
-                    setStoredToken(String(data.token).trim(), { cookieSessionActive: false });
-                }
-                currentAccount.has_default_token = false;
-                updateSeedSecurityBanner(currentAccount);
-                await refreshCurrentAccount();
-                if (wasDefaultSeedToken) {
-                    window.dispatchEvent(new CustomEvent('pb:admin-unlocked', {
-                        detail: { username, account: PBWorkbench.getAccount() }
-                    }));
-                }
-            }
-            showSecretReveal({
-                title: `Rotated Token: ${username}`,
-                subtitle: 'Primary account token rotated. Copy this token now for MCP clients using account tokens.',
-                secret: data.token || ''
-            });
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
-    }
-
-    async function toggleAccountStatus(username, newStatus) {
-        try {
-            const res = await fetch(`/auth/accounts/${encodeURIComponent(username)}/status`, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: newStatus })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to update account status.'));
-            showToast(`Account '${username}' marked as ${newStatus}.`, 'success');
-            await loadAccounts();
-            await loadAuditLogs();
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
-    }
-
-    async function deleteAccount(username) {
-        const ok = await confirmAction({
-            title: 'Delete Account',
-            message: `Permanently delete account '${username}' and revoke all its active sessions and API keys?`,
-            confirmLabel: 'Delete Account',
-            danger: true
-        });
-        if (!ok) return;
-
-        try {
-            const res = await fetch(`/auth/accounts/${encodeURIComponent(username)}`, { method: 'DELETE' });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to delete account.'));
-            showToast(`Account '${username}' deleted.`, 'success');
-            await loadAccounts();
-            await loadAuditLogs();
-        } catch (err) {
-            showToast('Error deleting account: ' + err.message, 'error');
-        }
-    }
-
-    async function loadAvailableTools() {
-        const toolsContainer = document.getElementById('authAvailableToolsList');
-        if (!toolsContainer) return;
-
-        try {
-            const res = await fetch('/auth/tools');
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to fetch available tools'));
-            const data = await res.json();
-            const tools = data.tools || [];
-
-            toolsContainer.innerHTML = '';
-            if (tools.length === 0) {
-                toolsContainer.innerHTML = '<span class="placeholder-item">No tools registered on server.</span>';
-                return;
-            }
-
-            const makeChip = (toolName, labelText) => {
-                const safeTool = toDisplayText(toolName, '');
-                const safeLabel = toDisplayText(labelText, safeTool);
-                const tag = document.createElement('button');
-                tag.type = 'button';
-                tag.className = 'tag';
-                tag.textContent = safeLabel;
-                tag.setAttribute('data-tool', safeTool);
-                return tag;
-            };
-
-            toolsContainer.appendChild(makeChip('*', '* (All Tools)'));
-            tools.forEach(tool => {
-                const toolId = (tool && typeof tool === 'object') ? (tool.name || tool.id || toDisplayText(tool)) : toDisplayText(tool);
-                toolsContainer.appendChild(makeChip(toolId, toolId));
-            });
-
-            updateActiveToolTags();
-
-            toolsContainer.querySelectorAll('[data-tool]').forEach(tag => {
-                tag.addEventListener('click', () => {
-                    const toolName = tag.getAttribute('data-tool');
-                    const input = document.getElementById('authAllowedTools');
-                    if (!input) return;
-                    const currentVal = input.value.trim();
-
-                    if (toolName === '*') {
-                        input.value = '*';
-                    } else if (currentVal === '*') {
-                        input.value = toolName;
-                    } else {
-                        let list = currentVal.split(',').map(s => s.trim()).filter(Boolean);
-                        if (list.includes(toolName)) {
-                            list = list.filter(s => s !== toolName);
-                            input.value = list.length > 0 ? list.join(', ') : '*';
-                        } else {
-                            list.push(toolName);
-                            input.value = list.join(', ');
-                        }
-                    }
-                    updateActiveToolTags();
-                });
-            });
-        } catch (err) {
-            toolsContainer.innerHTML = `<span class="error-msg" style="display:block;">Error loading tools: ${escapeHTML(err.message)}</span>`;
-        }
-    }
-
-    function updateActiveToolTags() {
-        const input = document.getElementById('authAllowedTools');
-        const toolsContainer = document.getElementById('authAvailableToolsList');
-        if (!input || !toolsContainer) return;
-
-        const currentVal = input.value.trim();
-        const list = currentVal.split(',').map(s => s.trim()).filter(Boolean);
-
-        toolsContainer.querySelectorAll('[data-tool]').forEach(tag => {
-            const toolName = tag.getAttribute('data-tool');
-            const isSelected = currentVal === '*' ? toolName === '*' : list.includes(toolName);
-            tag.style.background = isSelected ? 'var(--brand)' : 'var(--brand-tint)';
-            tag.style.color = isSelected ? 'var(--brand-on)' : 'var(--brand)';
-        });
-    }
-
-    async function loadAuditLogs() {
-        if (!authAuditLogsTable) return;
-        const eventType = (auditLogEventFilter?.value || '').trim();
-        const username = (auditLogUserFilter?.value || '').trim();
-
-        const params = new URLSearchParams({ limit: '100' });
-        if (eventType) params.set('event_type', eventType);
-        if (username) params.set('username', username);
-
-        try {
-            const res = await fetch(`/auth/audit-logs?${params.toString()}`);
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to fetch audit logs.'));
-            const data = await res.json();
-            const logs = data.logs || [];
-
-            authAuditLogsTable.innerHTML = '';
-            if (logs.length === 0) {
-                authAuditLogsTable.innerHTML = '<tr><td colspan="6" class="placeholder-item">No matching security audit events found.</td></tr>';
-                return;
-            }
-
-            logs.forEach(log => {
-                const tr = document.createElement('tr');
-                const ts = formatEpochTimestamp(log.created_at, 'N/A');
-                const statusClass = log.status === 'success' ? 'success' : (log.status === 'warning' ? 'warning' : 'danger');
-                const detailsText = formatDetailsSummary(log.details);
-                tr.innerHTML = `
-                    <td class="mono-num">${escapeHTML(ts)}</td>
-                    <td><span class="status-tag ${statusClass}">${escapeHTML(log.event_type)}</span></td>
-                    <td class="code-font">${escapeHTML(log.actor_username || '-')}</td>
-                    <td class="code-font">${escapeHTML(log.target_username || '-')}</td>
-                    <td class="mono-num">${escapeHTML(log.ip_address || '-')}</td>
-                    <td class="code-font" style="font-size:0.75rem;">${escapeHTML(detailsText)}</td>
-                `;
-                authAuditLogsTable.appendChild(tr);
-            });
-        } catch (err) {
-            authAuditLogsTable.innerHTML = `<tr><td colspan="6" class="error-msg" style="display:block;">${escapeHTML(err.message)}</td></tr>`;
-        }
-    }
+    // Dead legacy section 21 (#authAdminTab) removed: IAM is unified under /app/pm/team and /app/admin/audit.
 
     // =========================================================================
     // 22. Pure Formatting & Parsing Helpers
@@ -9820,6 +9768,13 @@ function bootWorkbenchApp() {
         }
     });
     PBWorkbench.rotateDefaultAdminToken = rotateDefaultAdminToken;
+
+    window.PBGraphExplorer = {
+        applyIncrementalPreview,
+        finishLivePreviewAndReload,
+        getNetwork: () => cgNetwork,
+        getActiveProjectId: () => getActiveProjectIdOrFallback()
+    };
 
     initPersonaNav();
     syncPersonaNav(currentAccount);

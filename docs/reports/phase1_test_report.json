@@ -1,0 +1,197 @@
+{
+  "task_id": "P1-12",
+  "phase": "Phase 1 — Dedicated Project Server Source Picker & Live Graph Builder",
+  "generated_at": "2026-12-21T07:10:30Z",
+  "overall_status": "PASS",
+  "safety_invariants": {
+    "no_secrets_logged": true,
+    "legacy_8080_untouched": true,
+    "legacy_8080_health_status": 200,
+    "hospital_suite_source_files_untouched": true,
+    "admin_and_dev_pilot_credentials_untouched": true,
+    "ephemeral_qa_accounts_cleaned": true,
+    "temp_accounts_verify_clean": {
+      "clean": true,
+      "qa_row_counts": {
+        "mcp_accounts": 0,
+        "role_definitions": 0
+      }
+    },
+    "no_temp_files_left_in_repo": true
+  },
+  "gate_1_unit_integration_and_db": {
+    "status": "PASS",
+    "pytest_phase1": {
+      "command": ".venv/bin/pytest -q tests/test_ges_workspace_guard.py tests/test_ges_ui_graph_builder.py",
+      "passed": 59,
+      "failed": 0,
+      "duration_sec": 24.14
+    },
+    "postgresql_master_verification": {
+      "master_db_name": "projectbrain_ges",
+      "is_postgres": true,
+      "migration_file": "src/projectbrain/migrations/018_graph_build_jobs.sql",
+      "migration_018_recorded_in_migrations_table": true,
+      "idempotent_reexecution_runs": 2,
+      "table_exists": true,
+      "indexes_present": [
+        "graph_build_jobs_pkey",
+        "idx_gbj_batch_group",
+        "idx_gbj_lock_lookup",
+        "idx_gbj_project_created",
+        "idx_gbj_status_created"
+      ],
+      "missing_expected_indexes": [],
+      "seed_default_roles_force_reset_false_ok": true,
+      "role_has_graph_build": {
+        "admin": true,
+        "pm": true,
+        "tech_lead": true,
+        "developer": false,
+        "ba": false,
+        "qc": false,
+        "dev_be": false,
+        "dev_fe": false,
+        "trainee": false,
+        "auditor": false
+      }
+    }
+  },
+  "gate_2_full_regression": {
+    "status": "PASS",
+    "command": ".venv/bin/pytest -q tests/test_ges_*.py tests/test_m8_v2_*.py",
+    "passed": 286,
+    "failed": 0,
+    "duration_sec": 174.83
+  },
+  "gate_3_live_8090_deploy_and_e2e": {
+    "status": "PASS",
+    "env_ges_keys_appended_idempotently": [
+      "PB_SERVER_MODE",
+      "PB_ENGAGEMENT_NAME",
+      "PB_PROJECT_WORKSPACE_ROOT",
+      "PB_EXTRA_WORKSPACE_ROOTS",
+      "PB_MAX_CONCURRENT_GRAPH_BUILDS"
+    ],
+    "service_restart": {
+      "service": "projectbrain-ges.service",
+      "health_8090_status": 200,
+      "health_8080_status": 200,
+      "orphan_job_recovery_verified": true
+    },
+    "air_gap_assets_and_csp": {
+      "explorer_status": 200,
+      "csp_has_unpkg": false,
+      "vis_network_min_js": {
+        "path": "/static/vendor/vis-network.min.js?v=10.3.1",
+        "status": 200,
+        "bytes": 645892
+      },
+      "graph_builder_css": {
+        "path": "/static/modules/graph_builder.css?v=3.4.0",
+        "status": 200,
+        "bytes": 37479
+      },
+      "graph_builder_js": {
+        "path": "/static/modules/graph_builder.js?v=3.4.0",
+        "status": 200,
+        "bytes": 104748
+      }
+    },
+    "chrome_headless_e2e": {
+      "viewport": "1440x900",
+      "base_url": "http://192.168.80.70:8090",
+      "target_project": "hospital-suite",
+      "target_directory": "dsf-notification-service",
+      "target_source_id": "notification-service",
+      "total_network_requests_observed": 159,
+      "unpkg_requests_count": 0,
+      "check_a_pm_builder": {
+        "account": "qa_p1_pm",
+        "preset": "pm",
+        "has_graph_build": true,
+        "active_project": "hospital-suite:%",
+        "vis_loaded_locally": true,
+        "open_builder_btn_visible": true,
+        "open_builder_btn_enabled": true,
+        "source_picker_modal_opened": true,
+        "source_picker_subtitle": "Dự án đích: hospital-suite · Hospital Suite ODC",
+        "server_dirs_listed": 24,
+        "git_branch_badges_count": 11,
+        "verified_sample_dirs": [
+          "dsf-notification-service (develop)",
+          "hospital-agent-hub (develop)",
+          "hospital-be (develop)",
+          "hospital-fe (develop)",
+          "hospital-overview (main)"
+        ],
+        "dry_run_preview": {
+          "code_files_count": 400,
+          "doc_files_count": 12,
+          "ignored_count": 5,
+          "branch": "develop",
+          "start_btn_enabled": true
+        },
+        "live_sse_build": {
+          "job_id": "gbj_bd90a01994854f61",
+          "observed_phases": [
+            "parse",
+            "split_docs",
+            "persist"
+          ],
+          "terminal_status": "done",
+          "stepper_steps_done": 5,
+          "console_log_lines": 27,
+          "kpis": {
+            "files": "412 / 412",
+            "nodes": 5388,
+            "edges": 17835,
+            "docs_split_to_hub": "12 / 12",
+            "duration": "1m 22s"
+          },
+          "side_by_side_layout": true,
+          "panel_rect": { "x": 268, "y": 348, "w": 388, "h": 690 },
+          "graph_rect": { "x": 676, "y": 348, "w": 717, "h": 690 },
+          "vis_network_canvas_rendered": true,
+          "vis_network_canvas_size": { "w": 715, "h": 688 },
+          "hud_count": "300 nodes · 470 edges",
+          "build_history_refreshed": true,
+          "latest_history_row": "Hoàn tất notification-service develop 5,388 nodes · 17,835 edges · 12 docs 1m 21s 21/12 14:08"
+        },
+        "console_errors_count": 0,
+        "page_exceptions_count": 0,
+        "http_errors_count": 0,
+        "horizontal_overflow": false,
+        "screenshot_path": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/phase1_live_graph_builder.png",
+        "screenshot_bytes": 556287
+      },
+      "check_b_dev_readonly": {
+        "account": "qa_p1_dev",
+        "preset": "developer",
+        "has_graph_build": false,
+        "open_builder_btn_hidden": true,
+        "open_builder_btn_disabled": true,
+        "build_history_visible_readonly": true,
+        "build_history_rows": 5,
+        "ui_console_errors_count": 0,
+        "ui_page_exceptions_count": 0,
+        "ui_http_errors_count": 0,
+        "horizontal_overflow": false,
+        "direct_api_rbac": {
+          "get_workspace_roots_status": 403,
+          "post_build_jobs_status": 403
+        }
+      }
+    }
+  },
+  "visual_review": {
+    "screenshot": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/phase1_live_graph_builder.png",
+    "layout_verdict": "PASS",
+    "observations": [
+      "Left .gb-live-panel (388x690) and right #graphContainer vis.Network canvas (717x690) align cleanly side-by-side at 1440x900 with zero horizontal overflow.",
+      "5-step green stepper, 100% progress bar, 4 KPI cards, dark filterable SSE log console, live vis.Network graph, Build History table, and completion toast all render crisply in Vietnamese locale.",
+      "Minor non-blocking polish note: when .gb-live-panel is expanded side-by-side at 1440px, the rightmost legend chip ('Cross-Source') in #graphHudStats slightly truncates behind #graph-hud-controls ('Cross...').",
+      "Non-blocking performance note: during heavy CPU doc-embedding ingestion of large doc repos (e.g., hospital-overview with 91 markdown docs), single-worker uvicorn HTTP latency increases noticeably; worth offloading embedding/ingestion to a worker process or throttling in a future phase."
+    ]
+  }
+}

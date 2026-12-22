@@ -4,16 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
-    <script>
-        try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("pb-color-scheme") ?? "light dark"; } catch (_) {}
-    </script>
+    <script src="/static/modules/theme_boot.js?v=3.5.0"></script>
     <title>ProjectBrain — Không gian Tri thức &amp; AI Nội bộ</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Cpath d='M9 11h14v3H9zm0 7h10v3H9z' fill='%23fff'/%3E%3C/svg%3E">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css?v=3.3.6">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="/static/style.css?v=3.5.0">
+    <link rel="stylesheet" href="/static/modules/graph_builder.css?v=3.5.0">
+    <link rel="stylesheet" href="/static/vendor/airgap-icons.css?v=3.5.0">
+    <link rel="stylesheet" href="/static/modules/workflow_studio.css?v=3.5.0">
     <style id="fixPermShellStyles">
         /* Header Quick Connect Pill (never raw purple underlined link) */
         .ges-topbar-clean .ges-quick-connect-pill {
@@ -232,7 +229,10 @@
         #copilotTab #pcopSilentRagPill {
             display: none !important;
         }
-        html:not([data-pb-role="admin"]) #copilotTab #pcopTopPillsSlot a[href="/app/settings/ai"] {
+        html:not([data-pb-role="admin"]) #copilotTab #pcopTopPillsSlot a[href="/app/admin/gateway"],
+        html:not([data-pb-role="admin"]) #btnOpenAiSettingsOverview,
+        html:not([data-pb-role="admin"]) #btnOpenAiSettingsSearch,
+        html:not([data-pb-role="admin"]) #btnOpenFullAiPage {
             display: none !important;
         }
         #copilotTab .pcop-top-pills {
@@ -269,7 +269,7 @@
             }
         }
     </style>
-    <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <script type="text/javascript" src="/static/vendor/vis-network.min.js?v=10.3.1"></script>
 </head>
 <body>
     <div class="workbench-backdrop" aria-hidden="true"></div>
@@ -552,7 +552,7 @@
                 <div id="gesMoreNavWrap" class="ges-nav-more-wrap" hidden>
                     <button id="gesMoreNavToggle" type="button" class="ges-nav-more-btn" aria-expanded="false" aria-controls="gesMoreNavList">
                         <i class="fa-solid fa-sliders" aria-hidden="true"></i>
-                        <span id="gesMoreNavToggleLabel" class="nav-label">Mở rộng</span>
+                        <span id="gesMoreNavToggleLabel" class="nav-label">Mở rộng / Chưa dùng tới</span>
                         <i class="fa-solid fa-chevron-down ges-nav-more-chevron" aria-hidden="true"></i>
                     </button>
                     <div id="gesMoreNavList" class="ges-nav-more-list" hidden></div>
@@ -576,14 +576,6 @@
                         <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i>
                         <span class="nav-label">Kết nối CodeVista</span>
                     </a>
-                    <a href="/app/workspace/memories" class="menu-link" id="btnTabMemories" data-tab="memoriesTab" data-route="/app/workspace/memories" data-domain="Workspace" data-redundant-hidden="true" hidden data-route-link>
-                        <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
-                        <span class="nav-label">Memories &amp; Docs</span>
-                    </a>
-                    <a href="/app/workspace/search" class="menu-link" id="btnTabSearch" data-tab="searchTab" data-route="/app/workspace/search" data-domain="Workspace" data-redundant-hidden="true" hidden data-route-link>
-                        <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
-                        <span class="nav-label">Semantic Search</span>
-                    </a>
                     <a href="/app/pm/release-hub" class="menu-link" id="btnTabPmReleaseHub" data-tab="pmReleaseHubTab" data-route="/app/pm/release-hub" data-domain="Delivery &amp; AI Learning" data-route-link>
                         <i class="fa-solid fa-rocket" aria-hidden="true"></i>
                         <span class="nav-label">PM Release Hub</span>
@@ -591,6 +583,10 @@
                     <a href="/app/pm/team" class="menu-link" id="btnTabPmTeam" data-tab="pmTeamWorkbenchTab" data-route="/app/pm/team" data-domain="Delivery &amp; AI Learning" hidden data-route-link>
                         <i class="fa-solid fa-users-gear" aria-hidden="true"></i>
                         <span class="nav-label">Đội ngũ &amp; Phân quyền</span>
+                    </a>
+                    <a href="/app/workflows" class="menu-link" id="btnTabWorkflows" data-tab="workflowStudioTab" data-route="/app/workflows" data-domain="Delivery &amp; AI Learning" hidden data-route-link>
+                        <i class="fa-solid fa-diagram-project" aria-hidden="true"></i>
+                        <span class="nav-label">Quy trình tự động</span>
                     </a>
                     <a href="/app/learning" class="menu-link" id="btnTabLearningHub" data-tab="learningHubTab" data-route="/app/learning" data-domain="Delivery &amp; AI Learning" data-route-link>
                         <i class="fa-solid fa-brain" aria-hidden="true"></i>
@@ -620,10 +616,6 @@
                         <i class="fa-solid fa-bug-slash" aria-hidden="true"></i>
                         <span class="nav-label">Phân loại RCA</span>
                     </a>
-                    <a href="/app/platform/qa" class="menu-link" id="btnTabV3" data-tab="v3TestingTab" data-route="/app/platform/qa" data-domain="Platform &amp; QA" data-redundant-hidden="true" hidden data-route-link>
-                        <i class="fa-solid fa-vial-circle-check" aria-hidden="true"></i>
-                        <span class="nav-label">v3.0 QA Layer 1</span>
-                    </a>
                     <a href="/app/portal" class="menu-link" id="btnTabClientPortal" data-tab="clientPortalTab" data-route="/app/portal" data-domain="Client Portal" data-portal-allowed="true" data-route-link>
                         <i class="fa-solid fa-building-user" aria-hidden="true"></i>
                         <span class="nav-label">Cổng Khách hàng</span>
@@ -648,26 +640,9 @@
                         <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
                         <span class="nav-label">Dự án &amp; Cơ sở dữ liệu</span>
                     </a>
-                    <a href="/app/platform/plugins" class="menu-link" id="btnTabPlugins" data-tab="pluginsTab" data-route="/app/platform/plugins" data-domain="Platform &amp; QA" data-route-link>
-                        <i class="fa-solid fa-cubes" aria-hidden="true"></i>
-                        <span class="nav-label">Plugins &amp; Phần cứng</span>
-                        <span class="nav-badge mono-num">31</span>
-                    </a>
-                    <a href="/app/platform/mcp" class="menu-link" id="btnTabMcp" data-tab="mcpTab" data-route="/app/platform/mcp" data-domain="Platform &amp; QA" data-route-link>
-                        <i class="fa-solid fa-network-wired" aria-hidden="true"></i>
-                        <span class="nav-label">MCP Clients (cũ)</span>
-                    </a>
-                    <a href="/app/settings/ai" class="menu-link" id="btnTabAiSettings" data-tab="aiSettingsTab" data-route="/app/settings/ai" data-domain="Settings &amp; IAM" data-route-link>
-                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
-                        <span class="nav-label">AI Settings (cũ)</span>
-                    </a>
                     <a href="/app/settings/profile" class="menu-link" id="btnTabProfile" data-tab="profileTab" data-route="/app/settings/profile" data-domain="Settings &amp; IAM" data-route-link>
                         <i class="fa-solid fa-id-badge" aria-hidden="true"></i>
                         <span class="nav-label">Tài khoản &amp; API Keys</span>
-                    </a>
-                    <a href="/app/settings/iam" class="menu-link" id="btnTabAuth" data-tab="authAdminTab" data-route="/app/settings/iam" data-domain="Settings &amp; IAM" data-route-link>
-                        <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
-                        <span class="nav-label">Identity RBAC (cũ)</span>
                     </a>
                     <a href="/app/admin/gateway" class="menu-link" id="btnTabAdminGateway" data-tab="adminGatewayConsoleTab" data-route="/app/admin/gateway" data-domain="Settings &amp; IAM" hidden data-route-link>
                         <i class="fa-solid fa-server" aria-hidden="true"></i>
@@ -926,8 +901,8 @@
                                 <a href="/app/qa/workbench" class="btn btn-secondary" data-route="/app/qa/workbench" data-route-link>
                                     <i class="fa-solid fa-flask-vial" aria-hidden="true"></i> QC Workbench &amp; UAT
                                 </a>
-                                <a href="/app/settings/ai" id="btnOpenAiSettingsOverview" class="btn btn-secondary" data-route="/app/settings/ai" data-route-link>
-                                    <i class="fa-solid fa-server" aria-hidden="true"></i> Cài đặt AI / Ollama
+                                <a href="/app/admin/gateway" id="btnOpenAiSettingsOverview" class="btn btn-secondary" data-route="/app/admin/gateway" data-route-link>
+                                    <i class="fa-solid fa-server" aria-hidden="true"></i> AI Gateway &amp; Local LLM
                                 </a>
                             </div>
                         </div>
@@ -1098,8 +1073,8 @@
                         </div>
                         <div class="search-provider-bar">
                             <span id="searchActiveAiBadge" class="status-tag info">Engine: Auto (Local RAG)</span>
-                            <a href="/app/settings/ai" id="btnOpenAiSettingsSearch" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-                                <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> AI Settings
+                            <a href="/app/admin/gateway" id="btnOpenAiSettingsSearch" class="btn btn-secondary btn-sm" data-route="/app/admin/gateway" data-route-link>
+                                <i class="fa-solid fa-server" aria-hidden="true"></i> AI Gateway
                             </a>
                         </div>
                     </div>
@@ -1318,10 +1293,17 @@
                                 <i class="fa-solid fa-rotate" aria-hidden="true"></i> Load Graph
                             </button>
                         </div>
+                        <div class="form-group gb-toolbar-actions">
+                            <button type="button" id="btnOpenGraphBuilder" class="gb-btn gb-btn-primary gb-toolbar-btn" data-gb-action="open-picker" hidden disabled>
+                                <i class="fa-solid fa-folder-tree" aria-hidden="true"></i>
+                                <span>+ Chọn thư mục Server &amp; Build Graph</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
 
                 <div class="graph-layout" id="graphLayout">
+                    <div id="gbLiveBuildHost" style="display:contents;"></div>
                     <div class="graph-container card" id="graphContainer">
                         <div id="graphHudStats" class="graph-hud-stats" aria-live="polite">
                             <span id="graphHudCount" class="graph-hud-count">0 nodes · 0 edges</span>
@@ -1337,7 +1319,7 @@
                             <button type="button" id="btnGraphZoomIn" class="btn-icon-only" title="Zoom in" aria-label="Zoom in"><i class="fa-solid fa-magnifying-glass-plus" aria-hidden="true"></i></button>
                             <button type="button" id="btnGraphZoomOut" class="btn-icon-only" title="Zoom out" aria-label="Zoom out"><i class="fa-solid fa-magnifying-glass-minus" aria-hidden="true"></i></button>
                             <button type="button" id="btnGraphFit" class="btn-icon-only" title="Fit graph to view" aria-label="Fit graph to view"><i class="fa-solid fa-compress" aria-hidden="true"></i></button>
-                            <button type="button" id="btnGraphPhysics" class="btn-icon-only is-active" title="Toggle physics layout" aria-label="Toggle physics layout" aria-pressed="true"><i class="fa-solid fa-atom" aria-hidden="true"></i></button>
+                            <button type="button" id="btnGraphPhysics" class="btn-icon-only" title="Toggle physics layout" aria-label="Toggle physics layout" aria-pressed="false"><i class="fa-solid fa-atom" aria-hidden="true"></i></button>
                             <button type="button" id="btnGraphFullscreen" class="btn btn-secondary btn-sm" title="Toggle fullscreen graph (F)" aria-pressed="false"><i class="fa-solid fa-expand" aria-hidden="true"></i> <span>Fullscreen</span></button>
                         </div>
                         <div id="codegraphNetwork"></div>
@@ -1387,6 +1369,9 @@
                             </div>
                         </div>
                     </div>
+                </div>
+                <div id="gbHistoryHost">
+                    <div id="gbBuildHistoryHost"></div>
                 </div>
             </div>
 
@@ -1711,7 +1696,7 @@
                 </div>
             </div>
 
-            <!-- Tab: AI & LLM Provider Settings (Dedicated Route /app/settings/ai) -->
+            <!-- Tab: Legacy AI & LLM Provider Settings (retired; redirected client-side to /app/admin/gateway) -->
             <div class="tab-content" id="aiSettingsTab">
                 <div class="card-header-action">
                     <div>
@@ -2099,156 +2084,6 @@
                 </div>
             </div>
 
-            <!-- Tab: Identity & RBAC Admin (Upgraded) -->
-            <div class="tab-content" id="authAdminTab">
-                <div class="view-header">
-                    <div>
-                        <h2>Identity &amp; RBAC Administration</h2>
-                        <p class="description-text">Configure server authentication policies, provision user or service accounts, manage tool whitelists, and inspect security audit logs.</p>
-                    </div>
-                </div>
-
-                <!-- Global Auth & Security Policy Bar -->
-                <div class="card policy-bar-card">
-                    <h3><i class="fa-solid fa-sliders" aria-hidden="true"></i> Global Auth &amp; Security Policy</h3>
-                    <form id="authPolicyForm" class="policy-bar-form">
-                        <label class="checkbox-row" for="settingAllowRegistration">
-                            <input type="checkbox" id="settingAllowRegistration">
-                            <span>Allow self-registration</span>
-                        </label>
-                        <div class="policy-inline-field">
-                            <label for="settingDefaultRole">Default Role</label>
-                            <select id="settingDefaultRole">
-                                <option value="reader">reader</option>
-                                <option value="collaborator">collaborator</option>
-                            </select>
-                        </div>
-                        <div class="policy-inline-field">
-                            <label for="settingSessionTtl">Session TTL (hrs)</label>
-                            <input type="number" id="settingSessionTtl" class="mono-num" min="1" max="8760" value="720">
-                        </div>
-                        <label class="checkbox-row" for="settingRequireRestAuth">
-                            <input type="checkbox" id="settingRequireRestAuth">
-                            <span>Require REST auth</span>
-                        </label>
-                        <button type="submit" id="btnSaveAuthSettings" class="btn btn-primary btn-sm">
-                            <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save Policy
-                        </button>
-                    </form>
-                </div>
-
-                <div class="auth-layout">
-                    <!-- Column 1: Create / Update User & Service Account -->
-                    <div class="card">
-                        <h3><i class="fa-solid fa-user-plus" aria-hidden="true"></i> Create or Update Account</h3>
-                        <form id="authAccountForm" class="stack-form">
-                            <div class="form-row">
-                                <div class="form-group flex-1">
-                                    <label for="authUsername">Username</label>
-                                    <input type="text" id="authUsername" autocomplete="off" spellcheck="false" placeholder="e.g. claude_desktop_client" required>
-                                </div>
-                                <div class="form-group flex-1">
-                                    <label for="authDisplayName">Display Name</label>
-                                    <input type="text" id="authDisplayName" placeholder="e.g. Claude Desktop">
-                                </div>
-                            </div>
-                            <div class="form-row">
-                                <div class="form-group flex-1">
-                                    <label for="authEmail">Email (optional)</label>
-                                    <input type="email" id="authEmail" spellcheck="false" placeholder="user@company.com">
-                                </div>
-                                <div class="form-group flex-1">
-                                    <label for="authPassword">Password (optional)</label>
-                                    <input type="password" id="authPassword" autocomplete="new-password" placeholder="Leave blank to keep unchanged">
-                                </div>
-                            </div>
-                            <div class="form-group">
-                                <label for="authToken">Custom Token (optional, auto-generated if blank)</label>
-                                <input type="text" id="authToken" class="code-font" placeholder="e.g. pb_tok_custom_value">
-                            </div>
-                            <div class="form-row">
-                                <div class="form-group flex-1">
-                                    <label for="authRole">Role</label>
-                                    <select id="authRole">
-                                        <option value="admin">Admin (Full access, bypasses allowed tools validation)</option>
-                                        <option value="collaborator" selected>Collaborator (Read/Write subject to Allowed Tools)</option>
-                                        <option value="reader">Reader (Read-only tools only)</option>
-                                    </select>
-                                </div>
-                                <div class="form-group flex-1">
-                                    <label for="authStatus">Account Status</label>
-                                    <select id="authStatus">
-                                        <option value="active" selected>Active</option>
-                                        <option value="disabled">Disabled</option>
-                                    </select>
-                                </div>
-                            </div>
-                            <div class="form-group">
-                                <label for="authAllowedProjects">Allowed Projects (comma-separated, or * for all)</label>
-                                <input type="text" id="authAllowedProjects" class="code-font" value="*" placeholder="*">
-                            </div>
-                            <div class="form-group">
-                                <label for="authAllowedTools">Allowed Tools (comma-separated, or * for all)</label>
-                                <input type="text" id="authAllowedTools" class="code-font" value="*" placeholder="e.g. projectbrain_query, projectbrain_read">
-                                <p class="info-text"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Readers are restricted from write tools regardless of this setting.</p>
-                            </div>
-                            <div class="form-group">
-                                <span class="field-group-label">Toggle Authorized MCP Tools</span>
-                                <div id="authAvailableToolsList" class="tools-selector-box">
-                                    <span class="placeholder-item">Loading available tools...</span>
-                                </div>
-                            </div>
-                            <button type="submit" class="btn btn-primary">
-                                <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save Account
-                            </button>
-                        </form>
-                    </div>
-
-                    <!-- Column 2: Registered Accounts Sticky Table -->
-                    <div class="card">
-                        <h3><i class="fa-solid fa-users" aria-hidden="true"></i> Registered Accounts</h3>
-                        <div tabindex="0" role="region" aria-label="Registered accounts" class="table-wrapper">
-                            <div id="authAccountsList" class="accounts-list">
-                                <div class="loader"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Loading accounts...</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Security & Auth Audit Log Panel -->
-                <div class="card section-spacer">
-                    <div class="card-header-action">
-                        <h3><i class="fa-solid fa-clipboard-list" aria-hidden="true"></i> Security &amp; Auth Audit Log</h3>
-                        <div class="audit-toolbar">
-                            <input type="text" id="auditLogEventFilter" placeholder="Filter event (e.g. login_failed)" aria-label="Filter audit events">
-                            <input type="text" id="auditLogUserFilter" placeholder="Filter username" aria-label="Filter audit username">
-                            <button type="button" id="btnRefreshAuditLogs" class="btn btn-secondary btn-sm">
-                                <i class="fa-solid fa-rotate" aria-hidden="true"></i> Refresh Logs
-                            </button>
-                        </div>
-                    </div>
-                    <div tabindex="0" role="region" aria-label="Security audit logs" class="table-wrapper">
-                        <table class="data-table">
-                            <thead>
-                                <tr>
-                                    <th>Timestamp</th>
-                                    <th>Event</th>
-                                    <th>Actor</th>
-                                    <th>Target</th>
-                                    <th>IP / Source</th>
-                                    <th>Details</th>
-                                </tr>
-                            </thead>
-                            <tbody id="authAuditLogsTable">
-                                <tr>
-                                    <td colspan="6" class="placeholder-item">No security audit events loaded yet.</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-
             <!-- Tab: Projects, Databases & Schemas -->
             <div class="tab-content" id="projectRegistryTab">
                 <div class="card-header-action">
@@ -2391,7 +2226,7 @@
                                 <h3 id="sourcesHubCardSharedHeading"><i class="fa-solid fa-book-open-reader" aria-hidden="true"></i> Shared Project Documents (<code>__shared__</code>) &amp; Bindings</h3>
                                 <p class="info-text">Bind project-wide PRDs, ADRs, and OpenAPI specs from <code>__shared__</code> to all sources (<code>*</code>) or specific sub-sources.</p>
                             </div>
-                            <a href="/app/workspace/memories" class="btn btn-secondary btn-sm" data-route="/app/workspace/memories" data-route-link>
+                            <a href="/app/docs" class="btn btn-secondary btn-sm" data-route="/app/docs" data-route-link>
                                 <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Upload Shared Doc
                             </a>
                         </div>
@@ -2666,6 +2501,10 @@
                 </div>
                 <div class="card"><div class="placeholder-item">Initializing Onboarding &amp; Client Kit module...</div></div>
             </section>
+
+            <section id="workflowStudioTab" class="tab-content" data-tab-panel="workflowStudioTab" data-module="./modules/workflow_studio.js" aria-label="Workflow Studio">
+                <div id="workflowStudioMount"></div>
+            </section>
         </section>
     </main>
 
@@ -2812,8 +2651,8 @@
         <div class="dialog-header">
             <h2 id="aiSettingsDialogTitle"><i class="fa-solid fa-sliders" aria-hidden="true"></i> AI &amp; LLM Provider Settings</h2>
             <div class="dialog-header-actions">
-                <a href="/app/settings/ai" id="btnOpenFullAiPage" class="btn btn-secondary btn-sm" data-route="/app/settings/ai" data-route-link>
-                    <i class="fa-solid fa-up-right-from-square" aria-hidden="true"></i> Full Page
+                <a href="/app/admin/gateway" id="btnOpenFullAiPage" class="btn btn-secondary btn-sm" data-route="/app/admin/gateway" data-route-link>
+                    <i class="fa-solid fa-up-right-from-square" aria-hidden="true"></i> AI Gateway
                 </a>
                 <form method="dialog">
                     <button type="submit" value="cancel" class="btn-icon-only" aria-label="Close dialog">
@@ -3019,7 +2858,7 @@
     <div id="srAnnouncer" aria-live="polite" class="visually-hidden"></div>
 
     <script type="module" src="/static/vendor/dompurify.min.js"></script>
-    <script type="module" src="/static/app.js?v=3.3.5"></script>
+    <script type="module" src="/static/app.js?v=3.5.0"></script>
     <script type="module" src="/static/modules/help_guide.js?v=3.3.3"></script>
     <script type="module" src="/static/modules/kb_blind_spots.js?v=3.3.3"></script>
 </body>

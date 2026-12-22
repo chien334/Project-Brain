@@ -84,6 +84,19 @@ const PERM_GROUP_FALLBACK = {
     security: 'Audit & Security'
 };
 const BASE_ROLE_OPTIONS = ['admin', 'collaborator', 'reader'];
+const SMART_CONTEXT_PROFILES = ['off', 'weak_local', 'balanced', 'custom'];
+const SMART_CONTEXT_PROFILE_PRESETS = {
+    off: 60000,
+    weak_local: 12000,
+    balanced: 24000,
+    custom: null
+};
+const SMART_CONTEXT_MIN_TARGET_TOKENS = 4000;
+const SMART_CONTEXT_MAX_TARGET_TOKENS = 60000;
+const SMART_CONTEXT_DEFAULT_TARGET_TOKENS = 12000;
+const SMART_CONTEXT_MIN_ENRICH_TOKENS = 250;
+const SMART_CONTEXT_MAX_ENRICH_TOKENS = 2500;
+const SMART_CONTEXT_DEFAULT_ENRICH_TOKENS = 1500;
 
 let workbench = PBWorkbench;
 let hostContainer = null;
@@ -114,7 +127,7 @@ const GF_I18N = {
         'gw.tabHint.aliases': 'Map public alias names (e.g. ges-coder-fast) to upstream models so clients never see raw server IDs.',
         'gw.tabHint.policies': 'Configure allowed models, token/rate ceilings, key TTL caps, and DLP secret-blocking rules per project.',
         'gw.tabHint.roles': 'Manage the 10 system roles and custom roles, web capabilities, AI quotas, and CodeVista MCP tool access.',
-        'gw.tabHint.settings': 'Review ODC local-only air-gap locks, audit privacy mode, token lifetimes, and default anti-spam limits.',
+        'gw.tabHint.settings': 'Review ODC local-only air-gap locks, Smart Context Filter for local LLMs, audit privacy mode, token lifetimes, and default anti-spam limits.',
         'roles.title': 'Role Catalog & MCP Management',
         'roles.subtitle': 'Manage the 10 system role defaults plus custom roles, web capabilities, AI quotas, CodeVista MCP tools, and per-user overrides.',
         'roles.create': '+ Create Custom Role',
@@ -324,9 +337,42 @@ const GF_I18N = {
         'settings.defaultPerUserConcurrent': 'Default Max Concurrent / User',
         'settings.defaultPerUserQueue': 'Default Max Queued / User',
         'settings.defaultMinInterval': 'Default Min Request Interval (ms)',
-        'settings.lockedBadge': 'Locked',
+        'settings.lockedBadge': 'Locked by .env',
         'settings.lockedByEnv': 'Locked by environment variable',
         'settings.allLocked': 'All editable settings are locked by environment variables.',
+        'settings.scTitle': 'Smart Context Filter (Local LLM Optimization)',
+        'settings.scSubtitle': 'Pure-CPU, zero-LLM pre-filter (strips ANSI/noise, deduplicates tool reads, prunes stale turns) running before the 60k safety-net compactor.',
+        'settings.scStatsTitle': 'Token Savings Telemetry (Last {days} Days)',
+        'settings.scKpiAvgSaved': 'Avg Token Saved',
+        'settings.scKpiCacheHit': 'Prompt Cache Hit',
+        'settings.scKpiCachedSub': '{tokens} cached',
+        'settings.scKpiTokensSaved': 'Tokens Saved ({days}d)',
+        'settings.scKpiDistilled': 'Requests Distilled',
+        'settings.scKpiDeduped': 'Deduped Tool Reads',
+        'settings.scKpiEnriched': 'KB Enriched Reqs',
+        'settings.scKpiOfTotal': 'of {total} total',
+        'settings.scProfile': 'Context Filter Profile',
+        'settings.scProfileOff': 'Off (60k safety-net compaction only)',
+        'settings.scProfileWeakLocal': 'Weak Local / Low-VRAM (~12k tokens — aggressive filter, speed-first)',
+        'settings.scProfileBalanced': 'Balanced (~24k tokens — dedup + moderate pruning)',
+        'settings.scProfileCustom': 'Custom token threshold (4,000 .. 60,000)',
+        'settings.scTargetTokens': 'Target Input Tokens (4,000–60,000)',
+        'settings.scTargetHintOff': 'Active filtering is off — only the 60,000-token safety-net compactor runs.',
+        'settings.scTargetHintWeakLocal': 'Preset budget for Weak Local / Low-VRAM: ~12,000 input tokens.',
+        'settings.scTargetHintBalanced': 'Preset budget for Balanced mode: ~24,000 input tokens.',
+        'settings.scTargetHintCustom': 'Target prompt token ceiling for Stage 2 query-aware relevance pruning (4,000–60,000).',
+        'settings.scAutoEnrich': 'Auto-inject Project-Brain KB Context (Auto-Enrich)',
+        'settings.scAutoEnrichHint': 'Enforces document ACL and DLP secret masking (250ms timeout, fail-open; disabled for client/auditor).',
+        'settings.scEnrichMaxTokens': 'KB Auto-Enrich Max Tokens (250–2,500)',
+        'settings.scEnrichMaxHintOff': 'Enable Auto-Enrich to configure the KB snippet token cap.',
+        'settings.scEnrichMaxHintOn': 'Maximum estimated tokens injected per request from Project-Brain KB (250–2,500).',
+        'settings.scSave': 'Save Smart Context Filter',
+        'settings.scSaved': 'Smart Context Filter settings saved.',
+        'settings.scAllLocked': 'All Smart Context Filter settings are locked by .env.',
+        'settings.scBadgeOff': 'Off · 60k safety net',
+        'settings.scBadgeWeakLocal': 'Weak Local · ~12k',
+        'settings.scBadgeBalanced': 'Balanced · ~24k',
+        'settings.scBadgeCustom': 'Custom · {tokens}',
         'settings.readOnlyInfo': 'Effective Read-Only Configuration',
         'settings.publicBaseUrl': 'Public Base URL',
         'settings.publicGatewayUrl': 'Public Gateway URL',
@@ -339,6 +385,7 @@ const GF_I18N = {
         'msg.syncing': 'Syncing models from upstream...',
         'msg.queueRefreshed': 'Queue status refreshed.',
         'msg.invalidNumber': '{field} must be a valid whole number.',
+        'msg.numberRange': '{field} must be an integer between {min} and {max}.',
         'msg.invalidJson': '{field} must be valid JSON.',
         'msg.required': '{field} is required.',
         'msg.requestFailed': 'Request failed (HTTP {status}).',
@@ -403,7 +450,7 @@ const GF_I18N = {
         'gw.tabHint.aliases': 'Đặt tên model dùng chung (VD: ges-coder-fast) trỏ về máy chủ nội bộ để ẩn ID gốc khỏi máy trạm.',
         'gw.tabHint.policies': 'Giới hạn danh sách model, hạn mức token/tốc độ, thời hạn khóa (TTL) và quy tắc chặn lộ bí mật (DLP) theo dự án.',
         'gw.tabHint.roles': 'Quản lý 10 vai trò hệ thống, vai trò tùy chỉnh, quyền web/API và bộ công cụ MCP cho CodeVista.',
-        'gw.tabHint.settings': 'Xem khóa cách ly nội bộ ODC, chế độ lưu nhật ký kiểm toán, thời hạn đăng nhập và ngưỡng chống spam mặc định.',
+        'gw.tabHint.settings': 'Xem khóa cách ly nội bộ ODC, Lọc Context Thông Minh cho LLM local, chế độ nhật ký kiểm toán, thời hạn đăng nhập và ngưỡng chống spam mặc định.',
         'roles.title': 'Quản lý 10 Vai trò & Công cụ MCP',
         'roles.subtitle': 'Quản lý 10 vai trò hệ thống mặc định (bao gồm Dev FE/BE), vai trò tùy chỉnh, quyền web, hạn mức AI và công cụ MCP cho CodeVista.',
         'roles.create': '+ Tạo vai trò tùy chỉnh',
@@ -613,9 +660,42 @@ const GF_I18N = {
         'settings.defaultPerUserConcurrent': 'Đồng thời tối đa mặc định / người dùng',
         'settings.defaultPerUserQueue': 'Xếp hàng tối đa mặc định / người dùng',
         'settings.defaultMinInterval': 'Khoảng cách yêu cầu tối thiểu mặc định (ms)',
-        'settings.lockedBadge': 'Đã khóa',
-        'settings.lockedByEnv': 'Bị khóa bởi biến môi trường',
+        'settings.lockedBadge': 'Khóa bởi .env',
+        'settings.lockedByEnv': 'Bị khóa bởi biến môi trường (.env)',
         'settings.allLocked': 'Tất cả cài đặt có thể sửa đều bị khóa bởi biến môi trường.',
+        'settings.scTitle': 'Lọc Context Thông Minh (Tối ưu LLM Local yếu)',
+        'settings.scSubtitle': 'Bộ lọc CPU thuần 0-LLM (xóa ANSI/rác tiến trình, gộp kết quả tool trùng lặp, cắt hội thoại cũ theo truy vấn) chạy trước nén cứu hộ 60k.',
+        'settings.scStatsTitle': 'Thống kê tiết kiệm Token ({days} ngày qua)',
+        'settings.scKpiAvgSaved': 'Giảm trung bình',
+        'settings.scKpiCacheHit': 'Cache Prompt Hit',
+        'settings.scKpiCachedSub': '{tokens} từ cache',
+        'settings.scKpiTokensSaved': 'Token tiết kiệm ({days}d)',
+        'settings.scKpiDistilled': 'Lượt đã lọc',
+        'settings.scKpiDeduped': 'Tool trùng đã gộp',
+        'settings.scKpiEnriched': 'Lượt bơm KB',
+        'settings.scKpiOfTotal': '/ {total} tổng lượt',
+        'settings.scProfile': 'Chế độ lọc Context',
+        'settings.scProfileOff': 'Tắt (chỉ nén cứu hộ 60k)',
+        'settings.scProfileWeakLocal': 'Máy Local yếu / Low-VRAM (~12k tokens — lọc mạnh, ưu tiên tốc độ)',
+        'settings.scProfileBalanced': 'Cân bằng (~24k tokens — dedup + lọc vừa phải)',
+        'settings.scProfileCustom': 'Tùy chỉnh ngưỡng tokens (4,000 .. 60,000)',
+        'settings.scTargetTokens': 'Ngưỡng Token đầu vào mục tiêu (4,000–60,000)',
+        'settings.scTargetHintOff': 'Đang tắt lọc chủ động — chỉ kích hoạt bộ nén cứu hộ ở ngưỡng 60,000 tokens.',
+        'settings.scTargetHintWeakLocal': 'Ngân sách mặc định cho Máy Local yếu / Low-VRAM: ~12,000 tokens đầu vào.',
+        'settings.scTargetHintBalanced': 'Ngân sách mặc định cho chế độ Cân bằng: ~24,000 tokens đầu vào.',
+        'settings.scTargetHintCustom': 'Trần token mục tiêu cho bước cắt lọc theo độ liên quan truy vấn (4,000–60,000).',
+        'settings.scAutoEnrich': 'Tự động bơm ngữ cảnh Project-Brain KB (Auto-Enrich)',
+        'settings.scAutoEnrichHint': 'Tuân thủ chặt ACL tài liệu + che bí mật DLP (timeout 250ms, tự bỏ qua khi lỗi; tắt cho client/auditor).',
+        'settings.scEnrichMaxTokens': 'Giới hạn Token bơm KB tối đa (250–2,500)',
+        'settings.scEnrichMaxHintOff': 'Bật Auto-Enrich để điều chỉnh giới hạn token bơm từ Project-Brain KB.',
+        'settings.scEnrichMaxHintOn': 'Số token tối đa chèn thêm mỗi yêu cầu từ Project-Brain KB (250–2,500).',
+        'settings.scSave': 'Lưu cấu hình Lọc Context',
+        'settings.scSaved': 'Đã lưu cấu hình Lọc Context Thông Minh.',
+        'settings.scAllLocked': 'Tất cả tùy chọn Lọc Context đang bị khóa bởi .env.',
+        'settings.scBadgeOff': 'Tắt · cứu hộ 60k',
+        'settings.scBadgeWeakLocal': 'Local yếu · ~12k',
+        'settings.scBadgeBalanced': 'Cân bằng · ~24k',
+        'settings.scBadgeCustom': 'Tùy chỉnh · {tokens}',
         'settings.readOnlyInfo': 'Cấu hình hiệu lực chỉ đọc',
         'settings.publicBaseUrl': 'URL cơ sở công khai',
         'settings.publicGatewayUrl': 'URL gateway công khai',
@@ -628,6 +708,7 @@ const GF_I18N = {
         'msg.syncing': 'Đang đồng bộ mô hình từ máy chủ nguồn...',
         'msg.queueRefreshed': 'Đã làm mới trạng thái hàng đợi.',
         'msg.invalidNumber': '{field} phải là số nguyên hợp lệ.',
+        'msg.numberRange': '{field} phải là số nguyên từ {min} đến {max}.',
         'msg.invalidJson': '{field} phải là JSON hợp lệ.',
         'msg.required': '{field} là bắt buộc.',
         'msg.requestFailed': 'Yêu cầu thất bại (HTTP {status}).',
@@ -785,6 +866,92 @@ function emptyPolicyDraft() {
     };
 }
 
+function normalizeSmartContextProfile(raw) {
+    const cleaned = String(raw || '').trim().toLowerCase();
+    const mapped = cleaned === 'low_vram' ? 'weak_local' : cleaned;
+    return SMART_CONTEXT_PROFILES.includes(mapped) ? mapped : 'off';
+}
+
+function emptySmartContextStats() {
+    return {
+        window_days: 7,
+        total_requests: 0,
+        distilled_requests: 0,
+        tokens_before_total: 0,
+        tokens_after_total: 0,
+        tokens_saved_total: 0,
+        avg_saved_pct: 0,
+        deduped_tools_total: 0,
+        enriched_requests: 0,
+        prompt_tokens_total: 0,
+        cached_tokens_total: 0,
+        avg_cache_hit_pct: 0
+    };
+}
+
+function normalizeSmartContextStats(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const toNonNegInt = (v, fallback = 0) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? Math.round(n) : fallback;
+    };
+    const toPct = (v) => {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0) return 0;
+        return Math.min(100, Math.round(n * 10) / 10);
+    };
+    const windowDays = toNonNegInt(src.window_days, 7) || 7;
+    const totalRequests = toNonNegInt(src.total_requests ?? src.requests_total, 0);
+    const distilledRequests = toNonNegInt(src.distilled_requests ?? src.requests_distilled, 0);
+    const tokensBefore = toNonNegInt(src.tokens_before_total ?? src.total_tokens_before, 0);
+    const tokensAfter = toNonNegInt(src.tokens_after_total ?? src.total_tokens_after, 0);
+    const tokensSaved = toNonNegInt(
+        src.tokens_saved_total ?? src.total_tokens_saved,
+        Math.max(0, tokensBefore - tokensAfter)
+    );
+    const avgSavedPct = toPct(
+        src.avg_saved_pct !== undefined && src.avg_saved_pct !== null
+            ? src.avg_saved_pct
+            : (tokensBefore > 0 ? (tokensSaved / tokensBefore) * 100 : 0)
+    );
+    const dedupedTools = toNonNegInt(src.deduped_tools_total ?? src.deduped_tools_count, 0);
+    const enrichedRequests = toNonNegInt(src.enriched_requests ?? src.enriched_count, 0);
+    const promptTokensTotal = toNonNegInt(src.prompt_tokens_total, 0);
+    const cachedTokensTotalRaw = toNonNegInt(src.cached_tokens_total, 0);
+    const cachedTokensTotal = promptTokensTotal > 0
+        ? Math.min(cachedTokensTotalRaw, promptTokensTotal)
+        : cachedTokensTotalRaw;
+    const avgCacheHitPct = toPct(
+        src.avg_cache_hit_pct !== undefined && src.avg_cache_hit_pct !== null
+            ? src.avg_cache_hit_pct
+            : (promptTokensTotal > 0 ? (cachedTokensTotal / promptTokensTotal) * 100 : 0)
+    );
+    return {
+        window_days: windowDays,
+        total_requests: totalRequests,
+        distilled_requests: distilledRequests,
+        tokens_before_total: tokensBefore,
+        tokens_after_total: tokensAfter,
+        tokens_saved_total: tokensSaved,
+        avg_saved_pct: avgSavedPct,
+        deduped_tools_total: dedupedTools,
+        enriched_requests: enrichedRequests,
+        prompt_tokens_total: promptTokensTotal,
+        cached_tokens_total: cachedTokensTotal,
+        avg_cache_hit_pct: avgCacheHitPct
+    };
+}
+
+function formatCompactCount(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '0';
+    const rounded = Math.round(n);
+    if (Math.abs(rounded) >= 1000000) {
+        return `${(rounded / 1000000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    }
+    return rounded.toLocaleString('en-US');
+}
+
 function emptySettingsDraft() {
     return {
         audit_mode: 'metadata_only',
@@ -796,7 +963,11 @@ function emptySettingsDraft() {
         refresh_token_ttl_seconds: '2592000',
         default_max_concurrent_per_user: '2',
         default_max_queued_per_user: '5',
-        default_min_request_interval_ms: '0'
+        default_min_request_interval_ms: '0',
+        smart_context_profile: 'off',
+        smart_context_target_tokens: String(SMART_CONTEXT_DEFAULT_TARGET_TOKENS),
+        smart_context_auto_enrich: false,
+        smart_context_enrich_max_tokens: String(SMART_CONTEXT_DEFAULT_ENRICH_TOKENS)
     };
 }
 
@@ -918,7 +1089,8 @@ const state = {
         alias: '',
         policy: '',
         roles: '',
-        settings: ''
+        settings: '',
+        smartContext: ''
     },
     contextProjectId: 'default',
     policyProject: 'default',
@@ -933,6 +1105,7 @@ const state = {
     liveLoadedAt: '',
     liveRefreshMs: 0,
     settings: null,
+    smartContextStats: emptySmartContextStats(),
     lockSet: new Set(),
     policy: null,
     upstreamDraft: emptyUpstreamDraft(),
@@ -1109,7 +1282,11 @@ function settingsToDraft(settings) {
         refresh_token_ttl_seconds: asString(s.refresh_token_ttl_seconds, '2592000'),
         default_max_concurrent_per_user: asString(s.default_max_concurrent_per_user, '2'),
         default_max_queued_per_user: asString(s.default_max_queued_per_user, '5'),
-        default_min_request_interval_ms: asString(s.default_min_request_interval_ms, '0')
+        default_min_request_interval_ms: asString(s.default_min_request_interval_ms, '0'),
+        smart_context_profile: normalizeSmartContextProfile(s.smart_context_profile),
+        smart_context_target_tokens: asString(s.smart_context_target_tokens, String(SMART_CONTEXT_DEFAULT_TARGET_TOKENS)),
+        smart_context_auto_enrich: toBool(s.smart_context_auto_enrich, false),
+        smart_context_enrich_max_tokens: asString(s.smart_context_enrich_max_tokens, String(SMART_CONTEXT_DEFAULT_ENRICH_TOKENS))
     };
 }
 
@@ -1510,6 +1687,21 @@ function injectStyles() {
         .ges-gw-perm-id { font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); word-break: break-word; }
         .ges-gw-perm-desc { font-size: 0.7rem; color: var(--text-muted); line-height: 1.35; }
         .ges-gw-user-perm-head { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+        .ges-gw-sc-card { gap: 0.85rem; }
+        .ges-gw-sc-kpi-wrap { display: flex; flex-direction: column; gap: 0.45rem; }
+        .ges-gw-sc-kpi-label { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+        .ges-gw-sc-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.5rem; }
+        .ges-gw-sc-kpi {
+            padding: 0.55rem 0.65rem; border-radius: var(--radius-sm);
+            border: 1px solid var(--border-subtle); background: var(--bg-canvas);
+            display: flex; flex-direction: column; gap: 0.18rem; min-width: 0;
+        }
+        .ges-gw-sc-kpi-name { font-size: 0.69rem; font-weight: 600; color: var(--text-muted); line-height: 1.3; }
+        .ges-gw-sc-kpi-val { font-family: var(--font-mono); font-size: 1.02rem; font-weight: 700; color: var(--text-primary); line-height: 1.2; word-break: break-word; }
+        .ges-gw-sc-kpi-val.is-accent { color: var(--success); }
+        .ges-gw-sc-kpi-sub { font-size: 0.68rem; color: var(--text-muted); font-family: var(--font-mono); }
+        .ges-gw-sc-check-wrap { display: flex; flex-direction: column; gap: 0.3rem; justify-content: center; }
+        .ges-gw-sc-check-wrap .ges-gw-check { padding-top: 0.25rem; }
         @media (max-width: 760px) { .ges-gw-form-grid { grid-template-columns: 1fr; } }
     `;
     document.head.appendChild(style);
@@ -2444,6 +2636,185 @@ function renderPoliciesPanel() {
     `;
 }
 
+function renderSmartContextCard() {
+    const draft = state.settingsDraft;
+    const stats = state.smartContextStats || emptySmartContextStats();
+    const profile = normalizeSmartContextProfile(draft.smart_context_profile);
+    const locked = (field) => isFieldLocked(field);
+    const lockInfo = (field) => lockBadgeHtml(field);
+
+    const profileLocked = locked('smart_context_profile');
+    const targetLocked = locked('smart_context_target_tokens');
+    const autoEnrichLocked = locked('smart_context_auto_enrich');
+    const enrichMaxLocked = locked('smart_context_enrich_max_tokens');
+    const allScLocked = profileLocked && targetLocked && autoEnrichLocked && enrichMaxLocked;
+
+    const isCustomProfile = profile === 'custom';
+    const presetBudget = SMART_CONTEXT_PROFILE_PRESETS[profile];
+    const targetDisplayValue = isCustomProfile
+        ? asString(draft.smart_context_target_tokens, String(SMART_CONTEXT_DEFAULT_TARGET_TOKENS))
+        : String(presetBudget || SMART_CONTEXT_DEFAULT_TARGET_TOKENS);
+    const targetDisabled = (!isCustomProfile || targetLocked) ? 'disabled' : '';
+    const autoEnrichEnabled = Boolean(draft.smart_context_auto_enrich);
+    const enrichMaxDisabled = (!autoEnrichEnabled || enrichMaxLocked) ? 'disabled' : '';
+
+    let targetHintKey = 'settings.scTargetHintOff';
+    let statusBadgeClass = 'ges-gw-badge';
+    let statusBadgeText = tr('settings.scBadgeOff');
+    if (profile === 'weak_local') {
+        targetHintKey = 'settings.scTargetHintWeakLocal';
+        statusBadgeClass = 'ges-gw-badge ges-gw-badge-ok';
+        statusBadgeText = tr('settings.scBadgeWeakLocal');
+    } else if (profile === 'balanced') {
+        targetHintKey = 'settings.scTargetHintBalanced';
+        statusBadgeClass = 'ges-gw-badge ges-gw-badge-info';
+        statusBadgeText = tr('settings.scBadgeBalanced');
+    } else if (profile === 'custom') {
+        targetHintKey = 'settings.scTargetHintCustom';
+        statusBadgeClass = 'ges-gw-badge ges-gw-badge-info';
+        const customNum = Number(draft.smart_context_target_tokens);
+        const tokenLabel = Number.isFinite(customNum) && customNum > 0
+            ? formatCompactCount(customNum)
+            : asString(draft.smart_context_target_tokens, String(SMART_CONTEXT_DEFAULT_TARGET_TOKENS));
+        statusBadgeText = tr('settings.scBadgeCustom', { tokens: tokenLabel });
+    }
+
+    const windowDays = stats.window_days || 7;
+    const avgPctFormatted = `${Number(stats.avg_saved_pct || 0).toFixed(1)}%`;
+    const cacheHitPctFormatted = `${Number(stats.avg_cache_hit_pct || 0).toFixed(1)}%`;
+    const cachedTokensFormatted = formatCompactCount(stats.cached_tokens_total);
+    const kpiItems = [
+        {
+            key: 'avg_saved_pct',
+            label: tr('settings.scKpiAvgSaved'),
+            value: avgPctFormatted,
+            title: avgPctFormatted,
+            accent: Number(stats.avg_saved_pct || 0) > 0,
+            sub: ''
+        },
+        {
+            key: 'avg_cache_hit_pct',
+            label: tr('settings.scKpiCacheHit'),
+            value: cacheHitPctFormatted,
+            title: `${cacheHitPctFormatted} (${stats.cached_tokens_total} / ${stats.prompt_tokens_total})`,
+            accent: Number(stats.avg_cache_hit_pct || 0) > 0,
+            sub: tr('settings.scKpiCachedSub', { tokens: cachedTokensFormatted })
+        },
+        {
+            key: 'tokens_saved_total',
+            label: tr('settings.scKpiTokensSaved', { days: windowDays }),
+            value: formatCompactCount(stats.tokens_saved_total),
+            title: String(stats.tokens_saved_total),
+            accent: Number(stats.tokens_saved_total || 0) > 0,
+            sub: ''
+        },
+        {
+            key: 'distilled_requests',
+            label: tr('settings.scKpiDistilled'),
+            value: formatCompactCount(stats.distilled_requests),
+            title: String(stats.distilled_requests),
+            accent: false,
+            sub: stats.total_requests > 0
+                ? tr('settings.scKpiOfTotal', { total: formatCompactCount(stats.total_requests) })
+                : ''
+        },
+        {
+            key: 'deduped_tools_total',
+            label: tr('settings.scKpiDeduped'),
+            value: formatCompactCount(stats.deduped_tools_total),
+            title: String(stats.deduped_tools_total),
+            accent: false,
+            sub: ''
+        },
+        {
+            key: 'enriched_requests',
+            label: tr('settings.scKpiEnriched'),
+            value: formatCompactCount(stats.enriched_requests),
+            title: String(stats.enriched_requests),
+            accent: false,
+            sub: ''
+        }
+    ];
+
+    return `
+        <form id="ges-gw-smart-context-form" class="ges-gw-card ges-gw-form ges-gw-sc-card" data-form="smart-context">
+            <div class="ges-gw-card-head">
+                <div>
+                    <h3>${esc(tr('settings.scTitle'))}</h3>
+                    <div class="ges-gw-hint">${esc(tr('settings.scSubtitle'))}</div>
+                </div>
+                <span class="${esc(statusBadgeClass)}" id="ges-gw-sc-status-badge">${esc(statusBadgeText)}</span>
+            </div>
+
+            ${renderAlert(state.formErrors.smartContext, 'err')}
+
+            <div class="ges-gw-sc-kpi-wrap" id="ges-gw-sc-kpi-strip" aria-label="${esc(tr('settings.scStatsTitle', { days: windowDays }))}">
+                <div class="ges-gw-sc-kpi-label">${esc(tr('settings.scStatsTitle', { days: windowDays }))}</div>
+                <div class="ges-gw-sc-kpi-grid">
+                    ${kpiItems.map((item) => `
+                        <div class="ges-gw-sc-kpi" data-sc-kpi="${esc(item.key)}" title="${esc(item.title)}">
+                            <span class="ges-gw-sc-kpi-name">${esc(item.label)}</span>
+                            <b class="ges-gw-sc-kpi-val${item.accent ? ' is-accent' : ''}">${esc(item.value)}</b>
+                            ${item.sub ? `<span class="ges-gw-sc-kpi-sub">${esc(item.sub)}</span>` : ''}
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+
+            <div class="ges-gw-form-grid">
+                <div class="ges-gw-field ges-gw-field-full">
+                    <label for="ges-gw-sc-profile">${esc(tr('settings.scProfile'))}${lockInfo('smart_context_profile')}</label>
+                    <select class="ges-gw-select" id="ges-gw-sc-profile" data-form-field="smart_context_profile"
+                        ${profileLocked ? 'disabled' : ''} title="${esc(profileLocked ? tr('settings.lockedByEnv') : '')}">
+                        <option value="off"${profile === 'off' ? ' selected' : ''}>${esc(tr('settings.scProfileOff'))}</option>
+                        <option value="weak_local"${profile === 'weak_local' ? ' selected' : ''}>${esc(tr('settings.scProfileWeakLocal'))}</option>
+                        <option value="balanced"${profile === 'balanced' ? ' selected' : ''}>${esc(tr('settings.scProfileBalanced'))}</option>
+                        <option value="custom"${profile === 'custom' ? ' selected' : ''}>${esc(tr('settings.scProfileCustom'))}</option>
+                    </select>
+                </div>
+
+                <div class="ges-gw-field">
+                    <label for="ges-gw-sc-target-tokens">${esc(tr('settings.scTargetTokens'))}${lockInfo('smart_context_target_tokens')}</label>
+                    <input class="ges-gw-input" id="ges-gw-sc-target-tokens" type="number"
+                        min="${SMART_CONTEXT_MIN_TARGET_TOKENS}" max="${SMART_CONTEXT_MAX_TARGET_TOKENS}" step="500"
+                        data-form-field="smart_context_target_tokens"
+                        value="${esc(targetDisplayValue)}" ${targetDisabled}
+                        title="${esc(targetLocked ? tr('settings.lockedByEnv') : '')}">
+                    <div class="ges-gw-hint">${esc(tr(targetHintKey))}</div>
+                </div>
+
+                <div class="ges-gw-field">
+                    <label for="ges-gw-sc-enrich-max-tokens">${esc(tr('settings.scEnrichMaxTokens'))}${lockInfo('smart_context_enrich_max_tokens')}</label>
+                    <input class="ges-gw-input" id="ges-gw-sc-enrich-max-tokens" type="number"
+                        min="${SMART_CONTEXT_MIN_ENRICH_TOKENS}" max="${SMART_CONTEXT_MAX_ENRICH_TOKENS}" step="50"
+                        data-form-field="smart_context_enrich_max_tokens"
+                        value="${esc(draft.smart_context_enrich_max_tokens)}" ${enrichMaxDisabled}
+                        title="${esc(enrichMaxLocked ? tr('settings.lockedByEnv') : '')}">
+                    <div class="ges-gw-hint">${esc(autoEnrichEnabled ? tr('settings.scEnrichMaxHintOn') : tr('settings.scEnrichMaxHintOff'))}</div>
+                </div>
+
+                <div class="ges-gw-field ges-gw-field-full ges-gw-sc-check-wrap">
+                    <label class="ges-gw-check" for="ges-gw-sc-auto-enrich">
+                        <input id="ges-gw-sc-auto-enrich" type="checkbox" data-form-field="smart_context_auto_enrich"
+                            ${autoEnrichEnabled ? 'checked' : ''} ${autoEnrichLocked ? 'disabled' : ''}
+                            title="${esc(autoEnrichLocked ? tr('settings.lockedByEnv') : '')}">
+                        <span>${esc(tr('settings.scAutoEnrich'))}</span>${lockInfo('smart_context_auto_enrich')}
+                    </label>
+                    <div class="ges-gw-hint">${esc(tr('settings.scAutoEnrichHint'))}</div>
+                </div>
+            </div>
+
+            <div class="ges-gw-form-actions">
+                <button type="submit" class="ges-gw-btn ges-gw-btn-primary" id="ges-gw-smart-context-submit"
+                    ${(isBusy('save-smart-context') || allScLocked) ? 'disabled' : ''}>
+                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> ${esc(tr('settings.scSave'))}
+                </button>
+                ${allScLocked ? `<span class="ges-gw-hint">${esc(tr('settings.scAllLocked'))}</span>` : ''}
+            </div>
+        </form>
+    `;
+}
+
 function renderSettingsPanel() {
     const draft = state.settingsDraft;
     const settings = state.settings || {};
@@ -2481,6 +2852,8 @@ function renderSettingsPanel() {
                         : `<span class="ges-gw-badge ges-gw-badge-ok" id="ges-gw-odc-lock-badge"><i class="fa-solid fa-lock-open" aria-hidden="true"></i> ${esc(tr('settings.odcUnlocked'))}</span>`}
                 </div>
             </div>
+
+            ${renderSmartContextCard()}
 
             <form id="ges-gw-settings-form" class="ges-gw-card ges-gw-form" data-form="settings">
                 <div class="ges-gw-card-head">
@@ -3715,6 +4088,16 @@ function jsonRequestOptions(method, body) {
     };
 }
 
+async function apiJsonRequest(path, options = {}) {
+    if (workbench && typeof workbench.apiJson === 'function') {
+        return workbench.apiJson(path, options);
+    }
+    if (PBWorkbench && typeof PBWorkbench.apiJson === 'function') {
+        return PBWorkbench.apiJson(path, options);
+    }
+    return apiRequest(path, options);
+}
+
 function enterDeniedState(err = null) {
     clearLiveRefreshTimer();
     state.denied = true;
@@ -3729,6 +4112,7 @@ function enterDeniedState(err = null) {
     state.liveSessions = emptyLiveSnapshot();
     state.liveLoadedAt = '';
     state.settings = null;
+    state.smartContextStats = emptySmartContextStats();
     state.policy = null;
     state.testResults = {};
     state.syncResults = {};
@@ -3740,11 +4124,15 @@ function enterDeniedState(err = null) {
     state.roleModal = null;
     state.userPerm = emptyUserPermState();
     state.errors = { upstreams: '', live: '', aliases: '', queue: '', policy: '', roles: '', settings: '' };
-    state.formErrors = { upstream: '', alias: '', policy: '', roles: '', settings: '' };
+    state.formErrors = { upstream: '', alias: '', policy: '', roles: '', settings: '', smartContext: '' };
 }
 
 function isOdcLockError(err) {
     if (!err || err.status !== 403) return false;
+    const errCode = (err.response && err.response.headers && typeof err.response.headers.get === 'function')
+        ? String(err.response.headers.get('X-Error-Code') || '').trim().toLowerCase()
+        : '';
+    if (errCode === 'odc_locked') return true;
     const text = String(err.detail || err.message || '');
     if (isSeedTokenBlockDetail(text)) return false;
     return /\blocked\b|odc_locked/i.test(text);
@@ -3933,6 +4321,11 @@ async function loadSettings() {
             : (data && typeof data === 'object' ? data : {});
         state.settings = settings;
         state.lockSet = extractLockSet(data, settings);
+        state.smartContextStats = normalizeSmartContextStats(
+            (data && typeof data === 'object' && data.smart_context_stats)
+            || (settings && settings.smart_context_stats)
+            || null
+        );
         state.settingsDraft = settingsToDraft(settings);
     } catch (err) {
         if (handleLoaderError(err, 'settings')) return;
@@ -4898,6 +5291,56 @@ async function loadCustomProject() {
     }
 }
 
+function smartContextPayloadFromDraft(draft) {
+    const payload = {};
+    const profile = normalizeSmartContextProfile(draft.smart_context_profile);
+    if (!isFieldLocked('smart_context_profile')) {
+        if (!SMART_CONTEXT_PROFILES.includes(profile)) {
+            throw new Error(tr('msg.required', { field: tr('settings.scProfile') }));
+        }
+        payload.smart_context_profile = profile;
+    }
+    if (!isFieldLocked('smart_context_target_tokens') && profile === 'custom') {
+        const target = nullableIntFromRaw(draft.smart_context_target_tokens, tr('settings.scTargetTokens'));
+        if (target === null || target < SMART_CONTEXT_MIN_TARGET_TOKENS || target > SMART_CONTEXT_MAX_TARGET_TOKENS) {
+            throw new Error(tr('msg.numberRange', {
+                field: tr('settings.scTargetTokens'),
+                min: SMART_CONTEXT_MIN_TARGET_TOKENS.toLocaleString('en-US'),
+                max: SMART_CONTEXT_MAX_TARGET_TOKENS.toLocaleString('en-US')
+            }));
+        }
+        payload.smart_context_target_tokens = target;
+    }
+    const autoEnrich = Boolean(draft.smart_context_auto_enrich);
+    if (!isFieldLocked('smart_context_auto_enrich')) {
+        payload.smart_context_auto_enrich = autoEnrich;
+    }
+    if (!isFieldLocked('smart_context_enrich_max_tokens')) {
+        if (autoEnrich) {
+            const enrichMax = nullableIntFromRaw(draft.smart_context_enrich_max_tokens, tr('settings.scEnrichMaxTokens'));
+            if (enrichMax === null || enrichMax < SMART_CONTEXT_MIN_ENRICH_TOKENS || enrichMax > SMART_CONTEXT_MAX_ENRICH_TOKENS) {
+                throw new Error(tr('msg.numberRange', {
+                    field: tr('settings.scEnrichMaxTokens'),
+                    min: SMART_CONTEXT_MIN_ENRICH_TOKENS.toLocaleString('en-US'),
+                    max: SMART_CONTEXT_MAX_ENRICH_TOKENS.toLocaleString('en-US')
+                }));
+            }
+            payload.smart_context_enrich_max_tokens = enrichMax;
+        } else {
+            const rawStr = String(draft.smart_context_enrich_max_tokens ?? '').trim();
+            if (/^\d+$/.test(rawStr)) {
+                const parsed = Number(rawStr);
+                if (Number.isSafeInteger(parsed)
+                    && parsed >= SMART_CONTEXT_MIN_ENRICH_TOKENS
+                    && parsed <= SMART_CONTEXT_MAX_ENRICH_TOKENS) {
+                    payload.smart_context_enrich_max_tokens = parsed;
+                }
+            }
+        }
+    }
+    return payload;
+}
+
 function settingsPayloadFromDraft(draft) {
     const payload = {};
     if (!isFieldLocked('audit_mode')) {
@@ -4926,7 +5369,65 @@ function settingsPayloadFromDraft(draft) {
     });
     if (!isFieldLocked('block_secrets')) payload.block_secrets = Boolean(draft.block_secrets);
     if (!isFieldLocked('allow_device_flow')) payload.allow_device_flow = Boolean(draft.allow_device_flow);
+    Object.assign(payload, smartContextPayloadFromDraft(draft));
     return payload;
+}
+
+async function saveSmartContextSettings() {
+    if (isBusy('save-smart-context')) return;
+    state.formErrors.smartContext = '';
+    let payload;
+    try {
+        payload = smartContextPayloadFromDraft(state.settingsDraft);
+    } catch (err) {
+        state.formErrors.smartContext = err.message;
+        if (workbench && typeof workbench.showToast === 'function') {
+            workbench.showToast(err.message, 'warning');
+        }
+        render();
+        return;
+    }
+    if (!Object.keys(payload).length) {
+        state.formErrors.smartContext = tr('settings.scAllLocked');
+        if (workbench && typeof workbench.showToast === 'function') {
+            workbench.showToast(tr('settings.scAllLocked'), 'warning');
+        }
+        render();
+        return;
+    }
+    state.busy['save-smart-context'] = true;
+    render();
+    try {
+        const data = await apiJsonRequest('/admin/gateway/settings', jsonRequestOptions('PUT', payload));
+        if (state.denied) return;
+        const settings = (data && typeof data === 'object' && data.settings && typeof data.settings === 'object')
+            ? data.settings
+            : (data && typeof data === 'object' ? data : null);
+        if (settings) {
+            state.settings = settings;
+            state.lockSet = extractLockSet(data, settings);
+            if (data && typeof data === 'object' && data.smart_context_stats) {
+                state.smartContextStats = normalizeSmartContextStats(data.smart_context_stats);
+            } else if (settings.smart_context_stats) {
+                state.smartContextStats = normalizeSmartContextStats(settings.smart_context_stats);
+            }
+            const nextSc = settingsToDraft(settings);
+            state.settingsDraft.smart_context_profile = nextSc.smart_context_profile;
+            state.settingsDraft.smart_context_target_tokens = nextSc.smart_context_target_tokens;
+            state.settingsDraft.smart_context_auto_enrich = nextSc.smart_context_auto_enrich;
+            state.settingsDraft.smart_context_enrich_max_tokens = nextSc.smart_context_enrich_max_tokens;
+        } else {
+            await loadSettings();
+        }
+        if (workbench && typeof workbench.showToast === 'function') {
+            workbench.showToast(tr('settings.scSaved'), 'success', 3200);
+        }
+    } catch (err) {
+        handleError(err, 'smartContext', { allowLockError: true });
+    } finally {
+        state.busy['save-smart-context'] = false;
+        render();
+    }
 }
 
 async function saveSettings() {
@@ -4958,6 +5459,11 @@ async function saveSettings() {
         if (settings) {
             state.settings = settings;
             state.lockSet = extractLockSet(data, settings);
+            if (data && typeof data === 'object' && data.smart_context_stats) {
+                state.smartContextStats = normalizeSmartContextStats(data.smart_context_stats);
+            } else if (settings.smart_context_stats) {
+                state.smartContextStats = normalizeSmartContextStats(settings.smart_context_stats);
+            }
             state.settingsDraft = settingsToDraft(settings);
         } else {
             await loadSettings();
@@ -5057,8 +5563,12 @@ function handleFormInput(event) {
         if (state.roleModal && state.roleModal.draft) {
             state.roleModal.draft[field] = value;
         }
-    } else if (form === 'settings') {
-        state.settingsDraft[field] = value;
+    } else if (form === 'settings' || form === 'smart-context') {
+        if (field === 'smart_context_profile') {
+            state.settingsDraft[field] = normalizeSmartContextProfile(value);
+        } else {
+            state.settingsDraft[field] = value;
+        }
     }
 }
 
@@ -5087,6 +5597,20 @@ async function handleChange(event) {
         return;
     }
     handleFormInput(event);
+    const formEl = typeof el.closest === 'function' ? el.closest('form[data-form]') : null;
+    const formName = formEl ? formEl.getAttribute('data-form') : '';
+    const field = el.getAttribute('data-form-field');
+    if ((formName === 'settings' || formName === 'smart-context')
+        && (field === 'smart_context_profile' || field === 'smart_context_auto_enrich')) {
+        const focusId = el.id || '';
+        render();
+        if (focusId && hostContainer && typeof hostContainer.querySelector === 'function') {
+            const restored = hostContainer.querySelector(`#${focusId}`);
+            if (restored && typeof restored.focus === 'function') {
+                restored.focus();
+            }
+        }
+    }
 }
 
 async function handleFormSubmit(event) {
@@ -5111,6 +5635,8 @@ async function handleFormSubmit(event) {
         await loadUserPermissions(username);
     } else if (form === 'settings') {
         await saveSettings();
+    } else if (form === 'smart-context') {
+        await saveSmartContextSettings();
     }
 }
 

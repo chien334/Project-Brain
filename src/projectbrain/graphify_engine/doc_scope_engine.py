@@ -47,6 +47,11 @@ from .doc_governance import (
     ValidationError,
     get_governance_policy,
 )
+from .doc_taxonomy import (
+    ALL_DOC_GROUP_IDS,
+    get_roles_for_group,
+    resolve_doc_group,
+)
 from .doc_versioning import list_documents
 from .v31_contracts import get_audit_hook
 
@@ -110,6 +115,77 @@ def _folder_matches_prefix(doc_folder: Optional[str], prefix: str) -> bool:
     if norm_prefix == "/":
         return True
     return norm_doc == norm_prefix or norm_doc.startswith(norm_prefix + "/")
+
+
+def _normalize_str_sequence(
+    single: Optional[str],
+    many: Optional[Sequence[str]] = None,
+) -> List[str]:
+    values: List[str] = []
+    if single is not None and str(single).strip():
+        for part in str(single).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                values.append(cleaned)
+    if many is not None:
+        for item in many:
+            cleaned = str(item or "").strip()
+            if cleaned:
+                values.append(cleaned)
+    return list(dict.fromkeys(values))
+
+
+def filter_docs_by_scope_criteria(
+    docs: Sequence[Dict[str, Any]],
+    *,
+    doc_role: Optional[str] = None,
+    doc_roles: Optional[Sequence[str]] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[Sequence[str]] = None,
+    folder_prefix: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Filter authorized document rows by ``doc_group(s)``, ``doc_role(s)``, and/or subtree ``folder_prefix``.
+
+    Translates ``doc_group`` / ``doc_groups`` via ``doc_taxonomy.get_roles_for_group(...)``
+    so callers (Copilot / RAG / ``POST /dms/discover``) can scope retrieval to any combination
+    of the 11 SDLC/ODC groups (e.g. ``["05-testing-qa", "10-client-qa"]``) and/or any of the
+    36+1 ``doc_role`` codes (incl. legacy ``spec`` inside ``03-architecture``).
+    """
+    filtered = list(docs)
+
+    group_filters = _normalize_str_sequence(doc_group, doc_groups)
+    if group_filters:
+        valid_groups = {g for g in group_filters if g in ALL_DOC_GROUP_IDS}
+        allowed_group_roles: Set[str] = set()
+        for g in valid_groups:
+            allowed_group_roles.update(get_roles_for_group(g))
+        filtered = [
+            d
+            for d in filtered
+            if (
+                str(d.get("doc_role") or "general").strip().lower() in allowed_group_roles
+                or resolve_doc_group(d.get("doc_role")) in valid_groups
+            )
+        ]
+
+    role_filters = [r.lower() for r in _normalize_str_sequence(doc_role, doc_roles)]
+    if role_filters:
+        role_set = set(role_filters)
+        filtered = [
+            d
+            for d in filtered
+            if str(d.get("doc_role") or "general").strip().lower() in role_set
+        ]
+
+    if folder_prefix is not None and str(folder_prefix).strip():
+        norm_prefix = _normalize_folder_path(folder_prefix, strict=False)
+        filtered = [
+            d
+            for d in filtered
+            if _folder_matches_prefix(d.get("folder_path"), norm_prefix)
+        ]
+
+    return filtered
 
 
 def _safe_validate_doc_key(doc_key: str) -> str:
@@ -354,6 +430,9 @@ def _load_candidate_documents(
         if not sig[2] or sig in seen_sigs:
             continue
         seen_sigs.add(sig)
+        if not r.get("doc_group"):
+            r = dict(r)
+            r["doc_group"] = resolve_doc_group(r.get("doc_role"))
         deduped.append(r)
 
     return deduped
@@ -876,6 +955,11 @@ def resolve_effective_doc_scope(
     doc_keys: Optional[Sequence[str]] = None,
     use_active_working_set: bool = False,
     approved_only: bool = False,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[Sequence[str]] = None,
+    doc_role: Optional[str] = None,
+    doc_roles: Optional[Sequence[str]] = None,
+    folder_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute strict server-side `effective_doc_keys = requested ∩ authorized`.
 
@@ -999,6 +1083,45 @@ def resolve_effective_doc_scope(
             effective_allowed = None
             effective_count = int(auth["authorized_count"])
 
+    norm_doc_groups = _normalize_str_sequence(doc_group, doc_groups)
+    norm_doc_roles = [r.lower() for r in _normalize_str_sequence(doc_role, doc_roles)]
+    norm_folder_prefix = (
+        _normalize_folder_path(folder_prefix, strict=False)
+        if (folder_prefix is not None and str(folder_prefix).strip())
+        else None
+    )
+    has_taxonomy_filter = bool(norm_doc_groups or norm_doc_roles or norm_folder_prefix is not None)
+
+    if has_taxonomy_filter:
+        taxonomy_matched_docs = filter_docs_by_scope_criteria(
+            auth["authorized_docs"],
+            doc_role=doc_role,
+            doc_roles=doc_roles,
+            doc_group=doc_group,
+            doc_groups=doc_groups,
+            folder_prefix=folder_prefix,
+        )
+        taxonomy_matched_keys: Set[str] = {
+            str(d.get("doc_key") or "").strip()
+            for d in taxonomy_matched_docs
+            if str(d.get("doc_key") or "").strip()
+        }
+        if is_scoped:
+            effective_allowed = sorted(
+                k for k in (effective_allowed or []) if k in taxonomy_matched_keys
+            )
+            effective_count = len(effective_allowed)
+        else:
+            is_scoped = True
+            if restricted_by_acl and effective_allowed is not None:
+                effective_allowed = sorted(
+                    k for k in effective_allowed if k in taxonomy_matched_keys
+                )
+            else:
+                effective_allowed = sorted(taxonomy_matched_keys)
+            selected_count = len(effective_allowed)
+            effective_count = len(effective_allowed)
+
     return {
         "is_scoped": is_scoped,
         "restricted_by_acl": restricted_by_acl,
@@ -1013,6 +1136,9 @@ def resolve_effective_doc_scope(
         "revoked_count": revoked_count,
         "revoked_or_unauthorized_doc_keys": revoked_list,
         "acl_mode": auth["acl_mode"],
+        "doc_groups": norm_doc_groups,
+        "doc_roles": norm_doc_roles,
+        "folder_prefix": norm_folder_prefix,
     }
 
 
@@ -1083,6 +1209,9 @@ def discover_relevant_documents(
     branch: str = "main",
     source_id: Optional[str] = None,
     doc_role: Optional[str] = None,
+    doc_roles: Optional[Sequence[str]] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[Sequence[str]] = None,
     folder_prefix: Optional[str] = None,
     approved_only: bool = False,
     top_k: int = 20,
@@ -1106,20 +1235,14 @@ def discover_relevant_documents(
     authorized_docs_count = int(auth["authorized_count"])
 
     # Apply optional triage pre-filters within authorized set
-    if doc_role is not None and str(doc_role).strip():
-        norm_role_filter = str(doc_role).strip().lower()
-        authorized_docs = [
-            d
-            for d in authorized_docs
-            if str(d.get("doc_role") or "general").strip().lower() == norm_role_filter
-        ]
-    if folder_prefix is not None and str(folder_prefix).strip():
-        norm_prefix = _normalize_folder_path(folder_prefix, strict=False)
-        authorized_docs = [
-            d
-            for d in authorized_docs
-            if _folder_matches_prefix(d.get("folder_path"), norm_prefix)
-        ]
+    authorized_docs = filter_docs_by_scope_criteria(
+        authorized_docs,
+        doc_role=doc_role,
+        doc_roles=doc_roles,
+        doc_group=doc_group,
+        doc_groups=doc_groups,
+        folder_prefix=folder_prefix,
+    )
 
     # Deduplicate by doc_key (preferring newest if multiple rows somehow exist)
     dedup_docs: List[Dict[str, Any]] = []
@@ -1150,6 +1273,7 @@ def discover_relevant_documents(
                 "title": str(d.get("title") or d.get("doc_key") or ""),
                 "folder_path": _normalize_folder_path(d.get("folder_path")),
                 "doc_role": str(d.get("doc_role") or "general"),
+                "doc_group": d.get("doc_group") or resolve_doc_group(d.get("doc_role")),
                 "scope": str(d.get("scope") or "source"),
                 "source_id": str(d.get("source_id") or "__default__"),
                 "branch": str(d.get("branch") or eff_branch),
@@ -1359,6 +1483,7 @@ def discover_relevant_documents(
             "title": str(d.get("title") or dk),
             "folder_path": _normalize_folder_path(d.get("folder_path")),
             "doc_role": str(d.get("doc_role") or "general"),
+            "doc_group": d.get("doc_group") or resolve_doc_group(d.get("doc_role")),
             "scope": str(d.get("scope") or "source"),
             "source_id": str(d.get("source_id") or "__default__"),
             "branch": str(d.get("branch") or eff_branch),
@@ -2241,6 +2366,7 @@ __all__ = [
     "list_document_access_rules",
     "resolve_authorized_doc_keys",
     "is_doc_authorized",
+    "filter_docs_by_scope_criteria",
     "resolve_effective_doc_scope",
     "discover_relevant_documents",
     "create_working_set",

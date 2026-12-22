@@ -85,7 +85,7 @@ def test_mcp_tool_catalog_matches_registered_ai_mcp_tools():
     registered = set(_registered_mcp_tool_names())
     catalog_ids = {item["id"] for item in role_catalog.MCP_TOOL_CATALOG}
     assert catalog_ids == registered
-    assert len(role_catalog.MCP_TOOL_CATALOG) == 64
+    assert len(role_catalog.MCP_TOOL_CATALOG) == 66
 
     group_ids = [g["id"] for g in role_catalog.MCP_TOOL_GROUPS]
     assert group_ids == [
@@ -210,18 +210,18 @@ def test_ten_init_roles_seeded_with_distinct_tailored_mcp_toolsets(mcp_client):
     # Catalog endpoints expose mcp_tool_catalog & mcp_tool_groups (PM excludes admin_only).
     r_adm = client.get("/admin/gateway/roles", headers=ctx["admin_headers"])
     assert r_adm.status_code == 200, r_adm.text
-    assert len(r_adm.json()["mcp_tool_catalog"]) == 64
+    assert len(r_adm.json()["mcp_tool_catalog"]) == 66
     assert len(r_adm.json()["mcp_tool_groups"]) == 7
 
     r_cat = client.get("/admin/gateway/roles/permissions-catalog", headers=ctx["admin_headers"])
     assert r_cat.status_code == 200, r_cat.text
-    assert len(r_cat.json()["mcp_tool_catalog"]) == 64
+    assert len(r_cat.json()["mcp_tool_catalog"]) == 66
     assert len(r_cat.json()["mcp_tool_groups"]) == 7
 
     r_pm = client.get("/pm/team/presets", headers=ctx["pm_headers"])
     assert r_pm.status_code == 200, r_pm.text
     pm_catalog = r_pm.json()["mcp_tool_catalog"]
-    assert len(pm_catalog) == 64 - len(role_catalog.ADMIN_ONLY_MCP_TOOL_IDS)
+    assert len(pm_catalog) == 66 - len(role_catalog.ADMIN_ONLY_MCP_TOOL_IDS)
     assert all(not item["admin_only"] for item in pm_catalog)
     pm_role_ids = [r["role_id"] for r in r_pm.json()["roles"]]
     assert "dev_fe" in pm_role_ids and "dev_be" in pm_role_ids
@@ -316,9 +316,9 @@ def test_filter_tools_list_enforces_tailored_role_mcp_sets(mcp_client):
     assert auditor_role is not None
     assert _filter_tools_list(all_tools, "reader", auditor_role["allowed_tools"]) == []
 
-    # Admin receives all 64 tools.
+    # Admin receives all 66 tools.
     admin_exposed = _filter_tools_list(all_tools, "admin", "*")
-    assert len(admin_exposed) == 64
+    assert len(admin_exposed) == 66
 
 
 # ---------------------------------------------------------------------------

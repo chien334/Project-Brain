@@ -59,6 +59,18 @@ _MASTER_ONLY_TABLES = (
     "gateway_usage_daily",
     "gateway_audit_logs",
     "role_definitions",
+    "graph_build_jobs",
+    "workflow_clients",
+    "workflow_client_capabilities",
+    "workflow_definitions",
+    "workflow_versions",
+    "workflow_runs",
+    "workflow_step_runs",
+    "workflow_task_leases",
+    "workflow_approvals",
+    "workflow_audit_logs",
+    "workflow_enrollment_tokens",
+    "workflow_session_secrets",
 )
 
 _PROJECT_ROOT_TABLES = (
@@ -106,6 +118,7 @@ _DEDUP_ID_TABLES = frozenset(
         "memories",
         "document_versions",
         "document_units",
+        "project_doc_folders",
         "temporal_facts",
         "temporal_edges",
     }
@@ -1804,6 +1817,18 @@ def ensure_doc_versioning_tables() -> None:
         "source_id TEXT DEFAULT '__default__', scope TEXT DEFAULT 'source', "
         "doc_role TEXT DEFAULT 'general')"
     )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS project_doc_folders "
+        "(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+        "source_id TEXT NOT NULL DEFAULT '__default__', "
+        "branch TEXT NOT NULL DEFAULT 'main', "
+        "folder_path TEXT NOT NULL, label TEXT, doc_group TEXT, "
+        "is_standard INTEGER NOT NULL DEFAULT 0, "
+        "physical_root_id TEXT, physical_rel_path TEXT, "
+        "created_by TEXT NOT NULL DEFAULT 'system', "
+        "created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, "
+        "UNIQUE(project_id, source_id, branch, folder_path))"
+    )
     if is_multi_db_enabled() and get_current_tenant() is not None:
         proj, br = get_current_tenant()  # type: ignore[misc]
         t_conn, t_is_pg, _, t_schema = tenant_manager.get_tenant_connection(
@@ -1836,5 +1861,9 @@ def ensure_doc_versioning_tables() -> None:
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_doc_versions_scope_status "
         "ON document_versions(project_id, source_id, branch, status, approval_status, doc_key)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_proj_doc_folders_lookup "
+        "ON project_doc_folders(project_id, source_id, branch, folder_path)"
     )
     db.commit()

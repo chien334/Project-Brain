@@ -191,9 +191,6 @@ IGNORED_DIRS: Set[str] = {
     "build",
     ".eggs",
     "tools",
-}
-
-DOC_DISCOVERY_IGNORED_DIRS: Set[str] = IGNORED_DIRS | {
     "bin",
     "obj",
     "target",
@@ -204,8 +201,180 @@ DOC_DISCOVERY_IGNORED_DIRS: Set[str] = IGNORED_DIRS | {
     ".cache",
     ".idea",
     ".vscode",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+}
+
+DOC_DISCOVERY_IGNORED_DIRS: Set[str] = IGNORED_DIRS | {
     "vendor",
 }
+
+SENSITIVE_FILENAME_PATTERNS: Tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.crt.key",
+    "*.jks",
+    "*.keystore",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "credentials.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.json",
+    "*.tfvars",
+    "tfstate",
+    "*.tfstate",
+)
+
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def is_sensitive_filename(path_or_name: Union[str, Path]) -> bool:
+    """Return True if the file's basename matches any hardcoded sensitive/secret filename pattern."""
+    name = Path(path_or_name).name.lower()
+    if not name:
+        return False
+    return any(fnmatch.fnmatch(name, pat) for pat in SENSITIVE_FILENAME_PATTERNS)
+
+
+def _has_symlink_ancestor_within_root(candidate: Path, ws_root_resolved: Path) -> bool:
+    """Return True if ``candidate`` or any ancestor strictly below ``ws_root_resolved`` is a symlink."""
+    try:
+        if candidate.is_symlink():
+            return True
+    except OSError:
+        return True
+
+    try:
+        rel_parts = candidate.relative_to(ws_root_resolved).parts
+    except ValueError:
+        return False
+
+    cur = ws_root_resolved
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _resolve_safe_workspace_path(
+    raw_path: Optional[Union[str, Path]],
+    ws_root_resolved: Path,
+    *,
+    context: str = "extract_workspace",
+) -> Optional[Path]:
+    """Resolve a workspace path while rejecting traversal, symlinks, and root escapes.
+
+    Returns the resolved ``Path`` if safe, or ``None`` (after logging) if unsafe or
+    unreadable. Never raises on malformed paths or broken symlinks.
+    """
+    if raw_path is None:
+        return None
+
+    if isinstance(raw_path, str):
+        path_str = raw_path.strip()
+        if not path_str:
+            return None
+        if "\x00" in path_str or "\r" in path_str or "\n" in path_str:
+            logger.warning("%s: skipping path with control/NUL characters: %r", context, path_str)
+            return None
+        if os.name != "nt" and _WIN_DRIVE_PREFIX_RE.match(path_str):
+            logger.warning("%s: skipping path with Windows drive prefix: %r", context, path_str)
+            return None
+        if ".." in path_str.replace("\\", "/").split("/"):
+            logger.warning("%s: skipping path traversal entry: %r", context, path_str)
+            return None
+        candidate = ws_root_resolved / path_str
+    else:
+        raw_str = str(raw_path)
+        if "\x00" in raw_str or "\r" in raw_str or "\n" in raw_str:
+            logger.warning("%s: skipping path with control/NUL characters: %r", context, raw_str)
+            return None
+        if ".." in raw_path.parts:
+            logger.warning("%s: skipping path traversal entry: %s", context, raw_path)
+            return None
+        candidate = raw_path if raw_path.is_absolute() else (ws_root_resolved / raw_path)
+
+    if _has_symlink_ancestor_within_root(candidate, ws_root_resolved):
+        logger.warning("%s: skipping symlink path inside workspace: %s", context, candidate)
+        return None
+
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("%s: failed resolving path %s (%s); skipping.", context, candidate, exc)
+        return None
+
+    if not resolved.is_relative_to(ws_root_resolved):
+        logger.warning(
+            "%s: skipping path escaping workspace root (%s -> %s)",
+            context,
+            candidate,
+            resolved,
+        )
+        return None
+
+    try:
+        if resolved.is_symlink():
+            logger.warning("%s: skipping resolved symlink path: %s", context, resolved)
+            return None
+    except OSError:
+        return None
+
+    return resolved
+
+
+def _walk_workspace_files(
+    walk_root: Path,
+    ws_root_resolved: Path,
+    ignored_dirs: Set[str],
+    *,
+    context: str = "extract_workspace",
+) -> List[Path]:
+    """Walk ``walk_root`` with ``followlinks=False``, pruning ignored/symlinked dirs and sensitive/escaping files."""
+    collected: List[Path] = []
+    for root, dirs, files in os.walk(walk_root, followlinks=False):
+        root_path = Path(root)
+        safe_dirs: List[str] = []
+        for d in dirs:
+            if d in ignored_dirs:
+                continue
+            d_path = root_path / d
+            try:
+                if d_path.is_symlink():
+                    logger.debug("%s: skipping symlinked directory %s", context, d_path)
+                    continue
+                if not d_path.resolve().is_relative_to(ws_root_resolved):
+                    logger.warning("%s: skipping directory escaping workspace root: %s", context, d_path)
+                    continue
+            except (OSError, RuntimeError) as exc:
+                logger.debug("%s: skipping unreadable directory %s (%s)", context, d_path, exc)
+                continue
+            safe_dirs.append(d)
+        dirs[:] = safe_dirs
+
+        for fname in files:
+            f_path = root_path / fname
+            if is_sensitive_filename(f_path):
+                logger.debug("%s: skipping sensitive file %s", context, f_path.name)
+                continue
+            safe_f = _resolve_safe_workspace_path(f_path, ws_root_resolved, context=context)
+            if safe_f is not None:
+                collected.append(safe_f)
+    return collected
 
 
 def discover_workspace_docs(
@@ -233,30 +402,40 @@ def discover_workspace_docs(
             scope_str = str(raw_scope or "").strip()
             if not scope_str:
                 continue
-            resolved = (ws_root / scope_str).resolve()
-            try:
-                resolved.relative_to(ws_root)
-            except ValueError:
+            resolved = _resolve_safe_workspace_path(scope_str, ws_root, context="discover_workspace_docs")
+            if resolved is None:
                 continue
             if resolved.is_file():
-                candidate_files.append(resolved)
+                if not is_sensitive_filename(resolved):
+                    candidate_files.append(resolved)
             elif resolved.is_dir():
-                for root, dirs, files in os.walk(resolved):
-                    dirs[:] = [d for d in dirs if d not in DOC_DISCOVERY_IGNORED_DIRS]
-                    for fname in files:
-                        candidate_files.append(Path(root) / fname)
+                candidate_files.extend(
+                    _walk_workspace_files(
+                        resolved,
+                        ws_root,
+                        DOC_DISCOVERY_IGNORED_DIRS,
+                        context="discover_workspace_docs",
+                    )
+                )
     else:
-        for root, dirs, files in os.walk(ws_root):
-            dirs[:] = [d for d in dirs if d not in DOC_DISCOVERY_IGNORED_DIRS]
-            for fname in files:
-                candidate_files.append(Path(root) / fname)
+        candidate_files.extend(
+            _walk_workspace_files(
+                ws_root,
+                ws_root,
+                DOC_DISCOVERY_IGNORED_DIRS,
+                context="discover_workspace_docs",
+            )
+        )
 
     discovered: Set[str] = set()
     for fpath in candidate_files:
-        if not fpath.is_file():
+        safe_fpath = _resolve_safe_workspace_path(fpath, ws_root, context="discover_workspace_docs")
+        if safe_fpath is None or not safe_fpath.is_file():
+            continue
+        if is_sensitive_filename(safe_fpath):
             continue
         try:
-            rel_path = fpath.relative_to(ws_root).as_posix()
+            rel_path = safe_fpath.relative_to(ws_root).as_posix()
         except ValueError:
             continue
 
@@ -264,10 +443,10 @@ def discover_workspace_docs(
         if any(part in DOC_DISCOVERY_IGNORED_DIRS for part in parent_parts):
             continue
 
-        if fpath.suffix.lower() not in DOC_HUB_EXTENSIONS:
+        if safe_fpath.suffix.lower() not in DOC_HUB_EXTENSIONS:
             continue
 
-        basename = fpath.name
+        basename = safe_fpath.name
         if clean_globs and any(
             fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(basename, pat)
             for pat in clean_globs
@@ -3305,6 +3484,7 @@ class GraphifyExtractor:
         - Deletion tracking via `.projectbrain/local_graph/manifest.json`.
         """
         ws_root = Path(workspace_path).resolve()
+        ws_root_resolved = ws_root
         manifest_path = ws_root / ".projectbrain" / "local_graph" / "manifest.json"
 
         target_files: List[Path] = []
@@ -3316,14 +3496,23 @@ class GraphifyExtractor:
             target_files, deleted_rel_paths = self._discover_git_dirty(ws_root)
         elif scoped_paths:
             for p in scoped_paths:
-                resolved = (ws_root / p).resolve()
+                resolved = _resolve_safe_workspace_path(p, ws_root_resolved, context="extract_workspace")
+                if resolved is None:
+                    continue
                 if resolved.is_file():
+                    if is_sensitive_filename(resolved):
+                        logger.debug("extract_workspace: skipping sensitive scoped file %s", resolved.name)
+                        continue
                     target_files.append(resolved)
                 elif resolved.is_dir():
-                    for root, dirs, files in os.walk(resolved):
-                        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-                        for f in files:
-                            target_files.append(Path(root) / f)
+                    target_files.extend(
+                        _walk_workspace_files(
+                            resolved,
+                            ws_root_resolved,
+                            IGNORED_DIRS,
+                            context="extract_workspace",
+                        )
+                    )
         elif base_branch and base_branch != branch:
             try:
                 verify_res = subprocess.run(
@@ -3342,10 +3531,14 @@ class GraphifyExtractor:
 
         if not git_dirty_only and not scoped_paths and not used_git_diff:
             # Full workspace walk
-            for root, dirs, files in os.walk(ws_root):
-                dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-                for f in files:
-                    target_files.append(Path(root) / f)
+            target_files.extend(
+                _walk_workspace_files(
+                    ws_root_resolved,
+                    ws_root_resolved,
+                    IGNORED_DIRS,
+                    context="extract_workspace",
+                )
+            )
 
             # Compare with existing manifest to find deleted files
             if manifest_path.exists():
@@ -3354,7 +3547,7 @@ class GraphifyExtractor:
                         m_data = json.load(mf)
                     stored_files = set(m_data.get("files", {}).keys())
                     current_rel_files = {
-                        str(tf.relative_to(ws_root)).replace("\\", "/") for tf in target_files
+                        str(tf.relative_to(ws_root_resolved)).replace("\\", "/") for tf in target_files
                     }
                     for sf in stored_files:
                         if sf not in current_rel_files:
@@ -3366,30 +3559,41 @@ class GraphifyExtractor:
         candidates: List[Tuple[str, Path, bool]] = []
         seen_rel_paths: Set[str] = set()
         for fpath in target_files:
-            if not fpath.is_file():
+            safe_fpath = _resolve_safe_workspace_path(fpath, ws_root_resolved, context="extract_workspace")
+            if safe_fpath is None:
                 continue
             try:
-                rel_path = str(fpath.relative_to(ws_root)).replace("\\", "/")
+                if not safe_fpath.is_file():
+                    continue
+            except OSError:
+                continue
+            if is_sensitive_filename(safe_fpath):
+                logger.debug("extract_workspace: skipping sensitive file %s", safe_fpath.name)
+                continue
+            try:
+                rel_path = str(safe_fpath.relative_to(ws_root_resolved)).replace("\\", "/")
             except ValueError:
-                rel_path = str(fpath).replace("\\", "/")
+                logger.warning("extract_workspace: skipping path outside workspace root: %s", safe_fpath)
+                continue
 
             parent_parts = rel_path.split("/")[:-1]
-            if any(
-                part in ("tools", ".agents", ".gemini", "node_modules", ".venv", "venv", "__pycache__")
-                for part in parent_parts
-            ) or rel_path == "tools/orchestrator" or rel_path.startswith("tools/orchestrator/"):
+            if (
+                any(part in IGNORED_DIRS for part in parent_parts)
+                or rel_path == "tools/orchestrator"
+                or rel_path.startswith("tools/orchestrator/")
+            ):
                 continue
             if rel_path in seen_rel_paths:
                 continue
 
-            ext = fpath.suffix.lower()
+            ext = safe_fpath.suffix.lower()
             is_code = ext in CODE_EXTENSIONS
             is_doc = include_docs and (ext in DOC_EXTENSIONS)
             if not (is_code or is_doc):
                 continue
 
             seen_rel_paths.add(rel_path)
-            candidates.append((rel_path, fpath, is_code))
+            candidates.append((rel_path, safe_fpath, is_code))
 
         # Deterministic sorted order so parallel extraction yields reproducible output
         candidates.sort(key=lambda item: item[0])

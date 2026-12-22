@@ -1,0 +1,152 @@
+{
+  "report_version": "1.0.0",
+  "task_id": "P2-14",
+  "phase": "Phase 2 — Dynamic Client-Delegated Workflow Platform",
+  "timestamp_utc": "2026-12-21T08:19:00Z",
+  "overall_status": "PASSED",
+  "environment": {
+    "workspace": "/home/andrew/Documents/local-device/Project-Brain",
+    "python_venv": ".venv/bin/python",
+    "dependencies": {
+      "jsonschema": "4.26.0",
+      "websockets": "17.4"
+    },
+    "target_service": "projectbrain-ges.service (http://192.168.80.70:8090)",
+    "target_db": "projectbrain_ges",
+    "legacy_8080_untouched": true
+  },
+  "gate_1_phase2_unit_security_db": {
+    "status": "PASSED",
+    "pytest_command": ".venv/bin/pytest -q tests/test_wf_dag_engine.py tests/test_pb_runner_mock.py tests/test_wf_security.py",
+    "initial_run": {
+      "passed": 225,
+      "failed": 0,
+      "duration_sec": 213.15
+    },
+    "post_wire_fix_rerun": {
+      "passed": 225,
+      "failed": 0,
+      "duration_sec": 211.44
+    },
+    "pg_migration_019": {
+      "db_name": "projectbrain_ges",
+      "applied_twice_idempotent": true,
+      "duration_ms": 195.9,
+      "workflow_tables_count": 11,
+      "workflow_tables": [
+        "workflow_approvals",
+        "workflow_audit_logs",
+        "workflow_client_capabilities",
+        "workflow_clients",
+        "workflow_definitions",
+        "workflow_enrollment_tokens",
+        "workflow_runs",
+        "workflow_session_secrets",
+        "workflow_step_runs",
+        "workflow_task_leases",
+        "workflow_versions"
+      ]
+    },
+    "rbac_role_seeding": {
+      "seed_default_roles_force_reset_false": true,
+      "all_4_workflow_caps_roles": ["admin", "pm"],
+      "design_and_run_roles": ["ba", "qc", "tech_lead"],
+      "none_workflow_caps_roles": ["auditor", "dev_be", "dev_fe", "developer", "trainee"]
+    }
+  },
+  "gate_2_full_regression": {
+    "status": "PASSED",
+    "pytest_command": ".venv/bin/pytest -q tests/test_ges_*.py tests/test_m8_v2_*.py tests/test_wf_*.py tests/test_pb_runner_mock.py",
+    "passed": 524,
+    "failed": 0,
+    "prior_tests": 299,
+    "phase2_tests": 225,
+    "duration_sec": 358.37
+  },
+  "gate_3_live_8090_webae_poc": {
+    "status": "PASSED",
+    "env_ges_cidr_configured": "PB_WF_ALLOWED_CLIENT_CIDRS=192.168.80.0/24,127.0.0.1/32",
+    "service_health": {
+      "port_8090": 200,
+      "port_8080": 200
+    },
+    "live_wire_protocol_fixes_applied": [
+      {
+        "file": "pb_runner/transport.py",
+        "changes": [
+          "Include X-PB-Client-Id header in _auth_headers() alongside Authorization: Bearer for WS header auth",
+          "Accept 'items' batch key in handle_server_frame() for POST /workflows/clients/{id}/poll responses",
+          "Recognize 'heartbeat.ack' in handle_server_frame()",
+          "Normalize server 'lease_token' field to 'lease' in _normalize_dispatch_frame()"
+        ]
+      },
+      {
+        "file": "pb_runner/runner.py",
+        "changes": [
+          "Accept both 'lease' and 'lease_token' in handle_task_dispatch()"
+        ]
+      },
+      {
+        "file": "src/projectbrain/server/routes/workflows.py",
+        "changes": [
+          "Declare optional pb_runner protocol metadata fields on ClientRegisterRequest, ClientPollRequest, TaskLogRequest, and TaskCompleteRequest while retaining extra='forbid'",
+          "Fallback error detail from req.error or req.error_detail or req.error_code on /complete"
+        ]
+      }
+    ],
+    "flow_a_outbound_ws_webae_poc": {
+      "passed": true,
+      "duration_ms": 2527.1,
+      "project_id": "hospital-suite",
+      "client_id": "qa-win-webae-01",
+      "workflow_steps": {
+        "start": "done",
+        "web_ae_step": "done",
+        "summarize_step": "done"
+      },
+      "run_status": "done",
+      "streamed_log_entries": 4,
+      "artifact_bytes": 69,
+      "artifact_png_magic_valid": true,
+      "artifact_headers": {
+        "content-type": "image/png",
+        "x-content-type-options": "nosniff",
+        "content-disposition": "attachment; filename=\"step_2.png\""
+      }
+    },
+    "flow_b_http_long_poll_fallback": {
+      "passed": true,
+      "duration_ms": 2990.4,
+      "transport_mode": "poll",
+      "run_status": "done",
+      "workflow_steps": {
+        "start": "done",
+        "web_ae_step": "done",
+        "summarize_step": "done"
+      }
+    },
+    "flow_c_live_kill_switch": {
+      "passed": true,
+      "control_revoke_arrival_ms": 12.2,
+      "ws_close_total_ms": 17.5,
+      "sla_ms": 2000.0,
+      "post_revoke_heartbeat_status": 403,
+      "runner_is_revoked": true
+    },
+    "cleanup_and_hygiene": {
+      "stray_workflow_rows": {
+        "workflow_clients": 0,
+        "workflow_definitions": 0,
+        "workflow_runs": 0
+      },
+      "ephemeral_artifact_dirs_removed": 2,
+      "temp_accounts_verify_clean": {
+        "clean": true,
+        "qa_row_counts": {
+          "mcp_accounts": 0,
+          "role_definitions": 0
+        }
+      }
+    }
+  }
+}

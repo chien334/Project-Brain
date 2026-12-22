@@ -1,0 +1,232 @@
+{
+  "timestamp_utc": "2026-12-22T02:30:07Z",
+  "target_url": "http://192.168.80.70:8090",
+  "legacy_8080_ok": true,
+  "pg_schema_and_roles": {
+    "total_roles": 10,
+    "role_cap_sync": {
+      "admin": {
+        "exists": true,
+        "docs:import_server": true,
+        "docs:manage_folders": true,
+        "total_caps": 41
+      },
+      "pm": {
+        "exists": true,
+        "docs:import_server": true,
+        "docs:manage_folders": true,
+        "total_caps": 24
+      },
+      "tech_lead": {
+        "exists": true,
+        "docs:import_server": true,
+        "docs:manage_folders": true,
+        "total_caps": 18
+      },
+      "ba": {
+        "exists": true,
+        "docs:import_server": true,
+        "docs:manage_folders": true,
+        "total_caps": 16
+      },
+      "qc": {
+        "exists": true,
+        "docs:import_server": true,
+        "docs:manage_folders": true,
+        "total_caps": 16
+      }
+    },
+    "all_5_roles_synced": true,
+    "real_accounts_present": [
+      "admin",
+      "dev_pilot"
+    ],
+    "qa_accounts": [],
+    "qa_folders": [],
+    "tenant_dbs": {
+      "pb_ges_proj_hospital_suite_be956cbc": {
+        "branch": "main",
+        "schemas": [
+          "pb_root",
+          "pb_src_dsf_health_sale_c7e232_root",
+          "pb_src_hospital_agent_hub_7da7ce_root",
+          "pb_src_hospital_be_29266b_root",
+          "pb_src_hospital_fe_516dfc_root",
+          "pb_src_hospital_overview_929b2b_root",
+          "pb_src_hospital_suite_be956c_br_main_0d6e40",
+          "pb_src_hospital_suite_be956c_root",
+          "pb_src_notification_servi_e37bdb_br_main_0d6e40",
+          "pb_src_notification_servi_e37bdb_root",
+          "pb_src_qa_security_fcc6d4_root",
+          "pb_src_zalo_miniapp_fe_ca5432_root"
+        ],
+        "project_doc_folders_exists": true,
+        "folder_count": 0
+      }
+    },
+    "project_doc_folders_ok": true,
+    "db_clean": true
+  },
+  "db_clean": true,
+  "api_checks": {
+    "health_8090": {
+      "status": 200,
+      "ok": true
+    },
+    "health_8080": {
+      "status": 200,
+      "ok": true
+    },
+    "sources_folders": {
+      "status": 200,
+      "ok": true,
+      "folder_count": 71
+    },
+    "sources_taxonomy": {
+      "status": 200,
+      "group_count": 11,
+      "canonical_role_count": 36,
+      "total_doc_roles_with_aliases": 37,
+      "has_spec_alias": true,
+      "spec_alias_target": "tech_spec",
+      "has_10_client_qa": true,
+      "has_qa_log_clarification_client_decision": true,
+      "ok": true
+    },
+    "workspace_roots": {
+      "status": 200,
+      "root_ids": [
+        "primary",
+        "extra_1"
+      ],
+      "zero_raw_os_paths": true,
+      "ok": true
+    },
+    "workspace_browse": {
+      "status": 200,
+      "directory_count": 24,
+      "has_supported_doc_count": true,
+      "zero_raw_os_paths": true,
+      "ok": true
+    },
+    "pm_team_presets": {
+      "status": 200,
+      "preset_count": 10,
+      "legacy_roles": [
+        "client"
+      ],
+      "ok": true
+    },
+    "auth_settings": {
+      "status": 200,
+      "has_expected_keys": true,
+      "ok": true
+    }
+  },
+  "chrome_e2e": {
+    "viewport": "1440x900",
+    "docs_page": {
+      "pathname": "/app/docs",
+      "server_btn_visible": true,
+      "server_btn_text": "Chọn Thư Mục Server",
+      "scaffold_btn_visible": true,
+      "scaffold_btn_text": "Khởi tạo Cây Thư Mục Chuẩn",
+      "overflow_px": 0,
+      "dom_csp_violations": 0
+    },
+    "server_doc_picker_modal": {
+      "open": true,
+      "title": "Nhập tài liệu từ ổ đĩa Server",
+      "dir_row_count": 24,
+      "sample_dirs": [
+        ".specify 3 file Quét",
+        "agent 0 file Quét",
+        "chatwoot 15 file Quét",
+        "design-system 0 file Quét",
+        "docs 59 file Quét",
+        "dsf-gdrive-sync 1 file Quét"
+      ],
+      "has_two_col_layout": true,
+      "overflow_px": 0,
+      "dom_csp_violations": 0
+    },
+    "settings_iam_redirect": {
+      "final_pathname": "/app/pm/team",
+      "redirected_to_pm_team": true,
+      "sidebar_has_legacy_identity_rbac_text": false,
+      "btnTabAuth_exists": false,
+      "btnTabAuth_visible": false,
+      "overflow_px": 0,
+      "dom_csp_violations": 0
+    },
+    "pm_team_page": {
+      "policy_link": {
+        "policy_link_found": true,
+        "policy_link_text": "Chính sách Auth toàn hệ thống →",
+        "policy_link_href": "/app/admin/audit?tab=policy"
+      },
+      "policy_link_clicked": true,
+      "policy_link_destination": "/app/admin/audit?tab=policy&project=hospital-suite",
+      "create_user_modal": {
+        "modal_open": true,
+        "role_option_count": 11,
+        "role_options": [
+          "admin",
+          "pm",
+          "tech_lead",
+          "ba",
+          "developer",
+          "dev_fe",
+          "dev_be",
+          "qc",
+          "trainee",
+          "auditor",
+          "client"
+        ],
+        "has_client_legacy": true,
+        "cap_checkbox_count": 48,
+        "has_docs_import_server": true,
+        "has_docs_manage_folders": true,
+        "has_graph_build": true,
+        "workflow_cap_count": 4,
+        "workflow_caps": [
+          "workflow:design",
+          "workflow:run",
+          "workflow:manage_clients",
+          "workflow:approve_high_risk"
+        ],
+        "overflow_px": 0,
+        "dom_csp_violations": 0
+      }
+    },
+    "admin_audit_policy": {
+      "url": "/app/admin/audit?tab=policy&project=hospital-suite",
+      "allow_registration": true,
+      "default_signup_role": true,
+      "session_ttl_hours": true,
+      "require_rest_auth": true,
+      "overflow_px": 0,
+      "dom_csp_violations": 0
+    },
+    "console_errors": [],
+    "console_error_count": 0,
+    "failed_api_calls": [],
+    "failed_api_call_count": 0,
+    "external_requests": [],
+    "external_request_count": 0,
+    "csp_violations": [],
+    "csp_violation_count": 0,
+    "overflow_px": 0
+  },
+  "console_errors": 0,
+  "failed_api_calls": 0,
+  "external_requests": 0,
+  "csp_violations": 0,
+  "overflow_px": 0,
+  "screenshots": {
+    "doc_taxonomy_hub_live": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/doc_taxonomy_hub_live.png",
+    "iam_unified_live": "/home/andrew/.gemini/antigravity/brain/be85ca54-5b2f-4748-9dd9-13dba08be9f0/iam_unified_live.png"
+  },
+  "session_revoked": true,
+  "overall_status": "PASS"
+}
