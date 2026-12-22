@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -12,14 +13,17 @@ from pathlib import Path
 from typing import Dict, Set
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from projectbrain.core.config import env
 from projectbrain.core.db import db
+from projectbrain.gateway.onboarding import build_codevista_json, build_onboarding_bundle
 from projectbrain.server.api import create_app
 from projectbrain.server.routes import auth as auth_routes
 from projectbrain.server.routes.client_kit import (
     _iter_kit_files,
+    get_client_kit_skill_file,
     parse_ide_selection,
     safe_install_kit_tree,
 )
@@ -284,3 +288,158 @@ def test_install_client_sh_codevista_local_mode(tmp_path: Path):
     assert (target_dir / "AGENTS.md").is_file()
     assert not (target_dir / ".claude").exists()
     assert not (target_dir / ".cursor").exists()
+
+
+# ============================================================================
+# 3. CodeVista HTTP SkillDiscovery Feed (/client-kit/skills/*) & Onboarding
+# ============================================================================
+
+
+def test_client_kit_skills_index_lean_full_and_invalid_profile(isolated_client: TestClient):
+    m_res = isolated_client.get("/client-kit/manifest")
+    assert m_res.status_code == 200
+    assert m_res.json().get("skills_feed_url") == "/client-kit/skills/"
+
+    lean_res = isolated_client.get("/client-kit/skills/index.json")
+    assert lean_res.status_code == 200
+    assert lean_res.headers.get("cache-control") == "public, max-age=60"
+    lean_body = lean_res.json()
+    lean_skills = lean_body["skills"]
+    assert len(lean_skills) == 4
+    assert {s["name"] for s in lean_skills} == set(ODC_SKILLS)
+
+    safe_name_re = re.compile(r"^[a-zA-Z0-9._-]+$")
+    hex12_re = re.compile(r"^[0-9a-f]{12}$")
+    for entry in lean_skills:
+        assert set(entry.keys()) == {"name", "version", "files"}
+        assert safe_name_re.fullmatch(entry["name"])
+        assert hex12_re.fullmatch(entry["version"])
+        assert "SKILL.md" in entry["files"]
+        for rel in entry["files"]:
+            assert not rel.startswith("/") and ".." not in rel.split("/") and "\\" not in rel
+
+    # Deterministic repeat call produces identical versions.
+    lean_repeat = isolated_client.get("/client-kit/skills/index.json?profile=lean")
+    assert lean_repeat.status_code == 200
+    assert lean_repeat.json() == lean_body
+
+    # Full profile includes all .agents/skills/* directories containing SKILL.md.
+    full_res = isolated_client.get("/client-kit/skills/index.json?profile=full")
+    assert full_res.status_code == 200
+    full_names = {s["name"] for s in full_res.json()["skills"]}
+    assert set(ODC_SKILLS).issubset(full_names)
+    assert len(full_names) > len(ODC_SKILLS)
+    for entry in full_res.json()["skills"]:
+        assert safe_name_re.fullmatch(entry["name"])
+        assert hex12_re.fullmatch(entry["version"])
+        assert "SKILL.md" in entry["files"]
+
+    # Invalid profile returns 400.
+    bad_res = isolated_client.get("/client-kit/skills/index.json?profile=invalid")
+    assert bad_res.status_code == 400
+
+
+def test_client_kit_skill_file_serving_and_security(
+    isolated_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    res = isolated_client.get("/client-kit/skills/pb-investigate/SKILL.md")
+    assert res.status_code == 200
+    assert res.headers.get("content-type", "").startswith("text/markdown")
+    assert res.headers.get("cache-control") == "public, max-age=60"
+    assert res.text.startswith("---\n")
+    assert "name: pb-investigate" in res.text
+
+    # Non-markdown text file returns text/plain.
+    txt_res = isolated_client.get("/client-kit/skills/frontend-design/LICENSE.txt")
+    assert txt_res.status_code == 200
+    assert txt_res.headers.get("content-type", "").startswith("text/plain")
+    assert txt_res.headers.get("cache-control") == "public, max-age=60"
+
+    # Traversal, encoded traversal, dotfiles, sensitive files, and nonexistent entries -> 400 or 404.
+    # Note: httpx normalizes bare `/../` segments client-side before sending (RFC 3986),
+    # so we test encoded traversal over HTTP and un-normalized `..` directly against the handler.
+    for bad_path in (
+        "/client-kit/skills/%2e%2e/AGENTS.md",
+        "/client-kit/skills/pb-investigate/%2e%2e/pb-estimate/SKILL.md",
+        "/client-kit/skills/pb-investigate/%2e%2e%2fAGENTS.md",
+        "/client-kit/skills/pb-investigate/%252e%252e/SKILL.md",
+        "/client-kit/skills/pb-investigate/.env",
+        "/client-kit/skills/pb-investigate/.git/config",
+        "/client-kit/skills/.hidden/SKILL.md",
+        "/client-kit/skills/nonexistent-skill/SKILL.md",
+        "/client-kit/skills/pb-investigate/nonexistent.md",
+    ):
+        r = isolated_client.get(bad_path)
+        assert r.status_code in (400, 404), f"Expected 400/404 for {bad_path}, got {r.status_code}"
+
+    # Direct handler checks for raw un-normalized traversal (e.g. `curl --path-as-is` / raw HTTP).
+    for bad_skill, bad_file in (
+        ("..", "AGENTS.md"),
+        (".hidden", "SKILL.md"),
+        ("pb-investigate/..", "SKILL.md"),
+        ("pb-investigate", "../pb-estimate/SKILL.md"),
+        ("pb-investigate", "../../AGENTS.md"),
+        ("pb-investigate", "foo\\bar.md"),
+        ("pb-investigate", "/etc/passwd"),
+        ("pb-investigate", "SKILL.md\x00.txt"),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(get_client_kit_skill_file(bad_skill, bad_file))
+        assert exc_info.value.status_code == 400, f"Expected 400 for {(bad_skill, bad_file)}"
+
+    # Verify version changes when file content changes, and symlinks / .env / sub/*.md are blocked.
+    fake_kit = tmp_path / "fake_kit"
+    skill_dir = fake_kit / ".agents" / "skills" / "pb-demo"
+    sub_dir = skill_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: pb-demo\ndescription: v1\n---\nBody v1\n", encoding="utf-8")
+    (skill_dir / ".env").write_text("SECRET=nope\n", encoding="utf-8")
+    (sub_dir / "README.md").write_text("# README\n", encoding="utf-8")
+    (sub_dir / "private.md").write_text("# Private working notes\n", encoding="utf-8")
+    outside_secret = tmp_path / "outside.md"
+    outside_secret.write_text("TOP SECRET\n", encoding="utf-8")
+    (skill_dir / "leak.md").symlink_to(outside_secret)
+    (fake_kit / ".agents" / "skills" / "pb-link").symlink_to(tmp_path)
+
+    monkeypatch.setenv("PB_CLIENT_KIT_ROOT", str(fake_kit))
+    idx1 = isolated_client.get("/client-kit/skills/index.json")
+    assert idx1.status_code == 200
+    items1 = idx1.json()["skills"]
+    assert [s["name"] for s in items1] == ["pb-demo"]
+    assert items1[0]["files"] == ["SKILL.md", "sub/README.md"]
+    v1 = items1[0]["version"]
+
+    assert isolated_client.get("/client-kit/skills/pb-demo/.env").status_code == 400
+    assert isolated_client.get("/client-kit/skills/pb-demo/leak.md").status_code == 400
+    assert isolated_client.get("/client-kit/skills/pb-demo/sub/private.md").status_code == 404
+    assert isolated_client.get("/client-kit/skills/pb-demo/sub/README.md").status_code == 200
+    assert isolated_client.get("/client-kit/skills/pb-link/outside.md").status_code == 400
+
+    skill_md.write_text("---\nname: pb-demo\ndescription: v2\n---\nBody v2\n", encoding="utf-8")
+    idx2 = isolated_client.get("/client-kit/skills/index.json")
+    assert idx2.status_code == 200
+    v2 = idx2.json()["skills"][0]["version"]
+    assert v2 != v1
+
+
+def test_onboarding_codevista_json_includes_workflows_off_and_skills_feed():
+    cfg = build_codevista_json(
+        "http://192.168.80.70:8090/",
+        "http://192.168.80.70:8090/v1",
+        client_type="cli",
+    )
+    assert cfg["workflows"] == {"profile": "off"}
+    assert cfg["skills"] == ["http://192.168.80.70:8090/client-kit/skills/"]
+
+    bundle = build_onboarding_bundle(
+        server_url="http://192.168.80.70:8090",
+        gateway_url="http://192.168.80.70:8090/v1",
+        project_id="demo-proj",
+        client_type="vscode",
+        token=None,
+    )
+    assert bundle["codevista_json"]["workflows"] == {"profile": "off"}
+    assert bundle["codevista_json"]["skills"] == ["http://192.168.80.70:8090/client-kit/skills/"]

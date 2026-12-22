@@ -441,6 +441,12 @@ def build_codevista_json(
         "network": {
             "allowedHosts": _extract_allowed_hosts(norm_server, norm_gateway),
         },
+        "workflows": {
+            "profile": "off",
+        },
+        "skills": [
+            f"{norm_server}/client-kit/skills/",
+        ],
     }
 
 

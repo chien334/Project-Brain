@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -12,9 +13,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from ...graphify_engine.mistake_consolidator import (
     MAX_REPORT_BATCH_SIZE,
@@ -43,6 +45,10 @@ _SAFE_BASE_URL_RE = re.compile(
     r"^https?://[A-Za-z0-9._:\[\]-]+(?:/[A-Za-z0-9._~/-]*)?$"
 )
 _VALID_IDES = frozenset({"all", "claude", "cursor", "antigravity", "codex", "codevista"})
+_SAFE_SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_VALID_SKILL_PROFILES = frozenset({"lean", "full"})
+_LEAN_SKILL_PREFIX = "pb-"
+_SENSITIVE_SKILL_FILES = frozenset({".env", ".DS_Store", ".git"})
 
 
 def get_kit_root() -> Path:
@@ -482,6 +488,206 @@ def merge_mcp_json(
     return mcp_path
 
 
+def _is_safe_skill_name(name: str) -> bool:
+    if not name or name.startswith(".") or name in (".", "..") or ".." in name:
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if unquote(name) != name:
+        return False
+    return bool(_SAFE_SKILL_NAME_RE.fullmatch(name))
+
+
+def _is_sensitive_skill_segment(segment: str) -> bool:
+    if not segment or segment in (".", "..") or segment.startswith("."):
+        return True
+    if segment in _SKIP_DIR_OR_FILE_NAMES or segment in _SENSITIVE_SKILL_FILES:
+        return True
+    return False
+
+
+def _validate_safe_skill_relpath(raw_path: str) -> str:
+    """Validate a relative POSIX path inside a skill dir for CodeVista HTTP discovery."""
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path or "?" in raw_path or "#" in raw_path:
+        raise HTTPException(status_code=400, detail="Invalid skill file path.")
+    if raw_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid skill file path.")
+
+    decoded = unquote(raw_path)
+    if "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid skill file path.")
+    if decoded != raw_path:
+        raise HTTPException(status_code=400, detail="Encoded path segments are not allowed.")
+
+    parts = raw_path.split("/")
+    for part in parts:
+        if _is_sensitive_skill_segment(part) or not _SAFE_SKILL_NAME_RE.fullmatch(part):
+            raise HTTPException(status_code=400, detail="Invalid skill file path.")
+
+    filename = parts[-1]
+    if _should_skip_entry(tuple(parts[:-1]), filename) or filename.lower().startswith(".env"):
+        raise HTTPException(status_code=400, detail="Invalid skill file path.")
+    if len(parts) >= 2 and parts[0] == "sub" and filename != "README.md":
+        raise HTTPException(status_code=404, detail="Skill file not found.")
+
+    return "/".join(parts)
+
+
+def _compute_skill_version(file_entries: List[Tuple[str, bytes]]) -> str:
+    """Compute a deterministic 12-char SHA-256 digest across sorted (rel_path, content_bytes)."""
+    digest = hashlib.sha256()
+    for rel_path, content in sorted(file_entries, key=lambda item: item[0]):
+        digest.update(rel_path.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(str(len(content)).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update(content)
+        digest.update(b"\x00")
+    return digest.hexdigest()[:12]
+
+
+def _collect_skill_entries(skill_dir: Path) -> List[Tuple[str, bytes]]:
+    """Collect safe, non-symlink relative (posix_path, content_bytes) tuples for one skill."""
+    resolved_skill_dir = skill_dir.resolve()
+    entries: List[Tuple[str, bytes]] = []
+
+    for dirpath, dirnames, filenames in os.walk(skill_dir, followlinks=False):
+        current_dir = Path(dirpath)
+        # Prune unsafe, hidden, or symlinked subdirectories in deterministic order.
+        kept_dirs: List[str] = []
+        for dirname in sorted(dirnames):
+            if _is_sensitive_skill_segment(dirname) or not _SAFE_SKILL_NAME_RE.fullmatch(dirname):
+                continue
+            sub_path = current_dir / dirname
+            if sub_path.is_symlink():
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if _is_sensitive_skill_segment(filename) or filename.lower().startswith(".env"):
+                continue
+            if not _SAFE_SKILL_NAME_RE.fullmatch(filename):
+                continue
+            file_path = current_dir / filename
+            if file_path.is_symlink():
+                continue
+            rel = file_path.relative_to(skill_dir)
+            rel_parts = rel.parts
+            if _should_skip_entry(rel_parts[:-1], filename):
+                continue
+            if len(rel_parts) >= 2 and rel_parts[0] == "sub" and filename != "README.md":
+                continue
+            resolved_file = file_path.resolve()
+            if not resolved_file.is_relative_to(resolved_skill_dir) or not resolved_file.is_file():
+                continue
+            entries.append((rel.as_posix(), resolved_file.read_bytes()))
+
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _build_skills_index(kit_root: Path, profile: str = "lean") -> List[Dict[str, Any]]:
+    """Build CodeVista SkillDiscovery index entries for the requested profile."""
+    skills_root = kit_root / ".agents" / "skills"
+    if not skills_root.is_dir() or skills_root.is_symlink():
+        return []
+    resolved_skills_root = skills_root.resolve()
+    skills_out: List[Dict[str, Any]] = []
+
+    for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not _is_safe_skill_name(entry.name):
+            continue
+        if profile == "lean" and not entry.name.startswith(_LEAN_SKILL_PREFIX):
+            continue
+        resolved_entry = entry.resolve()
+        if not resolved_entry.is_relative_to(resolved_skills_root) or resolved_entry == resolved_skills_root:
+            continue
+        file_entries = _collect_skill_entries(entry)
+        rel_files = [rel for rel, _ in file_entries]
+        if "SKILL.md" not in rel_files:
+            continue
+        skills_out.append(
+            {
+                "name": entry.name,
+                "version": _compute_skill_version(file_entries),
+                "files": rel_files,
+            }
+        )
+
+    return skills_out
+
+
+@router.get("/client-kit/skills/index.json")
+async def get_client_kit_skills_index(
+    profile: str = Query(default="lean"),
+) -> JSONResponse:
+    """Serve the CodeVista SkillDiscovery index.json feed."""
+    norm_profile = (profile or "lean").strip().lower()
+    if norm_profile not in _VALID_SKILL_PROFILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid profile '{profile}'. Valid values: {', '.join(sorted(_VALID_SKILL_PROFILES))}",
+        )
+    kit_root = get_kit_root()
+    skills = _build_skills_index(kit_root, profile=norm_profile)
+    return JSONResponse(
+        content={"skills": skills},
+        headers={"Cache-Control": "public, max-age=60"},
+    )
+
+
+@router.get("/client-kit/skills/{skill_name}/{file_path:path}")
+async def get_client_kit_skill_file(
+    skill_name: str,
+    file_path: str,
+) -> Response:
+    """Serve an individual skill file for CodeVista SkillDiscovery.pull()."""
+    if not _is_safe_skill_name(skill_name):
+        raise HTTPException(status_code=400, detail="Invalid skill name.")
+    rel_posix = _validate_safe_skill_relpath(file_path)
+
+    kit_root = get_kit_root()
+    skills_root = kit_root / ".agents" / "skills"
+    if not skills_root.is_dir() or skills_root.is_symlink():
+        raise HTTPException(status_code=404, detail="Skills directory not found.")
+    resolved_skills_root = skills_root.resolve()
+
+    skill_dir = skills_root / skill_name
+    if skill_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="Invalid skill path.")
+    if not skill_dir.exists() or not skill_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Skill not found.")
+    resolved_skill_dir = skill_dir.resolve()
+    if not resolved_skill_dir.is_relative_to(resolved_skills_root) or resolved_skill_dir == resolved_skills_root:
+        raise HTTPException(status_code=400, detail="Invalid skill path.")
+
+    current = skill_dir
+    for part in rel_posix.split("/"):
+        current = current / part
+        if current.is_symlink():
+            raise HTTPException(status_code=400, detail="Invalid skill file path.")
+
+    resolved_target = current.resolve()
+    if not resolved_target.is_relative_to(resolved_skill_dir) or resolved_target == resolved_skill_dir:
+        raise HTTPException(status_code=400, detail="Invalid skill file path.")
+    if not resolved_target.is_file():
+        raise HTTPException(status_code=404, detail="Skill file not found.")
+
+    media_type = (
+        "text/markdown; charset=utf-8"
+        if resolved_target.suffix.lower() == ".md"
+        else "text/plain; charset=utf-8"
+    )
+    return Response(
+        content=resolved_target.read_bytes(),
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=60"},
+    )
+
+
 @router.get("/client-kit/manifest")
 async def get_client_kit_manifest() -> Dict[str, Any]:
     kit_root = get_kit_root()
@@ -513,6 +719,7 @@ async def get_client_kit_manifest() -> Dict[str, Any]:
     return {
         "status": "ok",
         "skills": skills,
+        "skills_feed_url": "/client-kit/skills/",
         "workflows": workflows,
         "claude_commands": claude_commands,
         "cursor_commands": cursor_commands,
