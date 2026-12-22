@@ -30,6 +30,7 @@ Read-Only Audit Router (``audit_router``, prefix ``/audit``):
 - ``GET /audit/dlp-alerts``
 - ``GET /audit/access-matrix``
 - ``GET /audit/usage``
+- ``GET /audit/token-savings``
 """
 
 from __future__ import annotations
@@ -2973,6 +2974,504 @@ async def audit_usage(
         "by_date": [
             {"usage_date": k, **v} for k, v in sorted(by_date.items())
         ],
+    }
+
+
+def _safe_pct(numerator: int, denominator: int, *, clamp_100: bool = True) -> float:
+    if denominator <= 0 or numerator <= 0:
+        return 0.0
+    value = (numerator * 100.0) / denominator
+    if clamp_100:
+        value = min(100.0, value)
+    return round(value, 1)
+
+
+@audit_router.get("/token-savings")
+async def audit_token_savings(
+    request: Request,
+    days: int = Query(default=7, ge=1, le=90),
+    project_id: Optional[str] = Query(default=None),
+    username: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Per-project and per-user token savings, cache hit, and quota cap breakdown."""
+    actor = _require_audit_reader(request)
+    is_global = bool(actor["is_global"])
+    scoped_projects: Set[str] = set(actor["scoped_projects"])
+
+    now_ts = int(time.time())
+    cutoff_ts = now_ts - (days * 86400)
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+
+    clean_pid: Optional[str] = None
+    if project_id is not None and project_id.strip():
+        clean_pid = _validate_project_id(project_id)
+        if not is_global and clean_pid not in scoped_projects:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: Not authorized to read token savings for project '{clean_pid}'.",
+            )
+
+    clean_username: Optional[str] = None
+    if username is not None and username.strip():
+        candidate = username.strip()
+        if len(candidate) > 128 or _CONTROL_CHAR_RE.search(candidate):
+            raise HTTPException(status_code=400, detail="Invalid username filter.")
+        clean_username = candidate
+
+    empty_summary: Dict[str, Any] = {
+        "window_days": days,
+        "total_requests": 0,
+        "distilled_requests": 0,
+        "active_projects": 0,
+        "active_users": 0,
+        "tokens_before_total": 0,
+        "tokens_after_total": 0,
+        "tokens_saved_total": 0,
+        "saved_pct": 0.0,
+        "prompt_tokens_total": 0,
+        "completion_tokens_total": 0,
+        "total_tokens": 0,
+        "cached_tokens_total": 0,
+        "cache_hit_pct": 0.0,
+        "deduped_tools_total": 0,
+        "enriched_requests": 0,
+    }
+
+    if not is_global and not scoped_projects:
+        return {
+            "status": "success",
+            "scope": "project",
+            "days": days,
+            "since_ts": cutoff_ts,
+            "today_utc": today_utc,
+            "project_id": clean_pid,
+            "username": clean_username,
+            "summary": empty_summary,
+            "by_project": [],
+            "by_user": [],
+            "available_projects": [],
+        }
+
+    # Build strict RBAC project clauses (shared between audit logs and daily usage).
+    audit_clauses: List[str] = [
+        "endpoint = '/v1/chat/completions'",
+        "created_at >= ?",
+    ]
+    audit_params: List[Any] = [cutoff_ts]
+
+    usage_clauses: List[str] = ["usage_date = ?"]
+    usage_params: List[Any] = [today_utc]
+
+    if clean_pid is not None:
+        if clean_pid == "unassigned":
+            audit_clauses.append("COALESCE(NULLIF(project_id, ''), 'unassigned') = ?")
+            audit_params.append(clean_pid)
+            usage_clauses.append("COALESCE(NULLIF(project_id, ''), 'unassigned') = ?")
+            usage_params.append(clean_pid)
+        else:
+            audit_clauses.append("project_id = ?")
+            audit_params.append(clean_pid)
+            usage_clauses.append("project_id = ?")
+            usage_params.append(clean_pid)
+    elif not is_global:
+        ordered = sorted(scoped_projects)
+        placeholders = ",".join("?" for _ in ordered)
+        audit_clauses.append(f"project_id IN ({placeholders})")
+        audit_params.extend(ordered)
+        usage_clauses.append(f"project_id IN ({placeholders})")
+        usage_params.extend(ordered)
+
+    if clean_username is not None:
+        like_escaped = (
+            clean_username.lower()
+            .replace("!", "!!")
+            .replace("%", "!%")
+            .replace("_", "!_")
+        )
+        like_pattern = f"%{like_escaped}%"
+        audit_clauses.append("LOWER(COALESCE(actor_username, '')) LIKE ? ESCAPE '!'")
+        audit_params.append(like_pattern)
+        usage_clauses.append("LOWER(COALESCE(username, '')) LIKE ? ESCAPE '!'")
+        usage_params.append(like_pattern)
+
+    agg_rows = fetchall(
+        f"""
+        SELECT
+            COALESCE(NULLIF(actor_username, ''), 'unknown') AS username,
+            COALESCE(NULLIF(project_id, ''), 'unassigned') AS project_id,
+            COUNT(*) AS requests,
+            COALESCE(SUM(
+                CASE
+                    WHEN context_profile IS NOT NULL
+                     AND context_profile != 'off'
+                     AND (
+                         (context_tokens_before IS NOT NULL
+                          AND context_tokens_before > 0
+                          AND context_tokens_before > COALESCE(context_tokens_after, prompt_tokens, context_tokens_before))
+                         OR COALESCE(context_deduped_tools, 0) > 0
+                     )
+                    THEN 1 ELSE 0
+                END
+            ), 0) AS distilled_requests,
+            COALESCE(SUM(
+                CASE
+                    WHEN context_tokens_before IS NOT NULL AND context_tokens_before > 0
+                    THEN context_tokens_before
+                    ELSE CASE WHEN COALESCE(prompt_tokens, 0) > 0 THEN prompt_tokens ELSE 0 END
+                END
+            ), 0) AS tokens_before,
+            COALESCE(SUM(
+                CASE
+                    WHEN context_tokens_before IS NOT NULL AND context_tokens_before > 0
+                    THEN COALESCE(context_tokens_after, prompt_tokens, context_tokens_before)
+                    ELSE CASE WHEN COALESCE(prompt_tokens, 0) > 0 THEN prompt_tokens ELSE 0 END
+                END
+            ), 0) AS tokens_after,
+            COALESCE(SUM(
+                CASE
+                    WHEN context_tokens_before IS NOT NULL
+                     AND context_tokens_before > 0
+                     AND context_tokens_before > COALESCE(context_tokens_after, prompt_tokens, context_tokens_before)
+                    THEN context_tokens_before - COALESCE(context_tokens_after, prompt_tokens, context_tokens_before)
+                    ELSE 0
+                END
+            ), 0) AS tokens_saved,
+            COALESCE(SUM(CASE WHEN COALESCE(prompt_tokens, 0) > 0 THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(completion_tokens, 0) > 0 THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,
+            COALESCE(SUM(
+                CASE
+                    WHEN COALESCE(total_tokens, 0) > 0 THEN total_tokens
+                    ELSE (
+                        (CASE WHEN COALESCE(prompt_tokens, 0) > 0 THEN prompt_tokens ELSE 0 END)
+                        + (CASE WHEN COALESCE(completion_tokens, 0) > 0 THEN completion_tokens ELSE 0 END)
+                    )
+                END
+            ), 0) AS total_tokens,
+            COALESCE(SUM(
+                CASE
+                    WHEN COALESCE(cached_tokens, 0) <= 0 THEN 0
+                    WHEN COALESCE(prompt_tokens, 0) > 0 AND COALESCE(cached_tokens, 0) > COALESCE(prompt_tokens, 0)
+                    THEN prompt_tokens
+                    ELSE cached_tokens
+                END
+            ), 0) AS cached_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(context_deduped_tools, 0) > 0 THEN context_deduped_tools ELSE 0 END), 0) AS deduped_tools,
+            COALESCE(SUM(CASE WHEN COALESCE(context_enriched, 0) != 0 THEN 1 ELSE 0 END), 0) AS enriched_requests
+        FROM gateway_audit_logs
+        WHERE {' AND '.join(audit_clauses)}
+        GROUP BY
+            COALESCE(NULLIF(actor_username, ''), 'unknown'),
+            COALESCE(NULLIF(project_id, ''), 'unassigned')
+        """,
+        tuple(audit_params),
+    )
+
+    if is_global:
+        proj_rows = fetchall(
+            """
+            SELECT DISTINCT COALESCE(NULLIF(project_id, ''), 'unassigned') AS project_id
+            FROM gateway_audit_logs
+            WHERE endpoint = '/v1/chat/completions'
+              AND created_at >= ?
+            """,
+            (cutoff_ts,),
+        )
+        available_projects = sorted(
+            {str(r["project_id"]) for r in proj_rows if r.get("project_id")}
+        )
+    else:
+        available_projects = sorted(scoped_projects)
+
+    # Enrich users from mcp_accounts, persona profiles, user_llm_policies, role_definitions, and today's usage.
+    accounts = fetchall(
+        "SELECT username, display_name, role, role_preset, status FROM mcp_accounts"
+    )
+    acct_map = {str(a["username"]): a for a in accounts if a.get("username")}
+
+    profiles = fetchall("SELECT username, primary_persona FROM account_persona_profiles")
+    prof_map = {str(p["username"]): p for p in profiles if p.get("username")}
+
+    llm_rows = fetchall(
+        """
+        SELECT username, llm_enabled, daily_token_limit, rpm_limit, tpm_limit, max_concurrent_requests
+        FROM user_llm_policies
+        """
+    )
+    llm_map = {str(r["username"]): r for r in llm_rows if r.get("username")}
+
+    role_rows = fetchall(
+        """
+        SELECT role_id, llm_enabled, default_daily_token_limit, default_rpm_limit, default_tpm_limit, default_max_concurrent
+        FROM role_definitions
+        """
+    )
+    role_def_map = {
+        str(r["role_id"]).strip().lower(): r for r in role_rows if r.get("role_id")
+    }
+
+    usage_rows = fetchall(
+        f"""
+        SELECT
+            username,
+            COALESCE(NULLIF(project_id, ''), 'unassigned') AS project_id,
+            COALESCE(SUM(total_tokens), 0) AS today_tokens
+        FROM gateway_usage_daily
+        WHERE {' AND '.join(usage_clauses)}
+        GROUP BY username, COALESCE(NULLIF(project_id, ''), 'unassigned')
+        """,
+        tuple(usage_params),
+    )
+    today_usage_map: Dict[Tuple[str, str], int] = {
+        (str(r.get("username") or ""), str(r.get("project_id") or "unassigned")): max(
+            0, int(r.get("today_tokens") or 0)
+        )
+        for r in usage_rows
+    }
+
+    total_requests = 0
+    distilled_requests_total = 0
+    tokens_before_total = 0
+    tokens_after_total = 0
+    tokens_saved_total = 0
+    prompt_tokens_total = 0
+    completion_tokens_total = 0
+    total_tokens_sum = 0
+    cached_tokens_total = 0
+    deduped_tools_total = 0
+    enriched_requests_total = 0
+
+    project_buckets: Dict[str, Dict[str, Any]] = {}
+    project_users: Dict[str, Set[str]] = {}
+    distinct_users: Set[str] = set()
+    by_user: List[Dict[str, Any]] = []
+
+    for row in agg_rows:
+        uname = str(row.get("username") or "unknown")
+        pid = str(row.get("project_id") or "unassigned")
+        requests_cnt = max(0, int(row.get("requests") or 0))
+        distilled_cnt = max(0, int(row.get("distilled_requests") or 0))
+        tok_before = max(0, int(row.get("tokens_before") or 0))
+        tok_after = max(0, int(row.get("tokens_after") or 0))
+        tok_saved = max(0, int(row.get("tokens_saved") or 0))
+        prompt_tok = max(0, int(row.get("prompt_tokens") or 0))
+        completion_tok = max(0, int(row.get("completion_tokens") or 0))
+        tot_tok = max(0, int(row.get("total_tokens") or 0))
+        cached_tok = max(0, int(row.get("cached_tokens") or 0))
+        if prompt_tok > 0 and cached_tok > prompt_tok:
+            cached_tok = prompt_tok
+        deduped_cnt = max(0, int(row.get("deduped_tools") or 0))
+        enriched_cnt = max(0, int(row.get("enriched_requests") or 0))
+
+        total_requests += requests_cnt
+        distilled_requests_total += distilled_cnt
+        tokens_before_total += tok_before
+        tokens_after_total += tok_after
+        tokens_saved_total += tok_saved
+        prompt_tokens_total += prompt_tok
+        completion_tokens_total += completion_tok
+        total_tokens_sum += tot_tok
+        cached_tokens_total += cached_tok
+        deduped_tools_total += deduped_cnt
+        enriched_requests_total += enriched_cnt
+        distinct_users.add(uname)
+
+        p_bucket = project_buckets.setdefault(
+            pid,
+            {
+                "project_id": pid,
+                "requests": 0,
+                "distilled_requests": 0,
+                "tokens_before": 0,
+                "tokens_after": 0,
+                "tokens_saved": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "deduped_tools": 0,
+            },
+        )
+        p_bucket["requests"] += requests_cnt
+        p_bucket["distilled_requests"] += distilled_cnt
+        p_bucket["tokens_before"] += tok_before
+        p_bucket["tokens_after"] += tok_after
+        p_bucket["tokens_saved"] += tok_saved
+        p_bucket["prompt_tokens"] += prompt_tok
+        p_bucket["completion_tokens"] += completion_tok
+        p_bucket["cached_tokens"] += cached_tok
+        p_bucket["deduped_tools"] += deduped_cnt
+        project_users.setdefault(pid, set()).add(uname)
+
+        acct = acct_map.get(uname)
+        if acct:
+            persona, role_preset = _resolve_matrix_persona_and_preset(
+                acct, prof_map.get(uname)
+            )
+            display_name = acct.get("display_name")
+            role = acct.get("role")
+            status = (acct.get("status") or "active").strip().lower()
+        else:
+            persona = "unknown"
+            role_preset = "unknown"
+            display_name = None
+            role = None
+            status = "unknown"
+
+        llm_row = llm_map.get(uname)
+        role_def = role_def_map.get(role_preset)
+        hard_denied = (
+            persona in _HARD_DENY_LLM_PRESETS or role_preset in _HARD_DENY_LLM_PRESETS
+        )
+
+        if llm_row is not None:
+            daily_token_cap = (
+                int(llm_row["daily_token_limit"])
+                if llm_row.get("daily_token_limit") is not None
+                else None
+            )
+            rpm_cap = (
+                int(llm_row["rpm_limit"])
+                if llm_row.get("rpm_limit") is not None
+                else None
+            )
+            tpm_cap = (
+                int(llm_row["tpm_limit"])
+                if llm_row.get("tpm_limit") is not None
+                else None
+            )
+            max_concurrent = (
+                int(llm_row["max_concurrent_requests"])
+                if llm_row.get("max_concurrent_requests") is not None
+                else None
+            )
+            llm_enabled = False if hard_denied else bool(llm_row.get("llm_enabled"))
+        else:
+            daily_token_cap = (
+                int(role_def["default_daily_token_limit"])
+                if role_def and role_def.get("default_daily_token_limit") is not None
+                else None
+            )
+            rpm_cap = (
+                int(role_def["default_rpm_limit"])
+                if role_def and role_def.get("default_rpm_limit") is not None
+                else None
+            )
+            tpm_cap = (
+                int(role_def["default_tpm_limit"])
+                if role_def and role_def.get("default_tpm_limit") is not None
+                else None
+            )
+            max_concurrent = (
+                int(role_def["default_max_concurrent"])
+                if role_def and role_def.get("default_max_concurrent") is not None
+                else None
+            )
+            if hard_denied:
+                llm_enabled = False
+            elif role_def is not None:
+                llm_enabled = bool(role_def.get("llm_enabled"))
+            else:
+                llm_enabled = True
+
+        today_tokens = today_usage_map.get((uname, pid), 0)
+        if daily_token_cap is None:
+            cap_used_pct: Optional[float] = None
+        elif daily_token_cap <= 0:
+            cap_used_pct = 100.0 if today_tokens > 0 else 0.0
+        else:
+            cap_used_pct = _safe_pct(today_tokens, daily_token_cap, clamp_100=False)
+
+        by_user.append(
+            {
+                "username": uname,
+                "display_name": display_name,
+                "role_preset": role_preset,
+                "role": role,
+                "status": status,
+                "project_id": pid,
+                "requests": requests_cnt,
+                "distilled_requests": distilled_cnt,
+                "tokens_before": tok_before,
+                "tokens_after": tok_after,
+                "tokens_saved": tok_saved,
+                "saved_pct": _safe_pct(tok_saved, tok_before),
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": completion_tok,
+                "total_tokens": tot_tok,
+                "cached_tokens": cached_tok,
+                "cache_hit_pct": _safe_pct(cached_tok, prompt_tok),
+                "deduped_tools": deduped_cnt,
+                "daily_token_cap": daily_token_cap,
+                "today_tokens": today_tokens,
+                "cap_used_pct": cap_used_pct,
+                "rpm_cap": rpm_cap,
+                "tpm_cap": tpm_cap,
+                "max_concurrent_requests": max_concurrent,
+                "llm_enabled": llm_enabled,
+            }
+        )
+
+    by_project: List[Dict[str, Any]] = []
+    for pid, bucket in project_buckets.items():
+        p_cached = bucket["cached_tokens"]
+        p_prompt = bucket["prompt_tokens"]
+        if p_prompt > 0 and p_cached > p_prompt:
+            p_cached = p_prompt
+        by_project.append(
+            {
+                **bucket,
+                "active_users": len(project_users.get(pid, set())),
+                "saved_pct": _safe_pct(bucket["tokens_saved"], bucket["tokens_before"]),
+                "cached_tokens": p_cached,
+                "cache_hit_pct": _safe_pct(p_cached, p_prompt),
+            }
+        )
+
+    by_project.sort(
+        key=lambda item: (-item["tokens_before"], -item["requests"], item["project_id"])
+    )
+    by_user.sort(
+        key=lambda item: (
+            -item["tokens_before"],
+            -item["requests"],
+            item["username"],
+            item["project_id"],
+        )
+    )
+
+    if prompt_tokens_total > 0 and cached_tokens_total > prompt_tokens_total:
+        cached_tokens_total = prompt_tokens_total
+
+    summary: Dict[str, Any] = {
+        "window_days": days,
+        "total_requests": total_requests,
+        "distilled_requests": distilled_requests_total,
+        "active_projects": len(by_project),
+        "active_users": len(distinct_users),
+        "tokens_before_total": tokens_before_total,
+        "tokens_after_total": tokens_after_total,
+        "tokens_saved_total": tokens_saved_total,
+        "saved_pct": _safe_pct(tokens_saved_total, tokens_before_total),
+        "prompt_tokens_total": prompt_tokens_total,
+        "completion_tokens_total": completion_tokens_total,
+        "total_tokens": total_tokens_sum,
+        "cached_tokens_total": cached_tokens_total,
+        "cache_hit_pct": _safe_pct(cached_tokens_total, prompt_tokens_total),
+        "deduped_tools_total": deduped_tools_total,
+        "enriched_requests": enriched_requests_total,
+    }
+
+    return {
+        "status": "success",
+        "scope": "global" if is_global else "project",
+        "days": days,
+        "since_ts": cutoff_ts,
+        "today_utc": today_utc,
+        "project_id": clean_pid,
+        "username": clean_username,
+        "summary": summary,
+        "by_project": by_project,
+        "by_user": by_user,
+        "available_projects": available_projects,
     }
 
 

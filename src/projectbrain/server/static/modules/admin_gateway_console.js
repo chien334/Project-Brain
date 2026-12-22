@@ -343,6 +343,7 @@ const GF_I18N = {
         'settings.scTitle': 'Smart Context Filter (Local LLM Optimization)',
         'settings.scSubtitle': 'Pure-CPU, zero-LLM pre-filter (strips ANSI/noise, deduplicates tool reads, prunes stale turns) running before the 60k safety-net compactor.',
         'settings.scStatsTitle': 'Token Savings Telemetry (Last {days} Days)',
+        'settings.scViewByProjectUser': 'View by Project & User →',
         'settings.scKpiAvgSaved': 'Avg Token Saved',
         'settings.scKpiCacheHit': 'Prompt Cache Hit',
         'settings.scKpiCachedSub': '{tokens} cached',
@@ -666,6 +667,7 @@ const GF_I18N = {
         'settings.scTitle': 'Lọc Context Thông Minh (Tối ưu LLM Local yếu)',
         'settings.scSubtitle': 'Bộ lọc CPU thuần 0-LLM (xóa ANSI/rác tiến trình, gộp kết quả tool trùng lặp, cắt hội thoại cũ theo truy vấn) chạy trước nén cứu hộ 60k.',
         'settings.scStatsTitle': 'Thống kê tiết kiệm Token ({days} ngày qua)',
+        'settings.scViewByProjectUser': 'Xem theo Dự án & Từng người →',
         'settings.scKpiAvgSaved': 'Giảm trung bình',
         'settings.scKpiCacheHit': 'Cache Prompt Hit',
         'settings.scKpiCachedSub': '{tokens} từ cache',
@@ -1689,7 +1691,15 @@ function injectStyles() {
         .ges-gw-user-perm-head { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
         .ges-gw-sc-card { gap: 0.85rem; }
         .ges-gw-sc-kpi-wrap { display: flex; flex-direction: column; gap: 0.45rem; }
+        .ges-gw-sc-kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
         .ges-gw-sc-kpi-label { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+        .ges-gw-sc-audit-link {
+            display: inline-flex; align-items: center; gap: 0.25rem;
+            font-size: 0.72rem; font-weight: 600; color: var(--brand);
+            text-decoration: none; white-space: nowrap;
+        }
+        .ges-gw-sc-audit-link:hover { text-decoration: underline; }
+        .ges-gw-sc-audit-link:focus-visible { outline: 2px solid color-mix(in oklab, var(--brand) 35%, transparent); outline-offset: 2px; border-radius: var(--radius-sm); }
         .ges-gw-sc-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.5rem; }
         .ges-gw-sc-kpi {
             padding: 0.55rem 0.65rem; border-radius: var(--radius-sm);
@@ -2749,7 +2759,13 @@ function renderSmartContextCard() {
             ${renderAlert(state.formErrors.smartContext, 'err')}
 
             <div class="ges-gw-sc-kpi-wrap" id="ges-gw-sc-kpi-strip" aria-label="${esc(tr('settings.scStatsTitle', { days: windowDays }))}">
-                <div class="ges-gw-sc-kpi-label">${esc(tr('settings.scStatsTitle', { days: windowDays }))}</div>
+                <div class="ges-gw-sc-kpi-head">
+                    <div class="ges-gw-sc-kpi-label">${esc(tr('settings.scStatsTitle', { days: windowDays }))}</div>
+                    <a href="/app/admin/audit?tab=usage" class="ges-gw-sc-audit-link" id="ges-gw-sc-audit-link"
+                        data-route="/app/admin/audit?tab=usage" data-route-link data-action="open-audit-usage">
+                        ${esc(tr('settings.scViewByProjectUser'))}
+                    </a>
+                </div>
                 <div class="ges-gw-sc-kpi-grid">
                     ${kpiItems.map((item) => `
                         <div class="ges-gw-sc-kpi" data-sc-kpi="${esc(item.key)}" title="${esc(item.title)}">
@@ -5768,6 +5784,15 @@ function handleClick(event) {
         resetUserPermissions();
     } else if (action === 'reset-user-mcp') {
         resetUserMcpPermissions();
+    } else if (action === 'open-audit-usage') {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (workbench && typeof workbench.navigateTo === 'function') {
+            workbench.navigateTo('/app/admin/audit?tab=usage');
+        } else if (typeof window !== 'undefined' && window.location) {
+            window.location.href = '/app/admin/audit?tab=usage';
+        }
     }
 }
 

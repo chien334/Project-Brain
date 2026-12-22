@@ -8,8 +8,8 @@
  *    secret incidents with rule badges and actor/project metadata.
  * 3. Access Matrix (`GET /audit/access-matrix`) read-only users × role presets ×
  *    base roles × managed_by × allowed_projects × status × active key counts.
- * 4. Token Usage & Telemetry (`GET /audit/usage?days=7|30`) daily, project, and
- *    model token breakdowns.
+ * 4. Token Usage, Savings, Cache & Quota Cap (`GET /audit/token-savings?days=1|7|30`,
+ *    `GET /audit/usage?days=1|7|30`) per-project and per-user breakdowns plus daily/model telemetry.
  * 5. Global Auth & Security Policy (`GET/PUT /auth/settings`, Admin-only tab
  *    `policy` — rendered and fetchable strictly when `account.role === 'admin'`).
  *
@@ -53,8 +53,8 @@ const LABELS = {
         vi: 'Tổng quan chỉ đọc về vai trò, người quản lý, dự án được phép, quyền dùng AI và số khóa đang hoạt động của từng tài khoản.'
     },
     'hint.usage': {
-        en: 'Aggregated request counts, blocked/error totals, and prompt/completion token usage by day, project, and model.',
-        vi: 'Tổng hợp số lượt gọi, số lần bị chặn/lỗi và lượng token đã dùng theo ngày, theo dự án và theo model.'
+        en: 'Track token savings (before → after), prompt cache hit rate, deduped tool calls, and daily quota caps by project and user, with raw daily/model telemetry below.',
+        vi: 'Theo dõi lượng token tiết kiệm (trước → sau), tỷ lệ cache prompt, dedup công cụ và hạn mức ngày theo từng dự án và từng người dùng, kèm thống kê gốc theo ngày/model bên dưới.'
     },
     'hint.policy': {
         en: 'Admin-only server authentication & security policy: self-registration, default signup role, session TTL, and REST authentication enforcement.',
@@ -128,8 +128,70 @@ const LABELS = {
     'matrix.none': { en: 'None', vi: 'Không có' },
     'usage.heading': { en: 'Token Usage & Telemetry', vi: 'Thống kê Token & Lưu lượng' },
     'usage.window': { en: 'Window', vi: 'Khoảng thời gian' },
+    'usage.1d': { en: '1 day (Today)', vi: '1 ngày (Hôm nay)' },
     'usage.7d': { en: 'Last 7 days', vi: '7 ngày qua' },
     'usage.30d': { en: 'Last 30 days', vi: '30 ngày qua' },
+    'usage.projectFilter': { en: 'Project', vi: 'Dự án' },
+    'usage.allProjects': { en: 'All projects', vi: 'Tất cả dự án' },
+    'usage.userSearch': { en: 'Search user', vi: 'Tìm người dùng' },
+    'usage.userSearchPlaceholder': { en: 'Username, display name, role...', vi: 'Username, tên hiển thị, vai trò...' },
+    'usage.showAllProjects': { en: 'Show all', vi: 'Xem tất cả' },
+    'usage.filteredBadge': { en: 'Filtering', vi: 'Đang lọc' },
+    'usage.summaryAria': { en: 'Token savings summary', vi: 'Tổng hợp tiết kiệm token' },
+    'usage.cardBeforeAfter': { en: 'Before → After', vi: 'Trước → Sau' },
+    'usage.cardSaved': { en: 'Tokens Saved', vi: 'Token Tiết Kiệm' },
+    'usage.cardCacheHit': { en: 'Prompt Cache Hit', vi: 'Prompt Cache Hit' },
+    'usage.cardFilteredDedup': { en: 'Filtered & Dedup', vi: 'Lượt lọc & Dedup' },
+    'usage.cardProjectsUsers': { en: 'Projects & Users', vi: 'Dự án & Người dùng' },
+    'usage.cachedUnit': { en: 'cached', vi: 'cached' },
+    'usage.dedupUnit': { en: 'dedup', vi: 'dedup' },
+    'usage.kbUnit': { en: 'KB', vi: 'KB' },
+    'usage.projectsUnit': { en: 'projects', vi: 'dự án' },
+    'usage.projectUnit': { en: 'project', vi: 'dự án' },
+    'usage.usersUnit': { en: 'users', vi: 'user' },
+    'usage.userUnit': { en: 'user', vi: 'user' },
+    'usage.totalTokUnit': { en: 'total tok', vi: 'tổng tok' },
+    'usage.distilledUnit': { en: 'filtered', vi: 'lọc' },
+    'usage.todayUnit': { en: 'today', vi: 'hôm nay' },
+    'usage.savingsProjectsTitle': { en: 'Summary by Project', vi: 'Tổng hợp theo Dự án' },
+    'usage.savingsProjectsHint': {
+        en: 'Click a project row to filter the per-user table.',
+        vi: 'Nhấn vào dòng dự án để lọc bảng theo từng người dùng.'
+    },
+    'usage.savingsUsersTitle': { en: 'Per-User Breakdown & Daily Cap', vi: 'Chi tiết theo Từng Người & Hạn mức Cap' },
+    'usage.colProject': { en: 'Project', vi: 'Dự án' },
+    'usage.colUsers': { en: 'Users', vi: 'Users' },
+    'usage.colRequests': { en: 'Requests', vi: 'Requests' },
+    'usage.colBefore': { en: 'Before', vi: 'Trước (Before)' },
+    'usage.colAfter': { en: 'After', vi: 'Sau (After)' },
+    'usage.colSaved': { en: 'Saved / %', vi: 'Tiết kiệm (Saved / %)' },
+    'usage.colCache': { en: 'Cache / %', vi: 'Cache (Cached / %)' },
+    'usage.colDedup': { en: 'Dedup', vi: 'Dedup' },
+    'usage.colUser': { en: 'User', vi: 'Người dùng' },
+    'usage.colBeforeAfter': { en: 'Before → After', vi: 'Trước → Sau' },
+    'usage.colDailyCap': { en: 'Daily Cap', vi: 'Hạn mức ngày (Cap)' },
+    'usage.unlimited': { en: 'Unlimited', vi: 'Không giới hạn' },
+    'usage.llmOff': { en: 'LLM off', vi: 'LLM tắt' },
+    'usage.savingsEmpty': {
+        en: 'No token savings data for the selected window and project.',
+        vi: 'Chưa có dữ liệu tiết kiệm token trong khoảng thời gian và dự án đã chọn.'
+    },
+    'usage.usersSearchEmpty': {
+        en: 'No users match the search filter.',
+        vi: 'Không tìm thấy người dùng khớp từ khóa tìm kiếm.'
+    },
+    'usage.legacyHeading': {
+        en: 'Daily, Project & Model Raw Telemetry',
+        vi: 'Thống kê lưu lượng gốc theo Ngày / Dự án / Model'
+    },
+    'usage.errSavings': {
+        en: 'Unable to load per-project/user token savings telemetry.',
+        vi: 'Không thể tải thống kê tiết kiệm token theo dự án/người dùng.'
+    },
+    'usage.errLegacy': {
+        en: 'Unable to load raw daily/model usage telemetry.',
+        vi: 'Không thể tải thống kê lưu lượng gốc theo ngày/model.'
+    },
     'usage.requests': { en: 'Requests', vi: 'Lượt gọi' },
     'usage.blocked': { en: 'Blocked', vi: 'Bị chặn' },
     'usage.errors': { en: 'Errors', vi: 'Lỗi' },
@@ -236,6 +298,12 @@ const state = {
     matrixRows: [],
     usage: null,
     usageDays: 7,
+    usageProject: '',
+    usageUserSearch: '',
+    tokenSavings: null,
+    tokenSavingsError: '',
+    usageLegacyError: '',
+    usageLegacyOpen: true,
     policy: {
         loaded: false,
         saving: false,
@@ -321,8 +389,9 @@ function injectStyles() {
         .ges-aud-table tbody tr:last-child td { border-bottom: none; }
         .ges-aud-mono { font-family: var(--font-mono, monospace); font-size: 0.77rem; }
         .ges-aud-nowrap { white-space: nowrap; }
-        .ges-aud-num { text-align: right; font-family: var(--font-mono, monospace); white-space: nowrap; }
+        .ges-aud-num { text-align: right; font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; white-space: nowrap; }
         .ges-aud-muted { color: var(--text-muted, #475569); }
+        .ges-aud-sub { display: block; font-size: 0.7rem; color: var(--text-muted, #475569); font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; }
         .ges-aud-badge {
             display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.14rem 0.5rem;
             border-radius: 999px; font-size: 0.72rem; font-weight: 700;
@@ -361,11 +430,108 @@ function injectStyles() {
         .ges-aud-kpi {
             display: flex; flex-direction: column; gap: 0.2rem; padding: 0.7rem 0.8rem;
             border-radius: var(--radius-md, 10px); border: 1px solid var(--border-subtle, #d5dfe8);
-            background: var(--bg-surface, #ffffff);
+            background: var(--bg-surface, #ffffff); min-width: 0;
         }
         .ges-aud-kpi-label { font-size: 0.72rem; font-weight: 600; color: var(--text-muted, #475569); }
-        .ges-aud-kpi-value { font-size: 1.15rem; font-weight: 700; font-family: var(--font-mono, monospace); color: var(--text-primary, #0f172a); }
+        .ges-aud-kpi-value { font-size: 1.15rem; font-weight: 700; font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; color: var(--text-primary, #0f172a); }
+        .ges-aud-savings-toolbar {
+            display: flex; align-items: flex-end; justify-content: space-between;
+            gap: 0.65rem; flex-wrap: wrap;
+        }
+        .ges-aud-savings-filters {
+            display: flex; align-items: flex-end; gap: 0.6rem; flex-wrap: wrap; flex: 1 1 520px; min-width: 0;
+        }
+        .ges-aud-savings-filters .ges-aud-field { flex: 0 1 185px; min-width: 140px; }
+        .ges-aud-savings-filters .ges-aud-field-search { flex: 1 1 220px; min-width: 180px; }
+        .ges-aud-savings-toolbar-actions { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+        .ges-aud-savings-summary {
+            display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.6rem;
+        }
+        .ges-aud-savings-card {
+            display: flex; flex-direction: column; gap: 0.24rem; padding: 0.72rem 0.82rem;
+            border-radius: var(--radius-md, 10px); border: 1px solid var(--border-subtle, #d5dfe8);
+            background: var(--bg-surface, #ffffff); min-width: 0;
+        }
+        .ges-aud-savings-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; min-width: 0; }
+        .ges-aud-savings-card-label { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-muted, #475569); }
+        .ges-aud-savings-card-val {
+            font-size: 1.02rem; font-weight: 700; font-family: var(--font-mono, monospace);
+            font-variant-numeric: tabular-nums; color: var(--text-primary, #0f172a);
+            line-height: 1.25; overflow-wrap: anywhere;
+        }
+        .ges-aud-savings-card-val.is-success { color: var(--success, #059669); }
+        .ges-aud-savings-card-sub {
+            font-size: 0.7rem; color: var(--text-muted, #475569);
+            font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+        .ges-aud-panel-head-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;
+        }
+        .ges-aud-panel-hint { margin: 0; font-size: 0.75rem; color: var(--text-muted, #475569); }
+        .ges-aud-pill-btn {
+            display: inline-flex; align-items: center; gap: 0.3rem;
+            padding: 0.2rem 0.55rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+            border: 1px solid var(--brand, #0f766e); background: var(--brand-tint, rgba(15, 118, 110, 0.11));
+            color: var(--brand, #0f766e); cursor: pointer; white-space: nowrap;
+        }
+        .ges-aud-pill-btn:hover { background: var(--bg-elevated, #edf2f7); }
+        .ges-aud-pill-btn:focus-visible { outline: 2px solid color-mix(in oklab, var(--brand, #0f766e) 35%, transparent); outline-offset: 2px; }
+        .ges-aud-project-row { cursor: pointer; }
+        .ges-aud-project-row:hover td { background: var(--bg-elevated, #edf2f7); }
+        .ges-aud-project-row.is-active td {
+            background: var(--brand-tint, rgba(15, 118, 110, 0.11));
+            border-bottom-color: color-mix(in oklab, var(--brand, #0f766e) 35%, transparent);
+        }
+        .ges-aud-project-row:focus-visible { outline: 2px solid var(--brand, #0f766e); outline-offset: -2px; }
+        .ges-aud-user-cell { display: flex; flex-direction: column; gap: 0.16rem; min-width: 150px; }
+        .ges-aud-user-name { font-weight: 700; color: var(--text-primary, #0f172a); }
+        .ges-aud-user-meta { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+        .ges-aud-metric-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 0.18rem; }
+        .ges-aud-cap-cell { display: flex; flex-direction: column; gap: 0.25rem; min-width: 160px; max-width: 240px; }
+        .ges-aud-cap-top { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; font-size: 0.74rem; }
+        .ges-aud-cap-pct { font-weight: 700; white-space: nowrap; }
+        .ges-aud-cap-pct.is-success { color: var(--success, #059669); }
+        .ges-aud-cap-pct.is-warning { color: var(--amber, #b45309); }
+        .ges-aud-cap-pct.is-danger { color: var(--danger, #dc2626); }
+        progress.ges-aud-cap-progress {
+            appearance: none; -webkit-appearance: none;
+            display: block; width: 100%; height: 6px; border: 0; border-radius: 999px;
+            overflow: hidden; background: var(--bg-elevated, #edf2f7);
+        }
+        progress.ges-aud-cap-progress::-webkit-progress-bar { background: var(--bg-elevated, #edf2f7); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-success::-webkit-progress-value { background: var(--success, #059669); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-warning::-webkit-progress-value { background: var(--amber, #b45309); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-danger::-webkit-progress-value { background: var(--danger, #dc2626); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-success::-moz-progress-bar { background: var(--success, #059669); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-warning::-moz-progress-bar { background: var(--amber, #b45309); border-radius: 999px; }
+        progress.ges-aud-cap-progress.is-danger::-moz-progress-bar { background: var(--danger, #dc2626); border-radius: 999px; }
+        .ges-aud-cap-hint { font-size: 0.69rem; color: var(--text-muted, #475569); font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+        .ges-aud-details {
+            border-radius: var(--radius-md, 10px); border: 1px solid var(--border-subtle, #d5dfe8);
+            background: var(--bg-surface, #ffffff); overflow: hidden;
+        }
+        .ges-aud-details-summary {
+            display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;
+            padding: 0.78rem 0.9rem; cursor: pointer; font-size: 0.88rem; font-weight: 700;
+            color: var(--text-primary, #0f172a); background: var(--bg-elevated, #edf2f7);
+            list-style: none;
+        }
+        .ges-aud-details-summary::-webkit-details-marker { display: none; }
+        .ges-aud-details-summary-title { display: inline-flex; align-items: center; gap: 0.45rem; }
+        .ges-aud-details-body { display: flex; flex-direction: column; gap: 0.8rem; padding: 0.85rem; }
         .ges-aud-usage-toolbar { display: flex; align-items: end; gap: 0.6rem; flex-wrap: wrap; }
+        .ges-aud-inline-warn {
+            padding: 0.55rem 0.75rem; border-radius: var(--radius-sm, 6px);
+            border: 1px solid color-mix(in oklab, var(--amber, #b45309) 40%, transparent);
+            background: var(--amber-tint, rgba(180, 83, 9, 0.12));
+            color: var(--amber, #b45309); font-size: 0.8rem; font-weight: 600;
+        }
+        .ges-aud-panel, .ges-aud-savings-card, .ges-aud-details { box-sizing: border-box; min-width: 0; max-width: 100%; }
+        .ges-aud-table-wrap { max-width: 100%; }
+        @media (max-width: 1180px) {
+            .ges-aud-savings-summary { grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); }
+        }
         .ges-aud-error-card { padding: 0.8rem; border-radius: var(--radius-md, 10px); border: 1px solid color-mix(in oklab, var(--danger, #dc2626) 35%, transparent); background: var(--danger-tint, rgba(220, 38, 38, 0.12)); display: flex; flex-direction: column; gap: 0.5rem; align-items: flex-start; }
         .ges-aud-error-text { color: var(--danger, #dc2626); font-size: 0.84rem; margin: 0; }
         .ges-aud-policy-form { display: flex; flex-direction: column; gap: 0.9rem; }
@@ -399,6 +565,9 @@ function injectStyles() {
         @media (max-width: 720px) {
             .ges-aud-filters { grid-template-columns: 1fr; }
             .ges-aud-policy-grid { grid-template-columns: 1fr; }
+            .ges-aud-savings-summary { grid-template-columns: 1fr; }
+            .ges-aud-savings-filters .ges-aud-field,
+            .ges-aud-savings-filters .ges-aud-field-search { flex: 1 1 100%; }
         }
     `;
     document.head.appendChild(style);
@@ -755,26 +924,217 @@ async function loadMatrix() {
     }
 }
 
+function normalizeUsageDays(raw) {
+    const n = Number(raw);
+    if (n === 1) return 1;
+    if (n === 30) return 30;
+    return 7;
+}
+
+function formatExactTokens(value) {
+    return Math.round(asNumber(value)).toLocaleString('en-US');
+}
+
+function formatCompactTokens(value) {
+    const n = asNumber(value);
+    const abs = Math.abs(n);
+    if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    if (abs >= 10_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+    return Math.round(n).toLocaleString('en-US');
+}
+
+function formatPct(value) {
+    const n = asNumber(value);
+    return `${(Number.isFinite(n) ? Math.max(0, n) : 0).toFixed(1)}%`;
+}
+
+function normalizeTokenSavingsData(data, fallbackDays) {
+    const obj = data && typeof data === 'object' ? data : {};
+    const summaryRaw = obj.summary && typeof obj.summary === 'object' ? obj.summary : {};
+    const availableProjectsRaw = Array.isArray(obj.available_projects) ? obj.available_projects : [];
+    const availableSet = new Set(availableProjectsRaw.map(p => String(p ?? '').trim()).filter(Boolean));
+    const byProjectRaw = extractList(obj, ['by_project', 'projects']);
+    const byUserRaw = extractList(obj, ['by_user', 'users']);
+
+    const byProject = byProjectRaw
+        .filter(item => item && typeof item === 'object')
+        .map(item => {
+            const projectId = String(pick(item, ['project_id', 'project'], '')).trim() || '—';
+            if (projectId !== '—') availableSet.add(projectId);
+            const before = asNumber(pick(item, ['tokens_before', 'tokens_before_total'], 0));
+            const after = asNumber(pick(item, ['tokens_after', 'tokens_after_total'], 0));
+            const saved = asNumber(pick(item, ['tokens_saved', 'tokens_saved_total'], Math.max(0, before - after)));
+            const savedPctRaw = pick(item, ['saved_pct'], null);
+            const savedPct = savedPctRaw !== null ? asNumber(savedPctRaw) : (before > 0 ? (saved / before) * 100 : 0);
+            const prompt = asNumber(pick(item, ['prompt_tokens'], 0));
+            const completion = asNumber(pick(item, ['completion_tokens'], 0));
+            const cached = asNumber(pick(item, ['cached_tokens'], 0));
+            const cachePctRaw = pick(item, ['cache_hit_pct'], null);
+            const cacheHitPct = cachePctRaw !== null ? asNumber(cachePctRaw) : (prompt > 0 ? (cached / prompt) * 100 : 0);
+            return {
+                project_id: projectId,
+                requests: asNumber(pick(item, ['requests', 'request_count'], 0)),
+                distilled_requests: asNumber(pick(item, ['distilled_requests'], 0)),
+                active_users: asNumber(pick(item, ['active_users'], 0)),
+                tokens_before: before,
+                tokens_after: after,
+                tokens_saved: saved,
+                saved_pct: savedPct,
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                cached_tokens: cached,
+                cache_hit_pct: cacheHitPct,
+                deduped_tools: asNumber(pick(item, ['deduped_tools'], 0))
+            };
+        });
+
+    const byUser = byUserRaw
+        .filter(item => item && typeof item === 'object')
+        .map(item => {
+            const username = String(pick(item, ['username', 'actor_username'], '')).trim() || '—';
+            const displayName = String(pick(item, ['display_name', 'full_name', 'name'], '')).trim() || username;
+            const rolePreset = String(pick(item, ['role_preset', 'role'], '')).trim();
+            const projectId = String(pick(item, ['project_id', 'project'], '')).trim() || '—';
+            const before = asNumber(pick(item, ['tokens_before', 'tokens_before_total'], 0));
+            const after = asNumber(pick(item, ['tokens_after', 'tokens_after_total'], 0));
+            const saved = asNumber(pick(item, ['tokens_saved', 'tokens_saved_total'], Math.max(0, before - after)));
+            const savedPctRaw = pick(item, ['saved_pct'], null);
+            const savedPct = savedPctRaw !== null ? asNumber(savedPctRaw) : (before > 0 ? (saved / before) * 100 : 0);
+            const prompt = asNumber(pick(item, ['prompt_tokens'], 0));
+            const completion = asNumber(pick(item, ['completion_tokens'], 0));
+            const totalTokens = asNumber(pick(item, ['total_tokens'], prompt + completion));
+            const cached = asNumber(pick(item, ['cached_tokens'], 0));
+            const cachePctRaw = pick(item, ['cache_hit_pct'], null);
+            const cacheHitPct = cachePctRaw !== null ? asNumber(cachePctRaw) : (prompt > 0 ? (cached / prompt) * 100 : 0);
+            const dailyCapRaw = pick(item, ['daily_token_cap'], null);
+            const dailyCap = (dailyCapRaw === null || dailyCapRaw === '' || !Number.isFinite(Number(dailyCapRaw)))
+                ? null
+                : Math.max(0, Number(dailyCapRaw));
+            const todayTokens = asNumber(pick(item, ['today_tokens'], 0));
+            const capUsedPctRaw = pick(item, ['cap_used_pct'], null);
+            const capUsedPct = dailyCap && dailyCap > 0
+                ? (capUsedPctRaw !== null && Number.isFinite(Number(capUsedPctRaw))
+                    ? Math.max(0, Number(capUsedPctRaw))
+                    : (todayTokens / dailyCap) * 100)
+                : null;
+            const rpmCapRaw = pick(item, ['rpm_cap'], null);
+            const tpmCapRaw = pick(item, ['tpm_cap'], null);
+            const llmEnabledRaw = pick(item, ['llm_enabled'], true);
+            return {
+                username,
+                display_name: displayName,
+                role_preset: rolePreset,
+                project_id: projectId,
+                requests: asNumber(pick(item, ['requests', 'request_count'], 0)),
+                distilled_requests: asNumber(pick(item, ['distilled_requests'], 0)),
+                tokens_before: before,
+                tokens_after: after,
+                tokens_saved: saved,
+                saved_pct: savedPct,
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: totalTokens,
+                cached_tokens: cached,
+                cache_hit_pct: cacheHitPct,
+                deduped_tools: asNumber(pick(item, ['deduped_tools'], 0)),
+                daily_token_cap: dailyCap && dailyCap > 0 ? dailyCap : null,
+                today_tokens: todayTokens,
+                cap_used_pct: capUsedPct,
+                rpm_cap: (rpmCapRaw !== null && rpmCapRaw !== '' && Number.isFinite(Number(rpmCapRaw))) ? Number(rpmCapRaw) : null,
+                tpm_cap: (tpmCapRaw !== null && tpmCapRaw !== '' && Number.isFinite(Number(tpmCapRaw))) ? Number(tpmCapRaw) : null,
+                llm_enabled: toBoolValue(llmEnabledRaw, true)
+            };
+        });
+
+    const summaryBefore = asNumber(pick(summaryRaw, ['tokens_before_total'], 0));
+    const summaryAfter = asNumber(pick(summaryRaw, ['tokens_after_total'], 0));
+    const summarySaved = asNumber(pick(summaryRaw, ['tokens_saved_total'], Math.max(0, summaryBefore - summaryAfter)));
+    const summarySavedPctRaw = pick(summaryRaw, ['saved_pct'], null);
+    const summarySavedPct = summarySavedPctRaw !== null
+        ? asNumber(summarySavedPctRaw)
+        : (summaryBefore > 0 ? (summarySaved / summaryBefore) * 100 : 0);
+    const summaryPrompt = asNumber(pick(summaryRaw, ['prompt_tokens_total'], 0));
+    const summaryCompletion = asNumber(pick(summaryRaw, ['completion_tokens_total'], 0));
+    const summaryTotal = asNumber(pick(summaryRaw, ['total_tokens'], summaryPrompt + summaryCompletion));
+    const summaryCached = asNumber(pick(summaryRaw, ['cached_tokens_total'], 0));
+    const summaryCachePctRaw = pick(summaryRaw, ['cache_hit_pct'], null);
+    const summaryCacheHitPct = summaryCachePctRaw !== null
+        ? asNumber(summaryCachePctRaw)
+        : (summaryPrompt > 0 ? (summaryCached / summaryPrompt) * 100 : 0);
+
+    if (state.usageProject) availableSet.add(state.usageProject);
+
+    return {
+        window_days: normalizeUsageDays(obj.window_days ?? summaryRaw.window_days ?? fallbackDays),
+        project_id: obj.project_id ? String(obj.project_id).trim() : '',
+        available_projects: Array.from(availableSet).sort((a, b) => a.localeCompare(b)),
+        summary: {
+            total_requests: asNumber(pick(summaryRaw, ['total_requests'], 0)),
+            distilled_requests: asNumber(pick(summaryRaw, ['distilled_requests'], 0)),
+            active_projects: asNumber(pick(summaryRaw, ['active_projects'], byProject.length)),
+            active_users: asNumber(pick(summaryRaw, ['active_users'], byUser.length)),
+            tokens_before_total: summaryBefore,
+            tokens_after_total: summaryAfter,
+            tokens_saved_total: summarySaved,
+            saved_pct: summarySavedPct,
+            prompt_tokens_total: summaryPrompt,
+            completion_tokens_total: summaryCompletion,
+            total_tokens: summaryTotal,
+            cached_tokens_total: summaryCached,
+            cache_hit_pct: summaryCacheHitPct,
+            deduped_tools_total: asNumber(pick(summaryRaw, ['deduped_tools_total'], 0)),
+            enriched_requests: asNumber(pick(summaryRaw, ['enriched_requests'], 0))
+        },
+        by_project: byProject,
+        by_user: byUser
+    };
+}
+
 async function loadUsage() {
     const seq = ++fetchSeq.usage;
     const section = state.sections.usage;
     section.loading = true;
     section.error = '';
     section.forbidden = false;
+    state.tokenSavingsError = '';
+    state.usageLegacyError = '';
     render();
 
     try {
-        const days = state.usageDays === 30 ? 30 : 7;
-        const params = new URLSearchParams({ days: String(days) });
-        const data = await PBWorkbench.apiJson(`/audit/usage?${params.toString()}`);
+        const days = normalizeUsageDays(state.usageDays);
+        state.usageDays = days;
+        const usageParams = new URLSearchParams({ days: String(days) });
+        const savingsParams = new URLSearchParams({ days: String(days) });
+        if (state.usageProject) savingsParams.set('project_id', state.usageProject);
+
+        const [savingsRes, usageRes] = await Promise.allSettled([
+            PBWorkbench.apiJson(`/audit/token-savings?${savingsParams.toString()}`),
+            PBWorkbench.apiJson(`/audit/usage?${usageParams.toString()}`)
+        ]);
         if (seq !== fetchSeq.usage) return;
-        state.usage = normalizeUsageData(data);
-    } catch (err) {
-        if (seq !== fetchSeq.usage) return;
-        if (err?.status === 403) {
+
+        const savingsErr = savingsRes.status === 'rejected' ? savingsRes.reason : null;
+        const usageErr = usageRes.status === 'rejected' ? usageRes.reason : null;
+
+        if (savingsErr?.status === 403 || usageErr?.status === 403) {
             markForbidden('usage');
+            return;
+        }
+
+        if (savingsRes.status === 'fulfilled') {
+            state.tokenSavings = normalizeTokenSavingsData(savingsRes.value, days);
         } else {
-            section.error = err?.message || tr('err.usage');
+            state.tokenSavingsError = savingsErr?.message || tr('usage.errSavings');
+        }
+
+        if (usageRes.status === 'fulfilled') {
+            state.usage = normalizeUsageData(usageRes.value);
+        } else {
+            state.usageLegacyError = usageErr?.message || tr('usage.errLegacy');
+        }
+
+        if (savingsErr && usageErr) {
+            section.error = usageErr?.message || savingsErr?.message || tr('err.usage');
         }
     } finally {
         if (seq === fetchSeq.usage) {
@@ -972,7 +1332,7 @@ function normalizeUsageData(data) {
     }
 
     return {
-        days: Number(data?.days) === 30 ? 30 : state.usageDays,
+        days: normalizeUsageDays(data?.days ?? state.usageDays),
         totals,
         byDay: mapToEntries(dayMap, true),
         byProject: mapToEntries(projectMap, false),
@@ -1363,31 +1723,367 @@ function renderUsageTable(titleKey, firstHeaderKey, entries) {
     `;
 }
 
+function filterSavingsUsers(users) {
+    const query = String(state.usageUserSearch || '').trim().toLowerCase();
+    if (!query) return users;
+    return users.filter(row => {
+        const haystack = [
+            row.username,
+            row.display_name,
+            row.role_preset,
+            row.project_id
+        ].join(' ').toLowerCase();
+        return haystack.includes(query);
+    });
+}
+
+function renderCapCell(row) {
+    const hintParts = [];
+    if (row.rpm_cap !== null && row.rpm_cap > 0) hintParts.push(`RPM ${formatExactTokens(row.rpm_cap)}`);
+    if (row.tpm_cap !== null && row.tpm_cap > 0) hintParts.push(`TPM ${formatCompactTokens(row.tpm_cap)}`);
+    const llmOffBadge = row.llm_enabled === false
+        ? `<span class="ges-aud-badge ges-aud-badge-muted">${esc(tr('usage.llmOff'))}</span>`
+        : '';
+    const hintHtml = (hintParts.length > 0 || llmOffBadge)
+        ? `<div class="ges-aud-cap-hint">${hintParts.length > 0 ? `<span>${esc(hintParts.join(' · '))}</span>` : ''}${llmOffBadge}</div>`
+        : '';
+
+    if (row.daily_token_cap === null || row.daily_token_cap <= 0) {
+        return `
+            <div class="ges-aud-cap-cell">
+                <div class="ges-aud-cap-top">
+                    <span class="ges-aud-badge ges-aud-badge-muted">${esc(tr('usage.unlimited'))}</span>
+                    ${row.today_tokens > 0 ? `<span class="ges-aud-muted" title="${esc(formatExactTokens(row.today_tokens))}">${esc(formatCompactTokens(row.today_tokens))} ${esc(tr('usage.todayUnit'))}</span>` : ''}
+                </div>
+                ${hintHtml}
+            </div>
+        `;
+    }
+
+    const usedPct = asNumber(row.cap_used_pct);
+    const barVal = Math.max(0, Math.min(100, usedPct));
+    const toneClass = usedPct >= 100 ? 'is-danger' : (usedPct >= 80 ? 'is-warning' : 'is-success');
+    const exactTitle = `${formatExactTokens(row.today_tokens)} / ${formatExactTokens(row.daily_token_cap)} (${formatPct(usedPct)})`;
+    return `
+        <div class="ges-aud-cap-cell" title="${esc(exactTitle)}">
+            <div class="ges-aud-cap-top">
+                <span>${esc(formatCompactTokens(row.today_tokens))} / ${esc(formatCompactTokens(row.daily_token_cap))}</span>
+                <span class="ges-aud-cap-pct ${toneClass}">${esc(formatPct(usedPct))}</span>
+            </div>
+            <progress class="ges-aud-cap-progress ${toneClass}" value="${esc(barVal.toFixed(1))}" max="100"
+                aria-label="${esc(`${row.username} ${exactTitle}`)}"></progress>
+            ${hintHtml}
+        </div>
+    `;
+}
+
+function renderSavingsUserRowsHtml(filteredUsers, totalCount) {
+    if (totalCount === 0) {
+        return `
+            <tr>
+                <td colspan="7">
+                    <div class="placeholder-item">${esc(tr('usage.savingsEmpty'))}</div>
+                </td>
+            </tr>
+        `;
+    }
+    if (filteredUsers.length === 0) {
+        return `
+            <tr>
+                <td colspan="7">
+                    <div class="placeholder-item">${esc(tr('usage.usersSearchEmpty'))}</div>
+                </td>
+            </tr>
+        `;
+    }
+
+    return filteredUsers.map(row => {
+        const hasSaved = row.tokens_saved > 0;
+        const savedBadgeClass = hasSaved ? 'ges-aud-badge-success' : 'ges-aud-badge-muted';
+        const savedPctText = hasSaved ? `-${formatPct(row.saved_pct)}` : formatPct(row.saved_pct);
+        const cacheBadgeClass = row.cache_hit_pct > 0 ? 'ges-aud-badge-success' : 'ges-aud-badge-muted';
+        const beforeAfterExact = `${formatExactTokens(row.tokens_before)} → ${formatExactTokens(row.tokens_after)}`;
+        const showDisplayDistinct = row.display_name && row.display_name !== row.username;
+
+        return `
+            <tr>
+                <td>
+                    <div class="ges-aud-user-cell">
+                        <span class="ges-aud-user-name">${esc(showDisplayDistinct ? row.display_name : row.username)}</span>
+                        <span class="ges-aud-user-meta">
+                            <span class="ges-aud-mono ges-aud-muted">@${esc(row.username)}</span>
+                            ${row.role_preset ? `<span class="ges-aud-badge ges-aud-badge-muted">${esc(row.role_preset)}</span>` : ''}
+                        </span>
+                    </div>
+                </td>
+                <td><span class="ges-aud-chip">${esc(row.project_id)}</span></td>
+                <td class="ges-aud-num">
+                    <strong>${esc(formatExactTokens(row.requests))}</strong>
+                    ${row.distilled_requests > 0 ? `<span class="ges-aud-sub">${esc(row.distilled_requests)}/${esc(row.requests)} ${esc(tr('usage.distilledUnit'))}</span>` : ''}
+                </td>
+                <td class="ges-aud-num" title="${esc(beforeAfterExact)}">
+                    ${esc(formatCompactTokens(row.tokens_before))} → ${esc(formatCompactTokens(row.tokens_after))}
+                </td>
+                <td class="ges-aud-num" title="${esc(formatExactTokens(row.tokens_saved))}">
+                    <div class="ges-aud-metric-stack">
+                        <strong>${esc(formatCompactTokens(row.tokens_saved))}</strong>
+                        <span class="ges-aud-badge ${savedBadgeClass}">${esc(savedPctText)}</span>
+                    </div>
+                </td>
+                <td class="ges-aud-num" title="${esc(`${formatExactTokens(row.cached_tokens)} / ${formatExactTokens(row.prompt_tokens)}`)}">
+                    <div class="ges-aud-metric-stack">
+                        <span>${esc(formatCompactTokens(row.cached_tokens))}</span>
+                        <span class="ges-aud-badge ${cacheBadgeClass}">${esc(formatPct(row.cache_hit_pct))}</span>
+                    </div>
+                </td>
+                <td>${renderCapCell(row)}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+function updateSavingsUsersTableDom() {
+    if (!hostContainer || !state.tokenSavings) return;
+    const allUsers = state.tokenSavings.by_user || [];
+    const filtered = filterSavingsUsers(allUsers);
+    const tbody = hostContainer.querySelector('#ges-aud-savings-users-body');
+    const countEl = hostContainer.querySelector('#ges-aud-savings-users-count');
+    if (tbody) {
+        tbody.innerHTML = renderSavingsUserRowsHtml(filtered, allUsers.length);
+    }
+    if (countEl) {
+        countEl.textContent = filtered.length === allUsers.length
+            ? `(${allUsers.length})`
+            : `(${filtered.length}/${allUsers.length})`;
+    }
+}
+
+function renderSavingsSummaryStrip(summary) {
+    const hasSaved = summary.tokens_saved_total > 0;
+    const savedBadgeClass = hasSaved ? 'ges-aud-badge-success' : 'ges-aud-badge-muted';
+    const savedPctLabel = hasSaved ? `-${formatPct(summary.saved_pct)}` : formatPct(summary.saved_pct);
+    const beforeAfterExact = `${formatExactTokens(summary.tokens_before_total)} → ${formatExactTokens(summary.tokens_after_total)}`;
+    const projUnit = summary.active_projects === 1 ? tr('usage.projectUnit') : tr('usage.projectsUnit');
+    const userUnit = summary.active_users === 1 ? tr('usage.userUnit') : tr('usage.usersUnit');
+    const filteredSub = summary.enriched_requests > 0
+        ? `${formatExactTokens(summary.deduped_tools_total)} ${tr('usage.dedupUnit')} · ${formatExactTokens(summary.enriched_requests)} ${tr('usage.kbUnit')}`
+        : `${formatExactTokens(summary.deduped_tools_total)} ${tr('usage.dedupUnit')}`;
+
+    return `
+        <div class="ges-aud-savings-summary" id="ges-aud-savings-summary" aria-label="${esc(tr('usage.summaryAria'))}">
+            <div class="ges-aud-savings-card" title="${esc(beforeAfterExact)}">
+                <span class="ges-aud-savings-card-label">${esc(tr('usage.cardBeforeAfter'))}</span>
+                <span class="ges-aud-savings-card-val">${esc(formatCompactTokens(summary.tokens_before_total))} → ${esc(formatCompactTokens(summary.tokens_after_total))}</span>
+                <span class="ges-aud-savings-card-sub">${esc(beforeAfterExact)}</span>
+            </div>
+            <div class="ges-aud-savings-card" title="${esc(formatExactTokens(summary.tokens_saved_total))}">
+                <div class="ges-aud-savings-card-head">
+                    <span class="ges-aud-savings-card-label">${esc(tr('usage.cardSaved'))}</span>
+                    <span class="ges-aud-badge ${savedBadgeClass}">${esc(savedPctLabel)}</span>
+                </div>
+                <span class="ges-aud-savings-card-val${hasSaved ? ' is-success' : ''}">${esc(formatCompactTokens(summary.tokens_saved_total))}</span>
+                <span class="ges-aud-savings-card-sub">${esc(formatExactTokens(summary.tokens_saved_total))} tok</span>
+            </div>
+            <div class="ges-aud-savings-card" title="${esc(`${formatExactTokens(summary.cached_tokens_total)} / ${formatExactTokens(summary.prompt_tokens_total)}`)}">
+                <span class="ges-aud-savings-card-label">${esc(tr('usage.cardCacheHit'))}</span>
+                <span class="ges-aud-savings-card-val${summary.cache_hit_pct > 0 ? ' is-success' : ''}">${esc(formatPct(summary.cache_hit_pct))}</span>
+                <span class="ges-aud-savings-card-sub">${esc(formatCompactTokens(summary.cached_tokens_total))} ${esc(tr('usage.cachedUnit'))}</span>
+            </div>
+            <div class="ges-aud-savings-card">
+                <span class="ges-aud-savings-card-label">${esc(tr('usage.cardFilteredDedup'))}</span>
+                <span class="ges-aud-savings-card-val">${esc(formatExactTokens(summary.distilled_requests))}/${esc(formatExactTokens(summary.total_requests))} req</span>
+                <span class="ges-aud-savings-card-sub">${esc(filteredSub)}</span>
+            </div>
+            <div class="ges-aud-savings-card" title="${esc(`${formatExactTokens(summary.prompt_tokens_total)} in + ${formatExactTokens(summary.completion_tokens_total)} out`)}">
+                <span class="ges-aud-savings-card-label">${esc(tr('usage.cardProjectsUsers'))}</span>
+                <span class="ges-aud-savings-card-val">${esc(summary.active_projects)} ${esc(projUnit)} · ${esc(summary.active_users)} ${esc(userUnit)}</span>
+                <span class="ges-aud-savings-card-sub">${esc(formatCompactTokens(summary.total_tokens))} ${esc(tr('usage.totalTokUnit'))}</span>
+            </div>
+        </div>
+    `;
+}
+
+function renderSavingsProjectsTable(projects) {
+    const showAllPill = state.usageProject
+        ? `<button type="button" class="ges-aud-pill-btn" data-ges-aud-action="clear-savings-project">
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                ${esc(tr('usage.showAllProjects'))}
+           </button>`
+        : '';
+
+    if (!projects || projects.length === 0) {
+        return `
+            <div class="ges-aud-panel" id="ges-aud-savings-projects">
+                <div class="ges-aud-panel-head-row">
+                    <h3 class="ges-aud-panel-title">
+                        <i class="fa-solid fa-diagram-project" aria-hidden="true"></i>
+                        ${esc(tr('usage.savingsProjectsTitle'))}
+                        <span class="ges-aud-count">(0)</span>
+                    </h3>
+                    ${showAllPill}
+                </div>
+                <div class="placeholder-item">${esc(tr('usage.savingsEmpty'))}</div>
+            </div>
+        `;
+    }
+
+    const rowsHtml = projects.map(row => {
+        const isActive = state.usageProject && state.usageProject === row.project_id;
+        const hasSaved = row.tokens_saved > 0;
+        const savedBadgeClass = hasSaved ? 'ges-aud-badge-success' : 'ges-aud-badge-muted';
+        const savedPctText = hasSaved ? `-${formatPct(row.saved_pct)}` : formatPct(row.saved_pct);
+        const cacheBadgeClass = row.cache_hit_pct > 0 ? 'ges-aud-badge-success' : 'ges-aud-badge-muted';
+        return `
+            <tr class="ges-aud-project-row${isActive ? ' is-active' : ''}"
+                data-ges-aud-action="select-savings-project"
+                data-project-id="${esc(row.project_id)}"
+                tabindex="0"
+                aria-selected="${isActive ? 'true' : 'false'}">
+                <td>
+                    <span class="ges-aud-chip${isActive ? ' ges-aud-chip-wildcard' : ''}">${esc(row.project_id)}</span>
+                </td>
+                <td class="ges-aud-num">${esc(formatExactTokens(row.active_users))}</td>
+                <td class="ges-aud-num">
+                    <strong>${esc(formatExactTokens(row.requests))}</strong>
+                    ${row.distilled_requests > 0 ? `<span class="ges-aud-sub">${esc(row.distilled_requests)}/${esc(row.requests)} ${esc(tr('usage.distilledUnit'))}</span>` : ''}
+                </td>
+                <td class="ges-aud-num" title="${esc(formatExactTokens(row.tokens_before))}">${esc(formatCompactTokens(row.tokens_before))}</td>
+                <td class="ges-aud-num" title="${esc(formatExactTokens(row.tokens_after))}">${esc(formatCompactTokens(row.tokens_after))}</td>
+                <td class="ges-aud-num" title="${esc(formatExactTokens(row.tokens_saved))}">
+                    <div class="ges-aud-metric-stack">
+                        <strong>${esc(formatCompactTokens(row.tokens_saved))}</strong>
+                        <span class="ges-aud-badge ${savedBadgeClass}">${esc(savedPctText)}</span>
+                    </div>
+                </td>
+                <td class="ges-aud-num" title="${esc(`${formatExactTokens(row.cached_tokens)} / ${formatExactTokens(row.prompt_tokens)}`)}">
+                    <div class="ges-aud-metric-stack">
+                        <span>${esc(formatCompactTokens(row.cached_tokens))}</span>
+                        <span class="ges-aud-badge ${cacheBadgeClass}">${esc(formatPct(row.cache_hit_pct))}</span>
+                    </div>
+                </td>
+                <td class="ges-aud-num">${esc(formatExactTokens(row.deduped_tools))}</td>
+            </tr>
+        `;
+    }).join('');
+
+    return `
+        <div class="ges-aud-panel" id="ges-aud-savings-projects">
+            <div class="ges-aud-panel-head-row">
+                <div>
+                    <h3 class="ges-aud-panel-title">
+                        <i class="fa-solid fa-diagram-project" aria-hidden="true"></i>
+                        ${esc(tr('usage.savingsProjectsTitle'))}
+                        <span class="ges-aud-count">(${esc(projects.length)})</span>
+                    </h3>
+                    <p class="ges-aud-panel-hint">${esc(tr('usage.savingsProjectsHint'))}</p>
+                </div>
+                ${showAllPill}
+            </div>
+            <div class="ges-aud-table-wrap">
+                <table class="ges-aud-table">
+                    <thead>
+                        <tr>
+                            <th>${esc(tr('usage.colProject'))}</th>
+                            <th>${esc(tr('usage.colUsers'))}</th>
+                            <th>${esc(tr('usage.colRequests'))}</th>
+                            <th>${esc(tr('usage.colBefore'))}</th>
+                            <th>${esc(tr('usage.colAfter'))}</th>
+                            <th>${esc(tr('usage.colSaved'))}</th>
+                            <th>${esc(tr('usage.colCache'))}</th>
+                            <th>${esc(tr('usage.colDedup'))}</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            </div>
+        </div>
+    `;
+}
+
+function renderSavingsUsersTable(users) {
+    const allUsers = Array.isArray(users) ? users : [];
+    const filtered = filterSavingsUsers(allUsers);
+    const countLabel = filtered.length === allUsers.length
+        ? `(${allUsers.length})`
+        : `(${filtered.length}/${allUsers.length})`;
+    const activeProjectBadge = state.usageProject
+        ? `<span class="ges-aud-chip ges-aud-chip-wildcard">${esc(state.usageProject)}</span>`
+        : '';
+    const showAllPill = state.usageProject
+        ? `<button type="button" class="ges-aud-pill-btn" data-ges-aud-action="clear-savings-project">
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                ${esc(tr('usage.showAllProjects'))}
+           </button>`
+        : '';
+
+    return `
+        <div class="ges-aud-panel" id="ges-aud-savings-users">
+            <div class="ges-aud-panel-head-row">
+                <h3 class="ges-aud-panel-title">
+                    <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
+                    ${esc(tr('usage.savingsUsersTitle'))}
+                    <span class="ges-aud-count" id="ges-aud-savings-users-count">${esc(countLabel)}</span>
+                    ${activeProjectBadge}
+                </h3>
+                ${showAllPill}
+            </div>
+            <div class="ges-aud-table-wrap">
+                <table class="ges-aud-table">
+                    <thead>
+                        <tr>
+                            <th>${esc(tr('usage.colUser'))}</th>
+                            <th>${esc(tr('usage.colProject'))}</th>
+                            <th>${esc(tr('usage.colRequests'))}</th>
+                            <th>${esc(tr('usage.colBeforeAfter'))}</th>
+                            <th>${esc(tr('usage.colSaved'))}</th>
+                            <th>${esc(tr('usage.colCache'))}</th>
+                            <th>${esc(tr('usage.colDailyCap'))}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="ges-aud-savings-users-body">${renderSavingsUserRowsHtml(filtered, allUsers.length)}</tbody>
+                </table>
+            </div>
+        </div>
+    `;
+}
+
 function renderUsageSection() {
+    const savings = state.tokenSavings || normalizeTokenSavingsData({}, state.usageDays);
+    const availableProjects = savings.available_projects || [];
     const normalized = state.usage || normalizeUsageData({});
     const totals = normalized.totals || createBucket();
     const kpi = (labelKey, value) => `
         <div class="ges-aud-kpi">
             <span class="ges-aud-kpi-label">${esc(tr(labelKey))}</span>
-            <span class="ges-aud-kpi-value">${esc(value)}</span>
+            <span class="ges-aud-kpi-value">${esc(formatExactTokens(value))}</span>
         </div>
     `;
 
-    return `
-        <div class="ges-aud-panel">
-            <div class="ges-aud-usage-toolbar">
-                <div class="ges-aud-field">
-                    <label for="ges-aud-usage-days">${esc(tr('usage.window'))}</label>
-                    <select class="ges-aud-select" id="ges-aud-usage-days">
-                        <option value="7" ${state.usageDays === 7 ? 'selected' : ''}>${esc(tr('usage.7d'))}</option>
-                        <option value="30" ${state.usageDays === 30 ? 'selected' : ''}>${esc(tr('usage.30d'))}</option>
-                    </select>
-                </div>
-                <h3 class="ges-aud-panel-title">
-                    <i class="fa-solid fa-chart-column" aria-hidden="true"></i>
-                    ${esc(tr('usage.heading'))}
-                </h3>
-            </div>
+    const projectOptionsHtml = [
+        `<option value=""${state.usageProject === '' ? ' selected' : ''}>${esc(tr('usage.allProjects'))}</option>`,
+        ...availableProjects.map(pid =>
+            `<option value="${esc(pid)}"${state.usageProject === pid ? ' selected' : ''}>${esc(pid)}</option>`
+        )
+    ].join('');
+
+    const activeFilterPill = state.usageProject
+        ? `<button type="button" class="ges-aud-pill-btn" data-ges-aud-action="clear-savings-project">
+                <span>${esc(tr('usage.filteredBadge'))}: ${esc(state.usageProject)}</span>
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+           </button>`
+        : '';
+
+    const savingsSectionHtml = state.tokenSavingsError
+        ? `<div class="ges-aud-inline-warn" role="alert">${esc(state.tokenSavingsError)}</div>`
+        : `
+            ${renderSavingsSummaryStrip(savings.summary)}
+            ${renderSavingsProjectsTable(savings.by_project)}
+            ${renderSavingsUsersTable(savings.by_user)}
+        `;
+
+    const legacyBodyHtml = state.usageLegacyError
+        ? `<div class="ges-aud-inline-warn" role="alert">${esc(state.usageLegacyError)}</div>`
+        : `
             <div class="ges-aud-kpi-grid">
                 ${kpi('usage.requests', totals.requests)}
                 ${kpi('usage.blocked', totals.blocked)}
@@ -1396,10 +2092,58 @@ function renderUsageSection() {
                 ${kpi('usage.completion', totals.completion)}
                 ${kpi('usage.total', totals.total)}
             </div>
+            ${renderUsageTable('usage.byDay', 'usage.date', normalized.byDay)}
+            ${renderUsageTable('usage.byProject', 'usage.project', normalized.byProject)}
+            ${renderUsageTable('usage.byModel', 'usage.model', normalized.byModel)}
+        `;
+
+    return `
+        <div class="ges-aud-panel">
+            <div class="ges-aud-savings-toolbar">
+                <div class="ges-aud-savings-filters">
+                    <div class="ges-aud-field">
+                        <label for="ges-aud-usage-days">${esc(tr('usage.window'))}</label>
+                        <select class="ges-aud-select" id="ges-aud-usage-days">
+                            <option value="1" ${state.usageDays === 1 ? 'selected' : ''}>${esc(tr('usage.1d'))}</option>
+                            <option value="7" ${state.usageDays === 7 ? 'selected' : ''}>${esc(tr('usage.7d'))}</option>
+                            <option value="30" ${state.usageDays === 30 ? 'selected' : ''}>${esc(tr('usage.30d'))}</option>
+                        </select>
+                    </div>
+                    <div class="ges-aud-field">
+                        <label for="ges-aud-savings-project">${esc(tr('usage.projectFilter'))}</label>
+                        <select class="ges-aud-select" id="ges-aud-savings-project">
+                            ${projectOptionsHtml}
+                        </select>
+                    </div>
+                    <div class="ges-aud-field ges-aud-field-search">
+                        <label for="ges-aud-savings-user-search">${esc(tr('usage.userSearch'))}</label>
+                        <input type="search" class="ges-aud-input" id="ges-aud-savings-user-search"
+                            placeholder="${esc(tr('usage.userSearchPlaceholder'))}"
+                            value="${esc(state.usageUserSearch)}">
+                    </div>
+                </div>
+                <div class="ges-aud-savings-toolbar-actions">
+                    ${activeFilterPill}
+                    <button type="button" class="btn btn-secondary btn-sm" data-ges-aud-action="refresh">
+                        <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+                        ${esc(tr('refresh'))}
+                    </button>
+                </div>
+            </div>
         </div>
-        ${renderUsageTable('usage.byDay', 'usage.date', normalized.byDay)}
-        ${renderUsageTable('usage.byProject', 'usage.project', normalized.byProject)}
-        ${renderUsageTable('usage.byModel', 'usage.model', normalized.byModel)}
+        ${savingsSectionHtml}
+        <details class="ges-aud-details" id="ges-aud-legacy-usage-details"${state.usageLegacyOpen ? ' open' : ''}>
+            <summary class="ges-aud-details-summary">
+                <span class="ges-aud-details-summary-title">
+                    <i class="fa-solid fa-chart-column" aria-hidden="true"></i>
+                    ${esc(tr('usage.legacyHeading'))}
+                </span>
+                <span class="ges-aud-count ges-aud-mono">${esc(formatExactTokens(totals.requests))} req · ${esc(formatCompactTokens(totals.total))} tok</span>
+            </summary>
+            <div class="ges-aud-details-body">
+                ${legacyBodyHtml}
+            </div>
+        </details>
     `;
 }
 
@@ -1627,7 +2371,42 @@ function handleClick(event) {
     } else if (action === 'reset-filters') {
         state.logsFilters = { project: '', username: '', status: '', model: '' };
         loadLogs();
+    } else if (action === 'select-savings-project') {
+        const pid = String(target.getAttribute('data-project-id') || '').trim();
+        if (!pid || pid === '—') return;
+        state.usageProject = state.usageProject === pid ? '' : pid;
+        loadUsage();
+    } else if (action === 'clear-savings-project') {
+        if (!state.usageProject) return;
+        state.usageProject = '';
+        loadUsage();
     }
+}
+
+function handleKeydown(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const target = event.target?.closest?.('[data-ges-aud-action="select-savings-project"]');
+    if (!target || !hostContainer || !hostContainer.contains(target)) return;
+    event.preventDefault();
+    const pid = String(target.getAttribute('data-project-id') || '').trim();
+    if (!pid || pid === '—') return;
+    state.usageProject = state.usageProject === pid ? '' : pid;
+    loadUsage();
+}
+
+function handleInput(event) {
+    const target = event.target;
+    if (!target || !hostContainer) return;
+    if (target.id === 'ges-aud-savings-user-search') {
+        state.usageUserSearch = String(target.value || '');
+        updateSavingsUsersTableDom();
+    }
+}
+
+function handleToggle(event) {
+    const target = event.target;
+    if (!target || target.id !== 'ges-aud-legacy-usage-details') return;
+    state.usageLegacyOpen = Boolean(target.open);
 }
 
 function handleSubmit(event) {
@@ -1650,8 +2429,12 @@ function handleChange(event) {
     const target = event.target;
     if (!target || !hostContainer) return;
     if (target.id === 'ges-aud-usage-days') {
-        const days = Number(target.value);
-        state.usageDays = days === 30 ? 30 : 7;
+        state.usageDays = normalizeUsageDays(target.value);
+        loadUsage();
+        return;
+    }
+    if (target.id === 'ges-aud-savings-project') {
+        state.usageProject = String(target.value || '').trim();
         loadUsage();
         return;
     }
@@ -1677,8 +2460,11 @@ function attachContainer(container) {
     if (container._gesAudEventsBound) return;
     container._gesAudEventsBound = true;
     container.addEventListener('click', handleClick);
+    container.addEventListener('keydown', handleKeydown);
+    container.addEventListener('input', handleInput);
     container.addEventListener('submit', handleSubmit);
     container.addEventListener('change', handleChange);
+    container.addEventListener('toggle', handleToggle, true);
 }
 
 function resolveContainer(explicitContainer) {
@@ -1713,7 +2499,9 @@ export async function onActivate(payload = {}) {
         const paramTab = normalizeTabParam(searchParams.get('tab') || searchParams.get('view'));
         if (paramTab) state.activeTab = paramTab;
         const daysParam = Number(searchParams.get('days'));
-        if (daysParam === 30 || daysParam === 7) state.usageDays = daysParam;
+        if (daysParam === 1 || daysParam === 7 || daysParam === 30) state.usageDays = daysParam;
+        const projParam = String(searchParams.get('project_id') || '').trim();
+        if (searchParams.has('project_id')) state.usageProject = projParam;
     }
 
     await loadActiveTab();
