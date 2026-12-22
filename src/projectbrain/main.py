@@ -559,6 +559,33 @@ def run_upload_file(
         print(f"Error uploading file: {e}")
         sys.exit(1)
 
+def _resolve_graphify_include_docs(
+    include_docs: Optional[bool] = None,
+    route_docs_to_hub: bool = False,
+) -> bool:
+    """Resolve whether GraphifyExtractor should include document nodes in CodeGraph.
+
+    Rules:
+    - When ``route_docs_to_hub`` is True (Auto-Split 2-Layer mode), ALWAYS returns
+      ``False`` so documents are never duplicated into CodeGraph.
+    - When ``include_docs`` is explicitly specified (``--include-docs`` / ``--no-docs``),
+      honors that boolean override.
+    - Otherwise honors ``PB_DOC_SYNC_GRAPHIFY`` (``false``/``0``/``no``/``off`` -> ``False``;
+      unset or truthy -> ``True``).
+    """
+    if route_docs_to_hub:
+        return False
+    if include_docs is not None:
+        return bool(include_docs)
+    raw = os.getenv("PB_DOC_SYNC_GRAPHIFY")
+    if raw is None or not str(raw).strip():
+        return True
+    val = str(raw).strip().lower()
+    if val in ("false", "0", "no", "off"):
+        return False
+    return True
+
+
 def run_graphify_sync(
     project_id: str,
     workspace_path: str = ".",
@@ -572,19 +599,49 @@ def run_graphify_sync(
     device: str = "auto",
     workers: Optional[int] = None,
     semantic_engine: str = "auto",
-):
+    source_id: Optional[str] = None,
+    include_docs: Optional[bool] = None,
+    route_docs_to_hub: bool = False,
+    doc_scope: Optional[str] = None,
+    doc_folder: str = "/repo-docs",
+    doc_role: str = "guide",
+    doc_exclude: Optional[List[str]] = None,
+    doc_batch_size: int = 35,
+) -> Dict[str, Any]:
     import os
     import sys
     import json
+    from pathlib import Path
     import httpx
-    from .graphify_engine.extractor import GraphifyExtractor
+    from .graphify_engine.extractor import GraphifyExtractor, discover_workspace_docs
 
     target_dir = os.path.abspath(workspace_path)
     if not os.path.isdir(target_dir):
         print(f"Error: Target directory '{target_dir}' does not exist.")
         sys.exit(1)
 
-    print(f"Scanning codebase at '{target_dir}' via GraphifyExtractor (branch: {branch})...")
+    effective_include_docs = _resolve_graphify_include_docs(
+        include_docs=include_docs,
+        route_docs_to_hub=route_docs_to_hub,
+    )
+
+    explicit_source_id = (source_id or "").strip() or None
+    eff_source_id = explicit_source_id
+    if eff_source_id is None and "@" in (project_id or ""):
+        after_at = project_id.split("@", 1)[1]
+        parsed_src = after_at.split(":", 1)[0].strip()
+        if parsed_src and parsed_src != "__default__":
+            eff_source_id = parsed_src
+
+    mode_label = (
+        "Auto-Split 2-Layer (CodeGraph AST + Document Hub RAG)"
+        if route_docs_to_hub
+        else ("CodeGraph AST + Docs" if effective_include_docs else "CodeGraph AST only")
+    )
+    print(
+        f"Scanning codebase at '{target_dir}' via GraphifyExtractor "
+        f"(branch: {branch}, mode: {mode_label})..."
+    )
     extractor = GraphifyExtractor(
         device=device or "auto",
         workers=workers,
@@ -596,7 +653,7 @@ def run_graphify_sync(
         branch=branch,
         scoped_paths=scoped_paths,
         git_dirty_only=git_dirty,
-        include_docs=True,
+        include_docs=effective_include_docs,
         base_branch=base_branch,
         device=device or "auto",
         workers=workers,
@@ -619,16 +676,45 @@ def run_graphify_sync(
     )
     print(f"Cached partial graph at {local_path} ({len(delta.nodes)} nodes, {len(delta.edges)} edges).")
 
+    discovered_docs: List[str] = []
+    if route_docs_to_hub:
+        discovered_docs = discover_workspace_docs(
+            target_dir,
+            scoped_paths=scoped_paths,
+            exclude_globs=doc_exclude,
+        )
+
     if local_only:
-        print("Completed local-only Graphify sync.")
-        return
+        if route_docs_to_hub:
+            print(
+                f"Local-only Auto-Split scan complete ({len(discovered_docs)} document(s) "
+                f"discovered for Document Hub routing; skipped remote upload)."
+            )
+        else:
+            print("Completed local-only Graphify sync.")
+        return {
+            "status": "local_only",
+            "local_path": local_path,
+            "nodes": len(delta.nodes),
+            "edges": len(delta.edges),
+            "include_docs": effective_include_docs,
+            "route_docs_to_hub": route_docs_to_hub,
+            "source_id": eff_source_id,
+            "docs_discovered": discovered_docs,
+        }
 
     server_url = server_url or os.getenv("PB_URL") or os.getenv("PB_API_URL") or os.getenv("OM_URL") or os.getenv("OM_API_URL") or "http://localhost:8080"
     server_url = server_url.rstrip("/")
-    api_key = os.getenv("PB_API_KEY") or os.getenv("OM_API_KEY")
+    api_key = (
+        os.getenv("PB_API_KEY")
+        or os.getenv("PB_AUTH_TOKEN")
+        or os.getenv("PB_TOKEN")
+        or os.getenv("OM_API_KEY")
+        or ""
+    ).strip()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
-    payload = {
+    payload: Dict[str, Any] = {
         "project_id": project_id,
         "branch": branch,
         "base_branch": base_branch,
@@ -648,6 +734,8 @@ def run_graphify_sync(
         "workers": workers,
         "semantic_engine": semantic_engine,
     }
+    if eff_source_id:
+        payload["source_id"] = eff_source_id
 
     raw_sync_timeout = (
         os.getenv("PB_GRAPHIFY_SYNC_TIMEOUT")
@@ -660,18 +748,136 @@ def run_graphify_sync(
         sync_timeout = 300.0
     if sync_timeout <= 0:
         sync_timeout = 300.0
+
     print(f"Synchronizing graph delta to {server_url}/graphify/sync...")
     try:
         resp = httpx.post(f"{server_url}/graphify/sync", json=payload, headers=headers, timeout=sync_timeout)
         if resp.status_code == 200:
+            graph_resp = resp.json()
             print("Successfully synchronized Graphify graph to server!")
-            print(json.dumps(resp.json(), indent=2))
+            print(json.dumps(graph_resp, indent=2))
         else:
             print(f"Sync failed (Status {resp.status_code}): {resp.text}")
             sys.exit(1)
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"Error during graphify-sync: {e}")
         sys.exit(1)
+
+    result: Dict[str, Any] = {
+        "status": "ok",
+        "graph_sync": graph_resp,
+        "include_docs": effective_include_docs,
+        "route_docs_to_hub": route_docs_to_hub,
+        "source_id": eff_source_id,
+    }
+
+    if route_docs_to_hub:
+        eff_doc_scope = (doc_scope or "").strip() or (
+            "source" if (eff_source_id and eff_source_id != "__shared__") else "project_shared"
+        )
+        eff_doc_folder = (doc_folder or "/repo-docs").strip() or "/repo-docs"
+        eff_doc_role = (doc_role or "guide").strip() or "guide"
+        doc_project_id = (
+            project_id.split("@", 1)[0]
+            if (explicit_source_id and "@" in (project_id or ""))
+            else project_id
+        )
+        batch_size = max(1, int(doc_batch_size or 35))
+
+        total_uploaded: List[Dict[str, Any]] = []
+        total_skipped: List[Dict[str, Any]] = []
+        total_errors: List[Dict[str, Any]] = []
+        batches_sent = 0
+
+        if not discovered_docs:
+            print("Auto-Split Document Hub: No matching workspace documents discovered.")
+        else:
+            print(
+                f"Auto-Split Document Hub: Routing {len(discovered_docs)} document(s) "
+                f"to {server_url}/sources/upload-batch "
+                f"(scope={eff_doc_scope}, folder={eff_doc_folder}, role={eff_doc_role}, "
+                f"batch_size={batch_size})..."
+            )
+            ws_root_path = Path(target_dir)
+            for start_idx in range(0, len(discovered_docs), batch_size):
+                batch_rel = discovered_docs[start_idx : start_idx + batch_size]
+                multipart_files: List[Tuple[str, Tuple[str, bytes]]] = []
+                valid_rel_paths: List[str] = []
+                for rel_p in batch_rel:
+                    fpath = ws_root_path / rel_p
+                    try:
+                        data_bytes = fpath.read_bytes()
+                    except Exception as read_err:
+                        total_errors.append({"filename": rel_p, "error": str(read_err)})
+                        continue
+                    multipart_files.append(("files", (fpath.name, data_bytes)))
+                    valid_rel_paths.append(rel_p)
+
+                if not multipart_files:
+                    continue
+
+                form_data: Dict[str, Any] = {
+                    "project_id": doc_project_id,
+                    "branch": branch,
+                    "scope": eff_doc_scope,
+                    "doc_role": eff_doc_role,
+                    "folder_path": eff_doc_folder,
+                    "relative_paths": json.dumps(valid_rel_paths),
+                    "preserve_subfolders": "true",
+                }
+                if eff_source_id:
+                    form_data["source_id"] = eff_source_id
+
+                try:
+                    batch_resp = httpx.post(
+                        f"{server_url}/sources/upload-batch",
+                        data=form_data,
+                        files=multipart_files,
+                        headers=headers,
+                        timeout=sync_timeout,
+                    )
+                    if batch_resp.status_code == 200:
+                        batch_body = batch_resp.json()
+                        batches_sent += 1
+                        total_uploaded.extend(batch_body.get("uploaded") or [])
+                        total_skipped.extend(batch_body.get("skipped_unchanged") or [])
+                        total_errors.extend(batch_body.get("errors") or [])
+                    else:
+                        print(
+                            f"Document Hub batch upload failed (Status {batch_resp.status_code}): "
+                            f"{batch_resp.text}"
+                        )
+                        sys.exit(1)
+                except SystemExit:
+                    raise
+                except Exception as doc_err:
+                    print(f"Error during Auto-Split Document Hub upload: {doc_err}")
+                    sys.exit(1)
+
+            print(
+                f"Auto-Split Document Hub complete: batches={batches_sent}, "
+                f"uploaded={len(total_uploaded)}, skipped_unchanged={len(total_skipped)}, "
+                f"errors={len(total_errors)}."
+            )
+
+        result["doc_hub"] = {
+            "scope": eff_doc_scope,
+            "folder_path": eff_doc_folder,
+            "doc_role": eff_doc_role,
+            "source_id": eff_source_id,
+            "discovered": discovered_docs,
+            "batches": batches_sent,
+            "uploaded": total_uploaded,
+            "skipped_unchanged": total_skipped,
+            "errors": total_errors,
+        }
+
+    return result
+
+
+graphify_sync = run_graphify_sync
 
 
 def run_graphify_diff(
@@ -2705,6 +2911,9 @@ _CLI_VALUE_FLAGS = frozenset({
     "--local-kit",
     "--status",
     "--doc-role",
+    "--doc-scope",
+    "--doc-folder",
+    "--doc-exclude",
     "--tag",
     "--folder",
     "--language",
@@ -2814,18 +3023,52 @@ def cli_main() -> None:
         )
     elif len(sys.argv) > 1 and sys.argv[1] == "graphify-sync":
         pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
-        if len(pos_args) < 1:
-            print("Usage: python -m projectbrain.main graphify-sync <project_id> [path] [--branch B] [--base-branch BASE] [--url URL] [--scoped P1,P2] [--dirty] [--local-only] [--device auto|gpu|cuda|mps|cpu] [--workers N] [--semantic-engine auto|st|ollama|openai|tfidf]")
-            sys.exit(1)
+        want_help = any(a in sys.argv[2:] for a in ("--help", "-h"))
+        if want_help or len(pos_args) < 1:
+            print(
+                "Usage: python -m projectbrain.main graphify-sync <project_id> [path] "
+                "[--branch B] [--base-branch BASE] [--source-id ID] [--url URL] "
+                "[--scoped P1,P2] [--dirty] [--local-only] "
+                "[--no-docs | --include-docs] [--route-docs-to-hub] "
+                "[--doc-scope source|project_shared] [--doc-folder /repo-docs] "
+                "[--doc-role guide] [--doc-exclude GLOBS] "
+                "[--device auto|gpu|cuda|mps|cpu] [--workers N] "
+                "[--semantic-engine auto|st|ollama|openai|tfidf]"
+            )
+            sys.exit(0 if want_help else 1)
         project_id = pos_args[0]
         workspace_path = pos_args[1] if len(pos_args) > 1 else _get_flag("--path", ".")
         branch = _get_flag("--branch", "main")
         base_branch = _get_flag("--base-branch", None)
+        source_id_flag = _get_flag("--source-id", None)
+        if isinstance(source_id_flag, bool):
+            source_id_flag = None
         server_url = _get_flag("--url", None)
         scoped_raw = _get_flag("--scoped", None)
-        scoped_paths = [p.strip() for p in scoped_raw.split(",") if p.strip()] if scoped_raw else None
-        git_dirty = any(a in sys.argv for a in ["--dirty", "-d"])
-        local_only = any(a in sys.argv for a in ["--local-only", "-l"])
+        scoped_paths = [p.strip() for p in scoped_raw.split(",") if p.strip()] if isinstance(scoped_raw, str) and scoped_raw else None
+        git_dirty = any(a in sys.argv[2:] for a in ["--dirty", "-d"])
+        local_only = any(a in sys.argv[2:] for a in ["--local-only", "-l"])
+        route_docs_to_hub = "--route-docs-to-hub" in sys.argv[2:]
+        include_docs_override: Optional[bool] = None
+        if "--no-docs" in sys.argv[2:]:
+            include_docs_override = False
+        elif "--include-docs" in sys.argv[2:]:
+            include_docs_override = True
+        doc_scope_flag = _get_flag("--doc-scope", None)
+        if isinstance(doc_scope_flag, bool):
+            doc_scope_flag = None
+        doc_folder_flag = _get_flag("--doc-folder", "/repo-docs")
+        if isinstance(doc_folder_flag, bool) or not doc_folder_flag:
+            doc_folder_flag = "/repo-docs"
+        doc_role_flag = _get_flag("--doc-role", "guide")
+        if isinstance(doc_role_flag, bool) or not doc_role_flag:
+            doc_role_flag = "guide"
+        doc_exclude_raw = _get_flag("--doc-exclude", None)
+        doc_exclude_list = (
+            [g.strip() for g in doc_exclude_raw.split(",") if g.strip()]
+            if isinstance(doc_exclude_raw, str) and doc_exclude_raw.strip()
+            else None
+        )
         device = _get_flag("--device", "auto")
         workers = _get_int_flag("--workers")
         semantic_engine = _get_flag("--semantic-engine", "auto")
@@ -2841,6 +3084,13 @@ def cli_main() -> None:
             device=device,
             workers=workers,
             semantic_engine=semantic_engine,
+            source_id=source_id_flag,
+            include_docs=include_docs_override,
+            route_docs_to_hub=route_docs_to_hub,
+            doc_scope=doc_scope_flag,
+            doc_folder=doc_folder_flag,
+            doc_role=doc_role_flag,
+            doc_exclude=doc_exclude_list,
         )
     elif len(sys.argv) > 1 and sys.argv[1] == "graphify-diff":
         pos_args = _get_positional_args(sys.argv[2:], _CLI_VALUE_FLAGS)
@@ -3465,7 +3715,7 @@ def cli_main() -> None:
         print("  python -m projectbrain.main mcp                                           # Start stdio MCP server")
         print("  python -m projectbrain.main mcp-proxy --url URL --token TOK [--transport auto|streamable-http|sse] [--project-id P] [--check]")
         print("  python -m projectbrain.main hardware-status [--device auto|gpu|cuda|mps|cpu] [--ocr-device D] [--semantic-engine E]")
-        print("  python -m projectbrain.main graphify-sync <project_id> [path] [--branch B] [--url URL] [--scoped P1,P2] [--dirty] [--local-only] [--device D] [--workers N] [--semantic-engine E]")
+        print("  python -m projectbrain.main graphify-sync <project_id> [path] [--branch B] [--source-id ID] [--url URL] [--scoped P1,P2] [--dirty] [--local-only] [--no-docs|--include-docs] [--route-docs-to-hub] [--doc-scope S] [--doc-folder F] [--doc-role R] [--doc-exclude GLOBS] [--device D] [--workers N] [--semantic-engine E]")
         print("  python -m projectbrain.main graphify-diff <project_id> [--base main] [--target branch] [--local] [--path .] [--url URL]")
         print("  python -m projectbrain.main upload-doc <project_id> <file_path> [--branch main] [--url URL] [--author A] [--ocr-engine E] [--ocr-device D] [--local-ai-model M] [--local-ai-url U]")
         print("  python -m projectbrain.main codegraph-sync <project_id> [url] [path] [branch] [-m] [-u] # Sync local codegraph and memories to server (use -u to upload sqlite db file)")

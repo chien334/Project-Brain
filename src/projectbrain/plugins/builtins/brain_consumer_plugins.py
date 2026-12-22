@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,10 +25,18 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from pydantic import Field
 
+logger = logging.getLogger(__name__)
+
 try:
-    from projectbrain.graphify_engine.v31_contracts import get_learned_rules_provider
+    from projectbrain.graphify_engine.v31_contracts import (
+        get_learned_rules_provider,
+        get_mistake_signal_observer,
+    )
 except ImportError:  # pragma: no cover - defensive fallback
     def get_learned_rules_provider(*, fallback_noop: bool = False):  # type: ignore[misc]
+        return None
+
+    def get_mistake_signal_observer():  # type: ignore[misc]
         return None
 
 try:
@@ -1659,6 +1668,44 @@ class OracleKnowledgeJudgePlugin(BrainConsumerPlugin):
             except Exception:
                 pass
 
+        # 9. M8 v2 MistakeSignalObserver hook on failed/violated verdicts (non-fatal)
+        verdict_norm = str(verdict or "").strip().lower()
+        if (
+            verdict_norm in {"fail", "failed", "reject", "rejected", "violated", "error", "mismatch"}
+            or bool(violated_rules)
+        ):
+            try:
+                observer = get_mistake_signal_observer()
+                if observer is not None:
+                    observer.record_mistake_signal(
+                        project_id=project_id,
+                        signal_source="oracle_verdict",
+                        summary=str(explanation or f"Oracle verdict {verdict}")[:1000],
+                        subject=str(test_intent_id or version_tag or "oracle"),
+                        facet="oracle_verdict",
+                        claim_type="verified_fact" if (violated_rules or unmet_criteria) else "agent_claim",
+                        method_and_evidence=json.dumps(
+                            {
+                                "violated_rules": violated_rules,
+                                "unmet_criteria": unmet_criteria,
+                            },
+                            ensure_ascii=False,
+                            default=str,
+                        )[:4000],
+                        source_surface="ai_oracle",
+                        branch=branch,
+                        severity="high" if violated_rules else "medium",
+                        visibility="internal",
+                        actor_username=str(
+                            request.get("actor_username") or ctx.get("actor_username") or "brain.oracle"
+                        ),
+                    )
+            except Exception as exc:
+                logger.debug(
+                    "MistakeSignalObserver.record_mistake_signal failed in OracleKnowledgeJudgePlugin: %s",
+                    exc,
+                )
+
         return {
             "status": "ok",
             "project_id": project_id,
@@ -2337,6 +2384,37 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
 
         occurrence_count = int(row["occurrence_count"])
         ticket_refs = json.loads(row.get("ticket_refs_json") or "[]")
+        incident_status = str(row.get("status") or "open").strip().lower()
+
+        # M8 v2 MistakeSignalObserver hook on non-resolved RCA incidents (non-fatal)
+        if incident_status != "resolved":
+            try:
+                observer = get_mistake_signal_observer()
+                if observer is not None:
+                    observer.record_mistake_signal(
+                        project_id=project_id,
+                        signal_source="rca_finding",
+                        summary=(
+                            str(normalized_sig or "").strip()
+                            or f"RCA incident {row.get('incident_id', '')}"
+                        )[:1000],
+                        subject=str(fault_domain or "Backend"),
+                        facet=str(signature_hash or "")[:24] or "rca_finding",
+                        claim_type="verified_fact" if occurrence_count >= 2 else "agent_claim",
+                        method_and_evidence=str(self_heal_hint or "")[:4000],
+                        source_surface="mcp_tool",
+                        branch=str(request.get("branch") or ctx.get("branch") or "main"),
+                        severity=str(row.get("severity") or "medium"),
+                        visibility="internal",
+                        actor_username=str(
+                            request.get("actor_username") or ctx.get("actor_username") or "brain.rca"
+                        ),
+                    )
+            except Exception as exc:
+                logger.debug(
+                    "MistakeSignalObserver.record_mistake_signal failed in RCATriageMemoryPlugin: %s",
+                    exc,
+                )
 
         return {
             "status": "ok",

@@ -8,7 +8,7 @@ argument-hint: "<skill-name> <topic> <rule summary>"
 Request: `$ARGUMENTS`
 
 ## Steps
-1. **Verify ProjectBrain Hub**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify ProjectBrain Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Inspect Target Skill**:
    - Verify `.agents/skills/<skill>/SKILL.md` exists. Do **NOT** modify `SKILL.md`.
    - Check existing `.agents/skills/<skill>/sub/*.md` files to prevent conflicts (`README.md` is informational and ignored during execution).

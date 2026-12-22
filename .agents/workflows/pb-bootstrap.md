@@ -5,6 +5,8 @@ description: Zero-touch ProjectBrain Multi-Source Hub setup - Discover workspace
 
 # `/pb-bootstrap` — Zero-Touch ProjectBrain Hub Setup
 
+> **Role Gate**: **Admin / Tech Lead only** (`projectbrain_bootstrap_project_hub` returns `403` for `developer`, `dev_fe`, `dev_be`, `ba`, `qc`, and `pm`). Other roles should verify sources read-only via `projectbrain_list_sources(project_id="<project_id>")` and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder.
+
 Initialize or repair the ProjectBrain Multi-Source Hub for the current workspace in one clean sequence.
 
 ## 1. Execution Steps

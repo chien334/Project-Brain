@@ -40,7 +40,7 @@ import weakref
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from ..core.db import (
     db,
@@ -70,6 +70,17 @@ from ..server.security_guards import (
 )
 from ..utils import doc_parser
 from ..utils.chunking import chunk_text
+from .doc_taxonomy import (
+    ALL_DOC_GROUP_IDS,
+    ALL_DOC_ROLE_IDS,
+    classify_document_path,
+    default_folder_for_role,
+    get_roles_for_group,
+    is_valid_doc_role,
+    normalize_doc_role,
+    normalize_virtual_folder_path,
+    resolve_doc_group,
+)
 from .v31_contracts import get_audit_hook, get_learned_rules_provider
 
 logger = logging.getLogger(__name__)
@@ -226,6 +237,60 @@ def _parse_json_list(raw: Any) -> List[Any]:
         except Exception:
             pass
     return []
+
+
+def _normalize_doc_role_compat(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalize ``doc_role`` against the 36+1 GES taxonomy while preserving legacy custom roles when ``strict=False``."""
+    if strict:
+        return normalize_doc_role(raw, strict=True)
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return "general"
+    if is_valid_doc_role(cleaned):
+        return normalize_doc_role(cleaned, strict=False)
+    return cleaned
+
+
+def _folder_matches_prefix(doc_folder: Optional[str], prefix: str) -> bool:
+    """Exact subtree boundary check (INV-DOC-08): ``/02-design`` matches ``/02-design`` and ``/02-design/...`` only."""
+    norm_doc = normalize_virtual_folder_path(doc_folder, strict=False)
+    norm_prefix = normalize_virtual_folder_path(prefix, strict=False)
+    if norm_prefix == "/":
+        return True
+    return norm_doc == norm_prefix or norm_doc.startswith(norm_prefix + "/")
+
+
+def _normalize_filter_values(
+    single: Optional[str],
+    many: Optional[Sequence[str]] = None,
+) -> List[str]:
+    values: List[str] = []
+    if single is not None and str(single).strip():
+        for part in str(single).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                values.append(cleaned)
+    if many is not None:
+        for item in many:
+            cleaned = str(item or "").strip()
+            if cleaned:
+                values.append(cleaned)
+    return list(dict.fromkeys(values))
+
+
+def _expand_group_filter(
+    doc_group: Optional[str],
+    doc_groups: Optional[Sequence[str]] = None,
+) -> Tuple[bool, Set[str], Set[str]]:
+    """Expand ``doc_group`` / ``doc_groups`` into ``(has_filter, valid_group_ids, matching_doc_roles)``."""
+    raw_groups = _normalize_filter_values(doc_group, doc_groups)
+    if not raw_groups:
+        return False, set(), set()
+    valid_groups = {g for g in raw_groups if g in ALL_DOC_GROUP_IDS}
+    expanded_roles: Set[str] = set()
+    for g in valid_groups:
+        expanded_roles.update(get_roles_for_group(g))
+    return True, valid_groups, expanded_roles
 
 
 def _env_truthy(name: str, default: bool = False) -> bool:
@@ -1559,6 +1624,7 @@ async def _embed_unit_text(
             "source_id": effective_source,
             "scope": effective_scope,
             "doc_role": eff_doc_role,
+            "doc_group": resolve_doc_group(eff_doc_role),
         }
         if author:
             unit_meta["author"] = author
@@ -1621,6 +1687,8 @@ async def ingest_document_versioned(
     actor_role: str = "system",
     actor_persona: str = "developer",
     rollback_from_version: Optional[str] = None,
+    strict_doc_role: bool = False,
+    strict_folder_path: bool = False,
 ) -> Dict[str, Any]:
     """
     Versioned document ingestion with Pre-OCR & Pre-Embedding Unit Delta Engine (DMS v2).
@@ -1647,7 +1715,7 @@ async def ingest_document_versioned(
         source_id=source_id,
         scope=scope,
     )
-    eff_doc_role = (doc_role or "general").strip() or "general"
+    eff_doc_role = _normalize_doc_role_compat(doc_role, strict=strict_doc_role)
     ctx_src = _ctx_source_arg(effective_source)
     is_child_src = effective_source not in ("__default__", "__shared__")
     d_key = derive_doc_key(filename, doc_key)
@@ -1655,7 +1723,7 @@ async def ingest_document_versioned(
     eff_actor = (created_by_username or author or "system").strip() or "system"
     eff_author = (author or eff_actor).strip() or "system"
     eff_title = (title or "").strip() or Path(filename or d_key).stem or d_key
-    eff_folder = (folder_path or "/").strip() or "/"
+    eff_folder = normalize_virtual_folder_path(folder_path, strict=strict_folder_path)
     eff_lang = (language or "en").strip().lower() or "en"
     eff_trans_ref = (str(translation_source_ref).strip() or None) if translation_source_ref else None
     eff_supersedes = [str(k).strip() for k in (supersedes_doc_keys or []) if str(k).strip()]
@@ -2207,6 +2275,7 @@ async def ingest_document_versioned(
             "source_id": effective_source,
             "scope": effective_scope,
             "doc_role": eff_doc_role,
+            "doc_group": resolve_doc_group(eff_doc_role),
             "status": row_status,
             "approval_status": row_approval_status,
             "title": eff_title,
@@ -2557,10 +2626,11 @@ def _tag_doc_row(
     scope_val = str(out.get("scope") or "").strip() or (
         "project_shared" if src_val == "__shared__" else default_scope
     )
-    role_val = str(out.get("doc_role") or "").strip() or "general"
+    role_val = _normalize_doc_role_compat(out.get("doc_role"), strict=False)
     out["source_id"] = src_val
     out["scope"] = scope_val
     out["doc_role"] = role_val
+    out["doc_group"] = resolve_doc_group(role_val)
     if not out.get("approval_status"):
         out["approval_status"] = "auto_approved" if out.get("status") == "active" else (out.get("status") or "auto_approved")
     if not out.get("folder_path"):
@@ -2722,43 +2792,43 @@ def _fetch_shared_docs_for_project(
     return shared_rows
 
 
-def list_documents(
-    project_id: str,
-    branch: Optional[str] = None,
-    status: str = "active",
-    source_id: Optional[str] = None,
-    include_shared: bool = True,
-    approval_status: Optional[str] = None,
-    doc_role: Optional[str] = None,
-    tag: Optional[str] = None,
-    folder_path: Optional[str] = None,
-    language: Optional[str] = None,
-    q_filter: Optional[str] = None,
-    approved_only: bool = False,
-) -> List[Dict[str, Any]]:
-    """List documents registered in `document_versions` with strict `source_id` isolation & DMS v2 filters."""
-    ensure_doc_versioning_tables()
-    raw_proj = (project_id or "default").strip() or "default"
-    arg_src = str(source_id).strip() or None if source_id is not None else None
-    parsed_proj, parsed_src, parsed_br = parse_tenant_spec(
-        raw_proj,
-        default_branch=branch or _effective_root_branch(),
-        default_source=arg_src,
-    )
-    if arg_src is not None and "@" not in raw_proj:
-        parsed_src = arg_src
+def _discover_child_source_ids(target_proj: str) -> List[str]:
+    """Discover registered/provisioned child `source_id`s for `target_proj` (excluding root/shared)."""
+    discovered: Set[str] = set()
+    try:
+        for src_meta in tenant_manager.list_project_sources(target_proj) or []:
+            sid = str(src_meta.get("source_id") or "").strip()
+            if sid and sid not in ("__default__", "__shared__"):
+                discovered.add(sid)
+    except Exception:
+        pass
+    try:
+        if tenant_manager._master_table_exists("master_source_branches"):
+            sb_rows = tenant_manager._master_fetchall(
+                "SELECT DISTINCT source_id FROM master_source_branches WHERE project_id = ?",
+                (target_proj,),
+            )
+            for sb in sb_rows or []:
+                sid = str(sb.get("source_id") or "").strip()
+                if sid and sid not in ("__default__", "__shared__"):
+                    discovered.add(sid)
+    except Exception:
+        pass
+    return sorted(discovered)
 
-    target_proj = parsed_proj
-    eff_branch = branch if branch is not None else (parsed_br if ":" in raw_proj else None)
-    eff_source = parsed_src.strip() if parsed_src and str(parsed_src).strip() else None
+
+def _fetch_single_source_docs(
+    target_proj: str,
+    eff_branch: Optional[str],
+    status: str,
+    eff_source: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Fetch `document_versions` rows for `pb_root` (`eff_source=None`/`__default__`) or a single child source."""
     is_child_src = bool(eff_source and eff_source not in ("__default__", "__shared__"))
     ctx_src = _ctx_source_arg(eff_source)
-    explicit_default_only = bool(eff_source == "__default__" and not include_shared)
-
     source_rows: List[Dict[str, Any]] = []
-    if eff_source == "__shared__":
-        source_rows = _fetch_shared_docs_for_project(target_proj, eff_branch, status)
-    elif eff_branch:
+
+    if eff_branch:
         clauses = ["project_id=?", "branch=?"]
         params: List[Any] = [target_proj, eff_branch]
         if eff_source:
@@ -2852,11 +2922,19 @@ def list_documents(
             if not is_child_src:
                 with tenant_context(None):
                     source_rows = [
-                        _tag_doc_row(r, default_source=eff_source or "__default__", default_scope="source")
+                        _tag_doc_row(
+                            r,
+                            default_source=eff_source or "__default__",
+                            default_scope="source",
+                        )
                         for r in db.fetchall(sql, tuple(params))
                     ]
         else:
             for br in registered_branches:
+                if is_child_src and not tenant_manager.has_branch(
+                    target_proj, br, source_id=ctx_src
+                ):
+                    continue
                 with tenant_context(target_proj, br, source_id=ctx_src):
                     for r in db.fetchall(sql, tuple(params)):
                         source_rows.append(
@@ -2866,6 +2944,75 @@ def list_documents(
                                 default_scope="source",
                             )
                         )
+    return source_rows
+
+
+def list_documents(
+    project_id: str,
+    branch: Optional[str] = None,
+    status: str = "active",
+    source_id: Optional[str] = None,
+    include_shared: bool = True,
+    approval_status: Optional[str] = None,
+    doc_role: Optional[str] = None,
+    tag: Optional[str] = None,
+    folder_path: Optional[str] = None,
+    language: Optional[str] = None,
+    q_filter: Optional[str] = None,
+    approved_only: bool = False,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[Sequence[str]] = None,
+    doc_roles: Optional[Sequence[str]] = None,
+    folder_prefix: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List documents registered in `document_versions` with strict `source_id` isolation & DMS v2 filters."""
+    ensure_doc_versioning_tables()
+    raw_proj = (project_id or "default").strip() or "default"
+    arg_src = str(source_id).strip() or None if source_id is not None else None
+    if arg_src is not None and arg_src.lower() in ("all", "*"):
+        arg_src = None
+    parsed_proj, parsed_src, parsed_br = parse_tenant_spec(
+        raw_proj,
+        default_branch=branch or _effective_root_branch(),
+        default_source=arg_src,
+    )
+    if arg_src is not None and "@" not in raw_proj:
+        parsed_src = arg_src
+
+    target_proj = parsed_proj
+    eff_branch = branch if branch is not None else (parsed_br if ":" in raw_proj else None)
+    eff_source = parsed_src.strip() if parsed_src and str(parsed_src).strip() else None
+    if eff_source is not None and eff_source.lower() in ("all", "*"):
+        eff_source = None
+    is_child_src = bool(eff_source and eff_source not in ("__default__", "__shared__"))
+    explicit_default_only = bool(eff_source == "__default__" and not include_shared)
+
+    source_rows: List[Dict[str, Any]] = []
+    if eff_source == "__shared__":
+        source_rows = _fetch_shared_docs_for_project(target_proj, eff_branch, status)
+    elif eff_source is not None:
+        source_rows = _fetch_single_source_docs(
+            target_proj, eff_branch, status, eff_source
+        )
+    else:
+        # "All Sources" mode: collect root/shared docs + all registered child sources
+        source_rows = _fetch_single_source_docs(
+            target_proj, eff_branch, status, None
+        )
+        for child_sid in _discover_child_source_ids(target_proj):
+            try:
+                source_rows.extend(
+                    _fetch_single_source_docs(
+                        target_proj, eff_branch, status, child_sid
+                    )
+                )
+            except Exception as exc:
+                logger.debug(
+                    "list_documents skipped child source %s@%s: %s",
+                    target_proj,
+                    child_sid,
+                    exc,
+                )
 
     if (not include_shared or explicit_default_only) and eff_source != "__shared__":
         source_rows = [
@@ -2874,9 +3021,29 @@ def list_documents(
             if r.get("scope") != "project_shared" and r.get("source_id") != "__shared__"
         ]
     elif include_shared and eff_source != "__shared__":
-        # For child sources or explicit __default__ with include_shared=True, merge shared docs
-        if is_child_src or eff_source == "__default__":
+        # Merge project_shared docs for child sources, explicit __default__, and All Sources mode
+        if is_child_src or eff_source in (None, "__default__"):
             source_rows.extend(_fetch_shared_docs_for_project(target_proj, eff_branch, status))
+
+    norm_role_filter = str(doc_role).strip().lower() if (doc_role and str(doc_role).strip()) else None
+    norm_roles_filter = (
+        {str(x).strip().lower() for x in doc_roles if str(x or "").strip()}
+        if doc_roles
+        else set()
+    )
+    has_group_filter, valid_target_groups, expanded_group_roles = _expand_group_filter(
+        doc_group, doc_groups
+    )
+    norm_exact_folder = (
+        normalize_virtual_folder_path(folder_path, strict=False)
+        if (folder_path and str(folder_path).strip())
+        else None
+    )
+    norm_folder_prefix = (
+        normalize_virtual_folder_path(folder_prefix, strict=False)
+        if (folder_prefix and str(folder_prefix).strip())
+        else None
+    )
 
     merged: List[Dict[str, Any]] = []
     seen_ids: set = set()
@@ -2896,15 +3063,26 @@ def list_documents(
             seen_ids.add(rid)
         seen_sigs.add(sig)
 
-        # Apply optional DMS v2 filters
+        row_role = str(r.get("doc_role") or "general").strip().lower() or "general"
+        row_group = r.get("doc_group") or resolve_doc_group(row_role)
+        r["doc_group"] = row_group
+
+        # Apply optional DMS v2 & 11-group taxonomy filters
         if approved_only:
             if r.get("status") != "active" or r.get("approval_status") not in ("approved", "auto_approved"):
                 continue
         if approval_status and str(r.get("approval_status") or "") != approval_status:
             continue
-        if doc_role and str(r.get("doc_role") or "") != doc_role:
+        if has_group_filter:
+            if row_role not in expanded_group_roles and row_group not in valid_target_groups:
+                continue
+        if norm_role_filter and row_role != norm_role_filter:
             continue
-        if folder_path and str(r.get("folder_path") or "/") != folder_path:
+        if norm_roles_filter and row_role not in norm_roles_filter:
+            continue
+        if norm_exact_folder is not None and normalize_virtual_folder_path(r.get("folder_path"), strict=False) != norm_exact_folder:
+            continue
+        if norm_folder_prefix is not None and not _folder_matches_prefix(r.get("folder_path"), norm_folder_prefix):
             continue
         if language and str(r.get("language") or "en").lower() != language.lower():
             continue
@@ -3133,6 +3311,7 @@ def get_document_content(
         "title": meta_row.get("title") or meta_row.get("filename") or doc_key,
         "filename": meta_row.get("filename"),
         "doc_role": meta_row.get("doc_role") or "general",
+        "doc_group": meta_row.get("doc_group") or resolve_doc_group(meta_row.get("doc_role")),
         "status": meta_row.get("status"),
         "approval_status": meta_row.get("approval_status") or "auto_approved",
         "created_by_username": meta_row.get("created_by_username") or meta_row.get("author") or "system",
@@ -4297,6 +4476,8 @@ def update_document_metadata(
     actor_role: str = "system",
     actor_persona: str = "developer",
     auth_method: str = "internal",
+    strict_doc_role: bool = False,
+    strict_folder_path: bool = False,
 ) -> Dict[str, Any]:
     """Update document metadata; resets `approval_status='draft'` when `scope` or `doc_role` changes on a governed doc."""
     ensure_doc_versioning_tables()
@@ -4379,11 +4560,13 @@ def update_document_metadata(
         if title is not None:
             _add_field("title", str(title).strip())
         if folder_path is not None:
-            _add_field("folder_path", str(folder_path).strip() or "/")
+            _add_field("folder_path", normalize_virtual_folder_path(folder_path, strict=strict_folder_path))
         if tags is not None:
             _add_field("tags_json", json.dumps(list(tags)), "tags")
+        norm_new_role: Optional[str] = None
         if doc_role is not None:
-            _add_field("doc_role", str(doc_role).strip() or "general")
+            norm_new_role = _normalize_doc_role_compat(doc_role, strict=strict_doc_role)
+            _add_field("doc_role", norm_new_role)
         if scope is not None:
             _add_field("scope", str(scope).strip() or "source")
         if language is not None:
@@ -4403,7 +4586,7 @@ def update_document_metadata(
             _add_field("change_summary", str(change_summary))
 
         new_scope = str(scope).strip() if scope is not None else old_scope
-        new_role = str(doc_role).strip() if doc_role is not None else old_role
+        new_role = norm_new_role if norm_new_role is not None else old_role
 
         scope_or_role_changed = (new_scope != old_scope) or (new_role != old_role)
         approval_reset = False
@@ -4466,6 +4649,7 @@ def update_document_metadata(
             "branch": eff_branch,
             "doc_key": doc_key,
             "version": target_ver,
+            "doc_group": updated_doc.get("doc_group") or resolve_doc_group(updated_doc.get("doc_role")),
             "updated_fields": updated_fields,
             "approval_reset": approval_reset,
             "document": updated_doc,
@@ -4817,6 +5001,12 @@ def search_document_history(
     branch: Optional[str] = None,
     include_superseded: bool = True,
     limit: int = 50,
+    doc_role: Optional[str] = None,
+    doc_roles: Optional[Sequence[str]] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[Sequence[str]] = None,
+    folder_path: Optional[str] = None,
+    folder_prefix: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Search across all non-archived `document_units.markdown_text` with SQL LIKE metacharacter escaping."""
     ensure_doc_versioning_tables()
@@ -4861,10 +5051,52 @@ def search_document_history(
         clauses.append("du.branch = ?")
         params.append(eff_branch)
 
+    has_group_filter, valid_target_groups, expanded_group_roles = _expand_group_filter(
+        doc_group, doc_groups
+    )
+    if has_group_filter:
+        if not valid_target_groups:
+            return []
+        if "11-general" in valid_target_groups:
+            excluded_roles = sorted(ALL_DOC_ROLE_IDS - expanded_group_roles)
+            if excluded_roles:
+                ph = ",".join("?" for _ in excluded_roles)
+                clauses.append(f"LOWER(COALESCE(dv.doc_role, 'general')) NOT IN ({ph})")
+                params.extend(excluded_roles)
+        else:
+            inc_roles = sorted(expanded_group_roles)
+            ph = ",".join("?" for _ in inc_roles)
+            clauses.append(f"LOWER(COALESCE(dv.doc_role, 'general')) IN ({ph})")
+            params.extend(inc_roles)
+
+    if doc_role and str(doc_role).strip():
+        clauses.append("LOWER(COALESCE(dv.doc_role, 'general')) = ?")
+        params.append(str(doc_role).strip().lower())
+    if doc_roles:
+        clean_roles = sorted({str(r).strip().lower() for r in doc_roles if str(r or "").strip()})
+        if clean_roles:
+            ph = ",".join("?" for _ in clean_roles)
+            clauses.append(f"LOWER(COALESCE(dv.doc_role, 'general')) IN ({ph})")
+            params.extend(clean_roles)
+
+    if folder_path and str(folder_path).strip():
+        norm_fp = normalize_virtual_folder_path(folder_path, strict=False)
+        clauses.append("COALESCE(dv.folder_path, '/') = ?")
+        params.append(norm_fp)
+    if folder_prefix and str(folder_prefix).strip():
+        norm_pref = normalize_virtual_folder_path(folder_prefix, strict=False)
+        if norm_pref != "/":
+            clauses.append(
+                "(COALESCE(dv.folder_path, '/') = ? OR COALESCE(dv.folder_path, '/') LIKE ? ESCAPE '\\')"
+            )
+            params.extend([norm_pref, f"{_escape_like(norm_pref)}/%"])
+
     sql = (
         "SELECT du.id, du.project_id, du.branch, du.doc_key, du.version, du.unit_index, "
         "du.unit_type, du.unit_title, du.unit_sha256, du.markdown_text, "
         "COALESCE(du.source_id, '__default__') AS source_id, "
+        "COALESCE(dv.doc_role, 'general') AS doc_role, "
+        "COALESCE(dv.folder_path, '/') AS folder_path, "
         "dv.status, dv.approval_status, dv.created_at "
         "FROM document_units du "
         "JOIN document_versions dv ON "
@@ -4905,12 +5137,16 @@ def search_document_history(
         if hid in seen_ids:
             continue
         seen_ids.add(hid)
+        hit_role = _normalize_doc_role_compat(h.get("doc_role"), strict=False)
         deduped.append(
             {
                 "doc_key": h.get("doc_key"),
                 "version": h.get("version"),
                 "branch": h.get("branch"),
                 "source_id": h.get("source_id") or "__default__",
+                "doc_role": hit_role,
+                "doc_group": resolve_doc_group(hit_role),
+                "folder_path": h.get("folder_path") or "/",
                 "status": h.get("status"),
                 "approval_status": h.get("approval_status") or "auto_approved",
                 "unit_index": h.get("unit_index"),
@@ -4944,20 +5180,68 @@ async def upload_batch_documents(
     auth_method: Optional[str] = None,
     relative_paths: Optional[Sequence[Optional[str]]] = None,
     preserve_subfolders: bool = True,
+    folder_mode: Optional[str] = None,
+    file_overrides: Optional[Union[Dict[str, Dict[str, Any]], Sequence[Optional[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
-    """Safely ingest multiple files or ZIP archives (with ZIP-bomb & magic-byte validation)."""
+    """Safely ingest multiple files or ZIP archives (with ZIP-bomb & magic-byte validation).
+
+    Supports:
+    - ``folder_mode``: ``"taxonomy"`` (auto-classify into ``/{group_id}``),
+      ``"preserve"`` (preserve relative subfolders under ``folder_path``),
+      or ``"flat"`` (place all files directly in ``folder_path``).
+    - ``file_overrides``: per-file ``{doc_role, folder_path}`` overrides keyed by
+      relative path / filename (dict) or aligned by index (sequence). Per-file
+      overrides are strictly validated via ``normalize_doc_role(strict=True)``
+      and ``normalize_virtual_folder_path(strict=True)`` (INV-DOC-07).
+    """
     ensure_doc_versioning_tables()
-    base_folder = "/" + (folder_path or "/").strip().strip("/") if (folder_path or "/").strip().strip("/") else "/"
-    expanded: List[Tuple[str, bytes, str, str]] = []  # (filename, data, sub_folder, rel_hint)
+    if folder_mode is not None and str(folder_mode).strip():
+        eff_folder_mode = str(folder_mode).strip().lower()
+        if eff_folder_mode not in ("taxonomy", "preserve", "flat"):
+            raise ValueError(
+                f"Invalid folder_mode: {folder_mode!r}. Expected 'taxonomy', 'preserve', or 'flat'."
+            )
+    else:
+        eff_folder_mode = "preserve" if preserve_subfolders else "flat"
+
+    base_folder = normalize_virtual_folder_path(folder_path, strict=True)
+    default_role = _normalize_doc_role_compat(doc_role, strict=False)
+
+    # Normalize dict-based file_overrides keys (POSIX, no leading slash)
+    overrides_by_key: Dict[str, Dict[str, Any]] = {}
+    overrides_by_idx: Optional[Sequence[Optional[Dict[str, Any]]]] = None
+    if isinstance(file_overrides, dict):
+        for raw_k, ov_val in file_overrides.items():
+            if not isinstance(ov_val, dict):
+                continue
+            norm_k = str(raw_k or "").replace("\\", "/").strip().lstrip("/")
+            if norm_k:
+                overrides_by_key[norm_k] = ov_val
+    elif file_overrides is not None:
+        overrides_by_idx = file_overrides
+
+    expanded: List[Tuple[str, bytes, str, str, Optional[Dict[str, Any]]]] = []
     errors: List[Dict[str, Any]] = []
 
-    def _join_folder(sub_dir: str) -> str:
+    def _lookup_override(rel_key: str, fname_only: str, src_idx: int) -> Optional[Dict[str, Any]]:
+        norm_rel = str(rel_key or "").replace("\\", "/").strip().lstrip("/")
+        if norm_rel and norm_rel in overrides_by_key:
+            return overrides_by_key[norm_rel]
+        if fname_only and fname_only in overrides_by_key:
+            return overrides_by_key[fname_only]
+        if overrides_by_idx is not None and 0 <= src_idx < len(overrides_by_idx):
+            cand = overrides_by_idx[src_idx]
+            if isinstance(cand, dict):
+                return cand
+        return None
+
+    def _join_preserve_folder(sub_dir: str) -> str:
         clean_sub = (sub_dir or "").replace("\\", "/").strip("/")
-        if not preserve_subfolders or not clean_sub or clean_sub == ".":
+        if not clean_sub or clean_sub == ".":
             return base_folder
         if base_folder == "/":
-            return f"/{clean_sub}"
-        return f"{base_folder}/{clean_sub}"
+            return normalize_virtual_folder_path(f"/{clean_sub}", strict=True)
+        return normalize_virtual_folder_path(f"{base_folder}/{clean_sub}", strict=True)
 
     for idx, (fname, data) in enumerate(files):
         if not fname:
@@ -4980,13 +5264,13 @@ async def upload_batch_documents(
                     if base_name.startswith(".") or base_name.startswith("__MACOSX"):
                         continue
                     sub_dir = Path(ename).parent.as_posix()
-                    eff_dir = _join_folder(sub_dir)
-                    expanded.append((base_name, zf.read(info), eff_dir or "/", ename))
+                    ov = _lookup_override(ename, base_name, idx)
+                    expanded.append((base_name, zf.read(info), sub_dir, ename, ov))
         else:
             clean_name = Path(rel_hint or fname).name
             sub_dir = Path(rel_hint).parent.as_posix() if rel_hint and "/" in rel_hint else ""
-            eff_dir = _join_folder(sub_dir)
-            expanded.append((clean_name, data, eff_dir or "/", rel_hint or clean_name))
+            ov = _lookup_override(rel_hint or clean_name, clean_name, idx)
+            expanded.append((clean_name, data, sub_dir, rel_hint or clean_name, ov))
 
     target_proj, target_branch, _, eff_source, eff_scope = _resolve_doc_target(
         project_id, branch=branch, source_id=source_id, scope=scope
@@ -4997,21 +5281,69 @@ async def upload_batch_documents(
     skipped_unchanged: List[Dict[str, Any]] = []
     batch_used_keys: Set[str] = set()
 
-    for fname, fbytes, f_folder, rel_hint in expanded:
+    for fname, fbytes, sub_dir, rel_hint, ov in expanded:
         try:
             validate_upload_bytes(fname, fbytes)
         except Exception as exc:
             errors.append({"filename": rel_hint or fname, "error": str(exc)})
             continue
 
-        d_key = derive_doc_key(fname)
-        if d_key in batch_used_keys and "/" in (rel_hint or ""):
+        # Resolve per-file doc_role & folder_path strictly per INV-DOC-07
+        try:
+            has_ov_role = bool(ov and ov.get("doc_role") is not None and str(ov.get("doc_role")).strip())
+            has_ov_folder = bool(ov and ov.get("folder_path") is not None and str(ov.get("folder_path")).strip())
+
+            ov_role: Optional[str] = None
+            if has_ov_role:
+                ov_role = normalize_doc_role(ov["doc_role"], strict=True)
+
+            ov_folder: Optional[str] = None
+            if has_ov_folder:
+                ov_folder = normalize_virtual_folder_path(ov["folder_path"], strict=True)
+
+            if eff_folder_mode == "taxonomy":
+                cls = classify_document_path(rel_hint or fname)
+                if ov_role is not None:
+                    eff_file_role = ov_role
+                elif cls.get("matched_rule") != "fallback:general" and cls.get("suggested_doc_role") != "general":
+                    eff_file_role = str(cls["suggested_doc_role"])
+                elif default_role != "general":
+                    eff_file_role = default_role
+                else:
+                    eff_file_role = str(cls.get("suggested_doc_role") or "general")
+
+                if ov_folder is not None:
+                    f_folder = ov_folder
+                elif ov_role is not None:
+                    f_folder = default_folder_for_role(eff_file_role)
+                elif cls.get("matched_rule") != "fallback:general":
+                    f_folder = str(cls["suggested_folder_path"])
+                else:
+                    f_folder = default_folder_for_role(eff_file_role)
+            elif eff_folder_mode == "preserve":
+                eff_file_role = ov_role if ov_role is not None else default_role
+                f_folder = ov_folder if ov_folder is not None else _join_preserve_folder(sub_dir)
+            else:  # flat
+                eff_file_role = ov_role if ov_role is not None else default_role
+                f_folder = ov_folder if ov_folder is not None else base_folder
+        except Exception as exc:
+            errors.append({"filename": rel_hint or fname, "error": str(exc)})
+            continue
+
+        explicit_key = (
+            str(ov["doc_key"]).strip()
+            if (ov and ov.get("doc_key") is not None and str(ov.get("doc_key")).strip())
+            else None
+        )
+        d_key = derive_doc_key(fname, explicit_doc_key=explicit_key)
+        if explicit_key is None and d_key in batch_used_keys and "/" in (rel_hint or ""):
             rel_no_ext = str(Path(rel_hint).with_suffix("")).replace("/", "_")
             disambig = derive_doc_key(fname, explicit_doc_key=rel_no_ext)[:128].strip("_-")
             if disambig:
                 d_key = disambig
         batch_used_keys.add(d_key)
         f_sha = hashlib.sha256(fbytes).hexdigest()
+        eff_file_group = resolve_doc_group(eff_file_role)
 
         # Skip if identical file_sha256 is already active on target
         already_same = False
@@ -5028,7 +5360,14 @@ async def upload_batch_documents(
             if existing and existing.get("file_sha256") == f_sha:
                 already_same = True
                 skipped_unchanged.append(
-                    {"filename": rel_hint or fname, "doc_key": d_key, "version": existing["version"]}
+                    {
+                        "filename": rel_hint or fname,
+                        "doc_key": d_key,
+                        "version": existing["version"],
+                        "folder_path": f_folder,
+                        "doc_role": eff_file_role,
+                        "doc_group": eff_file_group,
+                    }
                 )
 
         if already_same:
@@ -5042,13 +5381,16 @@ async def upload_batch_documents(
                 branch=target_branch,
                 source_id=eff_source,
                 scope=eff_scope,
-                doc_role=doc_role,
+                doc_role=eff_file_role,
                 doc_key=d_key,
                 folder_path=f_folder,
+                title=(str(ov["title"]).strip() if (ov and ov.get("title")) else None),
                 initial_status=initial_status,
                 created_by_username=actor_username,
                 author=actor_username,
                 auth_method=auth_method,
+                strict_doc_role=has_ov_role,
+                strict_folder_path=has_ov_folder,
             )
             uploaded.append(
                 {
@@ -5057,6 +5399,8 @@ async def upload_batch_documents(
                     "doc_version": res["doc_version"],
                     "status": res["status"],
                     "folder_path": f_folder,
+                    "doc_role": eff_file_role,
+                    "doc_group": eff_file_group,
                 }
             )
         except Exception as exc:

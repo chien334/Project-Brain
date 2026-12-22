@@ -18,6 +18,42 @@ import { PBWorkbench } from './workbench_bridge.js';
 const MOUNT_ID = 'kbBlindSpotMount';
 const esc = (val) => PBWorkbench.escapeHTML(val);
 
+async function safeCopyText(text, containerEl = null) {
+    if (typeof window.PBWorkbench?.copyText === 'function') {
+        return window.PBWorkbench.copyText(text, containerEl);
+    }
+    const str = String(text ?? '');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(ta);
+    const prevFocus = document.activeElement;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        return document.execCommand('copy');
+    } catch (_) {
+        return false;
+    } finally {
+        ta.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+}
+
 let initialized = false;
 let contextDirty = false;
 let activeFetchSeq = 0;
@@ -623,9 +659,14 @@ function bindMountDelegation() {
 
         const copyMdBtn = e.target.closest('[data-kb-copy-markdown]');
         if (copyMdBtn && state.lastSynthesis?.markdown) {
-            navigator.clipboard.writeText(state.lastSynthesis.markdown)
-                .then(() => PBWorkbench.showToast('Đã sao chép nội dung Markdown.', 'success', 2200))
-                .catch(() => PBWorkbench.showToast('Không thể sao chép vào clipboard.', 'warning'));
+            safeCopyText(state.lastSynthesis.markdown, copyMdBtn.closest('dialog') || null)
+                .then((ok) => {
+                    if (ok) {
+                        PBWorkbench.showToast('Đã sao chép nội dung Markdown.', 'success', 2200);
+                    } else {
+                        PBWorkbench.showToast('Không thể sao chép vào clipboard.', 'warning');
+                    }
+                });
             return;
         }
 

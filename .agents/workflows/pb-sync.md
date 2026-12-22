@@ -8,7 +8,7 @@ description: ProjectBrain Sync Command - Incrementally sync modified sub-sources
 Keep ProjectBrain's AST graphs, HSG memories, `__shared__` documents, and cross-source edges fresh after changes.
 
 ## 1. Hub & Skill Override Gate
-1. **Ensure Hub Initialized**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read [`.agents/skills/documentation-and-adrs/SKILL.md`](../skills/documentation-and-adrs/SKILL.md) **AND** all `.agents/skills/documentation-and-adrs/sub/*.md` (excluding `README.md`).
    - Read [`.agents/skills/git-workflow-and-versioning/SKILL.md`](../skills/git-workflow-and-versioning/SKILL.md) **AND** all `.agents/skills/git-workflow-and-versioning/sub/*.md` (excluding `README.md`).
@@ -28,7 +28,7 @@ Keep ProjectBrain's AST graphs, HSG memories, `__shared__` documents, and cross-
      auto_link_sources=True
    )
    ```
-3. **Sync Shared Docs / Contracts (`__shared__`)**:
+3. **Sync Shared Docs / Contracts (`__shared__`)** *(Admin/PM/Tech Lead/BA only)*:
    - For modified specs, OpenAPI files, or ADRs, call:
      ```text
      projectbrain_upload_document(
@@ -38,6 +38,6 @@ Keep ProjectBrain's AST graphs, HSG memories, `__shared__` documents, and cross-
      )
      ```
 4. **Refresh Cross-Source Links & Verify Coverage**:
-   - Run `projectbrain_auto_link_sources(project_id="<project_id>", branch="<current_branch>")` if new APIs/schemas were introduced.
+   - Run `projectbrain_auto_link_sources(project_id="<project_id>", branch="<current_branch>")` *(Admin/Tech Lead only)* if new APIs/schemas were introduced.
    - Optionally check `projectbrain_kb_coverage_report(project_id="<project_id>")` and `projectbrain_cross_source_impact` for any unresolved drift.
 5. **Report Summary**: List synced `source_id`s, uploaded shared docs, and any cross-source warnings.

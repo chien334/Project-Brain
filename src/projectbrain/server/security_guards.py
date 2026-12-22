@@ -715,7 +715,7 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
 
 
 _PB_DELIMITER_RE = re.compile(
-    r"</?pb_(?:learned_rules|doc_nonce|context|system)[a-z0-9_-]*>",
+    r"</?(?:pb_(?:learned_rules|doc_nonce|pitfalls|context|system)[a-z0-9_-]*|hindsight_memory(?:\s[^<>]*)?)>",
     re.IGNORECASE,
 )
 _LLM_CHATML_RE = re.compile(
@@ -726,6 +726,119 @@ _SYSTEM_TAG_RE = re.compile(
     r"</?(?:system|instructions|prompt_override)>",
     re.IGNORECASE,
 )
+
+
+# Strictly linear O(N) token scanner for echo-loop markers (no nested quantifiers or DOTALL `.*?`).
+# Negated character classes exclude opener/closer chars so repeated unclosed tags cannot backtrack
+# past the next marker start.
+_ECHO_TOKEN_RE = re.compile(
+    r"<(?P<tag_close>/)?(?:"
+    r"(?P<pb_name>pb_(?:learned_rules|doc_nonce|pitfalls)(?:[_-][^\s<>/]*)?)(?:\s[^<>]*)?/?>"
+    r"|(?P<hs_name>hindsight_memory)(?:\s[^<>]*)?/?>"
+    r")"
+    r"|\[(?P<br_kw>BEGIN|END)\s+LEARNED_RULES[^\[\]]*\]",
+    re.IGNORECASE,
+)
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+
+def strip_memory_echo_blocks(text: str) -> str:
+    """Strip recalled/injected memory echo blocks and stray delimiter tags in linear O(N) time."""
+    if not isinstance(text, str):
+        return "" if text is None else str(text)
+    enabled = os.getenv("PB_M8_ECHO_STRIP_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if not enabled:
+        return text
+
+    tok_starts: List[int] = []
+    tok_ends: List[int] = []
+    tok_matched: bytearray = bytearray()
+    kind_stacks: Dict[str, List[int]] = {}
+    exact_stacks: Dict[Tuple[str, str], List[int]] = {}
+    removals: List[Tuple[int, int]] = []
+
+    for m in _ECHO_TOKEN_RE.finditer(text):
+        start, end = m.span()
+        raw_tok = m.group(0)
+        pb_name = m.group("pb_name")
+        if pb_name is not None:
+            pb_lower = pb_name.lower()
+            if pb_lower.startswith("pb_learned_rules"):
+                kind = "pb_learned_rules"
+            elif pb_lower.startswith("pb_doc_nonce"):
+                kind = "pb_doc_nonce"
+            else:
+                kind = "pb_pitfalls"
+            is_open = m.group("tag_close") is None
+            if is_open and raw_tok.endswith("/>"):
+                removals.append((start, end))
+                continue
+            exact_key = pb_lower
+        elif m.group("hs_name") is not None:
+            kind = "hindsight_memory"
+            is_open = m.group("tag_close") is None
+            if is_open and raw_tok.endswith("/>"):
+                removals.append((start, end))
+                continue
+            exact_key = "hindsight_memory"
+        else:
+            kind = "learned_rules_bracket"
+            is_open = (m.group("br_kw") or "").upper() == "BEGIN"
+            exact_key = "learned_rules_bracket"
+
+        if is_open:
+            tok_idx = len(tok_starts)
+            tok_starts.append(start)
+            tok_ends.append(end)
+            tok_matched.append(0)
+            kind_stacks.setdefault(kind, []).append(tok_idx)
+            exact_stacks.setdefault((kind, exact_key), []).append(tok_idx)
+        else:
+            open_idx: Optional[int] = None
+            e_stack = exact_stacks.get((kind, exact_key))
+            while e_stack:
+                cand = e_stack.pop()
+                if not tok_matched[cand]:
+                    open_idx = cand
+                    break
+            if open_idx is None:
+                k_stack = kind_stacks.get(kind)
+                while k_stack:
+                    cand = k_stack.pop()
+                    if not tok_matched[cand]:
+                        open_idx = cand
+                        break
+            if open_idx is not None:
+                tok_matched[open_idx] = 1
+                removals.append((tok_starts[open_idx], end))
+            else:
+                removals.append((start, end))
+
+    for tok_idx in range(len(tok_starts)):
+        if not tok_matched[tok_idx]:
+            removals.append((tok_starts[tok_idx], tok_ends[tok_idx]))
+
+    if not removals:
+        return _MULTI_NEWLINE_RE.sub("\n\n", text).strip()
+
+    removals.sort()
+    parts: List[str] = []
+    cursor = 0
+    for r_start, r_end in removals:
+        if r_start > cursor:
+            parts.append(text[cursor:r_start])
+        if r_end > cursor:
+            cursor = r_end
+    if cursor < len(text):
+        parts.append(text[cursor:])
+
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", "".join(parts))
+    return cleaned.strip()
 
 
 def strip_prompt_injection_delimiters(text: str, nonce: str = "") -> str:
@@ -850,6 +963,7 @@ __all__ = [
     "sanitize_project_slug",
     "sanitize_spreadsheet_cell",
     "strip_external_markdown_images",
+    "strip_memory_echo_blocks",
     "strip_prompt_injection_delimiters",
     "validate_doc_key",
     "validate_doc_version",

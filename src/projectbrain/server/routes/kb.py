@@ -377,7 +377,12 @@ async def get_kb_coverage(
 async def export_kb_artifacts(req: KBExportRequest, request: Request = None):
     """Generate on-demand Markdown Wiki and multimodal Office suite artifacts from current GraphStore."""
     _check_read_only()
-    _authorize_kb(request, min_role="collaborator", project_id=req.project_id)
+    _authorize_kb(
+        request,
+        min_role="collaborator",
+        capability="export:download",
+        project_id=req.project_id,
+    )
     resolved_workspace = _validate_safe_path(req.workspace_path, "workspace_path")
 
     if req.output_dir is not None and str(req.output_dir).strip() != "":
@@ -477,7 +482,12 @@ async def list_kb_exports(
     request: Request = None,
 ):
     """List downloadable KB export artifacts strictly inside `docs/kb/<sanitized_project_id>/exports`."""
-    _authorize_kb(request, min_role="reader", project_id=project_id)
+    _authorize_kb(
+        request,
+        min_role="reader",
+        capability="export:download",
+        project_id=project_id,
+    )
     resolved_workspace = _validate_safe_path(workspace_path, "workspace_path")
     slug, exports_dir = _resolve_kb_exports_dir(resolved_workspace, project_id)
 
@@ -519,7 +529,12 @@ async def download_kb_export(
     request: Request = None,
 ):
     """Download a project-jailed KB export artifact with safe Content-Disposition and CSP sandbox headers."""
-    account = _authorize_kb(request, min_role="reader", project_id=project_id)
+    account = _authorize_kb(
+        request,
+        min_role="reader",
+        capability="export:download",
+        project_id=project_id,
+    )
     resolved_workspace = _validate_safe_path(workspace_path, "workspace_path")
     target = _resolve_kb_export_file(resolved_workspace, project_id, filename)
 

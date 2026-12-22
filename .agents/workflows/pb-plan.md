@@ -8,7 +8,7 @@ description: ProjectBrain Plan Command - Run planning-and-task-breakdown + api-a
 Transform a specification into an architectural contract and disjoint-file Task DAG across sub-sources.
 
 ## 1. Hub & Skill Override Gate
-1. **Ensure Hub Initialized**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read [`.agents/skills/planning-and-task-breakdown/SKILL.md`](../skills/planning-and-task-breakdown/SKILL.md) **AND** all `.agents/skills/planning-and-task-breakdown/sub/*.md` (excluding `README.md`).
    - Read [`.agents/skills/api-and-interface-design/SKILL.md`](../skills/api-and-interface-design/SKILL.md) **AND** all `.agents/skills/api-and-interface-design/sub/*.md` (excluding `README.md`).
@@ -26,4 +26,4 @@ Transform a specification into an architectural contract and disjoint-file Task 
    - System Topology & Cross-Source Contracts (`proj@source:branch`).
    - Disjoint Task DAG table (`Task ID`, `Persona`, `Source ID`, `Parallel Group`, `Depends On`, `Disjoint Target Files`).
    - Verification & 3-Stage Circuit Breaker policy.
-2. If shared contracts/docs were updated, sync via `projectbrain_upload_document(project_id="<project_id>", scope="project_shared", file_path="...")` or `projectbrain_sync_graphify(project_id="<project_id>", source_id="<source_id>", upgrade_mode="delta", auto_link_sources=True)`.
+2. If shared contracts/docs were updated, sync via `projectbrain_upload_document(project_id="<project_id>", scope="project_shared", file_path="...")` *(Admin/PM/Tech Lead/BA only)* or `projectbrain_sync_graphify(project_id="<project_id>", source_id="<source_id>", upgrade_mode="delta", auto_link_sources=True)` *(dev roles)*.

@@ -44,6 +44,7 @@ from ...graphify_engine.doc_scope_engine import (
     deactivate_working_set,
     delete_working_set,
     discover_relevant_documents,
+    filter_docs_by_scope_criteria,
     get_working_set,
     grant_document_access,
     list_document_access_rules,
@@ -207,6 +208,9 @@ class DiscoverDocumentsRequest(BaseModel):
     branch: str = "main"
     source_id: Optional[str] = None
     doc_role: Optional[str] = None
+    doc_roles: Optional[List[str]] = None
+    doc_group: Optional[str] = None
+    doc_groups: Optional[List[str]] = None
     folder_prefix: Optional[str] = None
     top_k: int = Field(20, ge=1, le=200)
     limit: Optional[int] = Field(None, ge=1, le=200)
@@ -389,6 +393,11 @@ async def get_my_accessible_docs(
     project_id: Optional[str] = Query(None),
     branch: str = "main",
     source_id: Optional[str] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[List[str]] = Query(None),
+    doc_role: Optional[str] = None,
+    doc_roles: Optional[List[str]] = Query(None),
+    folder_prefix: Optional[str] = None,
     request: Request = None,
 ):
     raw_proj = _require_project_id(project_id, request)
@@ -415,15 +424,29 @@ async def get_my_accessible_docs(
             source_id=eff_source_id,
             approved_only=actor["is_client"],
         )
+        docs = res["authorized_docs"]
+        if any(
+            v is not None and (bool(v) if isinstance(v, list) else bool(str(v).strip()))
+            for v in (doc_group, doc_groups, doc_role, doc_roles, folder_prefix)
+        ):
+            docs = filter_docs_by_scope_criteria(
+                docs,
+                doc_role=doc_role,
+                doc_roles=doc_roles,
+                doc_group=doc_group,
+                doc_groups=doc_groups,
+                folder_prefix=folder_prefix,
+            )
         return {
             "project_id": res["project_id"],
             "branch": res["branch"],
             "total_project_docs": res["total_project_docs"],
             "authorized_docs_count": res["authorized_count"],
+            "filtered_docs_count": len(docs),
             "restricted": res["restricted"],
             "acl_mode": res["acl_mode"],
             "enforce_doc_acl": res["enforce_doc_acl"],
-            "documents": res["authorized_docs"],
+            "documents": docs,
         }
     except GovernancePermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
@@ -469,6 +492,9 @@ async def post_discover_documents(
             branch=eff_branch,
             source_id=eff_source_id,
             doc_role=req.doc_role,
+            doc_roles=req.doc_roles,
+            doc_group=req.doc_group,
+            doc_groups=req.doc_groups,
             folder_prefix=req.folder_prefix,
             approved_only=actor["is_client"],
             top_k=eff_top_k,

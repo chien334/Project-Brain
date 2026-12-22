@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Literal, List, Optional, Any
@@ -539,7 +540,286 @@ class EnvConfig:
             else self._initial_multi_db_env,
             True,
         )
-        
+
+        # GES ODC Local AI Gateway & OAuth Broker configuration
+        # (projectbrain.toml [odc]/[gateway]/[oauth] & PB_ODC_* / PB_GATEWAY_* / PB_OAUTH_* env vars)
+        odc_sec = self._toml.get("odc", {})
+        if not isinstance(odc_sec, dict):
+            odc_sec = {}
+        gw_sec = self._toml.get("gateway", {})
+        if not isinstance(gw_sec, dict):
+            gw_sec = {}
+        oauth_sec = self._toml.get("oauth", {})
+        if not isinstance(oauth_sec, dict):
+            oauth_sec = {}
+
+        self.odc_local_only: bool = _parse_bool(
+            odc_sec.get("local_only")
+            if odc_sec.get("local_only") is not None
+            else pb_getenv("PB_ODC_LOCAL_ONLY"),
+            False,
+        )
+        if self.odc_local_only:
+            self.allow_registration = False
+            self.require_rest_auth = True
+
+        raw_proj_prefix = (
+            db_sec.get("project_db_prefix")
+            if db_sec.get("project_db_prefix") is not None
+            else pb_getenv("PB_PROJECT_DB_PREFIX")
+        )
+        cand_prefix = str(raw_proj_prefix or "").strip()
+        self.project_db_prefix: str = (
+            cand_prefix
+            if re.fullmatch(r"^[a-z][a-z0-9_]{0,19}_$", cand_prefix)
+            else "pb_proj_"
+        )
+
+        raw_public_base = (
+            gw_sec.get("public_base_url")
+            if gw_sec.get("public_base_url") is not None
+            else pb_getenv("PB_PUBLIC_BASE_URL")
+        )
+        self.public_base_url: str = (
+            str(raw_public_base or "").strip().rstrip("/") or "http://localhost:8080"
+        )
+
+        raw_public_gw = (
+            gw_sec.get("public_gateway_url")
+            if gw_sec.get("public_gateway_url") is not None
+            else pb_getenv("PB_PUBLIC_GATEWAY_URL")
+        )
+        self.public_gateway_url: str = (
+            str(raw_public_gw or "").strip().rstrip("/")
+            or f"{self.public_base_url}/v1"
+        )
+
+        raw_allowed_hosts = (
+            gw_sec.get("allowed_upstream_hosts")
+            if gw_sec.get("allowed_upstream_hosts") is not None
+            else pb_getenv("PB_ALLOWED_UPSTREAM_HOSTS")
+        )
+        self.gateway_allowed_upstream_hosts: List[str] = [
+            h.lower() for h in _parse_plugin_list(raw_allowed_hosts)
+        ]
+
+        self.gateway_block_secrets: bool = _parse_bool(
+            gw_sec.get("block_secrets")
+            if gw_sec.get("block_secrets") is not None
+            else pb_getenv("PB_GATEWAY_BLOCK_SECRETS"),
+            True,
+        )
+
+        raw_audit_mode = str(
+            gw_sec.get("audit_mode")
+            if gw_sec.get("audit_mode") is not None
+            else (pb_getenv("PB_GATEWAY_AUDIT_MODE") or "metadata_only")
+        ).strip().lower()
+        self.gateway_audit_mode: str = (
+            raw_audit_mode
+            if raw_audit_mode in ("metadata_only", "masked_preview")
+            else "metadata_only"
+        )
+
+        self.gateway_audit_preview_chars: int = max(
+            0,
+            min(
+                16384,
+                _parse_int(
+                    gw_sec.get("audit_preview_chars")
+                    if gw_sec.get("audit_preview_chars") is not None
+                    else pb_getenv("PB_GATEWAY_AUDIT_PREVIEW_CHARS"),
+                    2000,
+                ),
+            ),
+        )
+
+        self.gateway_audit_retention_days: int = max(
+            1,
+            min(
+                3650,
+                _parse_int(
+                    gw_sec.get("audit_retention_days")
+                    if gw_sec.get("audit_retention_days") is not None
+                    else pb_getenv("PB_AUDIT_RETENTION_DAYS"),
+                    30,
+                ),
+            ),
+        )
+
+        self.oauth_access_token_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("access_token_ttl_seconds")
+                if oauth_sec.get("access_token_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_ACCESS_TOKEN_TTL_SECONDS"),
+                28800,
+            ),
+        )
+
+        self.oauth_refresh_token_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("refresh_token_ttl_seconds")
+                if oauth_sec.get("refresh_token_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_REFRESH_TOKEN_TTL_SECONDS"),
+                2592000,
+            ),
+        )
+
+        self.oauth_auth_code_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("auth_code_ttl_seconds")
+                if oauth_sec.get("auth_code_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_AUTH_CODE_TTL_SECONDS"),
+                60,
+            ),
+        )
+
+        self.oauth_device_code_ttl_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("device_code_ttl_seconds")
+                if oauth_sec.get("device_code_ttl_seconds") is not None
+                else pb_getenv("PB_OAUTH_DEVICE_CODE_TTL_SECONDS"),
+                600,
+            ),
+        )
+
+        self.oauth_device_poll_interval_seconds: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("device_poll_interval_seconds")
+                if oauth_sec.get("device_poll_interval_seconds") is not None
+                else pb_getenv("PB_OAUTH_DEVICE_POLL_INTERVAL_SECONDS"),
+                5,
+            ),
+        )
+
+        self.oauth_allow_device_flow: bool = _parse_bool(
+            oauth_sec.get("allow_device_flow")
+            if oauth_sec.get("allow_device_flow") is not None
+            else pb_getenv("PB_OAUTH_ALLOW_DEVICE_FLOW"),
+            True,
+        )
+
+        raw_email_domain = (
+            oauth_sec.get("fallback_email_domain")
+            if oauth_sec.get("fallback_email_domain") is not None
+            else pb_getenv("PB_OAUTH_FALLBACK_EMAIL_DOMAIN")
+        )
+        self.oauth_fallback_email_domain: str = (
+            str(raw_email_domain or "").strip() or "odc.local"
+        )
+
+        self.oauth_rate_limit_ip_max: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("rate_limit_ip_max")
+                if oauth_sec.get("rate_limit_ip_max") is not None
+                else pb_getenv("PB_OAUTH_RATE_LIMIT_IP_MAX"),
+                20,
+            ),
+        )
+
+        self.oauth_rate_limit_user_max: int = max(
+            1,
+            _parse_int(
+                oauth_sec.get("rate_limit_user_max")
+                if oauth_sec.get("rate_limit_user_max") is not None
+                else pb_getenv("PB_OAUTH_RATE_LIMIT_USER_MAX"),
+                10,
+            ),
+        )
+
+        # Dedicated Per-Project Server, Live Graph Builder & Dynamic Workflows
+        # (GES Live Graph & Workflows plan §2.1 — PB_SERVER_MODE / PB_GRAPH_* / PB_WF_*)
+        raw_server_mode = str(pb_getenv("PB_SERVER_MODE") or "standard").strip().lower()
+        self.server_mode: str = raw_server_mode or "standard"
+
+        self.engagement_name: str = str(pb_getenv("PB_ENGAGEMENT_NAME") or "").strip()
+
+        # Fail-closed workspace root (INV-WF-01): empty default is intentional —
+        # dedicated_project mode must never fall back to cwd/home.
+        self.project_workspace_root: str = str(pb_getenv("PB_PROJECT_WORKSPACE_ROOT") or "").strip()
+        self.extra_workspace_roots: str = str(pb_getenv("PB_EXTRA_WORKSPACE_ROOTS") or "").strip()
+
+        self.max_concurrent_graph_builds: int = max(
+            1,
+            min(
+                8,
+                _parse_int(pb_getenv("PB_MAX_CONCURRENT_GRAPH_BUILDS"), 2),
+            ),
+        )
+
+        self.graph_preview_max_nodes: int = max(
+            50,
+            min(
+                350,
+                _parse_int(pb_getenv("PB_GRAPH_PREVIEW_MAX_NODES"), 300),
+            ),
+        )
+
+        # Upper bound stays < MAX_VIS_EDGES (600).
+        self.graph_preview_max_edges: int = max(
+            50,
+            min(
+                599,
+                _parse_int(pb_getenv("PB_GRAPH_PREVIEW_MAX_EDGES"), 500),
+            ),
+        )
+
+        # HMAC-SHA256 signing key for single-use scoped task leases (INV-WF-07).
+        # Falls back to PB_SECRET_KEY; fail-closed (< 32 bytes) is enforced by
+        # dedicated_project mode at lease-issue time, not here.
+        self.wf_lease_signing_key: str = str(
+            pb_getenv("PB_WF_LEASE_SIGNING_KEY") or pb_getenv("PB_SECRET_KEY") or ""
+        )
+
+        self.wf_lease_max_ttl_seconds: int = max(
+            10,
+            min(
+                1800,
+                _parse_int(pb_getenv("PB_WF_LEASE_MAX_TTL_SECONDS"), 300),
+            ),
+        )
+
+        # End-to-end kill switch revocation budget (INV-WF-09, <= 2000ms).
+        self.wf_kill_switch_timeout_ms: int = max(
+            500,
+            min(
+                5000,
+                _parse_int(pb_getenv("PB_WF_KILL_SWITCH_TIMEOUT_MS"), 2000),
+            ),
+        )
+
+        self.wf_allowed_client_cidrs: str = str(
+            pb_getenv("PB_WF_ALLOWED_CLIENT_CIDRS") or "192.168.80.0/24,127.0.0.1/32"
+        )
+
+        self.wf_max_screenshot_bytes: int = _parse_int(pb_getenv("PB_WF_MAX_SCREENSHOT_BYTES"), 5242880)
+
+        self.wf_artifacts_root: str = str(
+            pb_getenv("PB_WF_ARTIFACTS_ROOT") or "./data/workflow_artifacts"
+        )
+
+        # Pending Spec Open Question #1 — configurable, default off.
+        self.wf_require_two_person_approval: bool = _parse_bool(
+            pb_getenv("PB_WF_REQUIRE_TWO_PERSON_APPROVAL"),
+            False,
+        )
+
+        # Pending Spec Open Question #3 — configurable artifact retention.
+        self.wf_artifact_retention_days: int = _parse_int(
+            pb_getenv("PB_WF_ARTIFACT_RETENTION_DAYS"), 30
+        )
+
+        self.wf_enable_session_vault: bool = _parse_bool(
+            pb_getenv("PB_WF_ENABLE_SESSION_VAULT"),
+            False,
+        )
+
     @property
     def database_url(self) -> str:
         return self.db_url

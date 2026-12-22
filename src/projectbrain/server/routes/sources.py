@@ -25,26 +25,32 @@ External connector & webhook endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import errno
+import hashlib
 import inspect
 import json
 import logging
 import os
 import re
+import stat
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
+from ...core.config import pb_getenv
 from ...core.tenant_manager import (
     _effective_root_branch,
     is_multi_db_enabled,
     parse_tenant_spec,
     tenant_manager,
 )
+from ...gateway.config import is_odc_local_only
 from ..security_guards import (
     ALLOWED_UPLOAD_EXTENSIONS,
     validate_doc_key,
@@ -52,7 +58,13 @@ from ..security_guards import (
     validate_upload_bytes,
     validate_zip_archive,
 )
-from .auth import _require_capability
+from .auth import (
+    _log_audit,
+    _record_capability_denial,
+    _require_capability,
+    _resolve_token,
+    extract_bearer_token,
+)
 
 logger = logging.getLogger("server.routes.sources")
 
@@ -61,6 +73,49 @@ router = APIRouter(prefix="/sources", tags=["sources"])
 # Allows strict canonical versions plus legacy branch-suffixed tags (e.g. "v3-feat")
 # on backward-compatible v3.0 routes (/upload, /push-processed, /diff).
 _LEGACY_BRANCH_VERSION_RE = re.compile(r"v[0-9]+(?:\.[0-9]+)*-[a-z0-9][a-z0-9_-]{0,31}")
+
+
+_EXTERNAL_CONNECTORS: frozenset[str] = frozenset(
+    {
+        "github",
+        "notion",
+        "google_drive",
+        "google_sheets",
+        "google_slides",
+        "onedrive",
+        "web_crawler",
+    }
+)
+
+
+def _check_odc_external_connector_blocked(
+    connector_name: str,
+    request: Optional[Request] = None,
+) -> None:
+    """Fail closed with HTTP 403 + audit event when PB_ODC_LOCAL_ONLY blocks external connectors."""
+    if not is_odc_local_only():
+        return
+    actor_username: Optional[str] = None
+    if request is not None:
+        try:
+            tok = extract_bearer_token(request)
+            if tok:
+                acct = _resolve_token(tok, touch_timestamps=False)
+                if acct:
+                    actor_username = acct.get("username")
+        except Exception:
+            pass
+    _log_audit(
+        "external_connector_blocked",
+        "denied",
+        actor_username=actor_username,
+        request=request,
+        details={"connector": connector_name, "policy": "PB_ODC_LOCAL_ONLY"},
+    )
+    raise HTTPException(
+        status_code=403,
+        detail="External connector disabled by PB_ODC_LOCAL_ONLY policy.",
+    )
 
 
 def _check_read_only() -> None:
@@ -96,6 +151,42 @@ def _is_client_account(account: Optional[Dict[str, Any]]) -> bool:
     caps = set(account.get("capabilities") or [])
     persona = (account.get("primary_persona") or "").strip().lower()
     return ("portal:only" in caps) or (persona == "client")
+
+
+def _is_approved_only_account(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True for view-only/external personas (`client`, `trainee`) restricted to approved active docs."""
+    if not account:
+        return False
+    if (account.get("role") or "").strip().lower() == "admin":
+        return False
+    persona = (account.get("primary_persona") or "").strip().lower()
+    return _is_client_account(account) or persona in ("client", "trainee")
+
+
+def _deny_auditor_raw_doc_access(
+    account: Optional[Dict[str, Any]],
+    *,
+    required_capability: str = "doc:read",
+    action: str = "read raw source document content",
+) -> None:
+    """Block auditor accounts from reading/downloading raw documents without explicit capability."""
+    if account is None:
+        return
+    eff_role = str(account.get("role") or "").strip().lower()
+    eff_persona = str(account.get("primary_persona") or "").strip().lower()
+    eff_caps = set(account.get("capabilities") or ())
+    if (
+        eff_persona == "auditor"
+        and eff_role != "admin"
+        and required_capability not in eff_caps
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Permission denied: Auditor accounts cannot {action} "
+                f"without '{required_capability}'."
+            ),
+        )
 
 
 def _extract_scope_principal(account: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -1066,27 +1157,14 @@ async def upload_batch(
         return _sanitized_500_response(e, "Failed to process batch upload.")
 
 
-class FolderScanRequest(BaseModel):
-    folder_path: str
-    project_id: str = "default"
-    source_id: Optional[str] = None
-    recursive: bool = True
-    max_files: int = 500
-    include_unsupported: bool = True
+# =====================================================================
+# Taxonomy, Workspace Guard Helpers & Dual Folder Routes (Track A)
+# =====================================================================
 
-
-class FolderIngestRequest(BaseModel):
-    local_folder_path: str
-    selected_files: List[str]
-    project_id: str = "default"
-    branch: str = "main"
-    source_id: Optional[str] = None
-    scope: str = "source"
-    doc_role: str = "general"
-    folder_path: str = "/"
-    preserve_subfolders: bool = True
-    initial_status: Optional[str] = None
-
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_OPAQUE_ROOT_PREFIX_RE = re.compile(r"^(primary|extra_\d+):(.*)$")
+_MAX_BROWSE_DOC_COUNT_SCAN = 500
+_MAX_SCAN_DOCS_CAP = 2000
 
 _FOLDER_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -1113,62 +1191,1844 @@ _FOLDER_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 
-def _resolve_safe_existing_folder(raw_folder_path: str) -> Path:
-    """Resolve an existing local/workspace directory safely while blocking traversal, symlinks, and sensitive paths."""
-    from ...graphify_engine.hub_bootstrap import _check_forbidden_path
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
-    p_str = str(raw_folder_path or "").strip()
-    if not p_str or "\x00" in p_str:
-        raise HTTPException(status_code=400, detail="folder_path is required")
-    norm_slashes = p_str.replace("\\", "/")
-    raw_path = Path(p_str)
-    if ".." in raw_path.parts or ".." in norm_slashes.split("/"):
-        raise HTTPException(status_code=400, detail="Path traversal ('..') is not allowed in folder_path")
 
-    cwd = Path.cwd().resolve()
+def _parse_csv_param(raw: Optional[str]) -> Optional[List[str]]:
+    if raw is None or not str(raw).strip():
+        return None
+    items = [part.strip() for part in str(raw).split(",") if part.strip()]
+    return items or None
+
+
+def _require_any_capability(
+    request: Optional[Request],
+    capabilities: Sequence[str],
+    *,
+    min_role: str = "reader",
+    project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Require auth/role/project scope plus at least one of ``capabilities``."""
+    account = _require_capability(
+        request,
+        min_role=min_role,
+        capability=None,
+        project_id=project_id,
+        source_id=source_id,
+    )
+    if account is None:
+        return None
+    eff_role = str(account.get("role") or "reader").strip().lower()
+    eff_caps = set(account.get("capabilities") or ())
+    if any(
+        (cap in eff_caps) or (eff_role == "admin" and cap != "portal:only")
+        for cap in capabilities
+    ):
+        return account
+    joined = " or ".join(capabilities)
+    detail = f"Permission denied: Missing required capability ({joined})."
+    _record_capability_denial(
+        account,
+        request,
+        project_id=project_id,
+        source_id=source_id,
+        reason="missing_capability",
+        detail=detail,
+    )
+    raise HTTPException(status_code=403, detail=detail)
+
+
+def _require_all_capabilities(
+    request: Optional[Request],
+    capabilities: Sequence[str],
+    *,
+    min_role: str = "collaborator",
+    project_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Require auth/role/project scope plus every capability in ``capabilities``."""
+    account = _require_capability(
+        request,
+        min_role=min_role,
+        capability=None,
+        project_id=project_id,
+        source_id=source_id,
+    )
+    if account is None:
+        return None
+    eff_role = str(account.get("role") or "reader").strip().lower()
+    eff_caps = set(account.get("capabilities") or ())
+    missing = [
+        cap
+        for cap in capabilities
+        if not ((cap in eff_caps) or (eff_role == "admin" and cap != "portal:only"))
+    ]
+    if not missing:
+        return account
+    joined = ", ".join(missing)
+    detail = f"Permission denied: Missing required capability ({joined})."
+    _record_capability_denial(
+        account,
+        request,
+        project_id=project_id,
+        source_id=source_id,
+        reason="missing_capability",
+        detail=detail,
+    )
+    raise HTTPException(status_code=403, detail=detail)
+
+
+def _parse_import_limits() -> Tuple[int, int, int, float]:
+    """Return ``(max_file_bytes, max_import_files, max_total_bytes, max_total_mb)``."""
+    max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
+    max_file_bytes = max(1, int(max_mb * 1024 * 1024))
+    max_import_files = max(1, int(pb_getenv("PB_MAX_IMPORT_FILES", "200")))
+    max_total_mb = float(pb_getenv("PB_MAX_IMPORT_TOTAL_MB", "100"))
+    max_total_bytes = max(1, int(max_total_mb * 1024 * 1024))
+    return max_file_bytes, max_import_files, max_total_bytes, max_total_mb
+
+
+def _normalize_candidate_rel(raw_rel: str) -> str:
+    """Collapse redundant ``.`` and empty path segments without hiding ``..`` or roots."""
+    rel_clean = raw_rel.replace("\\", "/").strip()
+    if (
+        not rel_clean
+        or rel_clean.startswith("/")
+        or _WIN_DRIVE_PREFIX_RE.match(rel_clean)
+    ):
+        return rel_clean
+    parts = [p for p in rel_clean.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return rel_clean
+    return "/".join(parts)
+
+
+def _map_workspace_or_folder_error(exc: Exception) -> HTTPException:
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+    )
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+    )
+
+    if isinstance(exc, WorkspaceRootUnconfiguredError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": str(exc) or "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+    if isinstance(exc, WorkspacePathError):
+        status = 403 if exc.code in ("symlink_escape_blocked", "path_outside_root") else 400
+        return HTTPException(
+            status_code=status,
+            detail={"error": exc.code, "message": str(exc)},
+        )
+    if isinstance(exc, FolderValidationError):
+        return HTTPException(
+            status_code=400,
+            detail={"error": exc.code, "message": str(exc)},
+        )
+    if isinstance(exc, FolderNotFoundError):
+        return HTTPException(
+            status_code=404,
+            detail={"error": exc.code, "message": str(exc)},
+        )
+    if isinstance(exc, FolderConflictError):
+        return HTTPException(
+            status_code=409,
+            detail={"error": exc.code, "message": str(exc)},
+        )
+    return HTTPException(
+        status_code=400,
+        detail={"error": "invalid_request", "message": str(exc)},
+    )
+
+
+def _is_blocked_dir_name(name: str) -> bool:
+    from ...graphify_engine.workspace_guard import (
+        ALL_IGNORED_DIRS,
+        _BLOCKED_DIRECT_SEGMENTS,
+        _HIDDEN_SENSITIVE_DIRS,
+        is_sensitive_filename,
+    )
+
+    lower = name.lower()
+    if name.startswith(".") or lower.startswith(".env"):
+        return True
+    if name in _FOLDER_SKIP_DIRS or lower in _FOLDER_SKIP_DIRS:
+        return True
+    if name in ALL_IGNORED_DIRS or lower in {d.lower() for d in ALL_IGNORED_DIRS}:
+        return True
+    if lower in _HIDDEN_SENSITIVE_DIRS or lower in _BLOCKED_DIRECT_SEGMENTS:
+        return True
+    if is_sensitive_filename(name):
+        return True
+    return False
+
+
+def _validate_doc_rel_segments(rel_path: str) -> None:
+    """Reject hidden, ignored, or sensitive directory segments below workspace root."""
+    from ...graphify_engine.workspace_guard import WorkspacePathError
+
+    if not rel_path or rel_path == ".":
+        return
+    for seg in rel_path.replace("\\", "/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise WorkspacePathError(
+                "Parent directory traversal ('..') is not allowed",
+                code="invalid_path",
+            )
+        if _is_blocked_dir_name(seg):
+            raise WorkspacePathError(
+                f"Access to restricted directory '{seg}' is not allowed",
+                code="invalid_path",
+            )
+
+
+def _format_legacy_opaque_folder(root: Any, resolved_dir: Path) -> Tuple[str, str]:
+    """Return ``(opaque_folder_token, rel_posix)`` without leaking raw OS paths."""
+    rel = resolved_dir.relative_to(root.path).as_posix()
+    rel_clean = "" if rel == "." else rel
+    token = rel_clean or "."
+    if not getattr(root, "is_primary", False):
+        token = f"{root.root_id}:{token}"
+    return token, rel_clean
+
+
+def _resolve_safe_existing_folder_with_root(raw_folder_path: str) -> Tuple[Any, Path]:
+    """Fail-closed directory resolver enforcing ``workspace_guard`` root allowlist (INV-DOC-01)."""
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+        _is_forbidden_system_path,
+        get_allowed_workspace_roots,
+        resolve_safe_dir,
+    )
+
+    roots = get_allowed_workspace_roots()
+    if not roots:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+
+    p_str = str(raw_folder_path or "")
+    if not p_str.strip() or _has_control_chars(p_str):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": "folder_path is required and must be valid."},
+        )
+    p_clean = p_str.strip()
+    norm_slashes = p_clean.replace("\\", "/")
+    if ".." in norm_slashes.split("/") or ".." in Path(p_clean).parts:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": "Path traversal ('..') is not allowed in folder_path."},
+        )
+
+    # Support opaque round-trip token ("primary:sub" / "extra_1:sub") returned by hardened /folder-scan.
+    opaque_match = _OPAQUE_ROOT_PREFIX_RE.fullmatch(norm_slashes)
+    if opaque_match:
+        tok_root_id, tok_rel = opaque_match.group(1), opaque_match.group(2)
+        try:
+            root, resolved = resolve_safe_dir(tok_root_id, "" if tok_rel in ("", ".") else tok_rel)
+            canon_rel = resolved.relative_to(root.path).as_posix()
+            _validate_doc_rel_segments("" if canon_rel == "." else canon_rel)
+            return root, resolved
+        except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+            raise _map_workspace_or_folder_error(exc)
+
+    if _WIN_DRIVE_PREFIX_RE.match(norm_slashes) and os.name != "nt":
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": "Drive-qualified paths are not allowed."},
+        )
+
+    raw_path = Path(p_clean)
     try:
-        cand = raw_path.expanduser() if raw_path.is_absolute() else (cwd / raw_path)
-        if cand.is_symlink():
-            raise HTTPException(status_code=400, detail="Symlink folder_path is not permitted")
-        resolved = cand.resolve()
-        _check_forbidden_path(p_str, resolved)
-    except HTTPException:
-        raise
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        if raw_path.is_absolute():
+            cand = raw_path.expanduser()
+            # Walk up segment-by-segment until hitting a configured root, checking
+            # symlinks strictly below the root (never falsely failing on OS prefixes
+            # like /var -> /private/var, while blocking outside_link -> root).
+            rel_parts: List[str] = []
+            cur = cand
+            found_root = None
+            while True:
+                if cur.is_symlink():
+                    raise WorkspacePathError(
+                        f"Symlink path segment blocked: '{cur.name}'",
+                        code="symlink_escape_blocked",
+                    )
+                try:
+                    cur_res = cur.resolve(strict=False)
+                except (OSError, RuntimeError) as exc:
+                    raise WorkspacePathError(
+                        "Unable to resolve requested folder_path",
+                        code="invalid_path",
+                    ) from exc
+                for candidate_root in roots:
+                    if cur_res == candidate_root.path:
+                        found_root = candidate_root
+                        break
+                if found_root is not None:
+                    break
+                if cur == cur.parent:
+                    break
+                rel_parts.append(cur.name)
+                cur = cur.parent
 
-    if not resolved.exists() or not resolved.is_dir():
-        raise HTTPException(status_code=404, detail=f"Folder does not exist: {p_str}")
+            if found_root is None:
+                raise WorkspacePathError(
+                    "Requested folder path is outside configured workspace roots.",
+                    code="path_outside_root",
+                )
+            rel_str = "/".join(reversed(rel_parts))
+            root, resolved = resolve_safe_dir(found_root.root_id, rel_str)
+        else:
+            rel_str = "" if norm_slashes in ("", ".") else norm_slashes
+            root, resolved = resolve_safe_dir(roots[0].root_id, rel_str)
+
+        canon_rel = resolved.relative_to(root.path).as_posix()
+        _validate_doc_rel_segments("" if canon_rel == "." else canon_rel)
+        if _is_forbidden_system_path(resolved) or not resolved.is_relative_to(root.path):
+            raise WorkspacePathError(
+                "Resolved path escapes configured workspace root.",
+                code="path_outside_root",
+            )
+        return root, resolved
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+
+
+def _resolve_safe_existing_folder(raw_folder_path: str) -> Path:
+    """Backward-compatible wrapper returning only the validated ``Path``."""
+    _, resolved = _resolve_safe_existing_folder_with_root(raw_folder_path)
     return resolved
 
 
-def _resolve_selected_folder_file(root_dir: Path, rel_path: str) -> Path:
-    """Resolve a user-ticked relative path strictly inside `root_dir`, rejecting traversal and symlinks."""
-    rel_clean = str(rel_path or "").replace("\\", "/").strip()
-    if (
-        not rel_clean
-        or "\x00" in rel_clean
-        or rel_clean.startswith("/")
-        or (len(rel_clean) >= 2 and rel_clean[1] == ":")
-    ):
-        raise HTTPException(status_code=400, detail=f"Invalid relative file path: '{rel_path}'")
+def _resolve_selected_folder_file(
+    root_dir: Path,
+    rel_path: str,
+    *,
+    workspace_root_path: Optional[Path] = None,
+) -> Path:
+    """Resolve a ticked relative path strictly inside ``root_dir``, blocking traversal, symlinks, and secrets."""
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        _is_forbidden_system_path,
+        is_sensitive_filename,
+    )
 
-    parts = [p for p in Path(rel_clean).parts if p not in ("", ".")]
-    if not parts or ".." in parts:
-        raise HTTPException(status_code=400, detail=f"Path traversal blocked for '{rel_path}'")
+    if not isinstance(rel_path, str) or not rel_path.strip() or _has_control_chars(rel_path):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Invalid relative file path: '{rel_path}'"},
+        )
+    rel_clean = rel_path.replace("\\", "/").strip()
+    if (
+        rel_clean.startswith("/")
+        or _WIN_DRIVE_PREFIX_RE.match(rel_clean)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Absolute relative file path is not allowed: '{rel_path}'"},
+        )
+
+    parts = [p for p in rel_clean.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Path traversal blocked for '{rel_path}'"},
+        )
+
+    # Reject blocked dotdirs / ignored dirs / sensitive filenames in every segment.
+    for seg in parts[:-1]:
+        if _is_blocked_dir_name(seg):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "invalid_path", "message": f"Restricted directory segment blocked: '{seg}'"},
+            )
+    leaf = parts[-1]
+    if leaf.startswith(".") or is_sensitive_filename(leaf):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Sensitive or hidden file blocked: '{leaf}'"},
+        )
 
     curr = root_dir
     for part in parts:
         curr = curr / part
-        if curr.is_symlink():
-            raise HTTPException(status_code=400, detail=f"Symlinks are not permitted: '{rel_path}'")
+        try:
+            if curr.is_symlink():
+                raise WorkspacePathError(
+                    f"Symlinks are not permitted: '{rel_path}'",
+                    code="symlink_escape_blocked",
+                )
+        except WorkspacePathError as exc:
+            raise _map_workspace_or_folder_error(exc)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "invalid_path", "message": f"Unable to inspect path: '{rel_path}'"},
+            ) from exc
 
-    resolved = curr.resolve()
-    if not resolved.is_relative_to(root_dir):
-        raise HTTPException(status_code=400, detail=f"Path escapes selected folder: '{rel_path}'")
-    if not resolved.exists() or not resolved.is_file():
-        raise HTTPException(status_code=404, detail=f"Selected file does not exist: '{rel_path}'")
+    try:
+        resolved = curr.resolve(strict=True)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "file_not_found", "message": f"Selected file does not exist: '{rel_path}'"},
+        )
+    except (OSError, RuntimeError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Unable to resolve file path: '{rel_path}'"},
+        )
+
+    if (
+        not resolved.is_relative_to(root_dir)
+        or (workspace_root_path is not None and not resolved.is_relative_to(workspace_root_path))
+        or _is_forbidden_system_path(resolved)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "path_outside_root", "message": f"Path escapes selected folder: '{rel_path}'"},
+        )
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Selected path is not a regular file: '{rel_path}'"},
+        )
+    if resolved.name.startswith(".") or is_sensitive_filename(resolved.name):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "message": f"Sensitive or hidden file blocked: '{resolved.name}'"},
+        )
     return resolved
+
+
+def _read_file_bytes_nofollow(
+    file_path: Path,
+    max_bytes: int,
+    *,
+    total_budget_remaining: Optional[int] = None,
+    total_budget_label: str = "100 MB",
+) -> bytes:
+    """Read file bytes with ``O_NOFOLLOW | O_NONBLOCK`` and bounded length to prevent TOCTOU races."""
+    from ...graphify_engine.workspace_guard import WorkspacePathError
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WorkspacePathError(
+                f"Symlink file blocked: '{file_path.name}'",
+                code="symlink_escape_blocked",
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "file_not_found", "message": f"Selected file does not exist: '{file_path.name}'"},
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspacePathError(
+                f"Target path is not a regular file: '{file_path.name}'",
+                code="invalid_path",
+            )
+        if st.st_size > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload Too Large: '{file_path.name}' exceeds allowed limit",
+            )
+        if total_budget_remaining is not None and st.st_size > total_budget_remaining:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "error": "import_total_bytes_exceeded",
+                    "message": f"Total import size exceeds allowed budget ({total_budget_label}).",
+                },
+            )
+        eff_cap = max_bytes if total_budget_remaining is None else min(max_bytes, total_budget_remaining)
+        chunks: List[bytes] = []
+        remaining = eff_cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload Too Large: '{file_path.name}' exceeds allowed limit",
+            )
+        if total_budget_remaining is not None and len(data) > total_budget_remaining:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "error": "import_total_bytes_exceeded",
+                    "message": f"Total import size exceeds allowed budget ({total_budget_label}).",
+                },
+            )
+        return data
+    finally:
+        os.close(fd)
+
+
+def _sha256_file_nofollow(file_path: Path, max_bytes: int) -> Optional[str]:
+    """Stream SHA-256 of a regular non-symlink file, returning ``None`` if oversized/unreadable."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _count_immediate_supported_docs(dir_path: Path, root_path: Path) -> int:
+    """Fast single-level count of safe supported documents in ``dir_path``."""
+    from ...graphify_engine.workspace_guard import is_sensitive_filename
+
+    count = 0
+    inspected = 0
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                if inspected >= _MAX_BROWSE_DOC_COUNT_SCAN:
+                    break
+                inspected += 1
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    name = entry.name
+                    if name.startswith(".") or is_sensitive_filename(name):
+                        continue
+                    if Path(name).suffix.lower() not in ALLOWED_UPLOAD_EXTENSIONS:
+                        continue
+                    resolved = Path(entry.path).resolve(strict=True)
+                    if not resolved.is_relative_to(root_path):
+                        continue
+                    count += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return count
+
+
+def _browse_workspace_docs(
+    *,
+    root_id: str,
+    rel_path: str,
+    project_id: str,
+    branch: str,
+    include_files: bool,
+    max_entries: int,
+) -> Dict[str, Any]:
+    from ...graphify_engine.workspace_guard import (
+        _is_forbidden_system_path,
+        browse_directory,
+        is_sensitive_filename,
+        resolve_safe_dir,
+    )
+
+    root, target_dir = resolve_safe_dir(root_id, rel_path)
+    canon_rel = target_dir.relative_to(root.path).as_posix()
+    _validate_doc_rel_segments("" if canon_rel == "." else canon_rel)
+
+    res = browse_directory(
+        root_id=root_id,
+        rel_path=rel_path,
+        project_id=project_id,
+        branch=branch,
+        max_entries=max_entries,
+    )
+
+    enriched_dirs: List[Dict[str, Any]] = []
+    for entry in res.get("entries") or []:
+        child_rel = str(entry.get("rel_path") or "")
+        doc_count = 0
+        if child_rel:
+            try:
+                _, child_path = resolve_safe_dir(root.root_id, child_rel)
+                if not _is_forbidden_system_path(child_path):
+                    doc_count = _count_immediate_supported_docs(child_path, root.path)
+            except Exception:
+                doc_count = 0
+        enriched_dirs.append({**entry, "supported_doc_count": doc_count})
+
+    files_out: List[Dict[str, Any]] = []
+    if include_files:
+        from ...graphify_engine.doc_taxonomy import auto_classify_document
+
+        candidates: List[Tuple[str, Path, int]] = []
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        name = entry.name
+                        if name.startswith(".") or is_sensitive_filename(name):
+                            continue
+                        resolved_f = Path(entry.path).resolve(strict=True)
+                        if (
+                            not resolved_f.is_relative_to(root.path)
+                            or _is_forbidden_system_path(resolved_f)
+                        ):
+                            continue
+                        st = resolved_f.stat()
+                        candidates.append((name, resolved_f, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            candidates = []
+
+        candidates.sort(key=lambda item: item[0].lower())
+        for name, resolved_f, size_bytes in candidates[:max_entries]:
+            rel_f = resolved_f.relative_to(root.path).as_posix()
+            ext = resolved_f.suffix.lower()
+            cls = auto_classify_document(rel_f, name)
+            files_out.append(
+                {
+                    "name": name,
+                    "filename": name,
+                    "rel_path": rel_f,
+                    "ext": ext or "(none)",
+                    "size_bytes": size_bytes,
+                    "supported": ext in ALLOWED_UPLOAD_EXTENSIONS,
+                    "suggested_doc_group": cls["suggested_doc_group"],
+                    "suggested_doc_role": cls["suggested_doc_role"],
+                }
+            )
+
+    return {
+        "root_id": res["root_id"],
+        "root_label": res["root_label"],
+        "rel_path": res["rel_path"],
+        "parent_rel_path": res["parent_rel_path"],
+        "breadcrumbs": res["breadcrumbs"],
+        "directories": enriched_dirs,
+        "entries": enriched_dirs,
+        "files": files_out,
+        "truncated": bool(res.get("truncated")),
+        "git_info": res.get("git_info") or {},
+    }
+
+
+def _load_existing_active_hashes(
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+) -> Dict[str, str]:
+    """Load ``{doc_key: file_sha256}`` for active docs on the target tenant/branch."""
+    from ...core.db import db, ensure_doc_versioning_tables
+    from ...core.tenant_manager import tenant_context
+
+    eff_src = (
+        source_id
+        if source_id in ("__default__", "__shared__")
+        else (source_id or "__default__")
+    )
+    ctx_src = None if eff_src == "__default__" else eff_src
+    if (
+        eff_src not in ("__default__", "__shared__")
+        and is_multi_db_enabled()
+        and not tenant_manager.has_branch(project_id, branch, source_id=ctx_src)
+    ):
+        return {}
+    ensure_doc_versioning_tables()
+    with tenant_context(project_id, branch, source_id=ctx_src):
+        rows = db.fetchall(
+            "SELECT doc_key, file_sha256 FROM document_versions "
+            "WHERE project_id=? AND COALESCE(source_id, '__default__')=? "
+            "AND branch=? AND status='active' ORDER BY created_at ASC",
+            (project_id, eff_src, branch),
+        )
+    return {
+        str(r["doc_key"]): str(r.get("file_sha256") or "")
+        for r in (rows or [])
+        if r.get("doc_key")
+    }
+
+
+def _load_existing_doc_keys(
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+) -> set[str]:
+    """Load all existing ``doc_key`` values (any status) on the target tenant/branch."""
+    from ...core.db import db, ensure_doc_versioning_tables
+    from ...core.tenant_manager import tenant_context
+
+    eff_src = (
+        source_id
+        if source_id in ("__default__", "__shared__")
+        else (source_id or "__default__")
+    )
+    ctx_src = None if eff_src == "__default__" else eff_src
+    if (
+        eff_src not in ("__default__", "__shared__")
+        and is_multi_db_enabled()
+        and not tenant_manager.has_branch(project_id, branch, source_id=ctx_src)
+    ):
+        return set()
+    ensure_doc_versioning_tables()
+    with tenant_context(project_id, branch, source_id=ctx_src):
+        rows = db.fetchall(
+            "SELECT DISTINCT doc_key FROM document_versions "
+            "WHERE project_id=? AND COALESCE(source_id, '__default__')=? AND branch=?",
+            (project_id, eff_src, branch),
+        )
+    return {str(r["doc_key"]) for r in (rows or []) if r.get("doc_key")}
+
+
+def _scan_workspace_docs(
+    *,
+    root_id: str,
+    rel_path: str,
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+    recursive: bool,
+    max_files: int,
+    include_unsupported: bool,
+    ext_filter: Optional[Sequence[str]],
+    keyword: str,
+    doc_group_filter: Optional[str],
+) -> Dict[str, Any]:
+    """Fail-closed recursive doc scan with auto-classification and SHA-256 sync status."""
+    from ...graphify_engine.doc_taxonomy import auto_classify_document
+    from ...graphify_engine.doc_versioning import derive_doc_key
+    from ...graphify_engine.workspace_guard import (
+        MAX_SAFE_FILE_BYTES,
+        _is_forbidden_system_path,
+        is_sensitive_filename,
+        resolve_safe_dir,
+    )
+
+    root, dir_path = resolve_safe_dir(root_id, rel_path)
+    canon_rel = dir_path.relative_to(root.path).as_posix()
+    canon_rel_clean = "" if canon_rel == "." else canon_rel
+    _validate_doc_rel_segments(canon_rel_clean)
+
+    max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
+    max_bytes = int(max_mb * 1024 * 1024)
+    cap = max(1, min(_MAX_SCAN_DOCS_CAP, int(max_files or 500)))
+
+    norm_ext_filter = {
+        (e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}")
+        for e in (ext_filter or [])
+        if str(e or "").strip()
+    }
+    kw_lower = str(keyword or "").strip().lower()
+    grp_filter = str(doc_group_filter or "").strip()
+
+    existing_hashes = _load_existing_active_hashes(project_id, branch, source_id)
+    seen_scan_keys: set[str] = set()
+
+    files_out: List[Dict[str, Any]] = []
+    ext_counts: Dict[str, int] = {}
+    group_counts: Dict[str, int] = {}
+    total_scanned = 0
+    supported_count = 0
+    skipped_sensitive = 0
+    skipped_symlinks = 0
+    truncated = False
+
+    def _walk(curr_dir: Path) -> None:
+        nonlocal total_scanned, supported_count, skipped_sensitive, skipped_symlinks, truncated
+        if len(files_out) >= cap:
+            truncated = True
+            return
+        try:
+            with os.scandir(curr_dir) as it:
+                entries = sorted(
+                    list(it),
+                    key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
+                )
+        except OSError:
+            return
+
+        for entry in entries:
+            if len(files_out) >= cap:
+                truncated = True
+                return
+            name = entry.name
+            epath = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    skipped_symlinks += 1
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not recursive:
+                        continue
+                    if _is_blocked_dir_name(name):
+                        continue
+                    sub_resolved = epath.resolve(strict=True)
+                    if (
+                        sub_resolved.is_relative_to(dir_path)
+                        and sub_resolved.is_relative_to(root.path)
+                        and not _is_forbidden_system_path(sub_resolved)
+                    ):
+                        _walk(sub_resolved)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if name.startswith(".") or is_sensitive_filename(name):
+                    skipped_sensitive += 1
+                    continue
+                resolved_file = epath.resolve(strict=True)
+                if (
+                    not resolved_file.is_relative_to(dir_path)
+                    or not resolved_file.is_relative_to(root.path)
+                    or _is_forbidden_system_path(resolved_file)
+                ):
+                    skipped_symlinks += 1
+                    continue
+                st = resolved_file.stat()
+            except OSError:
+                continue
+
+            total_scanned += 1
+            rel_posix = resolved_file.relative_to(dir_path).as_posix()
+            sub_folder = (
+                resolved_file.parent.relative_to(dir_path).as_posix()
+                if resolved_file.parent != dir_path
+                else ""
+            )
+            ext = resolved_file.suffix.lower()
+            is_supported = ext in ALLOWED_UPLOAD_EXTENSIONS
+            exceeds_limit = st.st_size > max_bytes
+            is_empty = st.st_size == 0
+
+            if is_supported:
+                supported_count += 1
+                ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            elif not include_unsupported:
+                continue
+
+            cls = auto_classify_document(rel_posix, name)
+            grp_id = str(cls["suggested_doc_group"])
+            if is_supported:
+                group_counts[grp_id] = group_counts.get(grp_id, 0) + 1
+
+            # Match optional filters AFTER aggregating summary pill counts.
+            if norm_ext_filter and ext not in norm_ext_filter:
+                continue
+            if grp_filter and grp_id != grp_filter:
+                continue
+            if kw_lower:
+                hay = f"{rel_posix} {name} {grp_id} {cls['suggested_doc_role']}".lower()
+                if kw_lower not in hay:
+                    continue
+
+            d_key = derive_doc_key(name)
+            if is_supported and not exceeds_limit and not is_empty:
+                if d_key in seen_scan_keys and "/" in rel_posix:
+                    rel_no_ext = str(Path(rel_posix).with_suffix("")).replace("/", "_")
+                    disambig = derive_doc_key(name, explicit_doc_key=rel_no_ext)[:128].strip("_-")
+                    if disambig:
+                        d_key = disambig
+                seen_scan_keys.add(d_key)
+
+            sync_status = "new"
+            if is_supported and not exceeds_limit and not is_empty:
+                if d_key in existing_hashes:
+                    if st.st_size <= MAX_SAFE_FILE_BYTES:
+                        file_sha = _sha256_file_nofollow(resolved_file, MAX_SAFE_FILE_BYTES)
+                        if file_sha is not None and file_sha == existing_hashes[d_key]:
+                            sync_status = "unchanged"
+                        else:
+                            sync_status = "modified"
+                    else:
+                        # Skip hashing files > MAX_SAFE_FILE_BYTES per spec §5.2.
+                        sync_status = "modified"
+                else:
+                    sync_status = "new"
+
+            files_out.append(
+                {
+                    "relative_path": rel_posix,
+                    "filename": name,
+                    "sub_folder": sub_folder,
+                    "ext": ext or "(none)",
+                    "size_bytes": st.st_size,
+                    "supported": is_supported,
+                    "exceeds_limit": exceeds_limit,
+                    "is_empty": is_empty,
+                    "selected_default": bool(
+                        is_supported and not exceeds_limit and not is_empty and sync_status != "unchanged"
+                    ),
+                    "doc_group": grp_id,
+                    "suggested_doc_group": grp_id,
+                    "suggested_doc_role": cls["suggested_doc_role"],
+                    "suggested_folder_path": cls["suggested_folder_path"],
+                    "confidence": cls["confidence"],
+                    "matched_rule": cls["matched_rule"],
+                    "sync_status": sync_status,
+                }
+            )
+
+    _walk(dir_path)
+    files_out.sort(key=lambda it: (not it["supported"], it["relative_path"].lower()))
+
+    return {
+        "status": "ok",
+        "root_id": root.root_id,
+        "root_label": root.label,
+        "rel_path": canon_rel_clean,
+        "project_id": project_id,
+        "branch": branch,
+        "source_id": source_id,
+        "total_scanned": total_scanned,
+        "supported_count": supported_count,
+        "skipped_sensitive": skipped_sensitive,
+        "skipped_symlinks": skipped_symlinks,
+        "truncated": truncated,
+        "allowed_extensions": sorted(ALLOWED_UPLOAD_EXTENSIONS),
+        "max_upload_mb": max_mb,
+        "extension_counts": dict(sorted(ext_counts.items())),
+        "group_counts": dict(sorted(group_counts.items())),
+        "files": files_out,
+    }
+
+
+def _apply_doc_scope_filter(
+    docs: List[Dict[str, Any]],
+    *,
+    base_proj: str,
+    eff_scope_branch: str,
+    cap_source: Optional[str],
+    account: Optional[Dict[str, Any]],
+    approved_only: bool,
+    eff_ws_id: Optional[str] = None,
+    parsed_doc_keys: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], int, int]:
+    """Apply Document ACL + working set scope filtering consistently across listing routes."""
+    from ...graphify_engine.doc_scope_engine import resolve_effective_doc_scope
+
+    should_scope = (
+        account is not None
+        or eff_ws_id is not None
+        or bool(parsed_doc_keys)
+        or _has_active_doc_acl(base_proj)
+    )
+    if not should_scope:
+        distinct_keys = {
+            str(d.get("doc_key") or "").strip()
+            for d in docs
+            if str(d.get("doc_key") or "").strip()
+        }
+        return docs, None, len(distinct_keys), len(distinct_keys)
+
+    principal = _extract_scope_principal(account)
+    active_scope = resolve_effective_doc_scope(
+        base_proj,
+        username=principal["username"],
+        role=principal["role"],
+        persona=principal["persona"],
+        branch=eff_scope_branch,
+        source_id=cap_source,
+        working_set_id=eff_ws_id,
+        doc_keys=parsed_doc_keys,
+        use_active_working_set=False,
+        approved_only=approved_only,
+    )
+    allowed_keys = active_scope.get("allowed_doc_keys")
+    denied_set = {
+        str(k).strip()
+        for k in (active_scope.get("denied_doc_keys") or [])
+        if str(k).strip()
+    }
+    allowed_set = (
+        {str(k).strip() for k in allowed_keys if str(k).strip()}
+        if allowed_keys is not None
+        else None
+    )
+    if allowed_set is not None or denied_set:
+        docs = [
+            d
+            for d in docs
+            if str(d.get("doc_key") or "").strip() not in denied_set
+            and (
+                allowed_set is None
+                or str(d.get("doc_key") or "").strip() in allowed_set
+            )
+        ]
+    total_project_docs = int(active_scope.get("total_project_docs") or 0)
+    authorized_docs_count = int(active_scope.get("authorized_docs_count") or 0)
+    return docs, active_scope, total_project_docs, authorized_docs_count
+
+
+def _with_physical_link_alias(entry: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(entry)
+    out["has_physical_link"] = bool(out.get("has_physical"))
+    return out
+
+
+class WorkspaceScanDocsRequest(BaseModel):
+    root_id: str = "primary"
+    rel_path: str = ""
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    recursive: bool = True
+    max_files: int = 500
+    include_unsupported: bool = False
+    ext_filter: Optional[List[str]] = None
+    keyword: str = ""
+    doc_group_filter: Optional[str] = None
+
+
+class WorkspaceImportItem(BaseModel):
+    relative_path: Optional[str] = None
+    rel_path: Optional[str] = None
+    doc_role: Optional[str] = None
+    folder_path: Optional[str] = None
+    doc_key: Optional[str] = None
+    title: Optional[str] = None
+
+
+class WorkspaceImportDocsRequest(BaseModel):
+    root_id: str = "primary"
+    rel_path: str = ""
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    scope: str = "source"
+    folder_mode: str = "taxonomy"
+    target_folder_path: str = "/"
+    default_doc_role: str = "general"
+    initial_status: Optional[str] = None
+    selected_files: Optional[List[Union[WorkspaceImportItem, str]]] = None
+    items: Optional[List[Union[WorkspaceImportItem, str]]] = None
+
+
+class CreateFolderRequest(BaseModel):
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    folder_path: str
+    label: Optional[str] = None
+    display_name: Optional[str] = None
+    doc_group: Optional[str] = None
+    create_physical: bool = False
+    root_id: Optional[str] = None
+    workspace_root_id: Optional[str] = None
+    rel_path: Optional[str] = None
+    workspace_rel_path: Optional[str] = None
+
+
+class ScaffoldFoldersRequest(BaseModel):
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    groups: Optional[List[str]] = None
+    group_ids: Optional[List[str]] = None
+    sub_modules: Optional[List[str]] = None
+    create_physical: bool = False
+    root_id: Optional[str] = None
+    workspace_root_id: Optional[str] = None
+    rel_path: Optional[str] = None
+    workspace_rel_path: Optional[str] = None
+
+
+def _require_authenticated_global_reader(
+    request: Optional[Request],
+) -> Optional[Dict[str, Any]]:
+    """Allow any active authenticated user on global non-tenant metadata routes.
+
+    Enforces ``401`` on missing/invalid/disabled credentials and ``403`` on
+    suspended accounts when ``PB_REQUIRE_REST_AUTH=true`` (or when a token is
+    supplied), without requiring ``project_id`` for project-scoped accounts.
+    """
+    from .auth import _ROLE_RANK, _is_rest_auth_required, ensure_auth_schema
+
+    ensure_auth_schema()
+    token = extract_bearer_token(request)
+    account: Optional[Dict[str, Any]] = None
+    if token:
+        account = _resolve_token(token, allow_suspended=True, touch_timestamps=True)
+        if account and account.get("status") == "disabled":
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
+        if account and account.get("status") == "suspended":
+            raise HTTPException(status_code=403, detail="Account is suspended.")
+
+    if not account:
+        if _is_rest_auth_required():
+            detail = "Invalid or expired token." if token else "Authentication required."
+            raise HTTPException(status_code=401, detail=detail)
+        if token:
+            raise HTTPException(status_code=401, detail="Invalid or expired token.")
+        return None
+
+    eff_role = str(account.get("role") or "reader").strip().lower()
+    if _ROLE_RANK.get(eff_role, 0) < _ROLE_RANK.get("reader", 1):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Minimum role 'reader' required.",
+        )
+    return account
+
+
+@router.get("/taxonomy")
+async def get_document_taxonomy(request: Request = None):
+    """Return the canonical 11-group / 36-type (+ legacy ``spec`` alias) document taxonomy."""
+    _require_authenticated_global_reader(request)
+    from ...graphify_engine.doc_taxonomy import get_taxonomy_payload
+
+    return {"status": "ok", **get_taxonomy_payload()}
+
+
+@router.get("/workspace/roots")
+async def list_doc_workspace_roots(
+    project_id: Optional[str] = Query(default=None),
+    request: Request = None,
+):
+    """List allowlisted server workspace roots using opaque aliases (never raw OS paths)."""
+    from ...graphify_engine.workspace_guard import get_allowed_workspace_roots
+
+    base_proj: Optional[str] = None
+    if project_id and project_id.strip():
+        base_proj, _, _, _ = _parse_source_route_spec(project_id)
+    _require_any_capability(
+        request,
+        ("docs:import_server", "docs:manage_folders"),
+        min_role="reader",
+        project_id=base_proj,
+    )
+    roots = await asyncio.to_thread(get_allowed_workspace_roots)
+    if not roots:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "workspace_root_unconfigured",
+                "message": "PB_PROJECT_WORKSPACE_ROOT is not configured on this server.",
+            },
+        )
+    return {
+        "roots": [
+            {
+                "root_id": r.root_id,
+                "label": r.label,
+                "is_primary": r.is_primary,
+                "available": True,
+            }
+            for r in roots
+        ]
+    }
+
+
+@router.get("/workspace/browse")
+async def browse_doc_workspace(
+    root_id: str = Query(default="primary"),
+    rel_path: str = Query(default=""),
+    project_id: str = Query(default="default"),
+    branch: str = Query(default="main"),
+    include_files: bool = Query(default=False),
+    max_entries: int = Query(default=500, ge=1, le=2000),
+    request: Request = None,
+):
+    """Browse safe child directories under an allowlisted workspace root (zero OS path leaks)."""
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+    )
+
+    base_proj, eff_branch, eff_source_id, _ = _parse_source_route_spec(
+        project_id,
+        branch=branch,
+    )
+    if include_files:
+        _require_capability(
+            request,
+            min_role="reader",
+            capability="docs:import_server",
+            project_id=base_proj,
+            source_id=eff_source_id,
+        )
+    else:
+        _require_any_capability(
+            request,
+            ("docs:import_server", "docs:manage_folders"),
+            min_role="reader",
+            project_id=base_proj,
+            source_id=eff_source_id,
+        )
+    try:
+        return await asyncio.to_thread(
+            _browse_workspace_docs,
+            root_id=root_id,
+            rel_path=rel_path,
+            project_id=base_proj,
+            branch=eff_branch,
+            include_files=include_files,
+            max_entries=max_entries,
+        )
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+
+
+@router.post("/workspace/scan-docs")
+async def scan_workspace_documents(req: WorkspaceScanDocsRequest, request: Request = None):
+    """Scan an allowlisted workspace folder with auto-classification and SHA-256 sync status."""
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+    )
+
+    base_proj, eff_branch, eff_source_id, _ = _parse_source_route_spec(
+        req.project_id,
+        branch=req.branch,
+        source_id=req.source_id,
+    )
+    _require_capability(
+        request,
+        min_role="reader",
+        capability="docs:import_server",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    try:
+        return await asyncio.to_thread(
+            _scan_workspace_docs,
+            root_id=req.root_id,
+            rel_path=req.rel_path,
+            project_id=base_proj,
+            branch=eff_branch,
+            source_id=eff_source_id,
+            recursive=req.recursive,
+            max_files=req.max_files,
+            include_unsupported=req.include_unsupported,
+            ext_filter=req.ext_filter,
+            keyword=req.keyword,
+            doc_group_filter=req.doc_group_filter,
+        )
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to scan workspace documents.")
+
+
+@router.post("/workspace/import-docs")
+async def import_workspace_documents(req: WorkspaceImportDocsRequest, request: Request = None):
+    """Import ticked server workspace documents with taxonomy routing, virtual folders, and SHA-256 sync."""
+    _check_read_only()
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+        ensure_virtual_folder_chain,
+    )
+    from ...graphify_engine.doc_taxonomy import (
+        normalize_doc_role,
+        normalize_virtual_folder_path,
+    )
+    from ...graphify_engine.doc_versioning import (
+        ConflictError,
+        QuotaExceededError,
+        upload_batch_documents,
+    )
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+        resolve_safe_dir,
+    )
+
+    raw_items = req.selected_files if req.selected_files else (req.items or [])
+    if not raw_items:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": "At least one file must be selected for import."},
+        )
+
+    eff_folder_mode = str(req.folder_mode or "taxonomy").strip().lower()
+    if eff_folder_mode not in ("taxonomy", "preserve", "flat"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_folder_mode",
+                "message": f"Invalid folder_mode: {req.folder_mode!r}. Expected 'taxonomy', 'preserve', or 'flat'.",
+            },
+        )
+    try:
+        target_folder = normalize_virtual_folder_path(req.target_folder_path or "/", strict=True)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_folder_path", "message": str(exc)},
+        )
+    try:
+        raw_default_role = str(req.default_doc_role or "general").strip() or "general"
+        default_role = normalize_doc_role(raw_default_role, strict=True)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_doc_role", "message": str(exc)},
+        )
+
+    base_proj, eff_branch, eff_source_id, eff_scope = _parse_source_route_spec(
+        req.project_id,
+        branch=req.branch,
+        source_id=req.source_id,
+        scope=req.scope,
+    )
+    account = _require_all_capabilities(
+        request,
+        ("docs:import_server", "doc:write"),
+        min_role="collaborator",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    actor = _extract_actor(account)
+
+    try:
+        root, base_dir = await asyncio.to_thread(resolve_safe_dir, req.root_id, req.rel_path)
+        canon_rel = base_dir.relative_to(root.path).as_posix()
+        _validate_doc_rel_segments("" if canon_rel == "." else canon_rel)
+    except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+
+    max_bytes, max_import_files, max_total_bytes, max_total_mb = _parse_import_limits()
+    total_budget_label = f"{max_total_mb:g} MB"
+    if len(raw_items) > max(1000, max_import_files * 5):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "import_limit_exceeded",
+                "message": f"Batch import request exceeds maximum allowed entries ({max_import_files}).",
+            },
+        )
+
+    file_tuples: List[Tuple[str, bytes]] = []
+    rel_paths: List[str] = []
+    file_overrides: List[Optional[Dict[str, Any]]] = []
+    seen_rel: set[str] = set()
+    seen_resolved: set[str] = set()
+    total_bytes = 0
+
+    for entry in raw_items:
+        if isinstance(entry, str):
+            raw_rel = entry
+            item_role = None
+            item_folder = None
+            item_key = None
+            item_title = None
+        else:
+            raw_rel = entry.relative_path if entry.relative_path is not None else (entry.rel_path or "")
+            item_role = entry.doc_role
+            item_folder = entry.folder_path
+            item_key = entry.doc_key
+            item_title = entry.title
+
+        if not isinstance(raw_rel, str) or not raw_rel.strip():
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "invalid_path", "message": "Selected file relative_path is required."},
+            )
+        rel_norm = _normalize_candidate_rel(raw_rel)
+        if rel_norm in seen_rel:
+            continue
+        seen_rel.add(rel_norm)
+
+        override: Dict[str, Any] = {}
+        if item_role is not None and str(item_role).strip():
+            try:
+                override["doc_role"] = normalize_doc_role(item_role, strict=True)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "invalid_doc_role", "message": str(exc)},
+                )
+        if item_folder is not None and str(item_folder).strip():
+            try:
+                override["folder_path"] = normalize_virtual_folder_path(item_folder, strict=True)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "invalid_folder_path", "message": str(exc)},
+                )
+        if item_key is not None and str(item_key).strip():
+            validate_doc_key(str(item_key).strip())
+            override["doc_key"] = str(item_key).strip()
+        if item_title is not None and str(item_title).strip():
+            override["title"] = str(item_title).strip()
+
+        resolved_file = _resolve_selected_folder_file(
+            base_dir,
+            rel_norm,
+            workspace_root_path=root.path,
+        )
+        canon_key = resolved_file.relative_to(base_dir).as_posix()
+        if canon_key in seen_resolved:
+            continue
+        if len(file_tuples) >= max_import_files:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "import_limit_exceeded",
+                    "message": f"Batch import exceeds maximum allowed file count ({max_import_files}).",
+                },
+            )
+        remaining_budget = max_total_bytes - total_bytes
+        try:
+            data = await asyncio.to_thread(
+                _read_file_bytes_nofollow,
+                resolved_file,
+                max_bytes,
+                total_budget_remaining=remaining_budget,
+                total_budget_label=total_budget_label,
+            )
+        except (WorkspaceRootUnconfiguredError, WorkspacePathError) as exc:
+            raise _map_workspace_or_folder_error(exc)
+
+        seen_resolved.add(canon_key)
+        seen_rel.add(canon_key)
+        total_bytes += len(data)
+        file_tuples.append((resolved_file.name, data))
+        rel_paths.append(canon_key)
+        file_overrides.append(override or None)
+
+    if not file_tuples:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": "No valid files were selected for import."},
+        )
+
+    try:
+        prior_doc_keys = await asyncio.to_thread(
+            _load_existing_doc_keys,
+            base_proj,
+            eff_branch,
+            eff_source_id,
+        )
+        res = await upload_batch_documents(
+            files=file_tuples,
+            project_id=base_proj,
+            branch=eff_branch,
+            source_id=eff_source_id,
+            scope=eff_scope,
+            doc_role=default_role,
+            folder_path=target_folder,
+            initial_status=req.initial_status,
+            actor_username=actor["created_by_username"],
+            auth_method=actor["auth_method"],
+            relative_paths=rel_paths,
+            preserve_subfolders=(eff_folder_mode == "preserve"),
+            folder_mode=eff_folder_mode,
+            file_overrides=file_overrides,
+        )
+
+        uploaded_out: List[Dict[str, Any]] = []
+        imported_count = 0
+        updated_versions_count = 0
+        target_folders: set[str] = set()
+
+        for item in res.get("uploaded") or []:
+            row = dict(item)
+            dk = str(row.get("doc_key") or "")
+            ver = str(row.get("doc_version") or row.get("version") or "")
+            is_update = bool(dk and dk in prior_doc_keys)
+            row["version"] = ver
+            row["is_update"] = is_update
+            uploaded_out.append(row)
+            if is_update:
+                updated_versions_count += 1
+            else:
+                imported_count += 1
+            if row.get("folder_path") and row["folder_path"] != "/":
+                target_folders.add(str(row["folder_path"]))
+
+        skipped_out = list(res.get("skipped_unchanged") or [])
+        for item in skipped_out:
+            if item.get("folder_path") and item["folder_path"] != "/":
+                target_folders.add(str(item["folder_path"]))
+
+        folders_created: List[str] = []
+        for fp in sorted(target_folders):
+            created = await asyncio.to_thread(
+                ensure_virtual_folder_chain,
+                base_proj,
+                fp,
+                source_id=eff_source_id,
+                branch=eff_branch,
+                created_by=actor["created_by_username"],
+            )
+            folders_created.extend(created)
+        folders_created = sorted(set(folders_created))
+        errors_out = list(res.get("errors") or [])
+
+        return {
+            "status": res.get("status") or ("completed" if not errors_out else "partial"),
+            "project_id": base_proj,
+            "branch": eff_branch,
+            "source_id": eff_source_id,
+            "scope": eff_scope,
+            "root_id": root.root_id,
+            "folder_mode": eff_folder_mode,
+            "selected_count": len(file_tuples),
+            "imported": imported_count,
+            "updated_versions": updated_versions_count,
+            "error_count": len(errors_out),
+            "uploaded": uploaded_out,
+            "skipped_unchanged": skipped_out,
+            "errors": errors_out,
+            "folders_created": folders_created,
+        }
+    except (
+        FolderValidationError,
+        FolderNotFoundError,
+        FolderConflictError,
+        WorkspaceRootUnconfiguredError,
+        WorkspacePathError,
+    ) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except QuotaExceededError as qe:
+        raise HTTPException(status_code=413, detail=str(qe))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to import selected workspace documents.")
+
+
+@router.get("/folders")
+async def get_document_folders(
+    project_id: str = "default",
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    include_shared: bool = True,
+    request: Request = None,
+):
+    """Return merged virtual + document folder tree with ACL-aware counts (zero OS path leaks)."""
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+        list_project_folders,
+    )
+    from ...graphify_engine.doc_governance import (
+        GovernancePermissionError,
+        NotFoundError,
+        ValidationError,
+    )
+    from ...graphify_engine.doc_versioning import list_documents
+
+    eff_source_id = source_id.strip() if source_id and source_id.strip() else None
+    eff_root = _effective_root_branch()
+    base_proj, parsed_src, parsed_br = parse_tenant_spec(
+        project_id or "default",
+        default_branch=(branch.strip() if branch and branch.strip() else eff_root),
+        default_source=eff_source_id,
+    )
+    cap_source = eff_source_id or parsed_src
+    eff_branch = (
+        branch.strip()
+        if (branch and branch.strip() and (":" not in (project_id or "") or branch.strip() != "main"))
+        else (parsed_br or eff_root)
+    )
+    account = _require_capability(
+        request,
+        min_role="reader",
+        project_id=base_proj,
+        source_id=cap_source,
+    )
+    approved_only = _is_approved_only_account(account)
+
+    try:
+        raw_docs: List[Dict[str, Any]] = []
+        fetch_statuses = ("active",) if approved_only else ("active", "draft")
+        for st_name in fetch_statuses:
+            raw_docs.extend(
+                list_documents(
+                    project_id=project_id,
+                    branch=eff_branch,
+                    status=st_name,
+                    source_id=eff_source_id,
+                    include_shared=include_shared,
+                    approved_only=approved_only,
+                )
+            )
+        scoped_docs, _, _, _ = _apply_doc_scope_filter(
+            raw_docs,
+            base_proj=base_proj,
+            eff_scope_branch=eff_branch,
+            cap_source=cap_source,
+            account=account,
+            approved_only=approved_only,
+        )
+        folders = await asyncio.to_thread(
+            list_project_folders,
+            base_proj,
+            source_id=eff_source_id,
+            branch=eff_branch,
+            include_shared=include_shared,
+            accessible_docs=scoped_docs,
+        )
+        return {
+            "status": "ok",
+            "project_id": base_proj,
+            "branch": eff_branch,
+            "source_id": eff_source_id,
+            "folders": [_with_physical_link_alias(f) for f in folders],
+        }
+    except (FolderValidationError, FolderNotFoundError, FolderConflictError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except GovernancePermissionError as gpe:
+        raise HTTPException(status_code=403, detail=str(gpe))
+    except NotFoundError as nfe:
+        raise HTTPException(status_code=404, detail=str(nfe))
+    except ValidationError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to list document folders.")
+
+
+@router.post("/folders", status_code=201)
+async def create_document_folder(req: CreateFolderRequest, request: Request = None):
+    """Create a virtual Document Hub folder (and optional physical directory inside workspace root)."""
+    _check_read_only()
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+        create_project_folder,
+    )
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+    )
+
+    base_proj, eff_branch, eff_source_id, _ = _parse_source_route_spec(
+        req.project_id,
+        branch=req.branch,
+        source_id=req.source_id,
+    )
+    account = _require_capability(
+        request,
+        min_role="reader",
+        capability="docs:manage_folders",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    actor = _extract_actor(account)
+    eff_root_id = req.root_id if req.root_id is not None else req.workspace_root_id
+    eff_rel_path = req.rel_path if req.rel_path is not None else (req.workspace_rel_path or "")
+
+    try:
+        entry = await asyncio.to_thread(
+            create_project_folder,
+            base_proj,
+            req.folder_path,
+            source_id=eff_source_id,
+            branch=eff_branch,
+            doc_group=req.doc_group,
+            display_name=req.display_name,
+            label=req.label,
+            created_by=actor["created_by_username"],
+            create_physical=req.create_physical,
+            workspace_root_id=eff_root_id,
+            workspace_rel_path=eff_rel_path,
+        )
+        return {"status": "ok", **_with_physical_link_alias(entry)}
+    except (
+        FolderValidationError,
+        FolderNotFoundError,
+        FolderConflictError,
+        WorkspaceRootUnconfiguredError,
+        WorkspacePathError,
+    ) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to create document folder.")
+
+
+@router.post("/folders/scaffold")
+async def scaffold_document_folders(req: ScaffoldFoldersRequest, request: Request = None):
+    """Scaffold standard taxonomy virtual folders (+ optional safe physical directories on disk)."""
+    _check_read_only()
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+        scaffold_taxonomy_folders,
+    )
+    from ...graphify_engine.workspace_guard import (
+        WorkspacePathError,
+        WorkspaceRootUnconfiguredError,
+    )
+
+    base_proj, eff_branch, eff_source_id, _ = _parse_source_route_spec(
+        req.project_id,
+        branch=req.branch,
+        source_id=req.source_id,
+    )
+    account = _require_capability(
+        request,
+        min_role="reader",
+        capability="docs:manage_folders",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    actor = _extract_actor(account)
+    eff_groups = req.groups if req.groups is not None else req.group_ids
+    eff_root_id = req.root_id if req.root_id is not None else req.workspace_root_id
+    eff_rel_path = req.rel_path if req.rel_path is not None else (req.workspace_rel_path or "")
+
+    try:
+        res = await asyncio.to_thread(
+            scaffold_taxonomy_folders,
+            base_proj,
+            source_id=eff_source_id,
+            branch=eff_branch,
+            groups=eff_groups,
+            sub_modules=req.sub_modules,
+            created_by=actor["created_by_username"],
+            create_physical=req.create_physical,
+            workspace_root_id=eff_root_id,
+            workspace_rel_path=eff_rel_path,
+        )
+        return {
+            **res,
+            "folders": [_with_physical_link_alias(f) for f in (res.get("folders") or [])],
+        }
+    except (
+        FolderValidationError,
+        FolderNotFoundError,
+        FolderConflictError,
+        WorkspaceRootUnconfiguredError,
+        WorkspacePathError,
+    ) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to scaffold standard taxonomy folders.")
+
+
+@router.delete("/folders")
+async def remove_document_folder(
+    folder_path: str = Query(...),
+    project_id: str = Query(default="default"),
+    branch: str = Query(default="main"),
+    source_id: Optional[str] = Query(default=None),
+    recursive: bool = Query(default=False),
+    request: Request = None,
+):
+    """Delete an empty virtual DB folder record only (never touches server disk)."""
+    _check_read_only()
+    from ...graphify_engine.doc_folders import (
+        FolderConflictError,
+        FolderNotFoundError,
+        FolderValidationError,
+        delete_project_folder,
+    )
+
+    base_proj, eff_branch, eff_source_id, _ = _parse_source_route_spec(
+        project_id,
+        branch=branch,
+        source_id=source_id,
+    )
+    _require_capability(
+        request,
+        min_role="reader",
+        capability="docs:manage_folders",
+        project_id=base_proj,
+        source_id=eff_source_id,
+    )
+    try:
+        return await asyncio.to_thread(
+            delete_project_folder,
+            base_proj,
+            folder_path,
+            source_id=eff_source_id,
+            branch=eff_branch,
+            recursive=recursive,
+        )
+    except (FolderValidationError, FolderNotFoundError, FolderConflictError) as exc:
+        raise _map_workspace_or_folder_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _sanitized_500_response(exc, "Failed to delete virtual folder.")
+
+
+class FolderScanRequest(BaseModel):
+    folder_path: str
+    project_id: str = "default"
+    source_id: Optional[str] = None
+    recursive: bool = True
+    max_files: int = 500
+    include_unsupported: bool = True
+
+
+class FolderIngestRequest(BaseModel):
+    local_folder_path: str
+    selected_files: List[str]
+    project_id: str = "default"
+    branch: str = "main"
+    source_id: Optional[str] = None
+    scope: str = "source"
+    doc_role: str = "general"
+    folder_path: str = "/"
+    preserve_subfolders: bool = True
+    initial_status: Optional[str] = None
 
 
 def _scan_existing_folder(
@@ -1177,47 +3037,76 @@ def _scan_existing_folder(
     recursive: bool,
     max_files: int,
     include_unsupported: bool,
+    opaque_folder_token: Optional[str] = None,
+    workspace_root_id: Optional[str] = None,
+    workspace_rel_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Enumerate files under `root_dir` for selective checkbox RAG ingestion."""
-    max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
+    """Enumerate files under ``root_dir`` for selective checkbox RAG ingestion."""
+    from ...graphify_engine.doc_taxonomy import auto_classify_document
+    from ...graphify_engine.workspace_guard import (
+        _is_forbidden_system_path,
+        is_sensitive_filename,
+    )
+
+    max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
     max_bytes = int(max_mb * 1024 * 1024)
-    cap = max(1, min(2000, int(max_files or 500)))
+    cap = max(1, min(_MAX_SCAN_DOCS_CAP, int(max_files or 500)))
 
     items: List[Dict[str, Any]] = []
     ext_counts: Dict[str, int] = {}
+    group_counts: Dict[str, int] = {}
     total_scanned = 0
     supported_count = 0
+    skipped_sensitive = 0
+    skipped_symlinks = 0
     truncated = False
 
     def _walk(curr_dir: Path) -> None:
-        nonlocal total_scanned, supported_count, truncated
+        nonlocal total_scanned, supported_count, skipped_sensitive, skipped_symlinks, truncated
         if len(items) >= cap:
             truncated = True
             return
         try:
-            entries = sorted(curr_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            with os.scandir(curr_dir) as it:
+                entries = sorted(
+                    list(it),
+                    key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
+                )
         except OSError:
             return
         for entry in entries:
             if len(items) >= cap:
                 truncated = True
                 return
-            if entry.is_symlink():
+            try:
+                if entry.is_symlink():
+                    skipped_symlinks += 1
+                    continue
+            except OSError:
                 continue
             name = entry.name
-            if entry.is_dir():
+            epath = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
                 if not recursive:
                     continue
-                if name in _FOLDER_SKIP_DIRS or name.startswith("."):
+                if _is_blocked_dir_name(name):
                     continue
-                if entry.resolve().is_relative_to(root_dir):
-                    _walk(entry)
+                try:
+                    sub_resolved = epath.resolve(strict=True)
+                except OSError:
+                    continue
+                if sub_resolved.is_relative_to(root_dir) and not _is_forbidden_system_path(sub_resolved):
+                    _walk(sub_resolved)
                 continue
-            if not entry.is_file() or name.startswith("."):
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if name.startswith(".") or is_sensitive_filename(name):
+                skipped_sensitive += 1
                 continue
             try:
-                resolved_file = entry.resolve()
-                if not resolved_file.is_relative_to(root_dir):
+                resolved_file = epath.resolve(strict=True)
+                if not resolved_file.is_relative_to(root_dir) or _is_forbidden_system_path(resolved_file):
+                    skipped_symlinks += 1
                     continue
                 st = resolved_file.stat()
             except OSError:
@@ -1230,9 +3119,13 @@ def _scan_existing_folder(
             exceeds_limit = st.st_size > max_bytes
             is_empty = st.st_size == 0
 
+            cls = auto_classify_document(rel_posix, name)
+            grp_id = str(cls["suggested_doc_group"])
+
             if is_supported:
                 supported_count += 1
                 ext_counts[ext] = ext_counts.get(ext, 0) + 1
+                group_counts[grp_id] = group_counts.get(grp_id, 0) + 1
             elif not include_unsupported:
                 continue
 
@@ -1249,43 +3142,65 @@ def _scan_existing_folder(
                     "exceeds_limit": exceeds_limit,
                     "is_empty": is_empty,
                     "selected_default": bool(is_supported and not exceeds_limit and not is_empty),
+                    "doc_group": grp_id,
+                    "suggested_doc_group": grp_id,
+                    "suggested_doc_role": cls["suggested_doc_role"],
+                    "suggested_folder_path": cls["suggested_folder_path"],
+                    "confidence": cls["confidence"],
+                    "matched_rule": cls["matched_rule"],
                 }
             )
 
     _walk(root_dir)
     items.sort(key=lambda it: (not it["supported"], it["relative_path"].lower()))
-    return {
-        "folder_path": str(root_dir),
+    out: Dict[str, Any] = {
+        "folder_path": opaque_folder_token if opaque_folder_token is not None else ".",
         "total_scanned": total_scanned,
         "supported_count": supported_count,
+        "skipped_sensitive": skipped_sensitive,
+        "skipped_symlinks": skipped_symlinks,
         "truncated": truncated,
         "allowed_extensions": sorted(ALLOWED_UPLOAD_EXTENSIONS),
         "max_upload_mb": max_mb,
         "extension_counts": dict(sorted(ext_counts.items())),
+        "group_counts": dict(sorted(group_counts.items())),
         "files": items,
     }
+    if workspace_root_id is not None:
+        out["root_id"] = workspace_root_id
+    if workspace_rel_path is not None:
+        out["rel_path"] = workspace_rel_path
+    return out
 
 
 @router.post("/folder-scan")
 async def scan_local_folder(req: FolderScanRequest, request: Request = None):
-    """Scan an existing directory so users can tick-select files before RAG parsing & ingestion."""
+    """Hardened legacy folder scan enforcing ``docs:import_server`` and fail-closed workspace allowlist."""
     base_proj, _, eff_source_id, _ = _parse_source_route_spec(
         req.project_id,
         source_id=req.source_id,
     )
     _require_capability(
         request,
-        min_role="collaborator",
-        capability="doc:write",
+        min_role="reader",
+        capability="docs:import_server",
         project_id=base_proj,
         source_id=eff_source_id,
     )
-    root_dir = _resolve_safe_existing_folder(req.folder_path)
-    scan_res = _scan_existing_folder(
+    ws_root, root_dir = await asyncio.to_thread(
+        _resolve_safe_existing_folder_with_root,
+        req.folder_path,
+    )
+    opaque_token, rel_clean = _format_legacy_opaque_folder(ws_root, root_dir)
+    scan_res = await asyncio.to_thread(
+        _scan_existing_folder,
         root_dir,
         recursive=req.recursive,
         max_files=req.max_files,
         include_unsupported=req.include_unsupported,
+        opaque_folder_token=opaque_token,
+        workspace_root_id=ws_root.root_id,
+        workspace_rel_path=rel_clean,
     )
     return {
         "status": "ok",
@@ -1297,7 +3212,7 @@ async def scan_local_folder(req: FolderScanRequest, request: Request = None):
 
 @router.post("/ingest-folder")
 async def ingest_selected_folder_files(req: FolderIngestRequest, request: Request = None):
-    """Ingest user-ticked files from an existing local/workspace directory into Document Hub & Silent RAG."""
+    """Hardened legacy selective folder ingest enforcing ``docs:import_server`` and workspace allowlist."""
     _check_read_only()
     if not req.selected_files:
         raise HTTPException(status_code=400, detail="selected_files must include at least one file.")
@@ -1310,38 +3225,81 @@ async def ingest_selected_folder_files(req: FolderIngestRequest, request: Reques
     )
     eff_doc_role = (req.doc_role or "general").strip() or "general"
 
-    account = _require_capability(
+    account = _require_all_capabilities(
         request,
+        ("docs:import_server", "doc:write"),
         min_role="collaborator",
-        capability="doc:write",
         project_id=base_proj,
         source_id=eff_source_id,
     )
     actor = _extract_actor(account)
 
-    root_dir = _resolve_safe_existing_folder(req.local_folder_path)
-    max_mb = float(os.getenv("PB_MAX_UPLOAD_MB", "50"))
-    max_bytes = int(max_mb * 1024 * 1024)
+    ws_root, root_dir = await asyncio.to_thread(
+        _resolve_safe_existing_folder_with_root,
+        req.local_folder_path,
+    )
+    opaque_token, rel_clean = _format_legacy_opaque_folder(ws_root, root_dir)
+    max_bytes, max_import_files, max_total_bytes, max_total_mb = _parse_import_limits()
+    total_budget_label = f"{max_total_mb:g} MB"
+    if len(req.selected_files) > max(1000, max_import_files * 5):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "import_limit_exceeded",
+                "message": f"Batch import request exceeds maximum allowed entries ({max_import_files}).",
+            },
+        )
 
     file_tuples: List[Tuple[str, bytes]] = []
     rel_paths: List[str] = []
     seen_rel: set[str] = set()
+    seen_resolved: set[str] = set()
+    total_bytes = 0
 
     for raw_rel in req.selected_files:
-        rel_norm = str(raw_rel or "").replace("\\", "/").strip().lstrip("/")
+        rel_norm = _normalize_candidate_rel(str(raw_rel or ""))
         if not rel_norm or rel_norm in seen_rel:
             continue
         seen_rel.add(rel_norm)
-        resolved_file = _resolve_selected_folder_file(root_dir, rel_norm)
-        size_bytes = resolved_file.stat().st_size
-        if size_bytes > max_bytes:
+        resolved_file = _resolve_selected_folder_file(
+            root_dir,
+            rel_norm,
+            workspace_root_path=ws_root.path,
+        )
+        canon_key = resolved_file.relative_to(root_dir).as_posix()
+        if canon_key in seen_resolved:
+            continue
+        if len(file_tuples) >= max_import_files:
             raise HTTPException(
-                status_code=413,
-                detail=f"Payload Too Large: '{rel_norm}' exceeds {max_mb}MB limit",
+                status_code=400,
+                detail={
+                    "error": "import_limit_exceeded",
+                    "message": f"Batch import exceeds maximum allowed file count ({max_import_files}).",
+                },
             )
-        data = resolved_file.read_bytes()
+        remaining_budget = max_total_bytes - total_bytes
+        try:
+            data = await asyncio.to_thread(
+                _read_file_bytes_nofollow,
+                resolved_file,
+                max_bytes,
+                total_budget_remaining=remaining_budget,
+                total_budget_label=total_budget_label,
+            )
+        except Exception as exc:
+            from ...graphify_engine.workspace_guard import (
+                WorkspacePathError,
+                WorkspaceRootUnconfiguredError,
+            )
+
+            if isinstance(exc, (WorkspaceRootUnconfiguredError, WorkspacePathError)):
+                raise _map_workspace_or_folder_error(exc)
+            raise
+        seen_resolved.add(canon_key)
+        seen_rel.add(canon_key)
+        total_bytes += len(data)
         file_tuples.append((resolved_file.name, data))
-        rel_paths.append(rel_norm)
+        rel_paths.append(canon_key)
 
     if not file_tuples:
         raise HTTPException(status_code=400, detail="No valid files were selected for ingestion.")
@@ -1372,7 +3330,9 @@ async def ingest_selected_folder_files(req: FolderIngestRequest, request: Reques
             "branch": eff_branch,
             "source_id": eff_source_id,
             "scope": eff_scope,
-            "local_folder_path": str(root_dir),
+            "root_id": ws_root.root_id,
+            "rel_path": rel_clean,
+            "local_folder_path": opaque_token,
             "selected_count": len(file_tuples),
             **res,
         }
@@ -1402,8 +3362,12 @@ async def get_documents(
     source_id: Optional[str] = None,
     include_shared: bool = True,
     doc_role: Optional[str] = None,
+    doc_roles: Optional[str] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[str] = None,
     tag: Optional[str] = None,
     folder_path: Optional[str] = None,
+    folder_prefix: Optional[str] = None,
     language: Optional[str] = None,
     q: Optional[str] = None,
     working_set_id: Optional[str] = None,
@@ -1415,7 +3379,6 @@ async def get_documents(
         NotFoundError,
         ValidationError,
     )
-    from ...graphify_engine.doc_scope_engine import resolve_effective_doc_scope
     from ...graphify_engine.doc_versioning import list_documents
 
     eff_source_id = source_id.strip() if source_id and source_id.strip() else None
@@ -1432,15 +3395,13 @@ async def get_documents(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
-    eff_status = "active" if is_client else status
-    eff_approval = None if is_client else approval_status
+    approved_only = _is_approved_only_account(account)
+    eff_status = "active" if approved_only else status
+    eff_approval = None if approved_only else approval_status
     eff_ws_id = working_set_id.strip() if working_set_id and working_set_id.strip() else None
-    parsed_doc_keys: Optional[List[str]] = (
-        [k.strip() for k in doc_keys.split(",") if k.strip()]
-        if doc_keys is not None and doc_keys.strip()
-        else None
-    )
+    parsed_doc_keys = _parse_csv_param(doc_keys)
+    parsed_doc_roles = _parse_csv_param(doc_roles)
+    parsed_doc_groups = _parse_csv_param(doc_groups)
     eff_scope_branch = (
         branch.strip()
         if branch and branch.strip()
@@ -1456,64 +3417,26 @@ async def get_documents(
             include_shared=include_shared,
             approval_status=eff_approval,
             doc_role=doc_role,
+            doc_roles=parsed_doc_roles,
+            doc_group=doc_group,
+            doc_groups=parsed_doc_groups,
             tag=tag,
             folder_path=folder_path,
+            folder_prefix=folder_prefix,
             language=language,
             q_filter=q,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
-        should_scope = (
-            account is not None
-            or eff_ws_id is not None
-            or bool(parsed_doc_keys)
-            or _has_active_doc_acl(base_proj)
+        docs, active_scope, total_project_docs, authorized_docs_count = _apply_doc_scope_filter(
+            docs,
+            base_proj=base_proj,
+            eff_scope_branch=eff_scope_branch,
+            cap_source=cap_source,
+            account=account,
+            approved_only=approved_only,
+            eff_ws_id=eff_ws_id,
+            parsed_doc_keys=parsed_doc_keys,
         )
-        active_scope: Optional[Dict[str, Any]] = None
-        if should_scope:
-            principal = _extract_scope_principal(account)
-            active_scope = resolve_effective_doc_scope(
-                base_proj,
-                username=principal["username"],
-                role=principal["role"],
-                persona=principal["persona"],
-                branch=eff_scope_branch,
-                source_id=cap_source,
-                working_set_id=eff_ws_id,
-                doc_keys=parsed_doc_keys,
-                use_active_working_set=False,
-                approved_only=is_client,
-            )
-            allowed_keys = active_scope.get("allowed_doc_keys")
-            denied_set = {
-                str(k).strip()
-                for k in (active_scope.get("denied_doc_keys") or [])
-                if str(k).strip()
-            }
-            allowed_set = (
-                {str(k).strip() for k in allowed_keys if str(k).strip()}
-                if allowed_keys is not None
-                else None
-            )
-            if allowed_set is not None or denied_set:
-                docs = [
-                    d
-                    for d in docs
-                    if str(d.get("doc_key") or "").strip() not in denied_set
-                    and (
-                        allowed_set is None
-                        or str(d.get("doc_key") or "").strip() in allowed_set
-                    )
-                ]
-            total_project_docs = int(active_scope.get("total_project_docs") or 0)
-            authorized_docs_count = int(active_scope.get("authorized_docs_count") or 0)
-        else:
-            distinct_keys = {
-                str(d.get("doc_key") or "").strip()
-                for d in docs
-                if str(d.get("doc_key") or "").strip()
-            }
-            total_project_docs = len(distinct_keys)
-            authorized_docs_count = len(distinct_keys)
 
         return {
             "project_id": project_id,
@@ -1550,6 +3473,12 @@ async def get_document_search_history(
     include_superseded: bool = True,
     limit: int = Query(30, ge=1, le=500),
     working_set_id: Optional[str] = None,
+    doc_role: Optional[str] = None,
+    doc_roles: Optional[str] = None,
+    doc_group: Optional[str] = None,
+    doc_groups: Optional[str] = None,
+    folder_path: Optional[str] = None,
+    folder_prefix: Optional[str] = None,
     request: Request = None,
 ):
     from ...graphify_engine.doc_governance import (
@@ -1614,7 +3543,7 @@ async def get_document_search_history(
                 working_set_id=eff_ws_id,
                 doc_keys=None,
                 use_active_working_set=False,
-                approved_only=False,
+                approved_only=_is_approved_only_account(account),
             )
             allowed_keys = active_scope.get("allowed_doc_keys")
             denied_set = {
@@ -1635,6 +3564,12 @@ async def get_document_search_history(
             branch=branch,
             include_superseded=include_superseded,
             limit=fetch_limit,
+            doc_role=doc_role,
+            doc_roles=_parse_csv_param(doc_roles),
+            doc_group=doc_group,
+            doc_groups=_parse_csv_param(doc_groups),
+            folder_path=folder_path,
+            folder_prefix=folder_prefix,
         )
         if allowed_set is not None or denied_set:
             hits = [
@@ -1690,7 +3625,7 @@ async def get_document_versions(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = (
         branch.strip()
         if branch and branch.strip()
@@ -1702,7 +3637,7 @@ async def get_document_versions(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
 
     try:
@@ -1713,8 +3648,8 @@ async def get_document_versions(
             doc_key=doc_key,
             branch=branch,
             source_id=eff_source_id,
-            include_archived=False if is_client else include_archived,
-            approved_only=is_client,
+            include_archived=False if approved_only else include_archived,
+            approved_only=approved_only,
         )
         return {
             "project_id": project_id,
@@ -1756,7 +3691,12 @@ async def get_document_version_content(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    _deny_auditor_raw_doc_access(
+        account,
+        required_capability="doc:read",
+        action="read raw source document content",
+    )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     _enforce_doc_access(
         base_proj,
@@ -1764,7 +3704,7 @@ async def get_document_version_content(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
 
     try:
@@ -1779,7 +3719,7 @@ async def get_document_version_content(
             unit_offset=unit_offset,
             unit_limit=unit_limit,
             format=format,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
@@ -1814,6 +3754,9 @@ async def download_document_version(
         default_source=eff_source_id,
     )
     cap_source = eff_source_id or parsed_src
+    # Enforce `export:download` for ALL authenticated callers (trainee, auditor,
+    # or any user whose admin revoked download rights) -> HTTP 403 while view-only
+    # `/content` stays accessible on approved active docs.
     account = _require_capability(
         request,
         min_role="reader",
@@ -1821,7 +3764,12 @@ async def download_document_version(
         project_id=base_proj,
         source_id=cap_source,
     )
-    is_client = _is_client_account(account)
+    _deny_auditor_raw_doc_access(
+        account,
+        required_capability="export:download",
+        action="download source documents",
+    )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     _enforce_doc_access(
         base_proj,
@@ -1829,7 +3777,7 @@ async def download_document_version(
         account=account,
         branch=eff_scope_branch,
         source_id=cap_source,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
     actor_username = str((account or {}).get("username") or "system")
 
@@ -1846,7 +3794,7 @@ async def download_document_version(
             include_cover=include_cover,
             baseline_tag=baseline_tag,
             actor_username=actor_username,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
         headers = dict(dl.get("headers") or {})
         headers.setdefault("Content-Disposition", f'attachment; filename="{dl["filename"]}"')
@@ -1906,7 +3854,13 @@ async def get_document_diff(
         project_id=base_proj,
         source_id=eff_source_id or eff_from_src or eff_to_src or parsed_src,
     )
-    is_client = _is_client_account(account)
+    if include_content or include_line_diff:
+        _deny_auditor_raw_doc_access(
+            account,
+            required_capability="doc:read",
+            action="read raw source document diff content",
+        )
+    approved_only = _is_approved_only_account(account)
     eff_scope_branch = branch if (":" not in (project_id or "") or branch != "main") else parsed_br
     check_from_br = (from_branch or eff_scope_branch).strip() or eff_scope_branch
     check_to_br = (to_branch or eff_scope_branch).strip() or eff_scope_branch
@@ -1918,7 +3872,7 @@ async def get_document_diff(
         account=account,
         branch=check_from_br,
         source_id=check_from_src,
-        approved_only=is_client,
+        approved_only=approved_only,
     )
     if (check_to_br, check_to_src) != (check_from_br, check_from_src):
         _enforce_doc_access(
@@ -1927,7 +3881,7 @@ async def get_document_diff(
             account=account,
             branch=check_to_br,
             source_id=check_to_src,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
 
     try:
@@ -1949,7 +3903,7 @@ async def get_document_diff(
             ai_summary=ai_summary,
             unit_offset=unit_offset,
             unit_limit=unit_limit,
-            approved_only=is_client,
+            approved_only=approved_only,
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
@@ -2292,8 +4246,10 @@ async def list_sources():
 
 
 @router.post("/{source}/ingest")
-async def ingest_source(source: str, req: ingest_req):
+async def ingest_source(source: str, req: ingest_req, request: Request = None):
     _check_read_only()
+    if source in _EXTERNAL_CONNECTORS:
+        _check_odc_external_connector_blocked(source, request)
     from ...connectors import (
         github_connector,
         google_drive_connector,
@@ -2334,6 +4290,7 @@ async def ingest_source(source: str, req: ingest_req):
 @router.post("/webhook/github")
 async def github_webhook(request: Request):
     _check_read_only()
+    _check_odc_external_connector_blocked("webhook.github", request)
     from ...ops.ingest import ingest_document
 
     event_type = request.headers.get("x-github-event", "unknown")
@@ -2381,6 +4338,7 @@ async def github_webhook(request: Request):
 @router.post("/webhook/notion")
 async def notion_webhook(request: Request):
     _check_read_only()
+    _check_odc_external_connector_blocked("webhook.notion", request)
     from ...ops.ingest import ingest_document
 
     payload = await request.json()

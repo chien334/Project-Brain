@@ -41,6 +41,8 @@ logger = logging.getLogger("tenant_manager")
 logger.setLevel(logging.INFO)
 
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_PROJECT_DB_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]{0,19}_$")
+_DEFAULT_PROJECT_DB_PREFIX = "pb_proj_"
 _MAX_MEMORY_HINTS = 50000
 _NON_SUBSOURCE_IDS = frozenset({"", "__default__", "__shared__"})
 
@@ -85,6 +87,11 @@ _RCA_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
 
 _GOVERNANCE_POLICY_V2_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("enforce_doc_acl", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_M8V2_RULE_APP_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("episode_id", "TEXT"),
+    ("score", "REAL"),
 )
 
 _current_tenant: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
@@ -146,15 +153,32 @@ def resolve_effective_master_url() -> str:
 def sanitize_project_db_name(project_id: str) -> str:
     """Compute deterministic PostgreSQL-safe database identifier <= 60 bytes.
 
-    Format: `pb_proj_{clean_proj[:36]}_{hash8}`.
+    Reads ``PB_PROJECT_DB_PREFIX`` (default ``pb_proj_``), validated against
+    ``^[a-z][a-z0-9_]{0,19}_$`` with fallback to ``pb_proj_``.
+
+    Format: ``{prefix}{clean_proj[:min(36, max_slug)]}_{hash8}``.
     """
+    raw_prefix = os.getenv("PB_PROJECT_DB_PREFIX")
+    if raw_prefix is None:
+        raw_prefix = getattr(env, "project_db_prefix", _DEFAULT_PROJECT_DB_PREFIX)
+    prefix = str(raw_prefix or "").strip()
+    if not _PROJECT_DB_PREFIX_RE.fullmatch(prefix):
+        if prefix:
+            logger.warning(
+                "Invalid PB_PROJECT_DB_PREFIX %r; falling back to %r",
+                prefix[:64],
+                _DEFAULT_PROJECT_DB_PREFIX,
+            )
+        prefix = _DEFAULT_PROJECT_DB_PREFIX
+
     raw = (project_id or "default").strip() or "default"
     clean_proj = re.sub(r"[^a-z0-9_]", "_", raw.lower()).strip("_")
     if not clean_proj:
         clean_proj = "proj"
-    clean_proj = clean_proj[:36].rstrip("_") or "proj"
     hash8 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-    db_name = f"pb_proj_{clean_proj}_{hash8}"
+    max_slug = max(1, 60 - len(prefix) - 1 - len(hash8))
+    clean_proj = clean_proj[: min(36, max_slug)].rstrip("_") or "proj"
+    db_name = f"{prefix}{clean_proj}_{hash8}"
     if len(db_name.encode("utf-8")) > 60:
         db_name = db_name[:60]
     if not _IDENT_RE.match(db_name):
@@ -408,7 +432,7 @@ def _adapt_ddl_for_postgres(stmt: str) -> str:
     out = re.sub(r"\bBLOB\b", "BYTEA", out, flags=re.IGNORECASE)
     out = re.sub(r"\bREAL\b", "DOUBLE PRECISION", out, flags=re.IGNORECASE)
     out = re.sub(
-        r"(\b(?:ts|last_updated|valid_from|valid_to|[a-z0-9_]+_at)\s+)INTEGER\b",
+        r"(\b(?:ts|last_updated|valid_from|valid_to|occurred_start|occurred_end|[a-z0-9_]+_at|[a-z0-9_]+_ms)\s+)INTEGER\b",
         r"\1BIGINT",
         out,
         flags=re.IGNORECASE,
@@ -587,6 +611,25 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_doc_units_lookup ON document_units(project_id, doc_key, unit_sha256)",
     "CREATE INDEX IF NOT EXISTS idx_doc_units_version ON document_units(project_id, source_id, branch, doc_key, version, unit_index)",
+    """
+    CREATE TABLE IF NOT EXISTS project_doc_folders (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        folder_path TEXT NOT NULL,
+        label TEXT,
+        doc_group TEXT,
+        is_standard INTEGER NOT NULL DEFAULT 0,
+        physical_root_id TEXT,
+        physical_rel_path TEXT,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, source_id, branch, folder_path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_proj_doc_folders_lookup ON project_doc_folders(project_id, source_id, branch, folder_path)",
     """
     CREATE TABLE IF NOT EXISTS project_nodes (
         project_id TEXT NOT NULL,
@@ -1074,10 +1117,13 @@ _V2_PROJECT_ROOT_STATEMENTS: Tuple[str, ...] = (
         query_hash TEXT NOT NULL,
         actor_username TEXT,
         outcome TEXT NOT NULL DEFAULT 'applied',
-        created_at BIGINT NOT NULL
+        created_at BIGINT NOT NULL,
+        episode_id TEXT,
+        score REAL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rule_apps_rule ON learned_rule_applications(project_id, rule_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_rule_apps_episode ON learned_rule_applications(project_id, episode_id)",
     """
     CREATE TABLE IF NOT EXISTS learned_rule_votes (
         id TEXT PRIMARY KEY,
@@ -1145,6 +1191,112 @@ _V2_PROJECT_ROOT_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_ws_items_set ON document_working_set_items(project_id, working_set_id)",
+    """
+    CREATE TABLE IF NOT EXISTS ai_episodes (
+        episode_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        query_hash TEXT NOT NULL,
+        retrieved_memory_ids TEXT NOT NULL DEFAULT '[]',
+        applied_rule_ids TEXT NOT NULL DEFAULT '[]',
+        provider_used TEXT NOT NULL DEFAULT 'local_rag',
+        model_used TEXT NOT NULL DEFAULT '',
+        fallback_reason TEXT,
+        outcome TEXT NOT NULL DEFAULT 'ok',
+        source_surface TEXT NOT NULL DEFAULT 'rag',
+        actor_username TEXT,
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        created_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ai_episodes_proj_ts ON ai_episodes(project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_episodes_query_hash ON ai_episodes(project_id, query_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_episodes_outcome ON ai_episodes(project_id, outcome, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS mistake_episodes (
+        mistake_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        episode_id TEXT,
+        signal_source TEXT NOT NULL,
+        claim_type TEXT NOT NULL DEFAULT 'agent_claim',
+        source_surface TEXT NOT NULL DEFAULT 'mcp_tool',
+        doc_key TEXT,
+        subject TEXT NOT NULL,
+        facet TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        method_and_evidence TEXT DEFAULT '',
+        rejected_alternative TEXT DEFAULT '',
+        source_memory_ids TEXT NOT NULL DEFAULT '[]',
+        severity TEXT NOT NULL DEFAULT 'medium',
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        status TEXT NOT NULL DEFAULT 'open',
+        actor_username TEXT,
+        dedup_hash TEXT,
+        occurred_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mistake_ep_proj_status ON mistake_episodes(project_id, status, occurred_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mistake_ep_subject_facet ON mistake_episodes(project_id, subject, facet)",
+    "CREATE INDEX IF NOT EXISTS idx_mistake_ep_dedup ON mistake_episodes(project_id, dedup_hash)",
+    """
+    CREATE TABLE IF NOT EXISTS mistake_observations (
+        observation_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__shared__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        subject TEXT NOT NULL,
+        facet TEXT NOT NULL,
+        statement TEXT NOT NULL,
+        proof_count INTEGER NOT NULL DEFAULT 1,
+        source_episode_ids TEXT NOT NULL DEFAULT '[]',
+        source_memory_ids TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'active',
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        severity TEXT NOT NULL DEFAULT 'medium',
+        proposed_rule_id TEXT,
+        simhash TEXT,
+        occurred_start BIGINT NOT NULL,
+        occurred_end BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mistake_obs_proj_status ON mistake_observations(project_id, status, updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mistake_obs_subj_facet ON mistake_observations(project_id, subject, facet, status)",
+    """
+    CREATE TABLE IF NOT EXISTS mistake_observation_history (
+        history_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        previous_statement TEXT,
+        new_statement TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        trigger_mistake_id TEXT NOT NULL,
+        recorded_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mistake_obs_hist_obs ON mistake_observation_history(project_id, observation_id, recorded_at)",
+    """
+    CREATE TABLE IF NOT EXISTS project_living_pages (
+        page_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_id TEXT NOT NULL DEFAULT '__shared__',
+        branch TEXT NOT NULL DEFAULT 'main',
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content_md TEXT NOT NULL DEFAULT '',
+        blocks_json TEXT NOT NULL DEFAULT '[]',
+        based_on_observation_ids TEXT NOT NULL DEFAULT '[]',
+        version INTEGER NOT NULL DEFAULT 1,
+        visibility TEXT NOT NULL DEFAULT 'internal',
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, source_id, branch, slug)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_living_pages_proj_slug ON project_living_pages(project_id, slug, updated_at)",
 )
 
 _ROOT_ONLY_STATEMENTS: Tuple[str, ...] = (
@@ -1355,6 +1507,7 @@ class ProjectDatabaseManager:
         self._pg_conns: Dict[Tuple[str, str], Any] = {}
         self._provisioned_projects: Dict[str, Dict[str, Any]] = {}
         self._provisioned_branches: Set[Tuple[str, str]] = set()
+        self._project_root_branches: Dict[str, str] = {}
         self._source_root_branches: Dict[Tuple[str, str], str] = {}
         self._memory_id_hints: OrderedDict[str, Tuple[str, str]] = OrderedDict()
         self._memory_source_hints: OrderedDict[str, str] = OrderedDict()
@@ -1386,6 +1539,7 @@ class ProjectDatabaseManager:
         self._pg_conns.clear()
         self._provisioned_projects.clear()
         self._provisioned_branches.clear()
+        self._project_root_branches.clear()
         self._source_root_branches.clear()
         self._memory_id_hints.clear()
         self._memory_source_hints.clear()
@@ -1903,6 +2057,39 @@ class ProjectDatabaseManager:
                 table_stmts.append(stmt)
         return table_stmts, index_stmts
 
+    def _ensure_m8v2_columns_sqlite(self, conn: sqlite3.Connection) -> None:
+        try:
+            lra_cols = self._sqlite_table_columns(conn, "learned_rule_applications")
+            if lra_cols:
+                for col_name, col_def in _M8V2_RULE_APP_COLUMNS:
+                    if col_name not in lra_cols:
+                        conn.execute(
+                            f"ALTER TABLE learned_rule_applications ADD COLUMN {col_name} {col_def}"
+                        )
+                        lra_cols.add(col_name)
+        except Exception as exc:
+            logger.debug(
+                "SQLite M8 v2 column upgrader skipped for learned_rule_applications: %s",
+                exc,
+            )
+
+    def _ensure_m8v2_columns_pg(self, cur: Any) -> None:
+        for col_name, col_def in _M8V2_RULE_APP_COLUMNS:
+            cur.execute(
+                _adapt_ddl_for_postgres(
+                    f"ALTER TABLE IF EXISTS learned_rule_applications "
+                    f"ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+                )
+            )
+
+    def _ensure_m8v2_columns_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently add M8 v2 columns (`episode_id`, `score`) to `learned_rule_applications`."""
+        if is_pg:
+            with conn.cursor() as cur:
+                self._ensure_m8v2_columns_pg(cur)
+        else:
+            self._ensure_m8v2_columns_sqlite(conn)
+
     def _ensure_v2_project_root_tables_sqlite(self, conn: sqlite3.Connection) -> None:
         table_stmts, index_stmts = self._split_ddl_tables_and_indexes(
             _V2_PROJECT_ROOT_STATEMENTS
@@ -1919,6 +2106,7 @@ class ProjectDatabaseManager:
                         )
         except Exception as exc:
             logger.debug("SQLite root v2 RCA column upgrader skipped: %s", exc)
+        self._ensure_m8v2_columns_sqlite(conn)
         for stmt in index_stmts:
             conn.execute(stmt)
 
@@ -1932,6 +2120,7 @@ class ProjectDatabaseManager:
             cur.execute(
                 f"ALTER TABLE IF EXISTS v3_rca_incidents ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
             )
+        self._ensure_m8v2_columns_pg(cur)
         for stmt in index_stmts:
             cur.execute(_adapt_ddl_for_postgres(stmt))
 
@@ -2311,6 +2500,7 @@ class ProjectDatabaseManager:
                 "status": "active",
             }
             self._provisioned_projects[proj] = info
+            self._project_root_branches[proj] = eff_root
             self._provisioned_branches.add((proj, "pb_root"))
 
             if extra_branch:
@@ -2470,6 +2660,38 @@ class ProjectDatabaseManager:
             if root_conn is not None:
                 root_conn.execute(sql, (proj, branch_name, base_branch, now_ms))
 
+    def get_project_root_branch(self, project_id: str) -> str:
+        """Return cached or persisted `root_branch` for `project_id`, falling back to global default."""
+        with self._lock:
+            eff_root = _effective_root_branch()
+            proj = parse_tenant_from_user_id(project_id, default_branch=eff_root)[0]
+            try:
+                self._get_master_context()
+            except Exception:
+                pass
+            if proj in self._provisioned_projects:
+                rb = str(self._provisioned_projects[proj].get("root_branch") or "").strip()
+                if rb:
+                    self._project_root_branches[proj] = rb
+                    return rb
+            cached = self._project_root_branches.get(proj)
+            if cached:
+                return cached
+            try:
+                if self._master_table_exists("master_projects"):
+                    row = self._master_fetchone(
+                        "SELECT root_branch FROM master_projects WHERE project_id = ? LIMIT 1",
+                        (proj,),
+                    )
+                    if row and row.get("root_branch"):
+                        rb = str(row["root_branch"]).strip()
+                        if rb:
+                            self._project_root_branches[proj] = rb
+                            return rb
+            except Exception:
+                pass
+            return eff_root
+
     def _get_source_root_branch(
         self, proj: str, source_id: str, fallback_root: str
     ) -> str:
@@ -2501,12 +2723,13 @@ class ProjectDatabaseManager:
             eff_root = _effective_root_branch()
             proj = parse_tenant_from_user_id(project_id, default_branch=eff_root)[0]
             eff_source = _resolve_effective_subsource(project_id, source_id)
-            br = (branch_name or eff_root).strip() or eff_root
 
             if proj in self._provisioned_projects:
                 proj_root = self._provisioned_projects[proj]["root_branch"]
             else:
-                proj_root = eff_root
+                proj_root = self.get_project_root_branch(proj)
+
+            br = (branch_name or proj_root).strip() or proj_root
 
             db_name = sanitize_project_db_name(proj)
 
@@ -2594,12 +2817,12 @@ class ProjectDatabaseManager:
             eff_root = _effective_root_branch()
             proj = parse_tenant_from_user_id(project_id, default_branch=eff_root)[0]
             eff_source = _resolve_effective_subsource(project_id, source_id)
-            br = (branch_name or eff_root).strip() or eff_root
             proj_root = (
                 self._provisioned_projects[proj]["root_branch"]
                 if proj in self._provisioned_projects
-                else eff_root
+                else self.get_project_root_branch(proj)
             )
+            br = (branch_name or proj_root).strip() or proj_root
             if eff_source is not None:
                 src_root = self._get_source_root_branch(proj, eff_source, proj_root)
                 schema_name = sanitize_source_schema_name(eff_source, br, src_root)
@@ -2956,6 +3179,7 @@ class ProjectDatabaseManager:
                             pass
 
             self._provisioned_projects.pop(proj, None)
+            self._project_root_branches.pop(proj, None)
             for key in [k for k in self._provisioned_branches if k[0] == proj]:
                 self._provisioned_branches.discard(key)
             for key in [k for k in self._source_root_branches if k[0] == proj]:
@@ -4798,6 +5022,11 @@ class ProjectDatabaseManager:
 
 
 tenant_manager = ProjectDatabaseManager()
+
+
+def get_project_root_branch(project_id: str) -> str:
+    """Module-level wrapper delegating to `tenant_manager.get_project_root_branch`."""
+    return tenant_manager.get_project_root_branch(project_id)
 
 
 def _ensure_doc_v2_columns_on_conn(conn: Any, is_pg: bool) -> None:

@@ -157,10 +157,46 @@ function openNewProjectDialogSafe() {
     if (addBtn) addBtn.click();
 }
 
+async function fallbackCopyText(text, containerEl = null) {
+    const str = String(text ?? '');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+    const host = (containerEl && containerEl.isConnected ? containerEl : null)
+        || document.querySelector('dialog[open]')
+        || document.body;
+    if (!host) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;';
+    host.appendChild(ta);
+    const prevFocus = document.activeElement;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        return document.execCommand('copy');
+    } catch (_) {
+        return false;
+    } finally {
+        ta.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+    }
+}
+
 async function copyTextWithFeedback(text, btnEl) {
     if (!text) return;
-    try {
-        await navigator.clipboard.writeText(text);
+    const containerEl = btnEl?.closest?.('dialog') || null;
+    const ok = typeof window.PBWorkbench?.copyText === 'function'
+        ? await window.PBWorkbench.copyText(text, containerEl)
+        : await fallbackCopyText(text, containerEl);
+    if (ok) {
         if (btnEl) {
             const labelSpan = btnEl.querySelector('span');
             const prevText = labelSpan ? labelSpan.textContent : '';
@@ -170,8 +206,8 @@ async function copyTextWithFeedback(text, btnEl) {
             }, 1500);
         }
         PBWorkbench.showToast('Đã sao chép lệnh CLI vào clipboard.', 'success', 2200);
-    } catch (err) {
-        PBWorkbench.showToast(`Không thể sao chép tự động: ${err?.message || 'Clipboard bị chặn'}`, 'warning');
+    } else {
+        PBWorkbench.showToast('Không thể sao chép tự động: Clipboard bị chặn', 'warning');
     }
 }
 
@@ -345,13 +381,13 @@ function renderTabAiAndRag() {
             <section class="pb-help-card">
                 <h3><i class="fa-solid fa-server" aria-hidden="true"></i> Cách bật / tắt &amp; kiểm tra Local AI (Ollama)</h3>
                 <ul>
-                    <li>Mở trang <strong>AI &amp; LLM Settings</strong> (<code>/app/settings/ai</code>) để cấu hình <strong>Ollama Server URL</strong> (mặc định <code>http://localhost:11434</code>), Chat Model (vd. <code>qwen2.5:7b</code>, <code>llama3.2</code>) và Vision OCR Model.</li>
+                    <li>Mở trang <strong>AI Gateway</strong> (<code>/app/admin/gateway</code>) để quản trị gateway nội bộ, model cục bộ (LM Studio / Ollama) và phân quyền MCP theo vai trò.</li>
                     <li>Bấm <strong>Test Connection</strong> để kiểm tra model đang chạy thực tế trước khi lưu.</li>
                     <li>Để chạy hoàn toàn offline hoặc tạm ngưng Cloud LLM, xóa khóa Gemini/OpenAI hoặc chọn cấu hình Ollama làm provider ưu tiên. Khi Ollama tắt, hệ thống vẫn tự động fallback sang chế độ tổng hợp ngoại tuyến an toàn (offline synthesis) cho tài liệu AST.</li>
                 </ul>
                 <div class="pb-help-card-actions">
-                    <button type="button" class="btn btn-primary btn-sm" data-help-route="/app/settings/ai">
-                        <i class="fa-solid fa-sliders" aria-hidden="true"></i> Mở Cài đặt AI / Ollama
+                    <button type="button" class="btn btn-primary btn-sm" data-help-route="/app/admin/gateway">
+                        <i class="fa-solid fa-server" aria-hidden="true"></i> Mở AI Gateway
                     </button>
                 </div>
             </section>
@@ -372,9 +408,9 @@ function renderTabFaq() {
                 </summary>
                 <div class="pb-help-faq-answer">
                     <p>Kiểm tra dịch vụ Ollama trên máy bằng lệnh <code>ollama serve</code> và xác nhận model đã tải về bằng <code>ollama list</code>.</p>
-                    <p>Sau đó vào <code>/app/settings/ai</code>, kiểm tra đúng URL (mặc định <code>http://localhost:11434</code>) và bấm <strong>Test Connection</strong>. Lưu ý các chức năng AST, tìm kiếm từ khóa và tạo đặc tả nháp offline vẫn hoạt động ngay cả khi Ollama offline.</p>
+                    <p>Sau đó vào <strong>AI Gateway</strong> (<code>/app/admin/gateway</code>) để kiểm tra kết nối máy chủ model cục bộ (mặc định Ollama <code>http://localhost:11434</code>). Lưu ý các chức năng AST, tìm kiếm từ khóa và tạo đặc tả nháp offline vẫn hoạt động ngay cả khi AI nội bộ offline.</p>
                     <div class="pb-help-card-actions">
-                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/settings/ai">Kiểm tra AI Settings</button>
+                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/admin/gateway">Mở AI Gateway</button>
                     </div>
                 </div>
             </details>
@@ -386,10 +422,11 @@ function renderTabFaq() {
                 </summary>
                 <div class="pb-help-faq-answer">
                     <p>Tài khoản có thể đang ở quyền <code>reader</code> (chỉ đọc), bị giới hạn <code>portal:only</code> (Client Portal), hoặc dự án đang bật Document ACL và tài liệu chưa nằm trong Working Set được cấp quyền.</p>
-                    <p>Kiểm tra vai trò tại <strong>My Profile &amp; Keys</strong>, kiểm tra Working Set ở thanh trên cùng, hoặc liên hệ Admin cấp quyền <code>collaborator</code> / <code>admin</code> tại <code>/app/settings/iam</code>.</p>
+                    <p>Kiểm tra vai trò tại <strong>My Profile &amp; Keys</strong>, kiểm tra Working Set ở thanh trên cùng, hoặc liên hệ Admin/PM cập nhật quyền tại <strong>Đội ngũ &amp; Phân quyền</strong> (<code>/app/pm/team</code>). Chính sách xác thực toàn hệ thống nằm tại <strong>Bảo mật &amp; Audit</strong> (<code>/app/admin/audit</code>).</p>
                     <div class="pb-help-card-actions">
                         <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/settings/profile">Xem Profile</button>
-                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/settings/iam">Identity &amp; RBAC</button>
+                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/pm/team">Đội ngũ &amp; Phân quyền</button>
+                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/admin/audit">Bảo mật &amp; Audit</button>
                     </div>
                 </div>
             </details>
@@ -400,11 +437,11 @@ function renderTabFaq() {
                     <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
                 </summary>
                 <div class="pb-help-faq-answer">
-                    <p>Với PDF nhiều trang scan ảnh, hãy ưu tiên bật tăng tốc GPU/MPS (xem tại <strong>Plugins &amp; Hardware</strong>) hoặc chọn <strong>Ollama Vision OCR</strong> phù hợp trong cài đặt AI.</p>
+                    <p>Với PDF nhiều trang scan ảnh, hãy theo dõi trạng thái vận hành tại <strong>Trung tâm Điều hành</strong> hoặc chọn model Vision OCR phù hợp trong <strong>AI Gateway</strong>.</p>
                     <p>Mẹo thực tế: tách tài liệu quá dày theo từng module/chương khi tải lên <strong>Document Hub</strong> (<code>/app/docs</code>) để Silent RAG phân mảnh chính xác hơn và tránh vượt giới hạn kích thước phiên bản.</p>
                     <div class="pb-help-card-actions">
                         <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/docs">Mở Document Hub</button>
-                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/platform/plugins">Xem Hardware</button>
+                        <button type="button" class="btn btn-secondary btn-xs" data-help-route="/app/overview">Xem Tổng quan</button>
                     </div>
                 </div>
             </details>

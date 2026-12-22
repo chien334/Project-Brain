@@ -10,7 +10,7 @@ Coordinate end-to-end delivery across one or more ProjectBrain sub-sources (`pro
 ## 1. Hub & Skill Override Gate (MANDATORY)
 1. **Verify ProjectBrain Hub**:
    - Call `projectbrain_list_sources(project_id="<project_id>")`.
-   - If empty or uninitialized, run `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True, sync_graphs=True, auto_link=True)`.
+   - If empty or uninitialized, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Orchestrator Skill + Overrides**:
    - Read [`.agents/skills/multi-agent-orchestrator/SKILL.md`](../skills/multi-agent-orchestrator/SKILL.md) **AND** all `.agents/skills/multi-agent-orchestrator/sub/*.md` (excluding `README.md`). Apply `sub/*.md` as project-specific overrides.
 3. **Inspect Multi-Source Topology**:
@@ -42,4 +42,4 @@ Coordinate end-to-end delivery across one or more ProjectBrain sub-sources (`pro
    - Skill: `security-and-hardening` (+ `sub/*.md`).
    - Never downgraded or offloaded to unvetted channels. Output: `docs/security/security_audit.md`.
 7. **Stage 7 — Final Sync** ([`pb-sync.md`](./pb-sync.md)):
-   - Sync all modified `source_id`s via `projectbrain_sync_graphify(..., upgrade_mode="delta", auto_link_sources=True)` and modified shared specs/ADRs via `projectbrain_upload_document(..., scope="project_shared")`.
+   - Sync all modified `source_id`s via `projectbrain_sync_graphify(..., upgrade_mode="delta", auto_link_sources=True)` (dev roles) and modified shared specs/ADRs via `projectbrain_upload_document(..., scope="project_shared")` *(Admin/PM/Tech Lead/BA only)*.

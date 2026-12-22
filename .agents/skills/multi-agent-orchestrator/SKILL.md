@@ -354,7 +354,7 @@ Context window exhaustion is the primary source of hallucinations and drift in L
 
 ## 8. Real-Time Telemetry & Per-Model Financial Analytics
 
-Hospital Suite includes a zero-dependency, real-time Python dashboard powered by SSE (Server-Sent Events) and SQLite.
+Project-Brain includes a zero-dependency, real-time Python dashboard powered by SSE (Server-Sent Events) and SQLite.
 
 ### Starting the Server
 ```bash

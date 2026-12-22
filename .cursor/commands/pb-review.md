@@ -3,7 +3,7 @@
 Audit changes across Correctness, Architecture, Maintainability, Performance, Error Handling, and cross-source contract drift.
 
 ## Steps
-1. **Verify Hub**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read `.agents/skills/code-review-and-quality/SKILL.md` + all `.agents/skills/code-review-and-quality/sub/*.md` (excluding `README.md`).
    - Load `.agents/skills/doubt-driven-development/SKILL.md` + its `sub/*.md` (excluding `README.md`) for non-trivial diffs.

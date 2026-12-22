@@ -221,7 +221,7 @@ Tab này gồm 3 phần:
 
 ### 2.4. Hướng dẫn ngắn: Orchestrator Telemetry UI (`http://localhost:8484`)
 
-Ngoài dashboard của ProjectBrain (`:8080`), hệ thống Multi-Agent Orchestrator đi kèm một giao diện giám sát thời gian thực độc lập (**Hospital Suite - Multi-Agent Orchestrator**) chạy tại **`http://localhost:8484`** (cấu hình cổng qua `ORCHESTRATOR_PORT`, mã nguồn tại `~/.gemini/tools/orchestrator/server.py` và `dashboard.py`).
+Ngoài dashboard của ProjectBrain (`:8080`), hệ thống Multi-Agent Orchestrator đi kèm một giao diện giám sát thời gian thực độc lập (**Project-Brain - Multi-Agent Orchestrator**) chạy tại **`http://localhost:8484`** (cấu hình cổng qua `ORCHESTRATOR_PORT`, mã nguồn tại `~/.gemini/tools/orchestrator/server.py` và `dashboard.py`).
 
 - **Kết nối thời gian thực:** Dashboard kết nối tới stream SSE `/events` (có chỉ báo trạng thái kết nối ở góc trên phải) và đồng bộ dự phòng mỗi 4 giây.
 - **4 tab chính trên Telemetry UI:**
