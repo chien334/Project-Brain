@@ -8,7 +8,7 @@ argument-hint: "[source_id or 'all']"
 Scope: `$ARGUMENTS`
 
 ## Steps
-1. **Verify Hub**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read `.agents/skills/documentation-and-adrs/SKILL.md` + all `.agents/skills/documentation-and-adrs/sub/*.md` (excluding `README.md`).
    - Read `.agents/skills/git-workflow-and-versioning/SKILL.md` + all `.agents/skills/git-workflow-and-versioning/sub/*.md` (excluding `README.md`).
@@ -24,7 +24,7 @@ Scope: `$ARGUMENTS`
      auto_link_sources=True
    )
    ```
-4. **Sync Modified Shared Docs**:
+4. **Sync Modified Shared Docs** *(Admin/PM/Tech Lead/BA only)*:
    For changed specs, ADRs, or OpenAPI contracts, call `projectbrain_upload_document(project_id="<project_id>", scope="project_shared", file_path="<doc_path>")`.
 5. **Verify Links & Coverage**:
-   Run `projectbrain_auto_link_sources(project_id="<project_id>")` and `projectbrain_kb_coverage_report(project_id="<project_id>")` if needed, then summarize synced sources and any cross-source drift warnings.
+   Run `projectbrain_auto_link_sources(project_id="<project_id>")` *(Admin/Tech Lead only)* and `projectbrain_kb_coverage_report(project_id="<project_id>")` if needed, then summarize synced sources and any cross-source drift warnings.

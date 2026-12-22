@@ -54,7 +54,7 @@ Options:
   --token <tok>          ProjectBrain Bearer / PAT token for .mcp.json and --bootstrap
   --project-id <id>      Project ID for .mcp.json and --bootstrap (default: target basename)
   --source-id <id>       Optional sub-source ID for multi-source workspaces
-  --ide <name>           Target IDE(s): all (default), claude, cursor, antigravity, codex
+  --ide <name>           Target IDE(s): all (default), claude, cursor, antigravity, codex, codevista
   --bootstrap            Call POST \$SERVER_URL/master/hub/bootstrap after installing
   --non-interactive, -y  Do not prompt for missing values
   -h, --help             Show this help message and exit
@@ -153,6 +153,7 @@ INSTALL_CLAUDE=false
 INSTALL_CURSOR=false
 INSTALL_ANTIGRAVITY=false
 INSTALL_CODEX=false
+INSTALL_CODEVISTA=false
 
 IFS=',' read -ra IDE_PARTS <<< "${IDE_LOWER}"
 for part in "${IDE_PARTS[@]}"; do
@@ -164,13 +165,15 @@ for part in "${IDE_PARTS[@]}"; do
             INSTALL_CURSOR=true
             INSTALL_ANTIGRAVITY=true
             INSTALL_CODEX=true
+            INSTALL_CODEVISTA=true
             ;;
         claude)      INSTALL_CLAUDE=true ;;
         cursor)      INSTALL_CURSOR=true ;;
         antigravity) INSTALL_ANTIGRAVITY=true ;;
         codex)       INSTALL_CODEX=true ;;
+        codevista)   INSTALL_CODEVISTA=true ;;
         *)
-            error "Unsupported --ide value '${trimmed}'. Valid values: all, claude, cursor, antigravity, codex."
+            error "Unsupported --ide value '${trimmed}'. Valid values: all, claude, cursor, antigravity, codex, codevista."
             exit 2
             ;;
     esac
@@ -300,7 +303,7 @@ else
         done < <(find "${KIT_SOURCE}/.agents/skills" -type f -print0)
     fi
 
-    for sub_dir in ".agents/workflows" ".claude/commands" ".cursor/commands"; do
+    for sub_dir in ".agents/workflows" ".claude/commands" ".cursor/commands" ".codevista/commands"; do
         if [ -d "${KIT_SOURCE}/${sub_dir}" ]; then
             mkdir -p "${STAGING_DIR}/${sub_dir}"
             while IFS= read -r -d '' md_file; do
@@ -387,7 +390,25 @@ if [ "${INSTALL_CURSOR}" = true ]; then
     fi
 fi
 
-# 5. Install AGENTS.md if present in kit and absent in target
+# 5. Install .codevista/commands/*.md (fallback to mirroring workflows if kit lacks explicit .codevista/commands)
+CODEVISTA_INSTALLED=0
+if [ "${INSTALL_CODEVISTA}" = true ]; then
+    CODEVISTA_SRC_DIR=""
+    if [ -d "${STAGING_DIR}/.codevista/commands" ] && [ -n "$(find "${STAGING_DIR}/.codevista/commands" -maxdepth 1 -type f -name '*.md' -print -quit 2>/dev/null)" ]; then
+        CODEVISTA_SRC_DIR="${STAGING_DIR}/.codevista/commands"
+    elif [ -d "${STAGING_DIR}/.agents/workflows" ]; then
+        CODEVISTA_SRC_DIR="${STAGING_DIR}/.agents/workflows"
+    fi
+    if [ -n "${CODEVISTA_SRC_DIR}" ]; then
+        mkdir -p "${ABS_TARGET_DIR}/.codevista/commands"
+        while IFS= read -r -d '' cmd_file; do
+            cp -f "${cmd_file}" "${ABS_TARGET_DIR}/.codevista/commands/$(basename "${cmd_file}")"
+            CODEVISTA_INSTALLED=$((CODEVISTA_INSTALLED + 1))
+        done < <(find "${CODEVISTA_SRC_DIR}" -maxdepth 1 -type f -name '*.md' -print0)
+    fi
+fi
+
+# 6. Install AGENTS.md if present in kit and absent in target
 if [ -f "${STAGING_DIR}/AGENTS.md" ] && [ ! -e "${ABS_TARGET_DIR}/AGENTS.md" ]; then
     cp "${STAGING_DIR}/AGENTS.md" "${ABS_TARGET_DIR}/AGENTS.md"
     success "Installed AGENTS.md"
@@ -503,7 +524,7 @@ EOF
     fi
 fi
 
-success "Installed ${SKILLS_INSTALLED} skill file(s), ${WORKFLOWS_INSTALLED} workflow(s), ${CLAUDE_INSTALLED} Claude command(s), ${CURSOR_INSTALLED} Cursor command(s) (sub/ files preserved: ${SUB_PRESERVED})."
+success "Installed ${SKILLS_INSTALLED} skill file(s), ${WORKFLOWS_INSTALLED} workflow(s), ${CLAUDE_INSTALLED} Claude command(s), ${CURSOR_INSTALLED} Cursor command(s), ${CODEVISTA_INSTALLED} CodeVista command(s) (sub/ files preserved: ${SUB_PRESERVED})."
 
 # 7. Optional Project Hub bootstrap
 if [ "${DO_BOOTSTRAP}" = true ]; then

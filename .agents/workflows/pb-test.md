@@ -8,7 +8,7 @@ description: ProjectBrain Test Command - Author and run tests using test-driven-
 Verify behavior against spec acceptance criteria and cross-source contracts.
 
 ## 1. Hub & Skill Override Gate
-1. **Ensure Hub Initialized**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read [`.agents/skills/test-driven-development/SKILL.md`](../skills/test-driven-development/SKILL.md) **AND** all `.agents/skills/test-driven-development/sub/*.md` (excluding `README.md`).
    - On failures, also load [`.agents/skills/debugging-and-error-recovery/SKILL.md`](../skills/debugging-and-error-recovery/SKILL.md) + all its `sub/*.md` (excluding `README.md`).

@@ -1,16 +1,15 @@
 # ProjectBrain Client Kit — Universal Agent Instructions
 
-Universal entry-point for **Codex**, **Cursor**, **Claude Code**, and **Antigravity** agents operating in a ProjectBrain-enabled repository.
+Universal entry-point for **CodeVista**, **Codex**, **Cursor**, **Claude Code**, and **Antigravity** agents operating in a ProjectBrain-enabled repository.
 
 ---
 
-## 1. Zero-Touch ProjectBrain Hub Gate
+## 1. Zero-Touch ProjectBrain Hub Gate (Read-Only Check)
 Before planning or editing code:
-1. Call `projectbrain_list_sources(project_id="<project_id>")`.
-2. If empty or uninitialized, run zero-touch setup:
-   - *(Optional preview)* `projectbrain_discover_workspace_sources(workspace_root=".")`
-   - `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True, sync_graphs=True, auto_link=True)`
-   - *(Playbook reference)* `projectbrain_get_agent_setup_playbook(workspace_root=".")`
+1. Call `projectbrain_list_sources(project_id="<project_id>")` (read-only; safe for all ODC roles).
+2. If empty or uninitialized, **stop** and ask an **Admin / Tech Lead** to run hub setup (`projectbrain_bootstrap_project_hub` — Admin/Tech Lead only, or the UI Live Graph Builder). Non-Admin/TL roles (`developer`, `dev_fe`, `dev_be`, `ba`, `qc`, `pm`) must **NOT** call `projectbrain_bootstrap_project_hub`.
+   - *(Admin/Tech Lead optional preview)* `projectbrain_discover_workspace_sources(workspace_root=".")`
+   - *(Admin/Tech Lead playbook reference)* `projectbrain_get_agent_setup_playbook(workspace_root=".")`
 
 ---
 
@@ -19,7 +18,8 @@ Before planning or editing code:
 - **Shared Knowledge**: Project-wide specs, OpenAPI contracts, and ADRs live under `__shared__` (`my-app@__shared__`).
 - **Scoped Retrieval**: Always pass `source_id`, `include_shared_docs=True`, and `relation_depth=1` to `projectbrain_hybrid_query` or `projectbrain_query`.
 - **Cross-Source Impact Gate**: Before changing any API route, DTO, schema, or event, call `projectbrain_cross_source_impact(project_id="<project_id>", target="<symbol_or_route>", source_id="<source_id>")`.
-- **Post-Edit Delta Sync (MANDATORY)**: After modifying code in any sub-source, run:
+- **M8 Learning (Rules & Pitfalls — All Roles)**: Before implementing or reviewing, call `projectbrain_query_learned_rules(project_id="<project_id>", query="<topic>")` and `projectbrain_get_project_pitfalls(project_id="<project_id>", source_id="<source_id>")` to avoid repeating known traps.
+- **Post-Edit Delta Sync**: After modifying code in any sub-source (dev roles: `developer`/`dev_fe`/`dev_be`/`tech_lead`/`admin`), run:
   ```text
   projectbrain_sync_graphify(
     project_id="<project_id>",
@@ -28,7 +28,8 @@ Before planning or editing code:
     auto_link_sources=True
   )
   ```
-  After modifying shared specs or ADRs, run `projectbrain_upload_document(project_id="<project_id>", scope="project_shared", file_path="<doc_path>")`.
+  After modifying shared specs or ADRs, run `projectbrain_upload_document(project_id="<project_id>", scope="project_shared", file_path="<doc_path>")` *(Admin/PM/Tech Lead/BA only; dev/qc roles should ask BA/Tech Lead/PM to upload shared docs)*.
+  Standalone `projectbrain_auto_link_sources(project_id="<project_id>")` is *(Admin/Tech Lead only)*.
 
 ---
 
@@ -46,11 +47,20 @@ Before planning or editing code:
 ---
 
 ## 5. Available `/pb-*` Commands & Workflows
-Available across Antigravity ([`.agents/workflows/`](./.agents/workflows/)), Claude Code ([`.claude/commands/`](./.claude/commands/)), and Cursor ([`.cursor/commands/`](./.cursor/commands/)):
+Available across CodeVista ([`.codevista/commands/`](./.codevista/commands/)), Antigravity ([`.agents/workflows/`](./.agents/workflows/)), Claude Code ([`.claude/commands/`](./.claude/commands/)), and Cursor ([`.cursor/commands/`](./.cursor/commands/)):
 
+### Lean ODC Core Commands (Role-Safe, Local-LLM-Optimized)
+| Command | Purpose | Primary Skill (`+ sub/*.md`) |
+|---|---|---|
+| `/pb-investigate` | UC1 — Bug/source investigation, call flow, blast radius, M8 pitfalls & specs | `pb-investigate` |
+| `/pb-code-and-test` | UC2 — Grounded minimal coding & structured test case matrix (11-group taxonomy, rules, RTM) | `pb-code-and-test` |
+| `/pb-review-r1` | UC3 — Round-1 diff review: logic, edge cases, cross-source drift, pitfalls & missing tests | `pb-review-r1` |
+| `/pb-estimate` | UC4 — Technical analysis doc & evidence-based PERT effort estimate | `pb-estimate` |
+
+### Full Multi-Source Pipeline Commands
 | Command | Purpose | Primary Skill(s) (`+ sub/*.md`) |
 |---|---|---|
-| `/pb-bootstrap` | Zero-touch workspace discovery & ProjectBrain hub setup | Hub MCP Playbook |
+| `/pb-bootstrap` | *(Admin/Tech Lead only)* Zero-touch workspace discovery & ProjectBrain hub setup | Hub MCP Playbook |
 | `/pb-orchestrate` | Master multi-source pipeline (`Spec -> Plan -> Build -> Test -> Review -> Security -> Sync`) | `multi-agent-orchestrator` |
 | `/pb-create-agent` | Dynamically instantiate a role agent from any `SKILL.md` + `sub/*.md` + ProjectBrain context | Any `.agents/skills/<skill>` |
 | `/pb-create-sub-skill` | Add/update project overrides in `.agents/skills/<skill>/sub/<topic>.md` | Target `<skill>/sub/*.md` |

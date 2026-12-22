@@ -8,7 +8,7 @@ argument-hint: "<task or feature description>"
 Task: `$ARGUMENTS`
 
 ## 1. Hub & Skill Override Gate
-1. **Verify ProjectBrain Hub**: Call `projectbrain_list_sources(project_id="<project_id>")`. If empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True, sync_graphs=True, auto_link=True)`.
+1. **Verify ProjectBrain Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`. If empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Orchestrator Skill + Overrides**: Read `.agents/skills/multi-agent-orchestrator/SKILL.md` **AND** all `.agents/skills/multi-agent-orchestrator/sub/*.md` (excluding `README.md`), applying `sub/*.md` as project-specific overrides.
 3. **Discover Impacted Sub-Sources**: Call `projectbrain_hybrid_query(query="$ARGUMENTS", project_id="<project_id>", include_shared_docs=True, relation_depth=1)` and `projectbrain_database_topology(project_id="<project_id>")`.
 
@@ -26,4 +26,4 @@ Task: `$ARGUMENTS`
 4. **Test** (`test-driven-development`, `debugging-and-error-recovery` + `sub/*.md`) -> `docs/reports/test_report.json`
 5. **Cross-Source Review** (`code-review-and-quality`, `doubt-driven-development` + `sub/*.md`) -> `docs/reviews/review_signoff.md`
 6. **Security Audit** (`security-and-hardening` + `sub/*.md`) -> `docs/security/security_audit.md`
-7. **Final Sync** (`documentation-and-adrs` + `sub/*.md`) -> `projectbrain_sync_graphify` + `projectbrain_upload_document(..., scope="project_shared")`
+7. **Final Sync** (`documentation-and-adrs` + `sub/*.md`) -> `projectbrain_sync_graphify` (dev roles) + `projectbrain_upload_document(..., scope="project_shared")` *(Admin/PM/Tech Lead/BA only)*

@@ -42,7 +42,7 @@ _SKIP_SUFFIXES = (".pyc", ".pyo")
 _SAFE_BASE_URL_RE = re.compile(
     r"^https?://[A-Za-z0-9._:\[\]-]+(?:/[A-Za-z0-9._~/-]*)?$"
 )
-_VALID_IDES = frozenset({"all", "claude", "cursor", "antigravity", "codex"})
+_VALID_IDES = frozenset({"all", "claude", "cursor", "antigravity", "codex", "codevista"})
 
 
 def get_kit_root() -> Path:
@@ -144,7 +144,20 @@ def _iter_kit_files(kit_root: Optional[Path] = None) -> Iterator[Tuple[str, Path
                 continue
             yield path.relative_to(root).as_posix(), resolved
 
-    # 5. AGENTS.md (if present)
+    # 5. .codevista/commands/*.md
+    codevista_dir = root / ".codevista" / "commands"
+    if codevista_dir.is_dir():
+        for path in sorted(codevista_dir.glob("*.md"), key=lambda p: p.name):
+            if not path.is_file():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            if _should_skip_entry((), path.name):
+                continue
+            yield path.relative_to(root).as_posix(), resolved
+
+    # 6. AGENTS.md (if present)
     agents_md = root / "AGENTS.md"
     if agents_md.is_file():
         resolved = agents_md.resolve()
@@ -268,7 +281,7 @@ def _inject_ps1_default_server_url(script_text: str, base_url: str) -> str:
 def parse_ide_selection(ide: str) -> Set[str]:
     raw = (ide or "all").strip().lower()
     if not raw or raw == "all":
-        return {"claude", "cursor", "antigravity", "codex"}
+        return {"claude", "cursor", "antigravity", "codex", "codevista"}
     selected: Set[str] = set()
     for part in raw.split(","):
         token = part.strip()
@@ -279,10 +292,10 @@ def parse_ide_selection(ide: str) -> Set[str]:
                 f"Unsupported IDE '{token}'. Valid values: {', '.join(sorted(_VALID_IDES))}"
             )
         if token == "all":
-            return {"claude", "cursor", "antigravity", "codex"}
+            return {"claude", "cursor", "antigravity", "codex", "codevista"}
         selected.add(token)
     if not selected:
-        return {"claude", "cursor", "antigravity", "codex"}
+        return {"claude", "cursor", "antigravity", "codex", "codevista"}
     return selected
 
 
@@ -304,10 +317,12 @@ def safe_install_kit_tree(
     workflows_count = 0
     claude_commands_count = 0
     cursor_commands_count = 0
+    codevista_commands_count = 0
     agents_md_installed = False
 
     has_explicit_claude = any(arc.startswith(".claude/commands/") for arc, _ in items)
     has_explicit_cursor = any(arc.startswith(".cursor/commands/") for arc, _ in items)
+    has_explicit_codevista = any(arc.startswith(".codevista/commands/") for arc, _ in items)
 
     # Stage into a temp directory first so kit_root == target_dir or partial reads remain atomic/safe
     with tempfile.TemporaryDirectory(prefix="pb_client_kit_") as tmp_dir:
@@ -356,6 +371,12 @@ def safe_install_kit_tree(
                     shutil.copy2(src_file, cursor_dst)
                     installed_files.append(f".cursor/commands/{wf_name}")
                     cursor_commands_count += 1
+                if "codevista" in selected_ides and not has_explicit_codevista:
+                    cv_dst = resolved_target / ".codevista" / "commands" / wf_name
+                    cv_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, cv_dst)
+                    installed_files.append(f".codevista/commands/{wf_name}")
+                    codevista_commands_count += 1
 
             elif arcname.startswith(".claude/commands/"):
                 if "claude" in selected_ides:
@@ -370,6 +391,13 @@ def safe_install_kit_tree(
                     shutil.copy2(src_file, dst_file)
                     installed_files.append(arcname)
                     cursor_commands_count += 1
+
+            elif arcname.startswith(".codevista/commands/"):
+                if "codevista" in selected_ides:
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+                    installed_files.append(arcname)
+                    codevista_commands_count += 1
 
             elif arcname == "AGENTS.md":
                 if not dst_file.exists():
@@ -386,6 +414,7 @@ def safe_install_kit_tree(
         "workflows_count": workflows_count,
         "claude_commands_count": claude_commands_count,
         "cursor_commands_count": cursor_commands_count,
+        "codevista_commands_count": codevista_commands_count,
         "agents_md_installed": agents_md_installed,
     }
 
@@ -463,6 +492,7 @@ async def get_client_kit_manifest() -> Dict[str, Any]:
     workflows: List[str] = []
     claude_commands: List[str] = []
     cursor_commands: List[str] = []
+    codevista_commands: List[str] = []
 
     for arcname, _ in items:
         parts = arcname.split("/")
@@ -477,6 +507,8 @@ async def get_client_kit_manifest() -> Dict[str, Any]:
             claude_commands.append(parts[2])
         elif arcname.startswith(".cursor/commands/") and len(parts) == 3:
             cursor_commands.append(parts[2])
+        elif arcname.startswith(".codevista/commands/") and len(parts) == 3:
+            codevista_commands.append(parts[2])
 
     return {
         "status": "ok",
@@ -484,6 +516,7 @@ async def get_client_kit_manifest() -> Dict[str, Any]:
         "workflows": workflows,
         "claude_commands": claude_commands,
         "cursor_commands": cursor_commands,
+        "codevista_commands": codevista_commands,
         "file_count": len(items),
     }
 
@@ -523,7 +556,15 @@ async def download_client_kit_zip() -> StreamingResponse:
 
 
 @router.get("/client-kit/install.sh")
-async def download_install_sh(request: Request) -> PlainTextResponse:
+async def download_install_sh(
+    request: Request,
+    ide: Optional[str] = Query(default=None),
+) -> PlainTextResponse:
+    if ide is not None:
+        try:
+            parse_ide_selection(ide)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     kit_root = get_kit_root()
     script_path = kit_root / "scripts" / "install_client.sh"
     if not script_path.is_file():
@@ -535,7 +576,15 @@ async def download_install_sh(request: Request) -> PlainTextResponse:
 
 
 @router.get("/client-kit/install.ps1")
-async def download_install_ps1(request: Request) -> PlainTextResponse:
+async def download_install_ps1(
+    request: Request,
+    ide: Optional[str] = Query(default=None),
+) -> PlainTextResponse:
+    if ide is not None:
+        try:
+            parse_ide_selection(ide)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     kit_root = get_kit_root()
     script_path = kit_root / "scripts" / "install_client.ps1"
     if not script_path.is_file():

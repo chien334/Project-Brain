@@ -65,17 +65,18 @@ if ([string]::IsNullOrWhiteSpace($SourceId) -and -not [string]::IsNullOrWhiteSpa
 }
 
 # Validate IDE selection
-$ValidIdes = @("all", "claude", "cursor", "antigravity", "codex")
+$ValidIdes = @("all", "claude", "cursor", "antigravity", "codex", "codevista")
 $InstallClaude = $false
 $InstallCursor = $false
 $InstallAntigravity = $false
 $InstallCodex = $false
+$InstallCodeVista = $false
 
 foreach ($part in ($Ide.ToLower() -split ",")) {
     $trimmed = $part.Trim()
     if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
     if ($ValidIdes -notcontains $trimmed) {
-        Write-Err "Unsupported -Ide value '$trimmed'. Valid values: all, claude, cursor, antigravity, codex."
+        Write-Err "Unsupported -Ide value '$trimmed'. Valid values: all, claude, cursor, antigravity, codex, codevista."
         exit 2
     }
     switch ($trimmed) {
@@ -84,11 +85,13 @@ foreach ($part in ($Ide.ToLower() -split ",")) {
             $InstallCursor = $true
             $InstallAntigravity = $true
             $InstallCodex = $true
+            $InstallCodeVista = $true
         }
         "claude"      { $InstallClaude = $true }
         "cursor"      { $InstallCursor = $true }
         "antigravity" { $InstallAntigravity = $true }
         "codex"       { $InstallCodex = $true }
+        "codevista"   { $InstallCodeVista = $true }
     }
 }
 
@@ -193,7 +196,7 @@ try {
                 Copy-Item -Force $_.FullName $dst
             }
         }
-        foreach ($subDir in @(".agents\workflows", ".claude\commands", ".cursor\commands")) {
+        foreach ($subDir in @(".agents\workflows", ".claude\commands", ".cursor\commands", ".codevista\commands")) {
             $srcSub = Join-Path $KitSource $subDir
             if (Test-Path $srcSub) {
                 $dstSub = Join-Path $StagingDir $subDir
@@ -280,7 +283,25 @@ try {
         }
     }
 
-    # 5. Install AGENTS.md if present in kit and absent in target
+    # 5. Install .codevista/commands/*.md
+    $CodeVistaInstalled = 0
+    if ($InstallCodeVista) {
+        $StagedCodeVista = Join-Path $StagingDir ".codevista\commands"
+        $CodeVistaFiles = if (Test-Path $StagedCodeVista) { @(Get-ChildItem -Path $StagedCodeVista -Filter "*.md" -File) } else { @() }
+        if ($CodeVistaFiles.Count -eq 0 -and (Test-Path $StagedWorkflows)) {
+            $CodeVistaFiles = @(Get-ChildItem -Path $StagedWorkflows -Filter "*.md" -File)
+        }
+        if ($CodeVistaFiles.Count -gt 0) {
+            $DstCodeVista = Join-Path $AbsTargetDir ".codevista\commands"
+            New-Item -ItemType Directory -Force -Path $DstCodeVista | Out-Null
+            foreach ($f in $CodeVistaFiles) {
+                Copy-Item -Force $f.FullName (Join-Path $DstCodeVista $f.Name)
+                $CodeVistaInstalled++
+            }
+        }
+    }
+
+    # 6. Install AGENTS.md if present in kit and absent in target
     $StagedAgents = Join-Path $StagingDir "AGENTS.md"
     $DstAgents = Join-Path $AbsTargetDir "AGENTS.md"
     if ((Test-Path $StagedAgents) -and -not (Test-Path $DstAgents)) {
@@ -339,7 +360,7 @@ try {
     [System.IO.File]::WriteAllText($McpPath, $JsonOut, (New-Object System.Text.UTF8Encoding($false)))
     Write-Ok "Updated $McpPath"
 
-    Write-Ok "Installed $SkillsInstalled skill file(s), $WorkflowsInstalled workflow(s), $ClaudeInstalled Claude command(s), $CursorInstalled Cursor command(s) (sub/ files preserved: $SubPreserved)."
+    Write-Ok "Installed $SkillsInstalled skill file(s), $WorkflowsInstalled workflow(s), $ClaudeInstalled Claude command(s), $CursorInstalled Cursor command(s), $CodeVistaInstalled CodeVista command(s) (sub/ files preserved: $SubPreserved)."
 
     # 7. Optional Project Hub bootstrap
     if ($Bootstrap) {

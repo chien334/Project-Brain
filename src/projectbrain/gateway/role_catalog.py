@@ -84,9 +84,17 @@ _WORKFLOW_MCP_TRIGGER_SEED_ROLES: FrozenSet[str] = frozenset(
 _WORKFLOW_MCP_VIEW_SEED_ROLES: FrozenSet[str] = frozenset(
     {"pm", "tech_lead", "ba", "qc", "developer", "dev_fe", "dev_be"}
 )
+_M8_PITFALLS_VIEW_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"pm", "tech_lead", "ba", "developer", "dev_fe", "dev_be", "qc", "trainee"}
+)
+_M8_PITFALLS_REPORT_SEED_ROLES: FrozenSet[str] = frozenset(
+    {"pm", "tech_lead", "developer", "dev_fe", "dev_be", "qc"}
+)
 _SEED_MCP_TOOL_UPGRADES: Tuple[Tuple[str, FrozenSet[str]], ...] = (
     ("projectbrain_trigger_workflow", _WORKFLOW_MCP_TRIGGER_SEED_ROLES),
     ("projectbrain_get_workflow_run", _WORKFLOW_MCP_VIEW_SEED_ROLES),
+    ("projectbrain_get_project_pitfalls", _M8_PITFALLS_VIEW_SEED_ROLES),
+    ("projectbrain_report_mistake", _M8_PITFALLS_REPORT_SEED_ROLES),
 )
 
 PERMISSION_GROUPS: Tuple[Dict[str, str], ...] = (

@@ -9,7 +9,7 @@ Instantiate a specialized agent for any skill, even in IDEs without pre-configur
 
 ## 1. Hub & Skill Assembly Protocol
 1. **Verify ProjectBrain Hub**:
-   - Call `projectbrain_list_sources(project_id="<project_id>")`. If empty, run `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+   - Call `projectbrain_list_sources(project_id="<project_id>")` (read-only). If empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skill + Project Overrides**:
    - Read `.agents/skills/<skill>/SKILL.md`.
    - List and read **all** `.agents/skills/<skill>/sub/*.md` files (excluding `README.md`).

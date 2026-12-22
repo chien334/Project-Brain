@@ -8,7 +8,7 @@ description: ProjectBrain Review Command - Run 5-axis + cross-source drift revie
 Audit diffs for correctness, architectural alignment, maintainability, performance, error handling, and cross-source contract drift.
 
 ## 1. Hub & Skill Override Gate
-1. **Ensure Hub Initialized**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skills + Overrides**:
    - Read [`.agents/skills/code-review-and-quality/SKILL.md`](../skills/code-review-and-quality/SKILL.md) **AND** all `.agents/skills/code-review-and-quality/sub/*.md` (excluding `README.md`).
    - Load [`.agents/skills/doubt-driven-development/SKILL.md`](../skills/doubt-driven-development/SKILL.md) + its `sub/*.md` (excluding `README.md`) for adversarial verification of non-trivial changes.

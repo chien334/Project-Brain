@@ -3,7 +3,7 @@
 Instantiate a specialized role agent or persona from any `.agents/skills/<skill>/SKILL.md` + `sub/*.md` + ProjectBrain MCP context.
 
 ## 1. Hub & Skill Assembly
-1. **Verify ProjectBrain Hub**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, call `projectbrain_bootstrap_project_hub(project_id="<project_id>", workspace_root=".", auto_discover=True)`.
+1. **Verify ProjectBrain Hub (Read-Only)**: Call `projectbrain_list_sources(project_id="<project_id>")`; if empty, **stop** and ask an Admin/Tech Lead to run `/pb-bootstrap` or the UI Live Graph Builder (non-Admin/TL roles must not call `projectbrain_bootstrap_project_hub`).
 2. **Load Skill + Overrides**:
    - Read `.agents/skills/<skill>/SKILL.md`.
    - Read **all** `.agents/skills/<skill>/sub/*.md` files (excluding `README.md`), applying `sub/*.md` as project-specific overrides.

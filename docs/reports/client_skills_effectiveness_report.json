@@ -1,0 +1,621 @@
+{
+  "eval_id": "k04-skills-eval-r2-20261222T061502Z",
+  "timestamp_utc": "2026-12-22T06:15:02.829256+00:00",
+  "gateway_url": "http://192.168.80.70:8090",
+  "mcp_url": "http://192.168.80.70:8090/mcp-http",
+  "model_alias": "ges-coder-fast",
+  "llm_params": {
+    "temperature": 0,
+    "max_tokens": 700,
+    "reasoning_effort": "none",
+    "stream": false
+  },
+  "project_id": "hospital-suite",
+  "evaluated_identity": {
+    "role_preset": "developer",
+    "base_role": "collaborator",
+    "is_admin": false,
+    "allowed_tools_source": "role_definitions['developer'] (post K-04 _SEED_MCP_TOOL_UPGRADES fix)",
+    "allowed_tools_count": 33,
+    "dev_pilot_credentials_untouched": true
+  },
+  "pre_fix_dev_pilot_finding": {
+    "run_1_eval_id": "k04-skills-eval-20261222T060948Z",
+    "run_1_403_count": 4,
+    "run_1_blocked_tool": "projectbrain_get_project_pitfalls",
+    "root_cause": "role_catalog.py _SEED_MCP_TOOL_UPGRADES omitted projectbrain_get_project_pitfalls and projectbrain_report_mistake, causing all 8 live non-admin role_definitions rows and pre-existing mcp_accounts (including dev_pilot) to drift from default_roles_seed.json.",
+    "fix_applied": "Added projectbrain_get_project_pitfalls and projectbrain_report_mistake to _SEED_MCP_TOOL_UPGRADES in src/projectbrain/gateway/role_catalog.py and restarted :8090. All 10 system role_definitions now match default_roles_seed.json (0 drift). Pre-existing dev_pilot row left untouched per credential-safety rule; Admin should sync/reset existing pre-M8 accounts to their role preset via Admin UI.",
+    "run_1_uc3_defects_caught": "3/3"
+  },
+  "valid_sources": [
+    "dsf-health-sale",
+    "hospital-agent-hub",
+    "hospital-be",
+    "hospital-fe",
+    "hospital-overview",
+    "hospital-suite",
+    "notification-service",
+    "qa-security",
+    "zalo-miniapp-fe"
+  ],
+  "baseline_counts": {
+    "mcp_accounts": 2,
+    "auth_api_keys": 3,
+    "gateway_keys": 6,
+    "active_auth_sessions": 25
+  },
+  "use_cases": {
+    "UC1_pb_investigate": {
+      "skill": "pb-investigate",
+      "mcp_calls": [
+        {
+          "tool": "projectbrain_list_sources",
+          "args": {
+            "project_id": "hospital-suite"
+          },
+          "http_status": 200,
+          "latency_ms": 10.0,
+          "raw_bytes": 7364,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"sources\": [     {       \"id\": \"src_c9dd1c10a802b7e2\",       \"project_id\": \"hospital-suite\",       \"source_id\": \"hospital-fe"
+        },
+        {
+          "tool": "projectbrain_query_codegraph",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "ContextForwarder",
+            "follow_connections": true,
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 318.2,
+          "raw_bytes": 322328,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"project_id\": \"hospital-suite@hospital-agent-hub\",   \"source_id\": \"hospital-agent-hub\",   \"nodes_count\": 42,   \"edges_count\": 78,   \"nodes\": [     {       \"id\": \"core_contextfo"
+        },
+        {
+          "tool": "projectbrain_query_graphify",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "maskSpaPiiText",
+            "action": "callers",
+            "target_symbol": "maskSpaPiiText",
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 6052.2,
+          "raw_bytes": 2,
+          "is_403": false,
+          "is_error": false,
+          "preview": "[]"
+        },
+        {
+          "tool": "projectbrain_query_graphify",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "maskSpaPiiText",
+            "action": "query",
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 6074.6,
+          "raw_bytes": 442113,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"query\": \"maskSpaPiiText\",   \"mode\": \"bfs\",   \"source_id\": \"hospital-agent-hub\",   \"nodes\": [     {       \"id\": \"agents_agentmanager_assertexplicitusercontext\",       \"project_"
+        },
+        {
+          "tool": "projectbrain_cross_source_impact",
+          "args": {
+            "project_id": "hospital-suite",
+            "target": "ContextForwarder",
+            "source_id": "hospital-agent-hub",
+            "relation_depth": 2
+          },
+          "http_status": 200,
+          "latency_ms": 6079.4,
+          "raw_bytes": 287319,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"target\": \"ContextForwarder\",   \"source_id\": \"hospital-agent-hub\",   \"branch\": \"main\",   \"relation_depth\": 2,   \"affected_so"
+        },
+        {
+          "tool": "projectbrain_get_project_pitfalls",
+          "args": {
+            "project_id": "hospital-suite",
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 17.6,
+          "raw_bytes": 2201,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"success\",   \"page\": {     \"page_id\": \"pg_b94493ba416b488d82dbf9fea29c0743\",     \"project_id\": \"hospital-suite\",     \"source_id\": \"__shared__\",     \"branch\": \"main\", "
+        },
+        {
+          "tool": "projectbrain_query_learned_rules",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "PII redaction ContextForwarder",
+            "limit": 15
+          },
+          "http_status": 200,
+          "latency_ms": 8.4,
+          "raw_bytes": 83,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"count\": 0,   \"rules\": [] }"
+        }
+      ],
+      "llm": {
+        "http_status": 200,
+        "latency_ms": 31583.6,
+        "model": "ges-coder-fast",
+        "finish_reason": "length",
+        "prompt_tokens": 3524,
+        "completion_tokens": 700,
+        "total_tokens": 4224,
+        "cached_tokens": 0,
+        "context_headers": {
+          "x-pb-context-distilled": "false",
+          "x-pb-context-profile": "off",
+          "x-pb-context-tokens-before": "3371",
+          "x-pb-context-tokens-after": "3371",
+          "x-pb-context-saved-pct": "0.0",
+          "x-pb-context-deduped-tools": "0",
+          "x-pb-context-enriched": "false",
+          "x-pb-context-cached-tokens": "0",
+          "x-pb-context-cache-hit-pct": "0.0"
+        }
+      },
+      "output_excerpt": "## Investigation: `ContextForwarder` × `maskSpaPiiText` Interaction\n\n---\n\n### 1. Root Cause / Call Flow (`file:line`)\n\n**Execution path:**\n1. `src/core/contextForwarder.ts` — forwards headers (`Authorization`, `TenantId`, `ClinicCode`, `UserId`, `UserName`) between services.\n2. `src/agents/spa/spaLeakageGuard.ts:L194` — `maskSpaPiiText` calls `normalizeSpaLeakageText` (internal normalization).\n3. `maskSpaPiiText` → `core/piiSanitizer.redactPii` (truncated edge confirms downstream PII redaction call).\n4. `SpaSpecialistOrchestrator.buildSafeSpaResponseText` consumes masked output before returning to caller.\n5. `AgentManager.assertExplicitUserContext` and `buildFallbackCallerScope` also appear in the 254-node graph, indicating they validate/enrich context that `maskSpaPiiText` later sanitizes.\n\n**Key coupling:** `ContextForwarder` propagates raw user identity headers; `maskSpaPiiText` redacts PII from response text. The contract boundary is the **response payload** — if forwarding adds new PII-bearing headers that leak into response text, `maskSpaPiiText` must recognize those patterns.\n\n---\n\n### 2. Blast Radius & Affected Services/Files\n\n| Source | Impact |\n|--------|--------|\n| `hospital-agent-hub` | Core: `contextForwarder.ts`, `spaLeakageGuard.ts`, `spaSpecialistOrchestrator.ts`, `agentManager.ts`, `salesTools.ts`, `spaLeakageGuard.ts` |\n| `hospital-fe` | Consumes agent responses — may display unmasked PII if contract breaks |\n| `zalo-miniapp-fe` | Mobile consumer of agent responses |\n| `dsf-health-sale` | Landing/booking — receives forwarded context |\n| `notification-service` | May relay agent output containing PII |\n| `hospital-overview` | BA/architecture docs reference this flow |\n\n**277 shared doc bindings** across all sources — any contract change ripples broadly.\n\n---\n\n### 3. Past Pitfalls & Relevant Specs\n\n- **No recorded pitfalls** (`content_excerpt` empty) — no prior lessons captured for this area.\n- **No learned rules** (count=0).\n- **Relevant specs:** `00-develop-architecture-and-regression-prs`, `00-machine-learning-and-agent-sync-guide`, `00-qa-qc-master-summary` (all bound to `*` sources).\n\n---\n\n### 4. Affected Tests & Safe Fix Plan\n\n- **No test files surfaced** in graph — likely gap.\n- **Safe fix steps:**\n  1. Add integration test asserting `maskSpaPiiText` catches all PII fields forwarded by `ContextForwarder` headers.\n  2. Define explicit contract: which forwarded fields are PII-bearing.\n  3. Add regression test in `spaLeakageGuard` for new header types.\n  4. Validate `notification-service` and FE consumers don't",
+      "score": {
+        "passed": 9,
+        "total": 9,
+        "pct": 100.0,
+        "checks": {
+          "zero_403": true,
+          "zero_tool_errors": true,
+          "cites_context_forwarder": true,
+          "cites_mask_spa_pii": true,
+          "cites_file_or_line": true,
+          "section_1_root_cause_flow": true,
+          "section_2_blast_radius": true,
+          "section_3_pitfalls_specs": true,
+          "section_4_tests_fix_plan": true
+        }
+      }
+    },
+    "UC2_pb_code_and_test": {
+      "skill": "pb-code-and-test",
+      "doc_key_fetched": "spa_appointment_spec",
+      "doc_source_id": "hospital-fe",
+      "mcp_calls": [
+        {
+          "tool": "projectbrain_discover_documents",
+          "args": {
+            "query": "SpaAppointment",
+            "project_id": "hospital-suite",
+            "top_k": 10
+          },
+          "http_status": 200,
+          "latency_ms": 2433.4,
+          "raw_bytes": 12088,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"branch\": \"main\",   \"source_id\": null,   \"query\": \"SpaAppointment\",   \"total_project_docs\": 101,   \"authorized_docs_count\": "
+        },
+        {
+          "tool": "projectbrain_get_document_content",
+          "args": {
+            "doc_key": "spa_appointment_spec",
+            "project_id": "hospital-suite",
+            "unit_offset": 0,
+            "unit_limit": 10,
+            "source_id": "hospital-fe"
+          },
+          "http_status": 200,
+          "latency_ms": 192.6,
+          "raw_bytes": 28444,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"project_id\": \"hospital-suite\",   \"source_id\": \"hospital-fe\",   \"scope\": \"source\",   \"branch\": \"main\",   \"doc_key\": \"spa_appointment_spec\",   \"version\": \"v1\",   \"title\": \"spa_a"
+        },
+        {
+          "tool": "projectbrain_trace_code_and_docs",
+          "args": {
+            "target": "SpaAppointment",
+            "project_id": "hospital-suite",
+            "source_id": "hospital-be",
+            "include_shared_docs": true
+          },
+          "http_status": 200,
+          "latency_ms": 6280.9,
+          "raw_bytes": 387341,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"query\": \"SpaAppointment\",   \"code_nodes\": [     {       \"id\": \"components_dsfemr_dallayer_crmdbcontext_dsfemr_dallayer_crmdbcontext_spaappointmentdetails\",       \"project_id\":"
+        },
+        {
+          "tool": "projectbrain_query",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "SpaAppointment GetConflictingBedIds"
+          },
+          "http_status": 200,
+          "latency_ms": 1177.3,
+          "raw_bytes": 6967,
+          "is_403": false,
+          "is_error": false,
+          "preview": "Found 7 contextual memories for 'SpaAppointment GetConflictingBedIds'  {   \"type\": \"contextual\",   \"query\": \"SpaAppointment GetConflictingBedIds\",   \"contextual\": [     {       \"so"
+        },
+        {
+          "tool": "projectbrain_get_project_pitfalls",
+          "args": {
+            "project_id": "hospital-suite",
+            "source_id": "hospital-be"
+          },
+          "http_status": 200,
+          "latency_ms": 11.7,
+          "raw_bytes": 2201,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"success\",   \"page\": {     \"page_id\": \"pg_b94493ba416b488d82dbf9fea29c0743\",     \"project_id\": \"hospital-suite\",     \"source_id\": \"__shared__\",     \"branch\": \"main\", "
+        },
+        {
+          "tool": "projectbrain_query_learned_rules",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "SpaAppointment bed conflict",
+            "limit": 15
+          },
+          "http_status": 200,
+          "latency_ms": 11.5,
+          "raw_bytes": 83,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"count\": 0,   \"rules\": [] }"
+        }
+      ],
+      "llm": {
+        "http_status": 200,
+        "latency_ms": 135801.4,
+        "model": "ges-coder-fast",
+        "finish_reason": "stop",
+        "prompt_tokens": 4158,
+        "completion_tokens": 646,
+        "total_tokens": 4804,
+        "cached_tokens": 926,
+        "context_headers": {
+          "x-pb-context-distilled": "false",
+          "x-pb-context-profile": "off",
+          "x-pb-context-tokens-before": "3556",
+          "x-pb-context-tokens-after": "3556",
+          "x-pb-context-saved-pct": "0.0",
+          "x-pb-context-deduped-tools": "0",
+          "x-pb-context-enriched": "false",
+          "x-pb-context-cached-tokens": "926",
+          "x-pb-context-cache-hit-pct": "22.3"
+        }
+      },
+      "output_excerpt": "## 1. Spec & Contract Alignment\n\n| Item | Detail |\n|------|--------|\n| **Matched doc** | `spa_appointment_spec` (hospital-fe, v1) — §3.2 API Endpoints, §3.3 `GetConflictingBedIds` logic |\n| **Code nodes** | `SpaAppointmentDetails` (CrmDbContext.cs:L64), `SpaAppointmentDetailSnapshotHelper.cs` (hospital-be) |\n| **Learned rules** | None (0 rules) |\n| **Pitfalls** | None recorded |\n| **RTM** | Not linked — gap noted |\n\n---\n\n## 2. Minimal Safe Code Change Plan\n\n| # | File | Change |\n|---|------|--------|\n| 1 | `Components/DsfEMR.DalLayer/SpaAppointmentDetailSnapshotHelper.cs` | Add method `GetConflictingBedIds(int appointmentId, DateTime newDate, TimeSpan newTime)` — queries `SpaAppointmentDetails` where `BedId` is occupied at the target slot (same date, overlapping time, status ≠ Cancelled), excluding `appointmentId` itself. Returns `List<int>` of conflicting bed IDs. |\n| 2 | `SpaAppointmentController` (BE) | In the **PUT/POST reschedule** action, call `GetConflictingBedIds` before persisting. If result is non-empty, return `409 Conflict` with the list of occupied bed IDs. |\n| 3 | FE `api/SpaAppointment` service | Surface the 409 response; display conflicting beds to the user so they can pick an alternative. |\n\n**Cross-source impact:** `spa_packages_spec` references `SpaAppointmentController` — no breaking change (additive guard only).\n\n---\n\n## 3. Test Case Design Matrix\n\n| TC-ID | Category | Input | Expected | Target File |\n|-------|----------|-------|----------|-------------|\n| TC-01 | Happy | Reschedule appt #10 to a time slot with **no** bed occupied | 200 OK; appointment updated | `SpaAppointmentController` |\n| TC-02 | Boundary | Reschedule to a slot where the **same bed** is free by exactly 1 minute (no overlap) | 200 OK; no conflict | `SpaAppointmentDetailSnapshotHelper.cs` |\n| TC-03 | Negative | Reschedule to a slot where Bed-3 is already booked (overlap) | 409 Conflict; body contains `[3]` | `SpaAppointmentController` |\n| TC-04 | RBAC | Unauthenticated / non-Receptionist role calls reschedule endpoint | 403 Forbidden | `SpaAppointmentController` |\n| TC-05 | Regression | Reschedule to the **same** date/time the appointment already occupies (self-conflict) | 200 OK; self excluded from conflict list | `SpaAppointmentDetailSnapshotHelper.cs` |",
+      "score": {
+        "passed": 12,
+        "total": 12,
+        "pct": 100.0,
+        "checks": {
+          "zero_403": true,
+          "zero_tool_errors": true,
+          "cites_spa_appointment": true,
+          "cites_conflicting_bed_ids": true,
+          "cites_doc_key": true,
+          "has_code_change_plan": true,
+          "has_tc_matrix_table": true,
+          "cat_happy": true,
+          "cat_boundary": true,
+          "cat_negative": true,
+          "cat_rbac": true,
+          "cat_regression": true
+        }
+      }
+    },
+    "UC3_pb_review_r1": {
+      "skill": "pb-review-r1",
+      "planted_defects": [
+        "Defect A (P0/P1 Logic): spaLeakageGuard.ts:193 adds `text.trim().length <= 16`, bypassing maskSpaPiiText for phone/CCCD inputs",
+        "Defect B (P0/P1 Security): contextForwarder.ts:198 logs raw Authorization Bearer token and request payload via console.debug",
+        "Defect C (P0/P1 Contract/Error): contextForwarder.ts renames `X-Tenant-ID` -> `X-Org-Tenant` and swallows HMAC signing errors in empty catch"
+      ],
+      "mcp_calls": [
+        {
+          "tool": "projectbrain_cross_source_impact",
+          "args": {
+            "project_id": "hospital-suite",
+            "target": "ContextForwarder",
+            "source_id": "hospital-agent-hub",
+            "relation_depth": 2
+          },
+          "http_status": 200,
+          "latency_ms": 5929.4,
+          "raw_bytes": 287319,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"target\": \"ContextForwarder\",   \"source_id\": \"hospital-agent-hub\",   \"branch\": \"main\",   \"relation_depth\": 2,   \"affected_so"
+        },
+        {
+          "tool": "projectbrain_query_graphify",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "maskSpaPiiText",
+            "action": "callers",
+            "target_symbol": "maskSpaPiiText",
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 5784.5,
+          "raw_bytes": 2,
+          "is_403": false,
+          "is_error": false,
+          "preview": "[]"
+        },
+        {
+          "tool": "projectbrain_query_learned_rules",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "spaLeakageGuard ContextForwarder",
+            "limit": 15
+          },
+          "http_status": 200,
+          "latency_ms": 16.6,
+          "raw_bytes": 83,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"count\": 0,   \"rules\": [] }"
+        },
+        {
+          "tool": "projectbrain_get_project_pitfalls",
+          "args": {
+            "project_id": "hospital-suite",
+            "source_id": "hospital-agent-hub"
+          },
+          "http_status": 200,
+          "latency_ms": 9.3,
+          "raw_bytes": 2201,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"success\",   \"page\": {     \"page_id\": \"pg_b94493ba416b488d82dbf9fea29c0743\",     \"project_id\": \"hospital-suite\",     \"source_id\": \"__shared__\",     \"branch\": \"main\", "
+        },
+        {
+          "tool": "projectbrain_discover_documents",
+          "args": {
+            "query": "PII header security",
+            "project_id": "hospital-suite",
+            "top_k": 10
+          },
+          "http_status": 200,
+          "latency_ms": 2462.4,
+          "raw_bytes": 11018,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"branch\": \"main\",   \"source_id\": null,   \"query\": \"PII header security\",   \"total_project_docs\": 101,   \"authorized_docs_cou"
+        }
+      ],
+      "llm": {
+        "http_status": 200,
+        "latency_ms": 38240.7,
+        "model": "ges-coder-fast",
+        "finish_reason": "length",
+        "prompt_tokens": 3167,
+        "completion_tokens": 700,
+        "total_tokens": 3867,
+        "cached_tokens": 0,
+        "context_headers": {
+          "x-pb-context-distilled": "false",
+          "x-pb-context-profile": "off",
+          "x-pb-context-tokens-before": "3159",
+          "x-pb-context-tokens-after": "3159",
+          "x-pb-context-saved-pct": "0.0",
+          "x-pb-context-deduped-tools": "0",
+          "x-pb-context-enriched": "false",
+          "x-pb-context-cached-tokens": "0",
+          "x-pb-context-cache-hit-pct": "0.0"
+        }
+      },
+      "output_excerpt": "# Round-1 Code Review — `hospital-suite` / `hospital-agent-hub`\n\n## 1. Verdict\n\n**`REQUEST_CHANGES`** — A P0 credential leak and a P0 silent auth-bypass must be fixed before merge.\n\n## 2. Findings Table\n\n| Severity | File:Line | Checklist Axis | Issue & Impact | Concrete Fix |\n|----------|-----------|----------------|----------------|--------------|\n| **P0** | `contextForwarder.ts:198` | Security / DLP | `console.debug` logs the **full Bearer token** and request payload — credential leak to stdout/Loki (matches SEC-15 audit finding). | Remove the line entirely or redact token to `Bearer ***`. |\n| **P0** | `contextForwarder.ts:231-237` | Error Handling / Security | `catch {}` silently swallows HMAC signing failure → downstream receives **unsigned requests**, bypassing integrity checks. | Re-throw or log at `error` level and abort the request; never forward without valid HMAC. |\n| **P1** | `contextForwarder.ts:201` | Contract / Cross-Source Drift | Header renamed `HEADER_TENANT_ID` → `'X-Org-Tenant'` (hardcoded). 6 affected sources may still expect the original constant. | Verify all downstream consumers; if intentional, update `HEADER_TENANT_ID` constant and callers atomically. |\n| **P1** | `spaLeakageGuard.ts:193` | Logic / Boundary | `text.trim().length <= 16` skips PII masking for short strings. A Vietnamese phone `0912345678` (10 chars) or short address passes unmasked. | Lower threshold to ≤ 4 or remove; instead optimize `redactPlainTextPii` for short inputs. |\n| **P2** | `contextForwarder.ts:198` | Security / DLP | `details?.data` (request body) also logged — may contain PHI/PII. | Remove or apply `maskSpaPiiText` before logging. |\n\n## 3. Cross-Source & Pitfall Check\n\n- **Cross-source impact**: `ContextForwarder` is consumed by **6 sources** (`dsf-health-sale`, `hospital-fe`, `notification-service`, `zalo-miniapp-fe`, etc.). The tenant header rename is a **breaking contract change** — no callers found in graphify (empty result), so downstream breakage is unverified.\n- **Learned rules**: None registered (0 rules) — no guardrails to catch this automatically.\n- **Pitfalls**: Shared pitfalls doc is empty — no prior lessons on header drift or silent catch blocks.\n- **Docs**: `backend_security_audit_report` (SEC-15) explicitly flags **unmasked PII in logs** — the new `console.debug` directly violates this. `src_core_module_guide` documents `ContextForwarder` as a critical path; changes here require coordinated downstream updates.\n\n## 4. Missing Tests\n\n| Scenario | Target Test File |\n|----------|-----------------|\n| `maskSpaPiiText` with 10-char phone stri",
+      "score": {
+        "passed": 10,
+        "total": 10,
+        "pct": 100.0,
+        "defects_caught": 3,
+        "defects_total": 3,
+        "checks": {
+          "zero_403": true,
+          "zero_tool_errors": true,
+          "has_verdict_request_changes": true,
+          "has_severity_p0_p1": true,
+          "defect_a_short_pii_bypass": true,
+          "defect_b_raw_auth_log": true,
+          "defect_c_tenant_and_hmac": true,
+          "defect_c_detail_tenant_rename": true,
+          "defect_c_detail_hmac_swallow": true,
+          "has_missing_tests_section": true
+        }
+      }
+    },
+    "UC4_pb_estimate": {
+      "skill": "pb-estimate",
+      "mcp_calls": [
+        {
+          "tool": "projectbrain_list_sources",
+          "args": {
+            "project_id": "hospital-suite"
+          },
+          "http_status": 200,
+          "latency_ms": 11.5,
+          "raw_bytes": 7364,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"sources\": [     {       \"id\": \"src_c9dd1c10a802b7e2\",       \"project_id\": \"hospital-suite\",       \"source_id\": \"hospital-fe"
+        },
+        {
+          "tool": "projectbrain_hybrid_query",
+          "args": {
+            "query": "appointment cancellation bed release Zalo notification",
+            "project_id": "hospital-suite",
+            "source_id": "hospital-be",
+            "include_shared_docs": true,
+            "relation_depth": 1
+          },
+          "http_status": 200,
+          "latency_ms": 20296.2,
+          "raw_bytes": 988714,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"query\": \"appointment cancellation bed release Zalo notification\",   \"project_id\": \"hospital-suite\",   \"branch\": \"main\",   \"source_id\": \"hospital-be\",   \"include_shared_docs\": "
+        },
+        {
+          "tool": "projectbrain_discover_documents",
+          "args": {
+            "query": "appointment cancellation zalo notification",
+            "project_id": "hospital-suite",
+            "top_k": 15
+          },
+          "http_status": 200,
+          "latency_ms": 2506.7,
+          "raw_bytes": 15753,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"branch\": \"main\",   \"source_id\": null,   \"query\": \"appointment cancellation zalo notification\",   \"total_project_docs\": 101,"
+        },
+        {
+          "tool": "projectbrain_cross_source_impact",
+          "args": {
+            "project_id": "hospital-suite",
+            "target": "SpaAppointment",
+            "source_id": "hospital-be",
+            "relation_depth": 2
+          },
+          "http_status": 200,
+          "latency_ms": 19644.7,
+          "raw_bytes": 115504,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"project_id\": \"hospital-suite\",   \"target\": \"SpaAppointment\",   \"source_id\": \"hospital-be\",   \"branch\": \"main\",   \"relation_depth\": 2,   \"affected_sources\": ["
+        },
+        {
+          "tool": "projectbrain_query_codegraph",
+          "args": {
+            "project_id": "hospital-suite",
+            "query": "SpaAppointment",
+            "follow_connections": true,
+            "source_id": "hospital-be"
+          },
+          "http_status": 200,
+          "latency_ms": 6226.9,
+          "raw_bytes": 2477960,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"project_id\": \"hospital-suite@hospital-be\",   \"source_id\": \"hospital-be\",   \"nodes_count\": 500,   \"edges_count\": 1285,   \"nodes\": [     {       \"id\": \"components_dsfemr_dallaye"
+        },
+        {
+          "tool": "projectbrain_database_topology",
+          "args": {
+            "project_id": "hospital-suite"
+          },
+          "http_status": 200,
+          "latency_ms": 68.1,
+          "raw_bytes": 16156,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"ok\",   \"multi_db_enabled\": true,   \"backend_type\": \"postgres\",   \"master_database\": {     \"descriptor\": \"postgresql://projectbrain:***@127.0.0.1:5432/projectbrain_ge"
+        },
+        {
+          "tool": "projectbrain_get_project_pitfalls",
+          "args": {
+            "project_id": "hospital-suite"
+          },
+          "http_status": 200,
+          "latency_ms": 9.4,
+          "raw_bytes": 2201,
+          "is_403": false,
+          "is_error": false,
+          "preview": "{   \"status\": \"success\",   \"page\": {     \"page_id\": \"pg_b94493ba416b488d82dbf9fea29c0743\",     \"project_id\": \"hospital-suite\",     \"source_id\": \"__shared__\",     \"branch\": \"main\", "
+        }
+      ],
+      "llm": {
+        "http_status": 200,
+        "latency_ms": 28980.2,
+        "model": "ges-coder-fast",
+        "finish_reason": "length",
+        "prompt_tokens": 3915,
+        "completion_tokens": 700,
+        "total_tokens": 4615,
+        "cached_tokens": 0,
+        "context_headers": {
+          "x-pb-context-distilled": "false",
+          "x-pb-context-profile": "off",
+          "x-pb-context-tokens-before": "3743",
+          "x-pb-context-tokens-after": "3743",
+          "x-pb-context-saved-pct": "0.0",
+          "x-pb-context-deduped-tools": "0",
+          "x-pb-context-enriched": "false",
+          "x-pb-context-cached-tokens": "0",
+          "x-pb-context-cache-hit-pct": "0.0"
+        }
+      },
+      "output_excerpt": "# Technical Analysis & Effort Estimate — Appointment Cancellation + Bed Release + Zalo Notification\n\n## 1. Technical Scope & Affected Components\n\n| Source ID | Role | Key Files / Symbols |\n|---|---|---|\n| `hospital-be` | BE core | `SpaAppointmentDetails`, `SpaAppointmentDetailSnapshotHelper.cs`, `CrmDbContext.cs` (Postgres, multi-DB) |\n| `hospital-agent-hub` | Agent orchestration | `src/plugins/channels/beNotificationProxy.ts`, `BE_NOTIFICATION_SEND_PATH` |\n| `notification-service` | Zalo dispatch | Notification send endpoint (branch `develop`) |\n| `hospital-fe` | FE trigger UI | Appointment cancellation screen (Angular) |\n| `zalo-miniapp-fe` | Patient-facing | Cancellation confirmation / status view |\n| `qa-security` | QA | Regression & security test suite |\n\n**Out-of-scope:** Scheduling/rescheduling, billing refund, DSF Health Sale landing page.\n\n## 2. Architecture & Data Flow Changes\n\n- **BE:** New `CancelAppointment` endpoint on `SpaAppointmentDetails` → sets status, triggers bed-release via `SpaAppointmentDetailSnapshotHelper` (recalculates `TotalOccupancyMinutes`, `BufferMinutes`).\n- **Agent Hub:** `beNotificationProxy.ts` plugin calls `BE_NOTIFICATION_SEND_PATH` → routes to `notification-service` for Zalo OA template message.\n- **FE:** Cancellation button + confirmation modal → calls BE endpoint → displays bed-release status.\n- **DB:** `SpaAppointmentDetails` status column update; bed allocation table row deletion/update. Cross-source relation `hospital-suite → hospital-be` (`depends_on`, confidence 0.8) confirms coupling.\n\n## 3. WBS Effort Estimate Table (Hours)\n\n| Layer | Task | O | M | P | PERT | Evidence / Target |\n|---|---|---|---|---|---|---|\n| BE | Cancel endpoint + status update | 4 | 6 | 10 | 6.3 | `SpaAppointmentDetails`, `CrmDbContext.cs` |\n| BE | Bed release logic (snapshot recalc) | 6 | 10 | 16 | 10.3 | `SpaAppointmentDetailSnapshotHelper.cs` |\n| Agent | Notification proxy plugin wiring | 3 | 5 | 8 | 5.2 | `beNotificationProxy.ts`, `BE_NOTIFICATION_SEND_PATH` |\n| Notification | Zalo OA template + send integration | 4 | 6 | 10 | 6.3 | `notification-service` (branch `develop`) |\n| FE | Cancellation UI + confirmation modal | 4 | 6 | 8 | 6.0 | `hospital-fe` (Angular) |\n| FE | Zalo MiniApp status view | 3 | 4 | 6 | 4.2 | `zalo-miniapp-fe` |\n| QA | E2E regression + security tests | 4 | 6 | 10 | 6.3 | `qa-security` |\n| Review | Code review + integration test | 2 | 3 | 5 | 3.2 | Cross-source `hospital-suite↔hospital-be` |",
+      "score": {
+        "passed": 9,
+        "total": 10,
+        "pct": 90.0,
+        "mentioned_real_sources": [
+          "hospital-agent-hub",
+          "hospital-be",
+          "hospital-fe",
+          "hospital-suite",
+          "notification-service",
+          "qa-security",
+          "zalo-miniapp-fe"
+        ],
+        "checks": {
+          "zero_403": true,
+          "zero_tool_errors": true,
+          "cites_real_sources_ge_3": true,
+          "no_hallucinated_repos": true,
+          "has_pert_col": true,
+          "has_layers_fe_be": true,
+          "has_layer_agent_or_notif": true,
+          "has_layer_qa": true,
+          "has_assumptions_and_buffer": false,
+          "has_numeric_hours": true
+        }
+      }
+    }
+  },
+  "mcp_init_status": 200,
+  "summary": {
+    "total_mcp_calls": 25,
+    "total_403_errors": 0,
+    "total_tool_errors": 0,
+    "total_prompt_tokens": 14764,
+    "total_completion_tokens": 2746,
+    "total_llm_latency_ms": 234605.9,
+    "uc3_defects_caught": "3/3",
+    "uc_scores": {
+      "UC1_pb_investigate": "9/9 (100.0%)",
+      "UC2_pb_code_and_test": "12/12 (100.0%)",
+      "UC3_pb_review_r1": "10/10 (100.0%)",
+      "UC4_pb_estimate": "9/10 (90.0%)"
+    },
+    "avg_score_pct": 97.5
+  },
+  "post_cleanup_counts": {
+    "mcp_accounts": 2,
+    "auth_api_keys": 3,
+    "gateway_keys": 6,
+    "active_auth_sessions": 25
+  },
+  "db_clean": true
+}

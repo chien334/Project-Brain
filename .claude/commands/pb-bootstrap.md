@@ -5,6 +5,8 @@ argument-hint: "[project_id]"
 
 # `/pb-bootstrap` — Zero-Touch ProjectBrain Hub Setup
 
+> **Role Gate**: **Admin / Tech Lead only** (`projectbrain_bootstrap_project_hub` returns `403` for `developer`, `dev_fe`, `dev_be`, `ba`, `qc`, and `pm`). Other roles should verify sources read-only via `projectbrain_list_sources(project_id="<project_id>")`.
+
 Target project (optional): `$ARGUMENTS`
 
 ## Steps

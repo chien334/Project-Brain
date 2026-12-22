@@ -41,29 +41,73 @@ from pathlib import Path
 mcp_request_project_id = contextvars.ContextVar("mcp_request_project_id", default=None)
 mcp_request_role = contextvars.ContextVar("mcp_request_role", default=None)
 
+def _json_default(obj: Any) -> Any:
+    """Serialize non-JSON-native values (e.g. PostgreSQL datetime/date/Decimal/UUID/set)."""
+    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+        return obj.isoformat()
+    if isinstance(obj, (set, frozenset)):
+        return sorted(obj, key=lambda x: str(x))
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    return str(obj)
+
+
+def _resolve_mcp_project_root_branch(project_id: str) -> str:
+    """Resolve canonical root branch via TenantManager API, master_projects, or env."""
+    try:
+        from ..core.tenant_manager import _effective_root_branch, tenant_manager
+
+        if not is_pb_remote_mode():
+            get_root_fn = getattr(tenant_manager, "get_project_root_branch", None)
+            if callable(get_root_fn):
+                rb = get_root_fn(project_id)
+                if rb and str(rb).strip():
+                    return str(rb).strip()
+            if tenant_manager._master_table_exists("master_projects"):
+                row = tenant_manager._master_fetchone(
+                    "SELECT root_branch FROM master_projects WHERE project_id = ?",
+                    (project_id,),
+                )
+                if row and row.get("root_branch"):
+                    return str(row["root_branch"]).strip() or _effective_root_branch()
+        return _effective_root_branch()
+    except Exception:
+        return "main"
+
+
 def resolve_mcp_user_id(user_id: str = None) -> str:
     # 1. Check if user_id is explicitly passed in the tool call arguments
-    uid = user_id
+    explicit_uid = user_id.strip() if isinstance(user_id, str) else user_id
+    uid = explicit_uid
+    used_local_fallback = False
     
     # 2. Check ContextVar (set by FastAPI middleware for the current HTTP/SSE request)
     if not uid:
-        uid = mcp_request_project_id.get()
+        ctx_uid = mcp_request_project_id.get()
+        uid = ctx_uid.strip() if isinstance(ctx_uid, str) else ctx_uid
         
     # 3. Check environment variables
     if not uid:
         uid = os.getenv("PB_DEFAULT_USER_ID") or os.getenv("OM_DEFAULT_USER_ID") or os.getenv("PB_USER_ID") or os.getenv("OM_USER_ID")
+        if uid:
+            used_local_fallback = True
         
     # 4. Check active project state (set by dashboard)
     if not uid:
         uid = env.active_project
+        if uid:
+            used_local_fallback = True
         
     # 5. Detect project name dynamically from directory configuration or CWD
     if not uid:
         from ..core.config import detect_project_name
         uid = detect_project_name()
+        if uid:
+            used_local_fallback = True
 
-    # 6. If uid is not one of the generic default IDs, append active git branch if not present
-    if uid and uid not in ["default", "anonymous", "all", "postgres", "admin", "collaborator"]:
+    # 6. Append active git branch from CWD only for local env/CWD defaults,
+    #    never leaking the server's checkout branch onto explicit or request-scoped tenant IDs.
+    if used_local_fallback and uid and uid not in ["default", "anonymous", "all", "postgres", "admin", "collaborator"]:
         if ":" not in uid:
             try:
                 import shutil
@@ -104,7 +148,7 @@ def _filter_supported_kwargs(fn: Any, candidate_kwargs: Dict[str, Any]) -> Dict[
 def _resolve_project_source_branch(
     project_id: Optional[str],
     source_id: Optional[str] = None,
-    branch: str = "main",
+    branch: Optional[str] = None,
     scope: Optional[str] = None,
 ) -> Tuple[str, Optional[str], str]:
     """Resolve `(base_project_id, effective_source_id, target_branch)` from MCP inputs."""
@@ -112,10 +156,20 @@ def _resolve_project_source_branch(
 
     raw_src = str(source_id).strip() if isinstance(source_id, str) and source_id.strip() else None
     resolved = resolve_mcp_user_id(project_id)
-    eff_default_branch = (branch or "main").strip() or "main"
+    clean_branch = str(branch).strip() if isinstance(branch, str) and str(branch).strip() else None
+    parsed_base, _, _ = parse_tenant_spec(
+        resolved,
+        default_branch=clean_branch or "main",
+        default_source=raw_src,
+    )
+    default_br = (
+        _resolve_mcp_project_root_branch(parsed_base)
+        if clean_branch is None
+        else clean_branch
+    )
     proj, parsed_src, parsed_br = parse_tenant_spec(
         resolved,
-        default_branch=eff_default_branch,
+        default_branch=default_br,
         default_source=raw_src,
     )
     if raw_src is not None and "@" not in str(resolved or ""):
@@ -130,10 +184,10 @@ def _resolve_project_source_branch(
     if clean_scope == "project_shared" and eff_src is None:
         eff_src = "__shared__"
 
-    if ":" in str(resolved or "") and (branch is None or branch == "main"):
-        eff_branch = parsed_br or "main"
+    if ":" in str(resolved or "") and (clean_branch is None or clean_branch == "main"):
+        eff_branch = parsed_br or default_br
     else:
-        eff_branch = eff_default_branch
+        eff_branch = clean_branch or default_br
     return proj, eff_src, eff_branch
 
 
@@ -1574,8 +1628,12 @@ async def projectbrain_query_codegraph(
         from ..core.tenant_manager import parse_tenant_spec, tenant_manager
 
         raw_uid = resolve_mcp_user_id(project_id)
-        base_proj, parsed_src, parsed_br = parse_tenant_spec(
+        parsed_base, _, _ = parse_tenant_spec(
             raw_uid, default_branch="main", default_source=source_id
+        )
+        default_br = _resolve_mcp_project_root_branch(parsed_base)
+        base_proj, parsed_src, parsed_br = parse_tenant_spec(
+            raw_uid, default_branch=default_br, default_source=source_id
         )
         eff_source = (
             str(source_id).strip()
@@ -1735,7 +1793,7 @@ async def projectbrain_query_codegraph(
             output["cross_source_relations"] = cross_source_relations
         if include_shared_docs and shared_doc_bindings:
             output["shared_doc_bindings"] = shared_doc_bindings
-        return json.dumps(output, indent=2)
+        return json.dumps(output, default=_json_default, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error querying codegraph: {str(e)}"
@@ -2660,7 +2718,7 @@ async def projectbrain_ingest_docs_folder(
 async def projectbrain_query_graphify(
     query: str,
     project_id: Optional[str] = None,
-    branch: str = "main",
+    branch: Optional[str] = None,
     action: str = "query",
     target_symbol: Optional[str] = None,
     mode: str = "bfs",
@@ -2760,7 +2818,7 @@ async def projectbrain_query_graphify(
                 except Exception:
                     pass
 
-            return json.dumps(res, indent=2)
+            return json.dumps(res, default=_json_default, indent=2)
         finally:
             if getattr(resolver, "store", None) is not None:
                 resolver.store.close()
@@ -2816,7 +2874,7 @@ async def projectbrain_local_graphify_diff(
                 branch=target_branch,
                 local_path=local_path if os.path.exists(local_path) else None,
             )
-            return json.dumps(res, indent=2)
+            return json.dumps(res, default=_json_default, indent=2)
         finally:
             if getattr(resolver, "store", None) is not None:
                 resolver.store.close()
@@ -2832,7 +2890,7 @@ async def projectbrain_local_graphify_diff(
 async def projectbrain_hybrid_query(
     query: str,
     project_id: Optional[str] = None,
-    branch: str = "main",
+    branch: Optional[str] = None,
     local_path: Optional[str] = None,
     include_memories: bool = True,
     mode: str = "bfs",
@@ -3003,7 +3061,7 @@ async def projectbrain_hybrid_query(
         }
         if active_scope is not None:
             output["active_scope"] = active_scope
-        return json.dumps(output, default=str, indent=2)
+        return json.dumps(output, default=_json_default, indent=2)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"Error executing projectbrain_hybrid_query: {str(e)}"
@@ -6040,29 +6098,6 @@ async def projectbrain_trace_feedback_attribution(
         return f"Error executing projectbrain_trace_feedback_attribution: {str(e)}"
 
 
-def _resolve_mcp_project_root_branch(project_id: str) -> str:
-    """Resolve canonical root branch via TenantManager API, master_projects, or env."""
-    try:
-        from ..core.tenant_manager import _effective_root_branch, tenant_manager
-
-        if not is_pb_remote_mode():
-            get_root_fn = getattr(tenant_manager, "get_project_root_branch", None)
-            if callable(get_root_fn):
-                rb = get_root_fn(project_id)
-                if rb and str(rb).strip():
-                    return str(rb).strip()
-            if tenant_manager._master_table_exists("master_projects"):
-                row = tenant_manager._master_fetchone(
-                    "SELECT root_branch FROM master_projects WHERE project_id = ?",
-                    (project_id,),
-                )
-                if row and row.get("root_branch"):
-                    return str(row["root_branch"]).strip() or _effective_root_branch()
-        return _effective_root_branch()
-    except Exception:
-        return "main"
-
-
 def _normalize_pitfalls_response(
     raw: Dict[str, Any],
     *,
@@ -6466,7 +6501,7 @@ async def projectbrain_report_mistake(
 async def projectbrain_discover_documents(
     query: str,
     project_id: Optional[str] = None,
-    branch: str = "main",
+    branch: Optional[str] = None,
     source_id: Optional[str] = None,
     doc_role: Optional[str] = None,
     folder_prefix: Optional[str] = None,
@@ -6475,9 +6510,9 @@ async def projectbrain_discover_documents(
     """Rank ACL-authorized documents by metadata and unit relevance."""
     try:
         target_proj, eff_source, resolved_branch = _resolve_dms_mcp_target(
-            project_id, branch=branch, source_id=source_id, default_branch="main"
+            project_id, branch=branch, source_id=source_id, default_branch=None
         )
-        target_branch = resolved_branch or "main"
+        target_branch = resolved_branch or _resolve_mcp_project_root_branch(target_proj)
         auth_err, auth_info = _check_mcp_auth_context(
             target_proj, write=False, allow_portal_approved_only=True
         )
