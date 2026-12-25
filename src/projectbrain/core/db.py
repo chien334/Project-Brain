@@ -2,10 +2,11 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -14,6 +15,7 @@ from .config import env
 from .tenant_manager import (
     _adapt_ddl_for_postgres,
     _effective_root_branch,
+    apply_sqlite_pragmas,
     get_current_source,
     get_current_tenant,
     get_project_root_branch,
@@ -104,6 +106,10 @@ _PROJECT_ROOT_TABLES = (
     "mistake_observations",
     "mistake_observation_history",
     "project_living_pages",
+    "qc_testcase_sets",
+    "qc_testcase_comparisons",
+    "translation_glossary",
+    "translation_jobs",
 )
 
 _PROJECT_NO_BRANCH_TABLES = (
@@ -408,6 +414,47 @@ def _rewrite_fanout_limit_offset(
     return rewritten_sql, tuple(new_params), lim_val, off_val
 
 
+_DDL_MEMO_LOCK = threading.Lock()
+_ENSURED_DDL_KEYS: Set[Tuple[Any, ...]] = set()
+
+_CHANGE_TRACK_LOCK = threading.Lock()
+_CONN_VECTORS_EPOCH: Dict[int, int] = {}
+_CONN_NON_VEC_CHANGES: Dict[int, int] = {}
+
+
+def clear_ensured_ddl_cache() -> None:
+    """Clear memoized DDL schema-ensure markers (called on connect/reset/tests)."""
+    with _DDL_MEMO_LOCK:
+        _ENSURED_DDL_KEYS.clear()
+
+
+def reset_conn_change_tracking(conn_id: Optional[int] = None) -> None:
+    """Reset per-connection SQLite mutation counters used by the vector matrix cache."""
+    with _CHANGE_TRACK_LOCK:
+        if conn_id is None:
+            _CONN_VECTORS_EPOCH.clear()
+            _CONN_NON_VEC_CHANGES.clear()
+        else:
+            _CONN_VECTORS_EPOCH.pop(conn_id, None)
+            _CONN_NON_VEC_CHANGES.pop(conn_id, None)
+
+
+def get_conn_change_state(conn_id: int) -> Tuple[int, int]:
+    """Return `(vectors_epoch, non_vector_total_changes)` for a SQLite connection id."""
+    with _CHANGE_TRACK_LOCK:
+        return (_CONN_VECTORS_EPOCH.get(conn_id, 0), _CONN_NON_VEC_CHANGES.get(conn_id, 0))
+
+
+def bump_conn_vectors_epoch(conn_id: Optional[int] = None) -> None:
+    """Increment tracked vectors mutation epoch for one connection (or all tracked)."""
+    with _CHANGE_TRACK_LOCK:
+        if conn_id is None:
+            for cid in list(_CONN_VECTORS_EPOCH.keys()):
+                _CONN_VECTORS_EPOCH[cid] = _CONN_VECTORS_EPOCH.get(cid, 0) + 1
+        else:
+            _CONN_VECTORS_EPOCH[conn_id] = _CONN_VECTORS_EPOCH.get(conn_id, 0) + 1
+
+
 class DB:
     def __init__(self):
         self.conn = None
@@ -428,10 +475,7 @@ class DB:
                 str(path), check_same_thread=False, isolation_level=None
             )
             self.conn.row_factory = sqlite3.Row
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA cache_size=-8000")
-            self.conn.execute("PRAGMA foreign_keys=OFF")
+            apply_sqlite_pragmas(self.conn)
             self.is_postgres = False
         elif url.startswith("postgresql://") or url.startswith("postgres://"):
             logger.info("[DB] Connecting to PostgreSQL...")
@@ -441,6 +485,14 @@ class DB:
         else:
             raise ValueError(f"Unsupported database URL schema: {url}")
 
+        clear_ensured_ddl_cache()
+        reset_conn_change_tracking()
+        try:
+            from .vector_store import invalidate_vector_cache
+
+            invalidate_vector_cache()
+        except Exception:
+            pass
         self.run_migrations()
         tenant_manager.bind_master_db(self)
 
@@ -544,6 +596,8 @@ class DB:
         tenant_manager._ensure_doc_v2_columns_on_conn(c, self.is_postgres)
         tenant_manager._ensure_v2_project_root_tables_on_conn(c, self.is_postgres)
         tenant_manager._ensure_workspace_and_build_columns_on_conn(c, self.is_postgres)
+        tenant_manager._ensure_template_hub_columns_on_conn(c, self.is_postgres)
+        tenant_manager._ensure_perf_indexes_on_conn(c, self.is_postgres)
 
     def init_schema(self):
         self.run_migrations()
@@ -1009,8 +1063,29 @@ class DB:
                     cur.execute(eff_sql)
                 rc = int(getattr(cur, "rowcount", 0) or 0)
             return None, rc
+        before_changes = int(getattr(conn, "total_changes", 0) or 0)
         res = conn.execute(eff_sql, params)
         rc = int(getattr(res, "rowcount", 0) or 0)
+        after_changes = int(getattr(conn, "total_changes", 0) or 0)
+        cid = id(conn)
+        sql_low = eff_sql.lower()
+        op_head = sql_low.lstrip().split(None, 1)[0] if sql_low.strip() else ""
+        if op_head in ("insert", "update", "delete", "replace"):
+            if (
+                "vectors" in sql_low
+                or "sqlite_master" in sql_low
+                or "sqlite_schema" in sql_low
+            ):
+                with _CHANGE_TRACK_LOCK:
+                    _CONN_VECTORS_EPOCH[cid] = _CONN_VECTORS_EPOCH.get(cid, 0) + 1
+            elif after_changes > before_changes:
+                with _CHANGE_TRACK_LOCK:
+                    _CONN_NON_VEC_CHANGES[cid] = (
+                        _CONN_NON_VEC_CHANGES.get(cid, 0) + (after_changes - before_changes)
+                    )
+        elif op_head in ("drop", "alter", "create") and "vectors" in sql_low:
+            with _CHANGE_TRACK_LOCK:
+                _CONN_VECTORS_EPOCH[cid] = _CONN_VECTORS_EPOCH.get(cid, 0) + 1
         return res, rc
 
     def _fetchall_on_conn(
@@ -1581,6 +1656,12 @@ class Queries:
         db.execute("DELETE FROM vectors WHERE id=?", (mid,))
         db.execute("DELETE FROM waypoints WHERE src_id=? OR dst_id=?", (mid, mid))
         db.commit()
+        try:
+            from .vector_store import invalidate_vector_cache
+
+            invalidate_vector_cache()
+        except Exception:
+            pass
 
     def del_mem_by_user(self, uid: str):
         if uid and ("%" in uid or "_" in uid):
@@ -1604,6 +1685,12 @@ class Queries:
             )
             db.execute("DELETE FROM memories WHERE user_id=?", (uid,))
         db.commit()
+        try:
+            from .vector_store import invalidate_vector_cache
+
+            invalidate_vector_cache()
+        except Exception:
+            pass
 
 
 q = Queries()
@@ -1635,9 +1722,24 @@ def _normalize_overlay_key(target_type: str, target_key: str) -> str:
     return raw
 
 
+def _ddl_memo_key(schema_name: str) -> Tuple[Any, ...]:
+    master_url = resolve_effective_master_url()
+    if is_multi_db_enabled():
+        cur_tenant = get_current_tenant()
+        if cur_tenant is not None:
+            proj, br = cur_tenant
+            src = get_current_source()
+            return (schema_name, id(db.conn), master_url, proj, br, src)
+    return (schema_name, id(db.conn), master_url, "__master__", None, None)
+
+
 def ensure_memory_overlay_tables() -> None:
     if db.conn is None:
         db.connect()
+    memo_key = _ddl_memo_key("memory_overlay")
+    with _DDL_MEMO_LOCK:
+        if memo_key in _ENSURED_DDL_KEYS:
+            return
     db.execute(
         "CREATE TABLE IF NOT EXISTS memory_branch_links "
         "(project_id TEXT NOT NULL, branch TEXT NOT NULL, base_branch TEXT NOT NULL, "
@@ -1654,6 +1756,8 @@ def ensure_memory_overlay_tables() -> None:
         "ON memory_overlay_tombstones(project_id, branch)"
     )
     db.commit()
+    with _DDL_MEMO_LOCK:
+        _ENSURED_DDL_KEYS.add(memo_key)
 
 
 def register_memory_branch(
@@ -1793,6 +1897,10 @@ def get_memory_tombstones(project_id: str, branch: str) -> Dict[str, set]:
 def ensure_doc_versioning_tables() -> None:
     if db.conn is None:
         db.connect()
+    memo_key = _ddl_memo_key("doc_versioning")
+    with _DDL_MEMO_LOCK:
+        if memo_key in _ENSURED_DDL_KEYS:
+            return
     db.execute(
         "CREATE TABLE IF NOT EXISTS document_versions "
         "(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, branch TEXT NOT NULL, "
@@ -1859,6 +1967,10 @@ def ensure_doc_versioning_tables() -> None:
         "ON document_units(project_id, source_id, branch, doc_key, version, unit_index)"
     )
     db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_doc_units_proj_branch_doc_ver "
+        "ON document_units(project_id, branch, doc_key, version)"
+    )
+    db.execute(
         "CREATE INDEX IF NOT EXISTS idx_doc_versions_lookup "
         "ON document_versions(project_id, branch, doc_key, status)"
     )
@@ -1871,3 +1983,5 @@ def ensure_doc_versioning_tables() -> None:
         "ON project_doc_folders(project_id, source_id, branch, folder_path)"
     )
     db.commit()
+    with _DDL_MEMO_LOCK:
+        _ENSURED_DDL_KEYS.add(memo_key)

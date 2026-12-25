@@ -1,144 +1,317 @@
 {
-  "feature_id": "m8-v2-hindsight-self-learning",
-  "branch": "feat/m8-v2-hindsight-self-learning",
-  "timestamp": "2026-12-21T02:04:00Z",
-  "status": "PASSED",
-  "node_check_learning_hub_js": "PASSED",
-  "consecutive_runs": {
-    "runs_executed": 3,
-    "tests_per_run": 121,
-    "total_executions": 363,
-    "total_passed_executions": 363,
-    "total_failed_executions": 0,
-    "flaky_tests": 0,
-    "runs": [
-      { "run": 1, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 99.63 },
-      { "run": 2, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 45.57 },
-      { "run": 3, "collected": 121, "passed": 121, "failed": 0, "duration_seconds": 65.14 }
+  "feature_id": "qc_compare_translation_templates",
+  "task_id": "TEST-05-REGRESSION",
+  "plan_ref": "docs/plans/qc_compare_translation_templates.plan.md",
+  "generated_at_utc": "2026-12-25T04:42:57Z",
+  "overall_status": "PASS",
+  "regression_status": "ZERO_REGRESSIONS",
+  "combined_suite": {
+    "command": ".venv/bin/pytest tests/test_qc_compare.py tests/test_translator_studio.py tests/test_template_hub.py tests/test_ges_ui_cleanup.py tests/test_ui_routing.py tests/test_qc_uat.py tests/test_qc_sanity_validator.py tests/test_v31_contracts_and_guards.py tests/test_ges_unified_doc_build.py tests/test_fallback_mcp.py tests/test_rag_context_and_accuracy.py tests/test_search_performance_5k.py tests/test_cross_project_doc_import.py -v --tb=short",
+    "exit_code": 0,
+    "duration_seconds": 101.22,
+    "files_executed": 13,
+    "total": 218,
+    "passed": 218,
+    "failed": 0,
+    "skipped": 0,
+    "new_feature_tests": {
+      "total": 61,
+      "passed": 61,
+      "failed": 0,
+      "baseline_feature_tests": 50,
+      "added_security_and_p1_regression_tests": 11,
+      "files": [
+        "tests/test_qc_compare.py",
+        "tests/test_translator_studio.py",
+        "tests/test_template_hub.py"
+      ]
+    },
+    "regression_tests": {
+      "total": 157,
+      "passed": 157,
+      "failed": 0,
+      "files": [
+        "tests/test_ges_ui_cleanup.py",
+        "tests/test_ui_routing.py",
+        "tests/test_qc_uat.py",
+        "tests/test_qc_sanity_validator.py",
+        "tests/test_v31_contracts_and_guards.py",
+        "tests/test_ges_unified_doc_build.py",
+        "tests/test_fallback_mcp.py",
+        "tests/test_rag_context_and_accuracy.py",
+        "tests/test_search_performance_5k.py",
+        "tests/test_cross_project_doc_import.py"
+      ]
+    },
+    "per_file": {
+      "tests/test_qc_compare.py": {
+        "category": "new_feature",
+        "total": 23,
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0,
+        "added_in_test_05": 4,
+        "status": "PASS"
+      },
+      "tests/test_translator_studio.py": {
+        "category": "new_feature",
+        "total": 17,
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0,
+        "added_in_test_05": 2,
+        "status": "PASS"
+      },
+      "tests/test_template_hub.py": {
+        "category": "new_feature",
+        "total": 21,
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0,
+        "added_in_test_05": 5,
+        "status": "PASS"
+      },
+      "tests/test_ges_ui_cleanup.py": {
+        "category": "regression",
+        "total": 26,
+        "passed": 26,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_ui_routing.py": {
+        "category": "regression",
+        "total": 20,
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_qc_uat.py": {
+        "category": "regression",
+        "total": 10,
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_qc_sanity_validator.py": {
+        "category": "regression",
+        "total": 3,
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_v31_contracts_and_guards.py": {
+        "category": "regression",
+        "total": 46,
+        "passed": 46,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_ges_unified_doc_build.py": {
+        "category": "regression",
+        "total": 10,
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_fallback_mcp.py": {
+        "category": "regression",
+        "total": 17,
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_rag_context_and_accuracy.py": {
+        "category": "regression",
+        "total": 12,
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_search_performance_5k.py": {
+        "category": "regression",
+        "total": 6,
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      },
+      "tests/test_cross_project_doc_import.py": {
+        "category": "regression",
+        "total": 7,
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0,
+        "status": "PASS"
+      }
+    }
+  },
+  "test_05_regression_coverage": {
+    "total": 11,
+    "passed": 11,
+    "failed": 0,
+    "tests": [
+      {
+        "id": "SEC-P123-01",
+        "nodeid": "tests/test_template_hub.py::test_regression_sec_p123_01_dms_templates_global_and_builtin_protection",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-02/P1-1",
+        "nodeid": "tests/test_template_hub.py::test_regression_sec_p123_02_p1_1_omitted_project_id_reauth_enforcement",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-03",
+        "nodeid": "tests/test_template_hub.py::test_regression_sec_p123_03_templates_and_translate_in_api_prefix_guards",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-05",
+        "nodeid": "tests/test_template_hub.py::test_regression_sec_p123_05_office_macro_variants_rejected",
+        "status": "PASS"
+      },
+      {
+        "id": "P1-3",
+        "nodeid": "tests/test_template_hub.py::test_regression_p1_3_pm_generate_doc_template_not_found_and_local_rag_stream_deltas",
+        "status": "PASS"
+      },
+      {
+        "id": "P1-2",
+        "nodeid": "tests/test_qc_compare.py::test_regression_p1_2_merge_with_push_to_cycle_is_idempotent",
+        "status": "PASS"
+      },
+      {
+        "id": "P1-4",
+        "nodeid": "tests/test_qc_compare.py::test_regression_p1_4_apply_comparison_resolutions_preserves_sequential_interleaved_updates",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-04",
+        "nodeid": "tests/test_qc_compare.py::test_regression_sec_p123_04_developer_denied_auto_add_to_cycle",
+        "status": "PASS"
+      },
+      {
+        "id": "P1-3b/SEC-P123-09",
+        "nodeid": "tests/test_qc_compare.py::test_regression_p1_3b_and_sec_p123_09_template_404_and_nan_inf_threshold_400",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-06",
+        "nodeid": "tests/test_translator_studio.py::test_regression_sec_p123_06_output_artifact_key_not_leaked_and_download_succeeds",
+        "status": "PASS"
+      },
+      {
+        "id": "SEC-P123-09",
+        "nodeid": "tests/test_translator_studio.py::test_regression_sec_p123_09_malformed_traversal_doc_key_rejected_400",
+        "status": "PASS"
+      }
     ]
   },
-  "m8_v2_suite": {
-    "file": "tests/test_m8_v2_hindsight_self_learning.py",
-    "collected": 34,
-    "passed": 34,
-    "failed": 0,
-    "failed_tests": []
+  "separate_qa_uat_routes_run": {
+    "file": "tests/test_qa_uat_routes.py",
+    "command": ".venv/bin/pytest tests/test_qa_uat_routes.py -v --tb=short",
+    "exit_code": 1,
+    "duration_seconds": 7.47,
+    "total": 4,
+    "passed": 2,
+    "failed": 2,
+    "skipped": 0,
+    "feature_regressions": 0,
+    "passed_tests": [
+      "tests/test_qa_uat_routes.py::test_uat_cycle_crud_clone_executions_and_signoff_gate",
+      "tests/test_qa_uat_routes.py::test_rca_incidents_list_patch_push_ticket_and_sanitized_500"
+    ],
+    "failed_tests": [
+      {
+        "test": "tests/test_qa_uat_routes.py::test_qa_routes_mounted_rbac_client_403_and_required_project_id",
+        "line": 169,
+        "classification": "pre_existing_on_head",
+        "is_feature_regression": false,
+        "assertion": "assert client.get('/qa/uat/cycles?project_id=   ', headers=qc_hdr).status_code == 403",
+        "observed": "HTTP 400 Bad Request",
+        "root_cause": "Pre-existing behavior verified identical on git HEAD: src/projectbrain/server/routes/qa_uat.py _authorize_qa() calls _require_project_id(project_id) (which strips whitespace and raises HTTP 400) before auth._require_capability()."
+      },
+      {
+        "test": "tests/test_qa_uat_routes.py::test_suggest_testcases_from_diff_multilingual_en_vi_ja",
+        "line": 444,
+        "classification": "pre_existing_host_env",
+        "is_feature_regression": false,
+        "assertion": "assert data['fallback_reason'] == 'no_llm_api_key'",
+        "observed": "fallback_reason == 'llm_error:Error code: 404 - The model \"MiniMax-Text-01\" is no longer available. (2069)'",
+        "root_cause": "Host runtime AI configuration has minimax_key populated (provider='auto', minimax_model='MiniMax-Text-01'), so _resolve_qa_llm_caller() attempts MiniMax and falls back to heuristic_local with llm_error rather than no_llm_api_key."
+      }
+    ]
   },
-  "stress_and_duplicates_suite": {
-    "file": "tests/test_m8_v2_stress_and_duplicates.py",
-    "collected": 9,
+  "js_syntax_checks": {
+    "tool": "node --check",
+    "total": 9,
     "passed": 9,
     "failed": 0,
-    "failed_tests": [],
-    "bug_class_coverage": {
-      "BUG-01": { "test": "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint", "result": "PASSED" },
-      "BUG-02": { "test": "test_bug02_same_day_repeated_and_duplicate_learning_5_iterations", "result": "PASSED" },
-      "BUG-03": { "test": "test_bug03_no_duplicate_lr002_on_human_approval", "result": "PASSED" },
-      "BUG-04": { "test": "test_bug04_ends_lifecycle_pending_revoke_and_active_revalidation", "result": "PASSED" },
-      "BUG-05": { "test": "test_bug05_vietnamese_unicode_tokenization_simhash_and_rule_matching", "result": "PASSED" },
-      "BUG-06": { "test": "test_bug06_and_bug07_end_markers_false_positives_and_think_json_extraction", "result": "PASSED" },
-      "BUG-07": { "test": "test_bug06_and_bug07_end_markers_false_positives_and_think_json_extraction", "result": "PASSED" },
-      "BUG-08": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
-      "BUG-09": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
-      "L-01": { "test": "test_bug08_bug09_l01_changes_proof_count_idempotent_quarantine_and_claim_downgrade", "result": "PASSED" },
-      "L-02": { "test": "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint", "result": "PASSED" },
-      "P1_P2": { "test": "test_p1_p2_custom_root_branch_non_main_tick_atomic_upsert_subsource_and_subject_filter", "result": "PASSED" },
-      "E2E_LIFESPAN_MCP_DOCGEN": { "test": "test_e2e_live_app_lifespan_multi_iteration_mcp_parity_and_doc_gen_metadata", "result": "PASSED" }
+    "files": {
+      "src/projectbrain/server/static/app.js": "PASS",
+      "src/projectbrain/server/static/modules/persona_nav.js": "PASS",
+      "src/projectbrain/server/static/modules/qc_compare.js": "PASS",
+      "src/projectbrain/server/static/modules/qc_workbench.js": "PASS",
+      "src/projectbrain/server/static/modules/translator_studio.js": "PASS",
+      "src/projectbrain/server/static/modules/template_hub.js": "PASS",
+      "src/projectbrain/server/static/modules/spec_studio.js": "PASS",
+      "src/projectbrain/server/static/modules/pm_copilot.js": "PASS",
+      "src/projectbrain/server/static/modules/i18n.js": "PASS"
     }
   },
-  "regression_suites": {
-    "total_suites": 12,
-    "total_collected": 78,
-    "total_passed": 78,
-    "total_failed": 0,
-    "suites": [
-      { "file": "tests/test_ges_role_mcp_binding.py", "passed": 5, "failed": 0 },
-      { "file": "tests/test_ges_role_catalog.py", "passed": 5, "failed": 0 },
-      { "file": "tests/test_learning_engine.py", "passed": 11, "failed": 0 },
-      { "file": "tests/test_learning_routes.py", "passed": 3, "failed": 0 },
-      { "file": "tests/test_hsg_doc_scope_filter.py", "passed": 5, "failed": 0 },
-      { "file": "tests/test_client_kit.py", "passed": 7, "failed": 0 },
-      { "file": "tests/test_brain_consumer_plugins.py", "passed": 9, "failed": 0 },
-      { "file": "tests/test_security_hardening.py", "passed": 11, "failed": 0 },
-      { "file": "tests/test_security_dms_v2.py", "passed": 6, "failed": 0 },
-      { "file": "tests/test_v3_security_remediation.py", "passed": 7, "failed": 0 },
-      { "file": "tests/test_multi_db_and_branch_schema.py", "passed": 5, "failed": 0 },
-      { "file": "tests/test_multilingual_dedup.py", "passed": 4, "failed": 0 }
-    ]
-  },
-  "total_collected": 121,
-  "total_passed": 121,
-  "total_failed": 0,
-  "pre_existing_failures": [
-    {
-      "file": "tests/test_security_iam_v31.py",
-      "note": "Known pre-M8v2 baseline failure on develop-ges (not in Section 4.3 M8 v2 regression set)"
-    },
-    {
-      "file": "tests/test_ges_airgap_dlp_audit.py",
-      "note": "Known pre-M8v2 baseline failure on develop-ges (not in Section 4.3 M8 v2 regression set)"
+  "airgap_ui_and_css_contracts": {
+    "status": "PASS",
+    "inline_event_handlers_count": 0,
+    "external_cdn_asset_urls_count": 0,
+    "checked_html_and_js_files": [
+      "src/projectbrain/server/static/index.html",
+      "src/projectbrain/server/static/app.js",
+      "src/projectbrain/server/static/modules/persona_nav.js",
+      "src/projectbrain/server/static/modules/qc_compare.js",
+      "src/projectbrain/server/static/modules/qc_workbench.js",
+      "src/projectbrain/server/static/modules/translator_studio.js",
+      "src/projectbrain/server/static/modules/template_hub.js",
+      "src/projectbrain/server/static/modules/spec_studio.js",
+      "src/projectbrain/server/static/modules/pm_copilot.js",
+      "src/projectbrain/server/static/modules/i18n.js"
+    ],
+    "style_css": {
+      "path": "src/projectbrain/server/static/style.css",
+      "open_braces": 1965,
+      "close_braces": 1965,
+      "braces_balanced": true,
+      "keyframes_count": 0,
+      "decorative_animation_rules_count": 0,
+      "animation_disable_directives": [
+        {
+          "line": 3484,
+          "rule": "animation: none !important;"
+        },
+        {
+          "line": 11676,
+          "rule": "animation: none !important;"
+        }
+      ],
+      "external_http_urls_count": 0
     }
-  ],
-  "ac_coverage": {
-    "AC-M8V2-01": { "test": "test_ac01_rag_chat_records_metadata_only_episode", "result": "PASSED" },
-    "AC-M8V2-02": { "test": "test_ac02_fallback_reason_redacted_in_episode", "result": "PASSED" },
-    "AC-M8V2-03": { "test": "test_ac03_quarantine_hides_memory_without_delete", "result": "PASSED" },
-    "AC-M8V2-04": { "test": "test_ac04_restore_quarantined_memory_reverses_state", "result": "PASSED" },
-    "AC-M8V2-05": { "test": "test_ac05_decay_honors_negative_feedback_score", "result": "PASSED" },
-    "AC-M8V2-06": { "test": "test_ac06_strip_memory_echo_blocks", "result": "PASSED" },
-    "AC-M8V2-07": { "test": "test_ac07_observer_captures_submit_feedback_and_resets", "result": "PASSED" },
-    "AC-M8V2-08": { "test": "test_ac08_oracle_and_rca_emit_verified_mistake_signals", "result": "PASSED" },
-    "AC-M8V2-09": { "test": "test_ac09_learning_ingest_report_maps_to_mcp_tool", "result": "PASSED" },
-    "AC-M8V2-10": { "test": "test_ac10_client_kit_ingest_fails_closed_401", "result": "PASSED" },
-    "AC-M8V2-11": { "test": "test_ac11_portal_client_denied_report_ingest_403", "result": "PASSED" },
-    "AC-M8V2-12": { "test": "test_ac12_consolidator_deterministic_repeats_merge", "result": "PASSED" },
-    "AC-M8V2-13": { "test": "test_ac13_backfill_chronology_guard_preserves_newer_state", "result": "PASSED" },
-    "AC-M8V2-14": { "test": "test_ac14_newer_ends_quarantines_obsolete_source_memories", "result": "PASSED" },
-    "AC-M8V2-15": { "test": "test_ac15_auto_proposed_pending_rule_two_person_gate", "result": "PASSED" },
-    "AC-M8V2-16": { "test": "test_ac16_critical_verified_fact_bypasses_proof_threshold", "result": "PASSED" },
-    "AC-M8V2-17": { "test": "test_ac17_visibility_lattice_internal_wins", "result": "PASSED" },
-    "AC-M8V2-18": { "test": "test_ac18_llm_attribution_system_learner_and_busy_skip", "result": "PASSED" },
-    "AC-M8V2-19": { "test": "test_ac19_delta_ops_preserve_unrelated_blocks", "result": "PASSED" },
-    "AC-M8V2-20": { "test": "test_ac20_partition_retracted_removes_ended_claim_block", "result": "PASSED" },
-    "AC-M8V2-21": { "test": "test_ac21_pitfalls_rest_and_mcp_portal_isolation", "result": "PASSED" },
-    "AC-M8V2-22": { "test": "test_ac22_mcp_report_mistake_records_mcp_tool", "result": "PASSED" },
-    "AC-M8V2-23": { "test": "test_ac23_learning_hub_js_tabs_and_escaping", "result": "PASSED" },
-    "AC-M8V2-24": { "test": "test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "result": "PASSED" }
   },
-  "invariant_coverage": {
-    "INV-01": { "tests": ["test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "test_inv01_fresh_and_upgraded_tenant_db_schema"], "result": "PASSED" },
-    "INV-02": { "tests": ["test_inv02_multi_tenant_project_isolation", "test_inv01_fresh_and_upgraded_tenant_db_schema", "test_p1_p2_custom_root_branch_non_main_tick_atomic_upsert_subsource_and_subject_filter"], "result": "PASSED" },
-    "INV-03": { "tests": ["test_ac12_consolidator_deterministic_repeats_merge"], "result": "PASSED" },
-    "INV-04": { "tests": ["test_ac11_portal_client_denied_report_ingest_403", "test_ac17_visibility_lattice_internal_wins", "test_ac21_pitfalls_rest_and_mcp_portal_isolation", "test_sec01_backfill_visibility_upgrade_hides_pitfalls_block_from_portal", "test_sec03_source_memory_visibility_taint_and_single_db_anonymous_guard", "test_sec06_retracted_internal_obs_id_not_leaked_in_client_visible_block", "test_bug01_and_l02_post_proposal_visibility_taint_and_legacy_feedback_taint"], "result": "PASSED" },
-    "INV-05": { "tests": ["test_ac06_strip_memory_echo_blocks", "test_inv05_echo_only_mistake_episode_dropped", "test_sec05_linear_echo_strip_redos_nested_and_injection_delimiters"], "result": "PASSED" },
-    "INV-06": { "tests": ["test_ac01_rag_chat_records_metadata_only_episode", "test_ac02_fallback_reason_redacted_in_episode", "test_e2e_live_app_lifespan_multi_iteration_mcp_parity_and_doc_gen_metadata"], "result": "PASSED" },
-    "INV-07": { "tests": ["test_ac15_auto_proposed_pending_rule_two_person_gate", "test_inv07_reject_pending_auto_rule_marks_revoked", "test_bug03_no_duplicate_lr002_on_human_approval", "test_bug04_ends_lifecycle_pending_revoke_and_active_revalidation"], "result": "PASSED" },
-    "INV-08": { "tests": ["test_ac13_backfill_chronology_guard_preserves_newer_state", "test_sec02_consolidate_auth_timestamp_clamp_agent_claim_and_rule_protection"], "result": "PASSED" },
-    "INV-09": { "tests": ["test_ac10_client_kit_ingest_fails_closed_401", "test_ac18_llm_attribution_system_learner_and_busy_skip", "test_sec04_batch_item_unauthorized_source_id_denied_403"], "result": "PASSED" },
-    "INV-10": { "tests": ["test_ac24_router_specs_unchanged_and_no_fk_dual_ddl", "regression_suites(78/78)"], "result": "PASSED" }
-  },
-  "security_regression_coverage": {
-    "SEC-01": { "test": "test_sec01_backfill_visibility_upgrade_hides_pitfalls_block_from_portal", "result": "PASSED" },
-    "SEC-02": { "test": "test_sec02_consolidate_auth_timestamp_clamp_agent_claim_and_rule_protection", "result": "PASSED" },
-    "SEC-03": { "test": "test_sec03_source_memory_visibility_taint_and_single_db_anonymous_guard", "result": "PASSED" },
-    "SEC-04": { "test": "test_sec04_batch_item_unauthorized_source_id_denied_403", "result": "PASSED" },
-    "SEC-05": { "test": "test_sec05_linear_echo_strip_redos_nested_and_injection_delimiters", "result": "PASSED" },
-    "SEC-06": { "test": "test_sec06_retracted_internal_obs_id_not_leaked_in_client_visible_block", "result": "PASSED" }
-  },
-  "resolved_circuit_breaker_bugs": [
-    {
-      "id": "BUG-M8V2-01",
-      "file": "src/projectbrain/graphify_engine/mistake_consolidator.py",
-      "symbol": "SQLMistakeSignalObserver.record_mistake_signal",
-      "fixed_by": "BUILD-03",
-      "resolution": "Monotonic in-place upgrade on same-day dedup_hash hit (claim_type, severity, visibility, evidence, memory IDs)."
-    },
-    {
-      "id": "BUG-L02-SUBMIT",
-      "file": "src/projectbrain/graphify_engine/learning_engine.py",
-      "symbol": "submit_feedback",
-      "fixed_by": "FIX-03",
-      "resolution": "Enforced _tighten_visibility_from_memories() inside submit_feedback() so pending feedback citing internal memories never persists as client_visible."
-    }
-  ]
+  "git_preservation_audit": {
+    "status": "PASS",
+    "plan_section": "2.2",
+    "diff_stat_summary": "44 files changed, 11155 insertions(+), 1507 deletions(-)",
+    "untouched_modified_expected": 21,
+    "untouched_modified_intact": 21,
+    "missing_or_reverted_modified": [],
+    "untouched_untracked_expected": 7,
+    "untouched_untracked_intact": 7,
+    "missing_untracked": []
+  }
 }

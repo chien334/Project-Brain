@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="/static/vendor/airgap-icons.css?v=3.5.0">
     <link rel="stylesheet" href="/static/modules/workflow_studio.css?v=3.5.0">
     <link rel="stylesheet" id="docBuildPanelStyles" href="/static/modules/doc_build_panel.css">
+    <link rel="stylesheet" id="docServerPickerStyles" href="/static/modules/doc_server_picker.css">
     <style id="workspaceIsolationStyles">
         .ges-membership-badge {
             display: inline-flex;
@@ -773,6 +774,18 @@
                     <a href="/app/qa/rca" class="menu-link" id="btnTabQcRca" data-tab="qcRcaTab" data-route="/app/qa/rca" data-domain="Platform &amp; QA" data-route-link>
                         <i class="fa-solid fa-bug-slash" aria-hidden="true"></i>
                         <span class="nav-label">Phân loại RCA</span>
+                    </a>
+                    <a href="/app/qa/compare" class="menu-link" id="btnTabQcCompare" data-tab="qcCompareTab" data-route="/app/qa/compare" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-scale-balanced" aria-hidden="true"></i>
+                        <span class="nav-label">So sánh Test Case</span>
+                    </a>
+                    <a href="/app/translate" class="menu-link" id="btnTabTranslate" data-tab="translationStudioTab" data-route="/app/translate" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-language" aria-hidden="true"></i>
+                        <span class="nav-label">Dịch thuật</span>
+                    </a>
+                    <a href="/app/templates" class="menu-link" id="btnTabTemplates" data-tab="templateHubTab" data-route="/app/templates" data-domain="Platform &amp; QA" data-route-link>
+                        <i class="fa-solid fa-file-contract" aria-hidden="true"></i>
+                        <span class="nav-label">Quản lý Template</span>
                     </a>
                     <a href="/app/portal" class="menu-link" id="btnTabClientPortal" data-tab="clientPortalTab" data-route="/app/portal" data-domain="Client Portal" data-portal-allowed="true" data-route-link>
                         <i class="fa-solid fa-building-user" aria-hidden="true"></i>
@@ -2589,6 +2602,36 @@
                 <div class="card"><div class="placeholder-item">RCA Triage module mounts here when enabled.</div></div>
             </section>
 
+            <section id="qcCompareTab" class="tab-content" data-module="./modules/qc_compare.js" aria-label="Test Case Compare">
+                <div class="view-header">
+                    <div>
+                        <h2>Multi-Member Test Case Compare</h2>
+                        <p class="description-text">Compare test case sets across members, resolve conflicts, merge a Golden Suite, and export templates.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Test Case Compare module...</div></div>
+            </section>
+
+            <section id="translationStudioTab" class="tab-content" data-module="./modules/translator_studio.js" aria-label="Translation Studio">
+                <div class="view-header">
+                    <div>
+                        <h2>Translation Studio</h2>
+                        <p class="description-text">Air-gapped streaming text, Office/Excel document, and DMS translation with project glossary enforcement.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Translation Studio module...</div></div>
+            </section>
+
+            <section id="templateHubTab" class="tab-content" data-module="./modules/template_hub.js" aria-label="Template Hub">
+                <div class="view-header">
+                    <div>
+                        <h2>Template Hub</h2>
+                        <p class="description-text">Manage uploaded DOCX, XLSX, Markdown, TXT, and CSV corporate templates with schema extraction and native export.</p>
+                    </div>
+                </div>
+                <div class="card"><div class="placeholder-item">Initializing Template Hub module...</div></div>
+            </section>
+
             <section id="learningHubTab" class="tab-content" data-module="./modules/learning_hub.js" aria-label="AI Feedback &amp; Learning Hub">
                 <div class="view-header">
                     <div>
@@ -2708,6 +2751,12 @@
             <div class="form-group">
                 <label for="dialogProjectDesc">Description (optional)</label>
                 <textarea id="dialogProjectDesc" placeholder="Brief summary of the codebase or workspace"></textarea>
+            </div>
+            <div class="form-group dh-new-project-import-opt">
+                <label class="checkbox-row" for="dialogOpenCrossProjectImport">
+                    <input type="checkbox" id="dialogOpenCrossProjectImport">
+                    <span>Sau khi tạo project, mở hộp thoại lấy tài liệu đã parse từ project cũ</span>
+                </label>
             </div>
             <div class="dialog-actions">
                 <button type="button" class="btn btn-secondary" command="close" commandfor="newProjectDialog">Cancel</button>

@@ -279,6 +279,85 @@ def test_validate_upload_pdf_page_limit() -> None:
     assert exc.value.status_code == 400
 
 
+def test_validate_upload_pdf_default_limit_1000_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default PDF page limit allows >500 up to 1000 pages, rejects >1000, and obeys PB_MAX_PDF_PAGES."""
+    class _FakeReader:
+        def __init__(self, page_count: int) -> None:
+            self.pages = [object()] * page_count
+
+    class _FakePypdf:
+        def __init__(self, page_count: int) -> None:
+            self._page_count = page_count
+
+        def PdfReader(self, _stream: io.BytesIO) -> _FakeReader:
+            return _FakeReader(self._page_count)
+
+    fake_pdf = b"%PDF-1.4\n%%EOF"
+    monkeypatch.delenv("PB_MAX_PDF_PAGES", raising=False)
+
+    monkeypatch.setattr(sg, "_pypdf", _FakePypdf(750))
+    assert sg.validate_upload_bytes("large_750.pdf", fake_pdf) == ".pdf"
+
+    monkeypatch.setattr(sg, "_pypdf", _FakePypdf(1000))
+    assert sg.validate_upload_bytes("exact_1000.pdf", fake_pdf) == ".pdf"
+
+    monkeypatch.setattr(sg, "_pypdf", _FakePypdf(1001))
+    with pytest.raises(HTTPException) as exc:
+        sg.validate_upload_bytes("over_1000.pdf", fake_pdf)
+    assert exc.value.status_code == 400
+    assert "1000" in str(exc.value.detail)
+
+    # Dynamic PB_MAX_PDF_PAGES override raises/lowers limit at runtime
+    monkeypatch.setenv("PB_MAX_PDF_PAGES", "1500")
+    monkeypatch.setattr(sg, "_pypdf", _FakePypdf(1200))
+    assert sg.validate_upload_bytes("env_1200.pdf", fake_pdf) == ".pdf"
+
+    monkeypatch.setenv("PB_MAX_PDF_PAGES", "50")
+    monkeypatch.setattr(sg, "_pypdf", _FakePypdf(51))
+    with pytest.raises(HTTPException) as exc_low:
+        sg.validate_upload_bytes("env_over_50.pdf", fake_pdf)
+    assert exc_low.value.status_code == 400
+    assert "50" in str(exc_low.value.detail)
+
+
+def test_validate_zip_archive_default_entry_limit_5000(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default ZIP/Office entry cap allows >1000 up to 5000 entries, rejects >5000, and obeys PB_MAX_ZIP_ENTRIES."""
+    def _build_zip(count: int) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for idx in range(count):
+                zf.writestr(f"xl/f{idx}.xml", b"<a/>")
+        return buf.getvalue()
+
+    monkeypatch.delenv("PB_MAX_ZIP_ENTRIES", raising=False)
+
+    zip_1200 = _build_zip(1200)
+    assert len(sg.validate_zip_archive(zip_1200)) == 1200
+    assert sg.validate_upload_bytes("workbook.xlsx", zip_1200) == ".xlsx"
+
+    zip_5001 = _build_zip(5001)
+    with pytest.raises(HTTPException) as exc:
+        sg.validate_zip_archive(zip_5001)
+    assert exc.value.status_code == 400
+    assert "5000" in str(exc.value.detail)
+
+    with pytest.raises(HTTPException) as exc_office:
+        sg.validate_upload_bytes("too_many.xlsx", zip_5001)
+    assert exc_office.value.status_code == 400
+    assert "5000" in str(exc_office.value.detail)
+
+    # Dynamic PB_MAX_ZIP_ENTRIES override raises/lowers limit at runtime
+    monkeypatch.setenv("PB_MAX_ZIP_ENTRIES", "6000")
+    assert len(sg.validate_zip_archive(zip_5001)) == 5001
+    assert sg.validate_upload_bytes("env_large.xlsx", zip_5001) == ".xlsx"
+
+    monkeypatch.setenv("PB_MAX_ZIP_ENTRIES", "500")
+    with pytest.raises(HTTPException) as exc_low:
+        sg.validate_zip_archive(zip_1200)
+    assert exc_low.value.status_code == 400
+    assert "500" in str(exc_low.value.detail)
+
+
 def test_validate_zip_archive_bomb_zipslip_and_symlink() -> None:
     # 1. Valid ZIP
     ok_buf = io.BytesIO()

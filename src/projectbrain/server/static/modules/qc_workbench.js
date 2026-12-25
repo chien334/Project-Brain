@@ -8,6 +8,7 @@
  * - Sub-tab 3: AI Test Oracle Judge (`POST /v3/oracle/context` + M8 hints + lazy `feedback_widget.js`)
  * - Sub-tab 4: Diff-to-Testcase Generator (`POST /qa/suggest-testcases-from-diff` + 1-click UAT add + lazy `feedback_widget.js`)
  * - Sub-tab 5: Test DAG & UDCP Script Cache Inspector (`/v3/planner/test-dag`, `/v3/script-cache/lookup`)
+ * - Sub-tab 6: Multi-Member Test Case Compare (lazy `qc_compare.js` embedded view)
  */
 
 import { PBWorkbench } from './workbench_bridge.js';
@@ -21,12 +22,13 @@ let initialized = false;
 let contextDirty = false;
 let flowNetwork = null;
 let lazyFeedbackModulePromise = null;
+let lazyCompareModulePromise = null;
 
 const state = {
     projectId: 'default',
     sourceId: '',
     branch: 'main',
-    activeSubTab: 'etl', // etl | flow | oracle | diff | dag
+    activeSubTab: 'etl', // etl | flow | oracle | diff | dag | compare
     // Sub-tab 1: ETL Importer
     etl: {
         fileName: '',
@@ -88,7 +90,10 @@ const state = {
         error: '',
         result: null,
         selectedDraftIndices: new Set(),
-        uatCycles: []
+        uatCycles: [],
+        qcTemplates: [],
+        templateId: '',
+        exportLoading: false
     },
     // Sub-tab 5: Test DAG & UDCP Script Cache
     dag: {
@@ -203,6 +208,68 @@ async function loadLazyFeedbackModule() {
         lazyFeedbackModulePromise = import('./feedback_widget.js').catch(() => null);
     }
     return lazyFeedbackModulePromise;
+}
+
+async function loadLazyCompareModule() {
+    if (typeof window !== 'undefined' && window.PBQcCompare && typeof window.PBQcCompare.mountEmbedded === 'function') {
+        return window.PBQcCompare;
+    }
+    if (!lazyCompareModulePromise) {
+        lazyCompareModulePromise = import('./qc_compare.js').catch(() => null);
+    }
+    const mod = await lazyCompareModulePromise;
+    return mod?.default || mod || (typeof window !== 'undefined' ? window.PBQcCompare : null);
+}
+
+async function mountCompareSubTab() {
+    const mountEl = hostContainer?.querySelector('#qcCompareEmbeddedMount');
+    if (!mountEl) return;
+    const mod = await loadLazyCompareModule();
+    if (!mod || typeof mod.mountEmbedded !== 'function') {
+        mountEl.innerHTML = `<div class="qc-banner is-danger"><span>Failed to load Compare Members module.</span></div>`;
+        return;
+    }
+    await mod.mountEmbedded(mountEl, {
+        projectId: state.projectId,
+        branch: state.branch,
+        sourceId: state.sourceId,
+        hideHeader: true
+    });
+}
+
+function parseDownloadFilename(headerVal, fallback) {
+    if (!headerVal) return fallback;
+    const mStar = headerVal.match(/filename\*=UTF-8''([^;\n]+)/i);
+    if (mStar && mStar[1]) {
+        try {
+            return decodeURIComponent(mStar[1].trim().replace(/^["']|["']$/g, ''));
+        } catch (_) {
+            // Fall through
+        }
+    }
+    const mPlain = headerVal.match(/filename="?([^";\n]+)"?/i);
+    return mPlain && mPlain[1] ? mPlain[1].trim() : fallback;
+}
+
+function normalizeDraftStepList(steps) {
+    if (!Array.isArray(steps)) return [];
+    return steps.map((s) => {
+        if (typeof s === 'string') return s.trim();
+        if (s && typeof s === 'object') {
+            const act = String(s.action || '').trim();
+            const tgt = String(s.target_intent || s.description || s.step || '').trim();
+            if (act && tgt && act.toLowerCase() !== tgt.toLowerCase()) return `[${act}] ${tgt}`;
+            return tgt || act;
+        }
+        return String(s || '').trim();
+    }).filter(Boolean);
+}
+
+function normalizeDraftExpected(tc) {
+    const explicit = String(tc?.expected_result || '').trim();
+    if (explicit) return explicit;
+    const asserts = Array.isArray(tc?.expected_oracle_assertions) ? tc.expected_oracle_assertions : [];
+    return asserts.map((a) => `${a.assertion_type}: ${a.expected_value}`).join('; ') || String(tc?.description || '');
 }
 
 async function mountFeedbackWidget(mountEl, opts = {}) {
@@ -963,11 +1030,19 @@ function renderDiffToTestsSubTab() {
                     <label for="qcDiffMaxCases">Max Testcases</label>
                     <input type="number" id="qcDiffMaxCases" min="1" max="50" value="${esc(String(d.maxCases))}">
                 </div>
-                <div class="form-group" style="display:flex;align-items:flex-end;">
-                    <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.84rem;padding-bottom:0.45rem;">
-                        <input type="checkbox" id="qcDiffUseLlm" ${d.useLlm ? 'checked' : ''}> Prefer LLM (falls back cleanly when offline)
-                    </label>
+                <div class="form-group">
+                    <label for="qcDiffTemplateSel">QC Template (optional)</label>
+                    <select id="qcDiffTemplateSel">
+                        <option value="">— Default Schema —</option>
+                        ${(d.qcTemplates || []).map(tpl => `<option value="${esc(tpl.id)}"${d.templateId === tpl.id ? ' selected' : ''}>${esc(tpl.title || tpl.template_key)} [${esc(String(tpl.format_type || 'md').toUpperCase())}]${tpl.is_default ? ' (Default)' : ''}</option>`).join('')}
+                    </select>
                 </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
+                <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.84rem;">
+                    <input type="checkbox" id="qcDiffUseLlm" ${d.useLlm ? 'checked' : ''}> Prefer LLM (falls back cleanly when offline)
+                </label>
             </div>
 
             <div class="form-group">
@@ -992,12 +1067,21 @@ function renderDiffToTestsSubTab() {
                         <i class="fa-solid fa-microchip" aria-hidden="true"></i> provider_used: ${esc(providerUsed || 'unknown')}
                     </span>
                     ${fallbackReason ? `<span class="qc-pill">fallback_reason: <code class="code-font">${esc(fallbackReason)}</code></span>` : ''}
+                    ${res.template_applied ? `<span class="qc-pill qc-pill-ok"><i class="fa-solid fa-file-contract" aria-hidden="true"></i> Template: ${esc(res.template_applied.title || res.template_applied.template_key || '')}</span>` : ''}
                     <span><strong>${drafts.length}</strong> draft testcase(s) generated</span>
                 </div>
                 ${drafts.length ? `
-                    <button type="button" class="btn btn-secondary btn-sm" id="qcDiffAddAllBtn">
-                        <i class="fa-solid fa-plus" aria-hidden="true"></i> Add All (${drafts.length}) to UAT Cycle
-                    </button>
+                    <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-secondary btn-sm" id="qcDiffSaveSetBtn">
+                            <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save as Member Set
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="qcDiffExportXlsxBtn" ${d.exportLoading ? 'disabled' : ''}>
+                            <i class="fa-solid fa-file-excel" aria-hidden="true"></i> ${d.exportLoading ? 'Exporting...' : 'Export via Template (.xlsx)'}
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="qcDiffAddAllBtn">
+                            <i class="fa-solid fa-plus" aria-hidden="true"></i> Add All (${drafts.length}) to UAT Cycle
+                        </button>
+                    </div>
                 ` : ''}
             </div>
 
@@ -1028,13 +1112,17 @@ function renderDiffToTestsSubTab() {
                                 <div>
                                     <div class="qc-kpi-label" style="margin-bottom:0.25rem;">Steps</div>
                                     <ol class="qc-step-list">
-                                        ${steps.map(s => `<li><span class="code-font">${esc(s.action || 'step')}</span>: ${esc(s.target_intent || '')}</li>`).join('')}
+                                        ${steps.map(s => typeof s === 'string'
+                                            ? `<li>${esc(s)}</li>`
+                                            : `<li><span class="code-font">${esc(s.action || 'step')}</span>: ${esc(s.target_intent || '')}</li>`).join('')}
                                     </ol>
                                 </div>
                                 <div>
                                     <div class="qc-kpi-label" style="margin-bottom:0.25rem;">Oracle Assertions</div>
                                     <div style="display:flex;gap:0.3rem;flex-wrap:wrap;">
-                                        ${asserts.map(a => `<span class="qc-pill ${severityClass(a.severity)}"><span class="code-font">${esc(a.assertion_type)}</span>: ${esc(String(a.expected_value ?? ''))}</span>`).join('')}
+                                        ${asserts.length
+                                            ? asserts.map(a => `<span class="qc-pill ${severityClass(a.severity)}"><span class="code-font">${esc(a.assertion_type)}</span>: ${esc(String(a.expected_value ?? ''))}</span>`).join('')
+                                            : `<span class="description-text" style="margin:0;font-size:0.8rem;">${esc(tc.expected_result || '—')}</span>`}
                                     </div>
                                 </div>
                             </div>
@@ -1350,12 +1438,27 @@ async function loadDiffDocVersions(docKey) {
     }
 }
 
+async function loadQcTemplates() {
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/templates?project_id=${encodeURIComponent(state.projectId)}&category=qc`
+        );
+        state.diff.qcTemplates = Array.isArray(res?.templates) ? res.templates : [];
+        if (state.diff.templateId && !state.diff.qcTemplates.some(t => t.id === state.diff.templateId)) {
+            state.diff.templateId = '';
+        }
+    } catch (_) {
+        state.diff.qcTemplates = [];
+    }
+}
+
 async function loadDiffDocsAndCycles() {
     try {
         const params = new URLSearchParams({ project_id: state.projectId, status: 'all' });
         const [docsRes, cyclesRes] = await Promise.all([
             PBWorkbench.apiJson(`/sources/documents?${params.toString()}`).catch(() => ({ documents: [] })),
-            PBWorkbench.apiJson(`/qa/uat/cycles?project_id=${encodeURIComponent(state.projectId)}`).catch(() => ({ cycles: [] }))
+            PBWorkbench.apiJson(`/qa/uat/cycles?project_id=${encodeURIComponent(state.projectId)}`).catch(() => ({ cycles: [] })),
+            loadQcTemplates()
         ]);
         state.diff.docs = Array.isArray(docsRes?.documents) ? docsRes.documents : [];
         state.diff.uatCycles = Array.isArray(cyclesRes) ? cyclesRes : (cyclesRes?.cycles || []);
@@ -1387,26 +1490,171 @@ async function runSuggestTestcasesFromDiff() {
     d.error = '';
     renderTab();
     try {
-        const payload = {
-            project_id: state.projectId,
-            branch: state.branch || 'main',
-            doc_key: d.docKey.trim() || undefined,
-            from_version: d.docKey.trim() ? (d.fromVersion.trim() || 'v1') : undefined,
-            to_version: d.docKey.trim() ? (d.toVersion.trim() || 'v2') : undefined,
-            source_id: d.sourceId.trim() || state.sourceId || undefined,
-            diff_text: d.diffText.trim() || undefined,
-            use_llm: Boolean(d.useLlm),
-            max_cases: Number(d.maxCases) || 20
-        };
-        d.result = await PBWorkbench.apiJson('/qa/suggest-testcases-from-diff', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
+        if (d.templateId && d.docKey.trim() && !d.diffText.trim()) {
+            const genPayload = {
+                project_id: state.projectId,
+                branch: state.branch || 'main',
+                doc_key: d.docKey.trim(),
+                from_version: d.fromVersion.trim() || 'v1',
+                to_version: d.toVersion.trim() || 'v2',
+                source_id: d.sourceId.trim() || state.sourceId || undefined,
+                use_llm: Boolean(d.useLlm),
+                max_cases: Number(d.maxCases) || 20,
+                template_id: d.templateId
+            };
+            d.result = await PBWorkbench.apiJson('/qa/generate-testcases', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(genPayload)
+            });
+        } else {
+            const payload = {
+                project_id: state.projectId,
+                branch: state.branch || 'main',
+                doc_key: d.docKey.trim() || undefined,
+                from_version: d.docKey.trim() ? (d.fromVersion.trim() || 'v1') : undefined,
+                to_version: d.docKey.trim() ? (d.toVersion.trim() || 'v2') : undefined,
+                source_id: d.sourceId.trim() || state.sourceId || undefined,
+                diff_text: d.diffText.trim() || undefined,
+                use_llm: Boolean(d.useLlm),
+                max_cases: Number(d.maxCases) || 20
+            };
+            d.result = await PBWorkbench.apiJson('/qa/suggest-testcases-from-diff', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        }
     } catch (err) {
         d.error = err?.message || 'Failed to suggest testcases from diff.';
     } finally {
         d.loading = false;
+        renderTab();
+    }
+}
+
+async function openSaveAsMemberSetModal(draftsToSave) {
+    if (!draftsToSave || draftsToSave.length === 0) return;
+    const account = PBWorkbench.getAccount();
+    const defaultAuthor = account?.username || 'qc_member';
+    const defaultTitle = state.diff.docKey
+        ? `Diff Cases — ${state.diff.docKey} (${state.diff.fromVersion || 'v1'} -> ${state.diff.toVersion || 'v2'})`
+        : 'Diff Generated Testcases';
+    const dlg = getActionDialog();
+    dlg.innerHTML = `
+        <div class="doc-diff-header">
+            <h3><i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save ${draftsToSave.length} Testcase(s) as Member Set</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="qcSaveSetClose">Close</button>
+        </div>
+        <form id="qcSaveSetForm" class="stack-form">
+            <div class="form-group">
+                <label for="qcSaveSetTitle">Set Title</label>
+                <input type="text" id="qcSaveSetTitle" required value="${esc(defaultTitle)}">
+            </div>
+            <div class="form-group">
+                <label for="qcSaveSetAuthor">Author Member</label>
+                <input type="text" id="qcSaveSetAuthor" required value="${esc(defaultAuthor)}" placeholder="e.g. alice">
+            </div>
+            <div class="dialog-actions">
+                <button type="button" class="btn btn-secondary" id="qcSaveSetCancel">Cancel</button>
+                <button type="submit" class="btn btn-primary" id="qcSaveSetSubmit">Save Member Set</button>
+            </div>
+        </form>
+    `;
+    dlg.querySelector('#qcSaveSetClose').addEventListener('click', () => dlg.close());
+    dlg.querySelector('#qcSaveSetCancel').addEventListener('click', () => dlg.close());
+    dlg.querySelector('#qcSaveSetForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = dlg.querySelector('#qcSaveSetSubmit');
+        btn.disabled = true;
+        try {
+            const title = dlg.querySelector('#qcSaveSetTitle')?.value?.trim() || defaultTitle;
+            const authorMember = dlg.querySelector('#qcSaveSetAuthor')?.value?.trim() || defaultAuthor;
+            const normalized = draftsToSave.map((tc, idx) => ({
+                case_id: String(tc.case_id || tc.intent_id || `TC-DIFF-${idx + 1}`),
+                title: String(tc.title || tc.intent_id || 'Untitled Testcase'),
+                priority: String(tc.priority || 'P1'),
+                severity: String(tc.severity || 'medium'),
+                category: String(tc.category || 'functional'),
+                preconditions: Array.isArray(tc.preconditions) ? tc.preconditions.map(String) : [],
+                steps: normalizeDraftStepList(tc.steps),
+                expected_result: normalizeDraftExpected(tc),
+                requirement_id: Array.isArray(tc.linked_requirements) && tc.linked_requirements.length ? String(tc.linked_requirements[0]) : '',
+                doc_ref: state.diff.docKey ? `${state.diff.docKey}@${state.diff.toVersion || 'latest'}` : ''
+            }));
+            const saved = await PBWorkbench.apiJson('/qa/testcase-sets', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: state.projectId,
+                    branch: state.branch || 'main',
+                    source_id: state.sourceId || '__default__',
+                    title,
+                    author_member: authorMember,
+                    source_type: 'ai_generated',
+                    source_ref: state.diff.docKey ? `${state.diff.docKey}@${state.diff.toVersion || 'latest'}` : '',
+                    template_id: state.diff.templateId || undefined,
+                    testcases: normalized
+                })
+            });
+            dlg.close();
+            PBWorkbench.showToast(`Saved member set "${saved?.title || title}" (${normalized.length} cases).`, 'success');
+            if (typeof window !== 'undefined' && window.PBQcCompare && typeof window.PBQcCompare.refreshSets === 'function') {
+                window.PBQcCompare.refreshSets();
+            }
+        } catch (err) {
+            PBWorkbench.showToast(err?.message || 'Failed to save member set.', 'error');
+            btn.disabled = false;
+        }
+    });
+    dlg.showModal();
+}
+
+async function exportDiffTestcasesXlsx() {
+    const drafts = Array.isArray(state.diff.result?.testcases) ? state.diff.result.testcases : [];
+    if (!drafts.length || state.diff.exportLoading) return;
+    state.diff.exportLoading = true;
+    renderTab();
+    try {
+        const exportTitle = state.diff.docKey ? `QC Testcases ${state.diff.docKey}` : 'QC Diff Testcases';
+        const res = await PBWorkbench.apiFetch('/qa/export-testcases-xlsx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId,
+                title: exportTitle,
+                testcases: drafts.map((tc, idx) => ({
+                    ...tc,
+                    case_id: tc.case_id || tc.intent_id || `TC-${idx + 1}`,
+                    steps: normalizeDraftStepList(tc.steps),
+                    expected_result: normalizeDraftExpected(tc)
+                })),
+                template_id: state.diff.templateId || undefined,
+                include_extra_fields: true
+            })
+        });
+        if (!res.ok) {
+            const msg = await PBWorkbench.extractApiError(res, `HTTP ${res.status}`);
+            throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const filename = parseDownloadFilename(res.headers.get('content-disposition'), 'qc_testcases.xlsx');
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+            a.remove();
+            URL.revokeObjectURL(url);
+        }, 1000);
+        PBWorkbench.showToast(`Exported ${filename}`, 'success');
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Failed to export testcases XLSX.', 'error');
+    } finally {
+        state.diff.exportLoading = false;
         renderTab();
     }
 }
@@ -1479,9 +1727,7 @@ async function openAddToUatCycleModal(draftsToAdd) {
                 cycleId = created?.id || created?.cycle?.id;
             }
             for (const tc of draftsToAdd) {
-                const expectedText = (tc.expected_oracle_assertions || [])
-                    .map(a => `${a.assertion_type}: ${a.expected_value}`)
-                    .join('; ');
+                const expectedText = normalizeDraftExpected(tc);
                 await PBWorkbench.apiJson(`/qa/uat/cycles/${encodeURIComponent(cycleId)}/executions`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1670,9 +1916,14 @@ function bindDynamicEvents() {
         hostContainer.querySelector('#qcDiffToVer')?.addEventListener('input', (e) => { state.diff.toVersion = e.target.value; });
         hostContainer.querySelector('#qcDiffSourceId')?.addEventListener('input', (e) => { state.diff.sourceId = e.target.value; });
         hostContainer.querySelector('#qcDiffMaxCases')?.addEventListener('input', (e) => { state.diff.maxCases = Number(e.target.value) || 20; });
+        hostContainer.querySelector('#qcDiffTemplateSel')?.addEventListener('change', (e) => { state.diff.templateId = e.target.value; });
         hostContainer.querySelector('#qcDiffUseLlm')?.addEventListener('change', (e) => { state.diff.useLlm = e.target.checked; });
         hostContainer.querySelector('#qcDiffRawText')?.addEventListener('input', (e) => { state.diff.diffText = e.target.value; });
         hostContainer.querySelector('#qcDiffGenerateBtn')?.addEventListener('click', runSuggestTestcasesFromDiff);
+        hostContainer.querySelector('#qcDiffSaveSetBtn')?.addEventListener('click', () => {
+            openSaveAsMemberSetModal(state.diff.result?.testcases || []);
+        });
+        hostContainer.querySelector('#qcDiffExportXlsxBtn')?.addEventListener('click', exportDiffTestcasesXlsx);
         hostContainer.querySelector('#qcDiffAddAllBtn')?.addEventListener('click', () => {
             openAddToUatCycleModal(state.diff.result?.testcases || []);
         });
@@ -1704,6 +1955,8 @@ function bindDynamicEvents() {
         hostContainer.querySelector('#qcCacheBuildVer')?.addEventListener('input', (e) => { state.dag.cacheBuildVersion = e.target.value; });
         hostContainer.querySelector('#qcCacheIncludeInv')?.addEventListener('change', (e) => { state.dag.cacheIncludeInvalidated = e.target.checked; });
         hostContainer.querySelector('#qcCacheLookupBtn')?.addEventListener('click', runScriptCacheLookup);
+    } else if (state.activeSubTab === 'compare') {
+        mountCompareSubTab();
     }
 }
 
@@ -1724,7 +1977,9 @@ function renderTab() {
                 ? renderOracleSubTab()
                 : state.activeSubTab === 'diff'
                     ? renderDiffToTestsSubTab()
-                    : renderDagCacheSubTab();
+                    : state.activeSubTab === 'compare'
+                        ? '<div id="qcCompareEmbeddedMount"></div>'
+                        : renderDagCacheSubTab();
 
     hostContainer.innerHTML = `
         <div class="qc-shell">
@@ -1755,6 +2010,9 @@ function renderTab() {
                 <button type="button" role="tab" class="qc-subnav-btn ${state.activeSubTab === 'dag' ? 'active' : ''}" aria-selected="${state.activeSubTab === 'dag'}" data-qc-subtab="dag">
                     <i class="fa-solid fa-sitemap" aria-hidden="true"></i> DAG &amp; Script Cache
                 </button>
+                <button type="button" role="tab" class="qc-subnav-btn ${state.activeSubTab === 'compare' ? 'active' : ''}" aria-selected="${state.activeSubTab === 'compare'}" data-qc-subtab="compare">
+                    <i class="fa-solid fa-code-compare" aria-hidden="true"></i> Compare Members
+                </button>
             </div>
 
             ${bodyHtml}
@@ -1781,7 +2039,7 @@ export async function onActivate(payload = {}) {
 
     const sp = payload.searchParams || (typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null);
     const tabParam = sp?.get('tab');
-    if (tabParam && ['etl', 'flow', 'oracle', 'diff', 'dag'].includes(tabParam)) {
+    if (tabParam && ['etl', 'flow', 'oracle', 'diff', 'dag', 'compare'].includes(tabParam)) {
         state.activeSubTab = tabParam;
     } else if (typeof window !== 'undefined' && window.location.pathname.includes('diff-to-tests')) {
         state.activeSubTab = 'diff';
@@ -1822,6 +2080,7 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.flow.nodes = [];
     state.flow.edges = [];
     state.diff.docs = [];
+    state.diff.qcTemplates = [];
 
     const tabEl = hostContainer || document.getElementById('qcWorkbenchTab');
     if (tabEl && tabEl.classList.contains('active')) {

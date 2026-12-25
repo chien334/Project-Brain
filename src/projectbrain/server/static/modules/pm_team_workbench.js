@@ -1679,11 +1679,14 @@ function injectStyles() {
         .ges-pmt-alert-info { padding: 0.6rem 0.75rem; border-radius: var(--radius-sm); background: var(--info-tint); border: 1px solid color-mix(in oklab, var(--info) 35%, transparent); color: var(--text-primary); font-size: 0.81rem; }
         .ges-pmt-placeholder { padding: 0.85rem; border-radius: var(--radius-sm); border: 1px dashed var(--border-subtle); background: var(--bg-canvas); color: var(--text-muted); font-size: 0.82rem; text-align: center; }
         .ges-pmt-dialog {
-            width: min(640px, 94vw); max-height: 88vh; overflow-y: auto;
-            border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
-            background: var(--bg-surface); color: var(--text-primary); padding: 0;
+            position: fixed; inset: 0; margin: auto;
+            width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto;
+            border: 1px solid var(--ges-border-strong, var(--border-strong)); border-radius: 12px;
+            background: var(--ges-surface, var(--bg-surface)); color: var(--ges-text, var(--text-primary));
+            box-shadow: var(--ges-shadow-popover, var(--shadow-overlay)); padding: 0;
+            overscroll-behavior: contain;
         }
-        .ges-pmt-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+        .ges-pmt-dialog::backdrop { background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(2px); }
         .ges-pmt-modal-inner { display: flex; flex-direction: column; gap: 0.85rem; padding: 1rem 1.1rem; }
         .ges-pmt-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
         .ges-pmt-modal-title { margin: 0; font-size: 1rem; font-weight: 700; }
@@ -1704,12 +1707,14 @@ function injectStyles() {
             font-family: var(--font-mono); font-size: 0.82rem; word-break: break-all; user-select: all;
         }
         .ges-pmt-drawer-dialog {
-            position: fixed; inset: 0 0 0 auto; margin: 0; height: 100vh; max-height: 100vh;
+            position: fixed; inset: 0 0 0 auto; margin: 0; height: 100dvh; max-height: 100dvh;
             width: min(600px, 100vw); max-width: 100vw; overflow-y: auto;
-            border: 0; border-left: 1px solid var(--border-subtle);
-            background: var(--bg-surface); color: var(--text-primary); padding: 0;
+            border: 0; border-left: 1px solid var(--ges-border-strong, var(--border-strong));
+            background: var(--ges-surface, var(--bg-surface)); color: var(--ges-text, var(--text-primary));
+            box-shadow: var(--ges-shadow-popover, var(--shadow-overlay)); padding: 0;
+            overscroll-behavior: contain;
         }
-        .ges-pmt-drawer-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+        .ges-pmt-drawer-dialog::backdrop { background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(2px); }
         .ges-pmt-drawer-inner { display: flex; flex-direction: column; gap: 0.85rem; padding: 1rem 1.1rem; }
         .ges-pmt-count-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
         .ges-pmt-count-table td { padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--border-subtle); }

@@ -2025,21 +2025,32 @@
    -------------------------------------------------------------------------- */
 
 .wf-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   width: min(560px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 32px);
   padding: 0;
-  border: 1px solid var(--ges-border, var(--border-subtle, #E2E8F0));
+  border: 1px solid var(--ges-border-strong, var(--border-strong, #CBD5E1));
   border-radius: 12px;
   background: var(--ges-surface, var(--bg-surface, #FFFFFF));
   color: var(--ges-text, var(--text-primary, #0F172A));
-  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--ges-shadow-popover, 0 20px 48px rgba(15, 23, 42, 0.24));
+  overflow: hidden;
   overscroll-behavior: contain;
 }
 
+.wf-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
 .wf-modal::backdrop {
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(15, 23, 42, 0.58);
   backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .wf-modal-header {
@@ -2049,21 +2060,24 @@
   gap: 12px;
   padding: 14px 18px;
   border-bottom: 1px solid var(--ges-border, var(--border-subtle, #E2E8F0));
+  background: var(--ges-subtle, var(--bg-elevated, #F8FAFC));
+  flex: 0 0 auto;
 }
 
 .wf-modal-title {
   margin: 0;
-  font-size: 0.9rem;
+  font-size: 0.92rem;
   font-weight: 700;
   letter-spacing: -0.01em;
 }
 
 .wf-modal-body {
   padding: 16px 18px;
-  max-height: calc(100vh - 190px);
+  max-height: calc(100dvh - 180px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  font-size: 0.8rem;
+  flex: 1 1 auto;
+  font-size: 0.82rem;
   line-height: 1.55;
   color: var(--ges-muted, var(--text-muted, #475569));
 }
@@ -2076,6 +2090,7 @@
   border-top: 1px solid var(--ges-border, var(--border-subtle, #E2E8F0));
   background: var(--ges-subtle, var(--bg-elevated, #F8FAFC));
   border-radius: 0 0 12px 12px;
+  flex: 0 0 auto;
 }
 
 /* ---------------------------------------------------------------------------

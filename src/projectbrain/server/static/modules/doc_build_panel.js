@@ -200,7 +200,9 @@ const modalState = {
         supportedCount: 0,
         skippedSymlinks: 0,
         skippedSensitive: 0,
-        truncated: false
+        truncated: false,
+        maxFiles: 0,
+        returnedFiles: 0
     },
     files: [],
     expandedGroups: new Set(),
@@ -2118,13 +2120,17 @@ function renderTaxonomyGroupsPreviewHtml() {
             </span>
         </div>
 
-        ${modalState.scanStats.truncated ? `
+        ${modalState.scanStats.truncated ? (() => {
+            const previewLimit = Number(modalState.scanStats.maxFiles || modalState.scanStats.returnedFiles || 10000);
+            const limitLabel = formatNumber(previewLimit);
+            return `
             <div class="dbp-banner dbp-banner-info">
                 <div class="dbp-banner-body">
-                    <span>${esc(t('Đạt giới hạn hiển thị xem trước (500 tệp). Quá trình Build sẽ quét đầy đủ toàn bộ thư mục.', 'Preview limit reached (500 files). The build job will scan the full directory.'))}</span>
+                    <span>${esc(t(`Đạt giới hạn hiển thị xem trước (${limitLabel} tệp). Quá trình Build sẽ quét đầy đủ toàn bộ thư mục.`, `Preview limit reached (${limitLabel} files). The build job will scan the full directory.`))}</span>
                 </div>
             </div>
-        ` : ''}
+            `;
+        })() : ''}
 
         <div class="dbp-taxonomy-groups">
             ${groups.map((bucket) => {
@@ -2654,7 +2660,6 @@ async function scanModalCurrentDirectory(relPathOverride = null) {
             branch: modalState.branch,
             source_id: modalState.sourceId || null,
             recursive: Boolean(modalState.recursive),
-            max_files: 500,
             ext_filter: [],
             keyword: '',
             doc_group_filter: null
@@ -2693,7 +2698,9 @@ async function scanModalCurrentDirectory(relPathOverride = null) {
             supportedCount: Number(data?.supported_count ?? modalState.files.filter((f) => f.supported).length),
             skippedSymlinks: Number(data?.skipped_symlinks ?? 0),
             skippedSensitive: Number(data?.skipped_sensitive ?? 0),
-            truncated: Boolean(data?.truncated)
+            truncated: Boolean(data?.truncated),
+            maxFiles: Number(data?.max_files ?? data?.preview_limit ?? 0) || 0,
+            returnedFiles: Number(data?.returned_files ?? rawFiles.length) || 0
         };
 
         // Auto-expand first non-empty taxonomy groups that have new or modified files

@@ -47,9 +47,15 @@ SECONDARY_DRAWER_IDS = (
     "btnTabBaWorkspace",
     "btnTabBaRtm",
     "btnTabBaSpecStudio",
-    "btnTabQcUat",
+)
+
+QUALITY_ASSURANCE_IDS = (
     "btnTabQcWorkbench",
+    "btnTabQcCompare",
+    "btnTabQcUat",
     "btnTabQcRca",
+    "btnTabTranslate",
+    "btnTabTemplates",
 )
 
 DECORATIVE_KEYFRAMES = (
@@ -174,11 +180,39 @@ def test_persona_nav_grouping_secondary_drawer_and_portal_isolation() -> None:
     # localStorage persistence key
     assert "const MORE_NAV_STORAGE_KEY = 'pb_nav_more_expanded';" in persona_nav_js
 
-    # 3 core primary sections
-    for section_key in ("knowledge_base", "automation", "gateway_iam"):
+    # 4 core primary sections (QC/Tools promoted out of secondary drawer)
+    for section_key in ("knowledge_base", "quality_assurance", "automation", "gateway_iam"):
         assert f"key: '{section_key}'" in persona_nav_js
 
-    # All 9 secondary items reside inside SECONDARY_NAV_ORDER in exact spec order
+    qa_match = re.search(
+        r"key:\s*'quality_assurance'.*?items:\s*\[(?P<body>.*?)\]",
+        persona_nav_js,
+        re.S,
+    )
+    assert qa_match, "quality_assurance section missing from CORE_NAV_SECTIONS"
+    qa_ids = re.findall(r"id:\s*'([^']+)'", qa_match.group("body"))
+    assert qa_ids == list(QUALITY_ASSURANCE_IDS)
+
+    # QC / Tester default route, labels & tester alias normalization
+    persona_meta_match = re.search(
+        r"const\s+PERSONA_META\s*=\s*\{(?P<body>.*?)\n\};",
+        persona_nav_js,
+        re.S,
+    )
+    assert persona_meta_match, "PERSONA_META missing from persona_nav.js"
+    qc_meta_match = re.search(
+        r"\bqc:\s*\{(?P<body>.*?)\n\s*\},",
+        persona_meta_match.group("body"),
+        re.S,
+    )
+    assert qc_meta_match, "PERSONA_META.qc missing from persona_nav.js"
+    assert "defaultRoute: '/app/qa/workbench'" in qc_meta_match.group("body")
+    assert "QC / Tester" in qc_meta_match.group("body")
+    assert "qc: { vi: 'QC / Tester', en: 'QC / Tester' }" in persona_nav_js
+    assert "normalizePersonaAlias" in persona_nav_js
+    assert "return clean === 'tester' ? 'qc' : clean;" in persona_nav_js
+
+    # Remaining 6 secondary items reside inside SECONDARY_NAV_ORDER in exact spec order
     sec_match = re.search(
         r"const\s+SECONDARY_NAV_ORDER\s*=\s*\[(?P<body>.*?)\];",
         persona_nav_js,
@@ -187,6 +221,25 @@ def test_persona_nav_grouping_secondary_drawer_and_portal_isolation() -> None:
     assert sec_match, "SECONDARY_NAV_ORDER missing from persona_nav.js"
     secondary_ids = re.findall(r"id:\s*'([^']+)'", sec_match.group("body"))
     assert secondary_ids == list(SECONDARY_DRAWER_IDS)
+
+    # Shell hosts & routes for new QC Compare, Translation Studio & Template Hub modules
+    for nav_id, tab_id, mod_path in (
+        ("btnTabQcCompare", "qcCompareTab", "./modules/qc_compare.js"),
+        ("btnTabTranslate", "translationStudioTab", "./modules/translator_studio.js"),
+        ("btnTabTemplates", "templateHubTab", "./modules/template_hub.js"),
+    ):
+        assert f'id="{nav_id}"' in index_html, f"Missing nav item {nav_id} in index.html"
+        assert f'id="{tab_id}"' in index_html, f"Missing tab host {tab_id} in index.html"
+        assert f'data-module="{mod_path}"' in index_html, f"Missing module attr {mod_path} in index.html"
+
+    app_js = _read_static("app.js")
+    for route_path, tab_id in (
+        ("/app/qa/compare", "qcCompareTab"),
+        ("/app/translate", "translationStudioTab"),
+        ("/app/templates", "templateHubTab"),
+    ):
+        assert f"path: '{route_path}'" in app_js, f"Missing route {route_path} in app.js"
+        assert f"tabId: '{tab_id}'" in app_js, f"Missing tabId {tab_id} in app.js"
 
     # Client portal:only isolation & hidden secondary drawer for restricted roles
     assert "if (isPortalOnly)" in persona_nav_js
@@ -283,6 +336,12 @@ def test_admin_gateway_console_smart_context_ui_and_hygiene() -> None:
         "modules/pm_copilot.js",
         "modules/help_guide.js",
         "modules/admin_gateway_console.js",
+        "modules/qc_compare.js",
+        "modules/translator_studio.js",
+        "modules/template_hub.js",
+        "modules/qc_workbench.js",
+        "modules/spec_studio.js",
+        "modules/i18n.js",
     ),
 )
 def test_touched_js_files_pass_node_syntax_check(js_rel: str) -> None:

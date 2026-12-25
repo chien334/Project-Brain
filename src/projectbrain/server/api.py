@@ -31,7 +31,7 @@ from ..graphify_engine.mistake_consolidator import (
     mistake_consolidation_loop,
 )
 from ..workflows.artifacts import purge_expired_artifacts
-from .routes import memory, health, sources, doc_build, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
+from .routes import memory, health, sources, doc_build, doc_cross_project, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
 from .routes.auth import (
     get_current_request_auth_context,
     request_allowed_projects_ctx,
@@ -136,6 +136,8 @@ _READ_ONLY_POST_ROUTES = {
     "/dms/discover",
 }
 
+_READ_ONLY_TEMPLATE_RENDER_RE = re.compile(r"^/templates/[^/]+/render-export$")
+
 _PROTECTED_REST_PREFIXES = (
     "/memory",
     "/codegraph",
@@ -158,6 +160,8 @@ _PROTECTED_REST_PREFIXES = (
     "/notifications",
     "/client-kit/reports",
     "/workflows",
+    "/templates",
+    "/translate",
 )
 
 _PROJECT_SCOPED_PREFIXES = (
@@ -176,6 +180,8 @@ _PROJECT_SCOPED_PREFIXES = (
     "/v3",
     "/client-kit/reports",
     "/workflows",
+    "/templates",
+    "/translate",
 )
 
 _MCP_PROJECT_ARG_KEYS: Tuple[str, ...] = (
@@ -293,6 +299,8 @@ _V31_OPTIONAL_ROUTER_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("learning", "/learning", "learning"),
     ("portal", "/portal", "portal"),
     ("onboarding_hub", "", "onboarding"),
+    ("templates", "", "templates"),
+    ("translate", "", "translate"),
 )
 
 
@@ -1493,6 +1501,26 @@ def create_app() -> FastAPI:
 
         json_payload: Optional[Dict[str, Any]] = None
 
+        async def _is_read_only_translate_or_template_post() -> bool:
+            nonlocal json_payload
+            if method != "POST":
+                return False
+            if _READ_ONLY_TEMPLATE_RENDER_RE.match(normalized_path):
+                return True
+            if normalized_path in ("/translate", "/translate/stream"):
+                if json_payload is None:
+                    json_payload = await _read_json_payload()
+                return isinstance(json_payload, dict) and not bool(json_payload.get("save_job", False))
+            if normalized_path == "/translate/dms-doc":
+                if json_payload is None:
+                    json_payload = await _read_json_payload()
+                return (
+                    isinstance(json_payload, dict)
+                    and not bool(json_payload.get("save_as_doc", False))
+                    and not bool(json_payload.get("save_job", False))
+                )
+            return False
+
         if has_portal_only:
             if method == "GET":
                 if not _is_client_allowed_get(normalized_path):
@@ -1580,10 +1608,12 @@ def create_app() -> FastAPI:
                     (method == "POST" and _is_client_allowed_scope_post(normalized_path))
                     or (method in ("PATCH", "DELETE") and _is_client_allowed_scope_mutation(normalized_path))
                 )
+                is_ro_aux_post = await _is_read_only_translate_or_template_post()
                 if (
                     not is_self_service_auth_route
                     and not is_self_service_scope
                     and not (method == "POST" and normalized_path in _READ_ONLY_POST_ROUTES)
+                    and not is_ro_aux_post
                 ):
                     return JSONResponse(
                         status_code=403,
@@ -1638,9 +1668,12 @@ def create_app() -> FastAPI:
                     or (method in ("PATCH", "DELETE") and _is_client_allowed_scope_mutation(normalized_path))
                 )
                 is_read_only_post = (
-                    method == "POST"
-                    and normalized_path in _READ_ONLY_POST_ROUTES
-                    and normalized_path != "/master/hub/discover"
+                    (
+                        method == "POST"
+                        and normalized_path in _READ_ONLY_POST_ROUTES
+                        and normalized_path != "/master/hub/discover"
+                    )
+                    or await _is_read_only_translate_or_template_post()
                 )
                 if not is_self_service_scope and not is_read_only_post:
                     for cand_proj in req_project_ids:
@@ -1753,6 +1786,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router, prefix="/auth", tags=["auth"])
     app.include_router(project_sources.router)
     app.include_router(doc_build.router)
+    app.include_router(doc_cross_project.router)
     app.include_router(sources.router)
     app.include_router(graphify.router)
     app.include_router(master_topology.router)

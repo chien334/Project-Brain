@@ -763,8 +763,11 @@ function bootWorkbenchApp() {
         { path: '/app/platform/plugins', tabId: 'pluginsTab', title: 'Plugins & Hardware', icon: 'fa-cubes', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/overview' },
         { path: '/app/platform/qa', tabId: 'v3TestingTab', title: 'v3.0 QA Layer 1', icon: 'fa-vial-circle-check', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/qa/workbench' },
         { path: '/app/qa/workbench', tabId: 'qcWorkbenchTab', title: 'QC Workbench', icon: 'fa-flask-vial', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_workbench.js' },
+        { path: '/app/qa/compare', tabId: 'qcCompareTab', title: 'Test Case Compare', icon: 'fa-scale-balanced', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_compare.js' },
         { path: '/app/qa/uat', tabId: 'qcUatTab', title: 'UAT Cycles', icon: 'fa-clipboard-check', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_uat.js' },
         { path: '/app/qa/rca', tabId: 'qcRcaTab', title: 'RCA Triage', icon: 'fa-bug-slash', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/qc_rca.js' },
+        { path: '/app/translate', tabId: 'translationStudioTab', title: 'Translation Studio', icon: 'fa-language', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/translator_studio.js' },
+        { path: '/app/templates', tabId: 'templateHubTab', title: 'Template Hub', icon: 'fa-file-contract', domainSlug: 'platform', domainLabel: 'Platform & QA', modulePath: './modules/template_hub.js' },
         { path: '/app/platform/mcp', tabId: 'mcpTab', title: 'MCP Clients', icon: 'fa-network-wired', domainSlug: 'platform', domainLabel: 'Platform & QA', hiddenFromNav: true, redirectTo: '/app/onboarding' },
 
         { path: '/app/settings/ai', tabId: 'aiSettingsTab', title: 'AI & LLM Settings', icon: 'fa-wand-magic-sparkles', domainSlug: 'settings', domainLabel: 'Settings & IAM', hiddenFromNav: true, redirectTo: '/app/admin/gateway' },
@@ -1431,6 +1434,7 @@ function bootWorkbenchApp() {
             const id = (dialogProjectId?.value || '').trim();
             const name = (dialogProjectName?.value || '').trim();
             const description = (dialogProjectDesc?.value || '').trim();
+            const shouldOpenCrossProjectImport = Boolean(document.getElementById('dialogOpenCrossProjectImport')?.checked);
             if (!id || !name) {
                 showToast('Project ID and Display Name are required.', 'warning');
                 return;
@@ -1457,8 +1461,8 @@ function bootWorkbenchApp() {
                 showToast(`Project '${id}' created successfully.`, 'success');
 
                 await loadProjects();
+                const baseId = id.includes(':') ? id.split(':')[0] : id;
                 if (currentProjectSelect) {
-                    const baseId = id.includes(':') ? id.split(':')[0] : id;
                     if (Array.from(currentProjectSelect.options).some(o => o.value === baseId)) {
                         currentProjectSelect.value = baseId;
                         currentProjectSelect.dispatchEvent(new Event('change'));
@@ -1467,6 +1471,27 @@ function bootWorkbenchApp() {
                 const regTab = document.getElementById('projectRegistryTab');
                 if (regTab && regTab.classList.contains('active')) {
                     loadProjectsList();
+                }
+
+                if (shouldOpenCrossProjectImport) {
+                    navigateTo(`/app/docs?project=${encodeURIComponent(baseId)}`);
+                    try {
+                        const mod = await import('./modules/doc_hub.js');
+                        const openImportFn = mod?.openCrossProjectImportModal
+                            || mod?.default?.openCrossProjectImportModal
+                            || window.PBDocHub?.openCrossProjectImportModal;
+                        if (typeof openImportFn === 'function') {
+                            openImportFn({ targetProjectId: baseId });
+                        } else {
+                            window.dispatchEvent(new CustomEvent('pb:open-cross-project-import', {
+                                detail: { targetProjectId: baseId }
+                            }));
+                        }
+                    } catch (_) {
+                        window.dispatchEvent(new CustomEvent('pb:open-cross-project-import', {
+                            detail: { targetProjectId: baseId }
+                        }));
+                    }
                 }
             } catch (err) {
                 if (newProjectDialog.open) newProjectDialog.close('error');
@@ -2899,8 +2924,12 @@ function bootWorkbenchApp() {
             return true;
         }
         const acct = PBWorkbench.getAccount();
-        const activePersona = String(acct?.active_persona || acct?.primary_persona || '').trim().toLowerCase();
-        const primaryPersona = String(acct?.primary_persona || activePersona).trim().toLowerCase();
+        const normalizeRoleAlias = (raw) => {
+            const k = String(raw || '').trim().toLowerCase();
+            return k === 'tester' ? 'qc' : k;
+        };
+        const activePersona = normalizeRoleAlias(acct?.active_persona || acct?.primary_persona);
+        const primaryPersona = normalizeRoleAlias(acct?.primary_persona || activePersona);
         if (Array.isArray(route.denyPersonas) && (route.denyPersonas.includes(activePersona) || route.denyPersonas.includes(primaryPersona))) {
             return false;
         }

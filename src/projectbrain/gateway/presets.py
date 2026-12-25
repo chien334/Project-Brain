@@ -277,6 +277,7 @@ ODC_ROLE_PRESETS: Dict[str, ODCRolePreset] = {
 
 _PRESET_ALIASES: Dict[str, str] = {
     "odc_admin": "admin",
+    "tester": "qc",
 }
 
 _QUOTA_PAIRS: Tuple[Tuple[str, str], ...] = (

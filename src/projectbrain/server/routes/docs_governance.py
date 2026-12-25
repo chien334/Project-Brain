@@ -1232,6 +1232,94 @@ async def post_freeze_baseline(
 # Document Templates (Master DB `__global__` + Project Overrides)
 # =====================================================================
 
+_TEMPLATE_COMPAT_SENSITIVE_KEYS = (
+    "file_storage_key",
+    "file_path",
+    "blob_path",
+    "storage_path",
+    "abs_path",
+)
+
+
+def _enrich_template_compat(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Enrich legacy `/dms/templates` rows with Template Hub v2 typed metadata.
+
+    Preserves all existing keys verbatim while stripping `file_storage_key` and
+    any raw host filesystem paths.
+    """
+    enriched = dict(item)
+    for key in _TEMPLATE_COMPAT_SENSITIVE_KEYS:
+        enriched.pop(key, None)
+
+    raw_fmt = str(enriched.get("format_type") or "markdown").strip().lower().lstrip(".")
+    enriched["format_type"] = "markdown" if raw_fmt in ("", "md") else raw_fmt
+
+    raw_cat = str(
+        enriched.get("category") or enriched.get("target_persona") or "general"
+    ).strip().lower()
+    enriched["category"] = "qc" if raw_cat == "tester" else (raw_cat or "general")
+
+    raw_default = enriched.get("is_default")
+    try:
+        enriched["is_default"] = bool(int(raw_default or 0))
+    except (TypeError, ValueError):
+        enriched["is_default"] = bool(raw_default)
+
+    raw_active = enriched.get("is_active")
+    if raw_active is None:
+        enriched["is_active"] = True
+    else:
+        try:
+            enriched["is_active"] = bool(int(raw_active))
+        except (TypeError, ValueError):
+            enriched["is_active"] = bool(raw_active)
+
+    raw_ver = enriched.get("version")
+    try:
+        enriched["version"] = int(raw_ver) if raw_ver not in (None, "") else 1
+    except (TypeError, ValueError):
+        enriched["version"] = 1
+
+    raw_schema = enriched.get("schema_json")
+    if isinstance(raw_schema, dict):
+        enriched["schema_json"] = dict(raw_schema)
+    elif isinstance(raw_schema, str) and raw_schema.strip():
+        try:
+            parsed_schema = json.loads(raw_schema)
+            enriched["schema_json"] = parsed_schema if isinstance(parsed_schema, dict) else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            enriched["schema_json"] = {}
+    else:
+        enriched["schema_json"] = {}
+
+    raw_tags = enriched.get("tags")
+    if not isinstance(raw_tags, list):
+        raw_tags_json = enriched.get("tags_json")
+        if isinstance(raw_tags_json, list):
+            raw_tags = raw_tags_json
+        elif isinstance(raw_tags_json, str) and raw_tags_json.strip():
+            try:
+                parsed_tags = json.loads(raw_tags_json)
+                raw_tags = parsed_tags if isinstance(parsed_tags, list) else []
+            except (TypeError, ValueError, json.JSONDecodeError):
+                raw_tags = []
+        else:
+            raw_tags = []
+    enriched["tags"] = [str(t).strip() for t in raw_tags if str(t).strip()]
+
+    raw_orig = str(enriched.get("original_filename") or "").strip()
+    enriched["original_filename"] = (
+        os.path.basename(raw_orig.replace("\\", "/")) if raw_orig else ""
+    )
+
+    raw_size = enriched.get("file_size_bytes")
+    try:
+        enriched["file_size_bytes"] = int(raw_size) if raw_size not in (None, "") else 0
+    except (TypeError, ValueError):
+        enriched["file_size_bytes"] = 0
+
+    return enriched
+
 
 @router.get("/dms/templates")
 async def get_templates(
@@ -1264,10 +1352,11 @@ async def get_templates(
             target_persona=target_persona,
             include_overridden_globals=include_overridden_globals,
         )
+        enriched_templates = [_enrich_template_compat(t) for t in templates]
         return {
             "project_id": project_id or "__global__",
-            "total": len(templates),
-            "templates": templates,
+            "total": len(enriched_templates),
+            "templates": enriched_templates,
         }
     except GovValidationError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -1275,6 +1364,14 @@ async def get_templates(
         raise
     except Exception as e:
         return _sanitized_500_response(e, "Failed to list document templates.")
+
+
+_RESTRICTED_TEMPLATE_WRITE_ROLES = frozenset(
+    {"client", "auditor", "trainee", "kb_reader", "doc_reader"}
+)
+_RESTRICTED_TEMPLATE_WRITE_PERSONAS = frozenset({"client", "auditor", "trainee"})
+_RESTRICTED_TEMPLATE_WRITE_MEMBERSHIPS = frozenset({"kb_reader", "doc_reader"})
+_ADMIN_TEMPLATE_ROLES = frozenset({"admin", "superadmin", "owner", "system_admin"})
 
 
 def _handle_upsert_template(
@@ -1293,11 +1390,53 @@ def _handle_upsert_template(
         capability="doc:write",
         project_id=scope_proj,
     )
-    actor = _extract_actor(account)
+    is_admin = False
+    if account is not None:
+        role = str(account.get("role") or "").strip().lower()
+        caps = set(account.get("capabilities") or [])
+        persona = str(account.get("primary_persona") or "").strip().lower()
+        membership = str(account.get("project_membership_role") or "").strip().lower()
+        is_admin = role in _ADMIN_TEMPLATE_ROLES
+        if not is_admin:
+            if (
+                "portal:only" in caps
+                or role in _RESTRICTED_TEMPLATE_WRITE_ROLES
+                or persona in _RESTRICTED_TEMPLATE_WRITE_PERSONAS
+                or membership in _RESTRICTED_TEMPLATE_WRITE_MEMBERSHIPS
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Permission denied: Restricted or read-only accounts cannot modify document templates.",
+                )
+            if is_global:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "global_template_admin_only",
+                        "message": "Only administrators can create or modify global templates.",
+                    },
+                )
 
+    actor = _extract_actor(account)
     tkey = (override_template_key or req.template_key or "").strip()
+    target_proj = "__global__" if is_global else scope_proj  # type: ignore[assignment]
+    if tkey and not is_admin:
+        db.connect()
+        existing_tpl = db.fetchone(
+            "SELECT is_builtin FROM document_templates WHERE project_id = ? AND template_key = ?",
+            (target_proj, tkey.lower()),
+        )
+        if existing_tpl and bool(int(existing_tpl.get("is_builtin") or 0)):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "builtin_template_protected",
+                    "message": "Built-in template cannot be modified by non-admin users.",
+                },
+            )
+
     tpl = upsert_template(
-        project_id="__global__" if is_global else scope_proj,  # type: ignore[arg-type]
+        project_id=target_proj,
         template_key=tkey,
         title=req.title,
         markdown_template=req.markdown_template,
