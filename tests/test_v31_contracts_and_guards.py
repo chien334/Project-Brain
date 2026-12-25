@@ -242,7 +242,11 @@ def test_validate_upload_magic_bytes_and_valid_files() -> None:
     assert sg.validate_upload_bytes("img.png", b"\x89PNG\r\n\x1a\nfake-png-body") == ".png"
     assert sg.validate_upload_bytes("photo.jpg", b"\xff\xd8\xff\xe0body") == ".jpeg" if False else ".jpg"
     assert sg.validate_upload_bytes("anim.webp", b"RIFF1234WEBPdata") == ".webp"
-    assert sg.validate_upload_bytes("spec.pdf", b"%PDF-1.4\n%%EOF") == ".pdf"
+    pdf_writer = pypdf.PdfWriter()
+    pdf_writer.add_blank_page(width=72, height=72)
+    pdf_buf = io.BytesIO()
+    pdf_writer.write(pdf_buf)
+    assert sg.validate_upload_bytes("spec.pdf", pdf_buf.getvalue()) == ".pdf"
 
     # Real python-docx roundtrip should pass magic-byte + zip bomb checks
     buf = io.BytesIO()

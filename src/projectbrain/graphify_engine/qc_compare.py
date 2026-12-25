@@ -2490,9 +2490,13 @@ def merge_comparison_golden_suite(
         ensure_ascii=False,
     )
 
+    final_status = "merged"
+    added_executions = 0
+    skipped_executions = 0
+
     with _project_root_txn(proj):
         row_sql = "SELECT * FROM qc_testcase_comparisons WHERE id = ? AND project_id = ?"
-        if db.is_postgres:
+        if getattr(db, "is_postgres", False):
             row_sql += " FOR UPDATE"
         comp_row = db.fetchone(row_sql, (cid, proj))
         if comp_row is None:
@@ -2577,48 +2581,101 @@ def merge_comparison_golden_suite(
                 ),
             )
 
-        db.execute(
-            "UPDATE qc_testcase_comparisons SET merged_set_id = ?, status = ?, updated_at = ? "
-            "WHERE id = ? AND project_id = ?",
-            (merged_set_id, "merged", now_ms, cid, proj),
-        )
+        if eff_cycle_id is not None:
+            # Lock the target UAT cycle row on PostgreSQL to serialize multi-worker pushes.
+            cycle_sql = "SELECT id FROM uat_cycles WHERE id = ? AND project_id = ?"
+            if getattr(db, "is_postgres", False):
+                cycle_sql += " FOR UPDATE"
+            if db.fetchone(cycle_sql, (eff_cycle_id, proj)) is None:
+                raise QcCompareNotFoundError(
+                    f"Target UAT cycle '{eff_cycle_id}' not found in project '{proj}'."
+                )
 
-    final_status = "merged"
-    added_executions = 0
-    skipped_executions = 0
-    if eff_cycle_id is not None:
-        from . import qc_uat
-
-        existing_execs = qc_uat.list_uat_executions(proj, eff_cycle_id)
-        existing_intent_ids = {
-            str(ex.get("test_intent_id") or "").strip()
-            for ex in (existing_execs or [])
-            if isinstance(ex, dict) and str(ex.get("test_intent_id") or "").strip()
-        }
-        for tc in merged_cases:
-            intent_id = str(tc.get("case_id") or "").strip() or None
-            if intent_id and intent_id in existing_intent_ids:
-                skipped_executions += 1
-                continue
-            qc_uat.add_uat_execution(
-                project_id=proj,
-                cycle_id=eff_cycle_id,
-                title=str(tc.get("title") or "Untitled Test Case"),
-                priority=str(tc.get("priority") or "P2"),
-                severity=str(tc.get("severity") or "medium"),
-                requirement_id=str(tc.get("requirement_id") or "").strip() or None,
-                test_intent_id=intent_id,
-                expected_result=str(tc.get("expected_result") or ""),
-                steps=list(tc.get("steps") or []),
-                notes=str(tc.get("notes") or ""),
+            existing_exec_rows = db.fetchall(
+                "SELECT test_intent_id, title FROM uat_executions "
+                "WHERE cycle_id = ? AND project_id = ?",
+                (eff_cycle_id, proj),
             )
-            added_executions += 1
-        final_status = "pushed_uat"
-        with _project_root_txn(proj):
+            existing_keys: Set[Tuple[str, str]] = {
+                (
+                    str(ex.get("test_intent_id") or "").strip().lower(),
+                    " ".join(str(ex.get("title") or "").lower().split()),
+                )
+                for ex in (existing_exec_rows or [])
+                if isinstance(ex, dict)
+            }
+            for tc in merged_cases:
+                intent_id = str(tc.get("case_id") or "").strip() or None
+                tc_title = (
+                    str(tc.get("title") or "Untitled Test Case").strip()
+                    or "Untitled Test Case"
+                )
+                dedup_key = (
+                    (intent_id or "").lower(),
+                    " ".join(tc_title.lower().split()),
+                )
+                if dedup_key in existing_keys:
+                    skipped_executions += 1
+                    continue
+
+                eff_prio = _normalize_priority(tc.get("priority") or "P2")
+                eff_sev = _normalize_severity(tc.get("severity") or "medium")
+                req_id = str(tc.get("requirement_id") or "").strip() or None
+                steps_list = list(tc.get("steps") or [])
+                expected_res = str(tc.get("expected_result") or "")
+                notes_val = str(tc.get("notes") or "")
+                exec_id = f"uate_{uuid.uuid4().hex}"
+                exec_ts = int(time.time() * 1000)
+
+                db.execute(
+                    """
+                    INSERT INTO uat_executions (
+                        id, cycle_id, project_id, requirement_id, test_intent_id,
+                        title, priority, steps_json, expected_result, actual_result,
+                        status, severity, retest_count, fix_commit_sha, executed_by,
+                        executed_at, evidence_artifact_ids_json, rca_incident_id,
+                        external_ticket_ref, notes, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        exec_id,
+                        eff_cycle_id,
+                        proj,
+                        req_id,
+                        intent_id,
+                        tc_title,
+                        eff_prio,
+                        json.dumps(steps_list, ensure_ascii=False),
+                        expected_res,
+                        "",
+                        "pending",
+                        eff_sev,
+                        0,
+                        None,
+                        None,
+                        None,
+                        json.dumps([], ensure_ascii=False),
+                        None,
+                        None,
+                        notes_val,
+                        exec_ts,
+                        exec_ts,
+                    ),
+                )
+                existing_keys.add(dedup_key)
+                added_executions += 1
+
+            final_status = "pushed_uat"
             db.execute(
-                "UPDATE qc_testcase_comparisons SET target_cycle_id = ?, status = ?, updated_at = ? "
+                "UPDATE qc_testcase_comparisons SET merged_set_id = ?, target_cycle_id = ?, "
+                "status = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+                (merged_set_id, eff_cycle_id, final_status, int(time.time() * 1000), cid, proj),
+            )
+        else:
+            db.execute(
+                "UPDATE qc_testcase_comparisons SET merged_set_id = ?, status = ?, updated_at = ? "
                 "WHERE id = ? AND project_id = ?",
-                (eff_cycle_id, final_status, int(time.time() * 1000), cid, proj),
+                (merged_set_id, "merged", now_ms, cid, proj),
             )
 
     result: Dict[str, Any] = {

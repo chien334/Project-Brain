@@ -51,6 +51,42 @@ logger = logging.getLogger("server.routes.qa_uat")
 router = APIRouter(prefix="/qa", tags=["qa"])
 
 _compare_llm_rate_limiter = SlidingWindowRateLimiter()
+_qa_llm_rate_limiter = SlidingWindowRateLimiter()
+
+
+def _get_qa_llm_rate_limit() -> int:
+    raw = os.getenv("PB_QA_LLM_RATE_LIMIT", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 20
+    except ValueError:
+        return 20
+
+
+def _enforce_qa_llm_rate_limit(
+    request: Request,
+    account: Optional[Dict[str, Any]],
+    bucket: str = "qa_llm_generation",
+) -> None:
+    """Enforce SEC-P123-07 sliding-window rate limit on LLM-backed QC generation endpoints."""
+    actor_key = str(
+        (account or {}).get("username")
+        or (request.client.host if request.client else "anonymous")
+    )
+    _qa_llm_rate_limiter.check_or_raise(
+        actor_key,
+        bucket,
+        limit=_get_qa_llm_rate_limit(),
+        window_seconds=60.0,
+    )
+
+
+def _boundary_rules_applied_meta(enabled: bool) -> Dict[str, Any]:
+    flag = bool(enabled)
+    return {
+        "enabled": flag,
+        "version": qc_uat.QC_BOUNDARY_RULES_VERSION,
+        "rule_ids": [r["id"] for r in qc_uat.QC_BOUNDARY_GENERATION_RULES] if flag else [],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +185,7 @@ class SuggestTestcasesRequest(BaseModel):
     diff_result: Optional[Dict[str, Any]] = None
     changed_units: Optional[List[Dict[str, Any]]] = None
     use_llm: bool = True
+    include_boundary_rules: bool = True
     max_cases: int = 30
 
 
@@ -168,6 +205,7 @@ class GenerateTestcasesRequest(BaseModel):
     working_set_id: Optional[str] = None
     use_active_working_set: bool = True
     use_llm: bool = True
+    include_boundary_rules: bool = True
     max_cases: int = 25
     target_cycle_id: Optional[str] = None
     auto_add_to_cycle: bool = False
@@ -685,6 +723,8 @@ def _derive_category(raw_tc: Dict[str, Any]) -> str:
     if explicit:
         return explicit
     tags = [str(t).strip().lower() for t in (raw_tc.get("tags") or []) if str(t).strip()]
+    if "security" in tags:
+        return "security"
     if "table_driven" in tags:
         return "boundary_table"
     if "boundary" in tags or "negative" in tags:
@@ -1203,6 +1243,70 @@ async def _resolve_qa_llm_caller():
     return _caller, provider_label
 
 
+@router.get("/generation-rules")
+async def get_generation_rules(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Return the canonical QC boundary & out-of-bounds generation rulebook (B1..B8)."""
+    clean_proj = str(project_id or "").strip() or None
+    if clean_proj is not None:
+        _authorize_qa(request, min_role="reader", project_id=clean_proj)
+    else:
+        auth.ensure_auth_schema()
+        token = auth.extract_bearer_token(request)
+        account: Optional[Dict[str, Any]] = None
+        if token:
+            account = auth._resolve_token(token, allow_suspended=True, touch_timestamps=True)
+            if account and account.get("status") == "disabled":
+                raise HTTPException(status_code=401, detail="Invalid or expired token.")
+            if account and account.get("status") == "suspended":
+                raise HTTPException(status_code=403, detail="Account is suspended.")
+        if not account:
+            if auth._is_rest_auth_required() or token:
+                detail = "Invalid or expired token." if token else "Authentication required."
+                raise HTTPException(status_code=401, detail=detail)
+        else:
+            role = (account.get("role") or "reader").strip().lower()
+            caps = set(account.get("capabilities") or [])
+            persona = (account.get("primary_persona") or "").strip().lower()
+            allowed_projects_str = (account.get("allowed_projects") or "*").strip() or "*"
+            if allowed_projects_str == "__none__":
+                detail = "Permission denied: Account has no allowed projects ('__none__')."
+                auth._record_capability_denial(
+                    account,
+                    request,
+                    project_id=None,
+                    source_id=None,
+                    reason="project_scope_none",
+                    detail=detail,
+                )
+                raise HTTPException(status_code=403, detail=detail)
+            if auth._ROLE_RANK.get(role, 0) < auth._ROLE_RANK.get("reader", 1):
+                detail = "Permission denied: Minimum role 'reader' required."
+                auth._record_capability_denial(
+                    account,
+                    request,
+                    project_id=None,
+                    source_id=None,
+                    reason="insufficient_role",
+                    detail=detail,
+                )
+                raise HTTPException(status_code=403, detail=detail)
+            if role != "admin" and ("portal:only" in caps or persona == "client"):
+                detail = "Permission denied: Client portal-only accounts cannot access QA/UAT endpoints."
+                auth._record_capability_denial(
+                    account,
+                    request,
+                    project_id=None,
+                    source_id=None,
+                    reason="portal_only_blocked",
+                    detail=detail,
+                )
+                raise HTTPException(status_code=403, detail=detail)
+    return qc_uat.get_qc_generation_rules()
+
+
 @router.post("/suggest-testcases-from-diff")
 async def post_suggest_testcases_from_diff(
     req: SuggestTestcasesRequest,
@@ -1266,6 +1370,8 @@ async def post_suggest_testcases_from_diff(
             actor_username=username,
         )
 
+        if req.use_llm:
+            _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
         llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
         result = await qc_uat.suggest_testcases_from_diff(
             project_id=proj,
@@ -1282,6 +1388,7 @@ async def post_suggest_testcases_from_diff(
             llm_caller=llm_caller,
             llm_provider_label=llm_label,
             learned_rules=applied_rules,
+            include_boundary_rules=req.include_boundary_rules,
         )
         raw_tcs = [dict(tc) for tc in (result.get("testcases") or []) if isinstance(tc, dict)]
         validated_tcs, sanity_warnings = qc_uat.validate_generated_testcases(raw_tcs)
@@ -1295,6 +1402,7 @@ async def post_suggest_testcases_from_diff(
             "total": len(validated_tcs),
             "sanity_warnings": sanity_warnings,
             "applied_learned_rules": applied_rules,
+            "boundary_rules_applied": _boundary_rules_applied_meta(req.include_boundary_rules),
         }
     except Exception as exc:
         return _handle_domain_error(exc, "post_suggest_testcases_from_diff")
@@ -1466,6 +1574,8 @@ async def post_generate_testcases(
                     "version": str(req.to_version).strip(),
                 }
             )
+            if req.use_llm:
+                _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
             llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
             raw_result = await qc_uat.suggest_testcases_from_diff(
                 project_id=proj,
@@ -1479,6 +1589,7 @@ async def post_generate_testcases(
                 llm_caller=llm_caller,
                 llm_provider_label=llm_label,
                 template_schema_prompt=template_schema_prompt,
+                include_boundary_rules=req.include_boundary_rules,
             )
         else:
             selected_doc_keys: List[str] = []
@@ -1609,6 +1720,8 @@ async def post_generate_testcases(
                     source_surface="diff_to_tests",
                     actor_username=username,
                 )
+                if req.use_llm:
+                    _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
                 llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
                 raw_result = await qc_uat.suggest_testcases_from_diff(
                     project_id=proj,
@@ -1620,6 +1733,7 @@ async def post_generate_testcases(
                     llm_provider_label=llm_label,
                     learned_rules=applied_rules,
                     template_schema_prompt=template_schema_prompt,
+                    include_boundary_rules=req.include_boundary_rules,
                 )
             else:
                 raw_result = {
@@ -1746,6 +1860,7 @@ async def post_generate_testcases(
             "added_count": len(added_executions),
             "template_applied": template_applied,
             "saved_set_id": saved_set_id,
+            "boundary_rules_applied": _boundary_rules_applied_meta(req.include_boundary_rules),
         }
     except Exception as exc:
         return _handle_domain_error(exc, "post_generate_testcases")

@@ -1736,14 +1736,6 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
-        path = request.url.path
-        normalized_path = path.rstrip("/") or "/"
-        if (
-            path.startswith("/oauth/")
-            or normalized_path == "/device"
-            or path.startswith("/device/")
-        ):
-            return await call_next(request)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")

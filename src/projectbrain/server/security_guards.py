@@ -114,7 +114,9 @@ _OFFICE_REL_MACRO_RE = re.compile(
 )
 _MAX_OFFICE_MACRO_XML_BYTES = 2 * 1024 * 1024
 
-_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n", "|", "\uff1d")
+_FORMULA_LEADING_STRIP_CHARS: str = " \t\r\n\u00a0\u200b\ufeff"
+_FORMULA_TRIGGERS: Tuple[str, ...] = ("=", "+", "-", "@", "|", "\uff1d")
 
 _IMDS_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -318,28 +320,42 @@ def validate_zip_archive(
         return entry_names
 
 
+def _raise_invalid_pdf() -> None:
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error": "invalid_pdf_structure",
+            "message": "Uploaded PDF is malformed, encrypted, or unreadable.",
+        },
+    )
+
+
 def _check_pdf_page_count(data: bytes, max_pdf_pages: int) -> None:
-    if max_pdf_pages <= 0:
-        return
     page_count: Optional[int] = None
     if _pypdf is not None:
         try:
             reader = _pypdf.PdfReader(io.BytesIO(data))
+            if getattr(reader, "is_encrypted", False):
+                _raise_invalid_pdf()
             page_count = len(reader.pages)
         except HTTPException:
             raise
-        except Exception:
-            page_count = None
+        except Exception as exc:
+            logger.warning("Rejected malformed or unreadable PDF upload: %s", exc)
+            _raise_invalid_pdf()
     elif _fitz is not None:  # pragma: no cover
         try:
             with _fitz.open(stream=data, filetype="pdf") as doc:
+                if getattr(doc, "is_encrypted", False):
+                    _raise_invalid_pdf()
                 page_count = len(doc)
         except HTTPException:
             raise
-        except Exception:
-            page_count = None
+        except Exception as exc:
+            logger.warning("Rejected malformed or unreadable PDF upload: %s", exc)
+            _raise_invalid_pdf()
 
-    if page_count is not None and page_count > max_pdf_pages:
+    if max_pdf_pages > 0 and page_count is not None and page_count > max_pdf_pages:
         raise HTTPException(
             status_code=400,
             detail=f"PDF page count {page_count} exceeds maximum allowed ({max_pdf_pages})",
@@ -871,10 +887,15 @@ def decrypt_secret(ciphertext: str) -> str:
 
 
 def sanitize_spreadsheet_cell(value: Any) -> Any:
-    """Neutralize spreadsheet formula injection by prefixing leading `=`, `+`, `-`, `@`, `\\t`, `\\r` with `'`."""
+    """Neutralize spreadsheet formula injection by prefixing risky leading values with `'`."""
     if not isinstance(value, str) or not value:
         return value
+    if value[0] == "'":
+        return value
     if value[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    stripped = value.lstrip(_FORMULA_LEADING_STRIP_CHARS)
+    if stripped and stripped[0] in _FORMULA_TRIGGERS:
         return "'" + value
     return value
 
