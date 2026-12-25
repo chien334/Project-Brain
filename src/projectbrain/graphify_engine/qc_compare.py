@@ -286,6 +286,12 @@ def normalize_header_token(raw: str) -> str:
     return _NON_ALNUM_SEP_RE.sub(" ", recomposed).strip()
 
 
+_EXTRA_CANONICAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "severity": ("mức độ", "muc do"),
+    "steps": ("các bước thực hiện", "cac buoc thuc hien"),
+}
+
+
 def _build_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
     exact_map: Dict[str, str] = {}
     partial_pairs: List[Tuple[str, str]] = []
@@ -295,7 +301,8 @@ def _build_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
             continue
         canon_norm = normalize_header_token(canonical)
         exact_map.setdefault(canon_norm, canonical)
-        for alias in aliases:
+        combined_aliases = tuple(aliases) + _EXTRA_CANONICAL_HEADER_ALIASES.get(canonical, ())
+        for alias in combined_aliases:
             alias_norm = normalize_header_token(alias)
             if not alias_norm:
                 continue
@@ -3069,6 +3076,357 @@ def export_comparison_markdown(
     return security_guards.strip_external_markdown_images("\n".join(lines))
 
 
+# ---------------------------------------------------------------------------
+# Multilingual Sample Test Case Generator (.xlsx / .csv)
+# ---------------------------------------------------------------------------
+
+VALID_SAMPLE_FORMATS: frozenset[str] = frozenset({"xlsx", "csv"})
+VALID_SAMPLE_LANGS: frozenset[str] = frozenset({"vi", "en", "ja"})
+
+_SAMPLE_CANONICAL_FIELDS: Tuple[str, ...] = (
+    "case_id",
+    "module",
+    "title",
+    "preconditions",
+    "steps",
+    "expected_result",
+    "priority",
+    "severity",
+    "category",
+)
+
+_SAMPLE_HEADERS_BY_LANG: Dict[str, Tuple[str, ...]] = {
+    "vi": (
+        "Mã TC",
+        "Module",
+        "Tiêu đề",
+        "Điều kiện tiên quyết",
+        "Các bước thực hiện",
+        "Kết quả mong đợi",
+        "Độ ưu tiên",
+        "Mức độ",
+        "Loại",
+    ),
+    "en": (
+        "Case ID",
+        "Module",
+        "Title",
+        "Preconditions",
+        "Steps",
+        "Expected Result",
+        "Priority",
+        "Severity",
+        "Category",
+    ),
+    "ja": (
+        "テストID",
+        "機能",
+        "テスト項目",
+        "前提条件",
+        "手順",
+        "期待結果",
+        "優先度",
+        "重要度",
+        "分類",
+    ),
+}
+
+_SAMPLE_COL_WIDTHS: Tuple[int, ...] = (14, 22, 40, 32, 46, 40, 12, 16, 16)
+
+_SAMPLE_ROWS_BY_LANG: Dict[str, Tuple[Tuple[str, ...], ...]] = {
+    "vi": (
+        (
+            "TC-001",
+            "Đơn hàng / Thanh toán",
+            "Tạo đơn hàng thành công với dữ liệu hợp lệ (Happy Path)",
+            "Người dùng đã đăng nhập với quyền collaborator; sản phẩm còn tồn kho > 0",
+            "1. Gửi POST /api/orders với danh sách 2 sản phẩm hợp lệ\n2. Kiểm tra mã phản hồi và mã đơn hàng trả về\n3. Truy vấn lại GET /api/orders/{id}",
+            "HTTP 201 Created; đơn hàng được lưu đúng tổng tiền và trạng thái 'confirmed'",
+            "P1",
+            "Cao",
+            "happy_path",
+        ),
+        (
+            "TC-002",
+            "Đơn hàng / Kiểm tra biên",
+            "Từ chối yêu cầu khi vượt biên N+1 số lượng dòng mục tối đa (B1)",
+            "Giới hạn cấu hình hệ thống là tối đa N = 2000 dòng mục cho mỗi yêu cầu",
+            "1. Chuẩn bị payload gồm N = 2000 dòng mục và gửi yêu cầu (xác nhận chấp nhận)\n2. Tăng lên N+1 = 2001 dòng mục và gửi lại yêu cầu\n3. Kiểm tra mã lỗi và thông điệp phản hồi",
+            "HTTP 400 hoặc 422 với mã lỗi vượt biên rõ ràng; không phát sinh HTTP 500 hay ghi dở dang DB",
+            "P1",
+            "Cao",
+            "boundary",
+        ),
+        (
+            "TC-003",
+            "Phân quyền / RBAC",
+            "Chặn tài khoản Client hoặc Reader gọi API ghi và trả về HTTP 403 (B5)",
+            "Tồn tại token hợp lệ của tài khoản vai trò client (portal:only) hoặc reader",
+            "1. Dùng token của tài khoản client/reader gửi POST /api/orders hoặc DELETE /api/orders/{id}\n2. Kiểm tra mã trạng thái HTTP và audit log từ chối quyền",
+            "HTTP 403 Forbidden; dữ liệu không bị thay đổi và sự kiện từ chối được ghi vào audit log",
+            "P0",
+            "Nghiêm trọng",
+            "security",
+        ),
+        (
+            "TC-004",
+            "Thanh toán / Đồng thời",
+            "Đảm bảo idempotency khi gửi đồng thời 2 yêu cầu trùng khóa (B7)",
+            "Khách hàng có đơn hàng chờ thanh toán và sử dụng cùng một Idempotency-Key",
+            "1. Gửi đồng thời 2 yêu cầu POST /api/payments với cùng Idempotency-Key\n2. Đợi cả 2 phản hồi hoàn tất\n3. Kiểm tra số bản ghi giao dịch trong cơ sở dữ liệu",
+            "Chỉ tạo đúng 1 giao dịch thanh toán (không trừ tiền 2 lần); yêu cầu trùng trả về kết quả cũ hoặc HTTP 409",
+            "P1",
+            "Cao",
+            "concurrency",
+        ),
+    ),
+    "en": (
+        (
+            "TC-001",
+            "Orders / Checkout",
+            "Create order successfully with valid payload (Happy Path)",
+            "User is authenticated with collaborator role; items have available stock > 0",
+            "1. Send POST /api/orders with 2 valid line items\n2. Verify response status and returned order ID\n3. Fetch GET /api/orders/{id} to confirm persistence",
+            "HTTP 201 Created; order is persisted with accurate total and 'confirmed' status",
+            "P1",
+            "High",
+            "happy_path",
+        ),
+        (
+            "TC-002",
+            "Orders / Validation",
+            "Reject request exceeding N+1 maximum item count boundary (B1)",
+            "System enforces a maximum limit of N = 2000 items per request",
+            "1. Submit payload with exactly N = 2000 items and verify acceptance\n2. Submit payload with N+1 = 2001 items\n3. Inspect status code, error code, and database state",
+            "HTTP 400 or 422 with clear boundary violation error; no HTTP 500 and no partial write",
+            "P1",
+            "High",
+            "boundary",
+        ),
+        (
+            "TC-003",
+            "Auth / RBAC",
+            "Block Client or Reader account from write API and return HTTP 403 (B5)",
+            "Valid bearer token exists for a client (portal:only) or reader account",
+            "1. Send POST /api/orders and DELETE /api/orders/{id} using client/reader token\n2. Verify HTTP status code and denial audit record",
+            "HTTP 403 Forbidden; resource remains unmodified and capability denial is audited",
+            "P0",
+            "Critical",
+            "security",
+        ),
+        (
+            "TC-004",
+            "Payments / Concurrency",
+            "Enforce idempotency under concurrent duplicate submission requests (B7)",
+            "Pending order exists and both requests share the same Idempotency-Key",
+            "1. Dispatch 2 concurrent POST /api/payments requests with identical Idempotency-Key\n2. Wait for both responses\n3. Query payment ledger records for the order",
+            "Exactly 1 payment transaction is committed (no double charge); duplicate returns cached result or HTTP 409",
+            "P1",
+            "High",
+            "concurrency",
+        ),
+    ),
+    "ja": (
+        (
+            "TC-001",
+            "注文・決済",
+            "正常データで注文を新規作成できること（正常系）",
+            "collaborator権限で認証済みであること；対象商品の在庫数が1以上であること",
+            "1. 有効な明細2件を含む POST /api/orders を送信する\n2. ステータスコードと返却された注文IDを確認する\n3. GET /api/orders/{id} で永続化内容を取得する",
+            "HTTP 201 Created；合計金額が正しく保存されステータスが 'confirmed' であること",
+            "P1",
+            "高",
+            "happy_path",
+        ),
+        (
+            "TC-002",
+            "注文・バリデーション",
+            "上限値N+1件の明細超過時にリクエストを拒否すること（B1境界値）",
+            "システムの上限設定が1リクエストあたり最大 N = 2000 件であること",
+            "1. 明細数 N = 2000 件で送信し正常受理されることを確認する\n2. 明細数 N+1 = 2001 件で送信する\n3. ステータスコードとエラー詳細を確認する",
+            "HTTP 400 または 422 の境界超過エラーを返却し、HTTP 500 や部分書き込みが発生しないこと",
+            "P1",
+            "高",
+            "boundary",
+        ),
+        (
+            "TC-003",
+            "認証・権限管理",
+            "ClientまたはReader権限による更新API実行をHTTP 403で拒否すること（B5）",
+            "client（portal:only）または reader 権限の有効なアクセストークンを保持していること",
+            "1. client/reader トークンで POST /api/orders および DELETE /api/orders/{id} を送信する\n2. レスポンスコードと監査ログを確認する",
+            "HTTP 403 Forbidden が返却され、データが変更されず拒否ログが記録されること",
+            "P0",
+            "致命的",
+            "security",
+        ),
+        (
+            "TC-004",
+            "決済・冪等性",
+            "同一Idempotency-Keyでの同時重複送信時に二重処理を防止すること（B7）",
+            "未決済の注文が存在し、2つのリクエストに同一の Idempotency-Key を付与すること",
+            "1. 同一 Idempotency-Key を持つ POST /api/payments を並列で2回同時送信する\n2. 両方のレスポンス完了を待つ\n3. データベース内の決済トランザクション件数を確認する",
+            "決済トランザクションは1件のみ作成され二重課金が発生せず、重複側は既存結果または HTTP 409 を返すこと",
+            "P1",
+            "高",
+            "concurrency",
+        ),
+    ),
+}
+
+
+def generate_testcase_sample_bytes(
+    fmt: str = "xlsx",
+    *,
+    lang: str = "vi",
+) -> Tuple[bytes, str, str]:
+    """Generate a multilingual (`.xlsx` or `.csv`) sample QC test case file.
+
+    Returns `(content_bytes, media_type, filename)`. Every cell is passed through
+    `security_guards.sanitize_spreadsheet_cell()` (CWE-1236) and is guaranteed
+    to round-trip cleanly through `parse_testcase_file()`.
+    """
+    clean_fmt = str(fmt or "").strip().lower()
+    if clean_fmt not in VALID_SAMPLE_FORMATS:
+        raise QcCompareValidationError(
+            f"Unsupported sample format '{fmt}'. Allowed: xlsx, csv.",
+            code="invalid_sample_format",
+        )
+    clean_lang = str(lang or "").strip().lower()
+    if clean_lang not in VALID_SAMPLE_LANGS:
+        raise QcCompareValidationError(
+            f"Unsupported sample language '{lang}'. Allowed: vi, en, ja.",
+            code="invalid_sample_lang",
+        )
+
+    headers = _SAMPLE_HEADERS_BY_LANG[clean_lang]
+    rows = _SAMPLE_ROWS_BY_LANG[clean_lang]
+
+    if clean_fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow([_san(h) for h in headers])
+        for row in rows:
+            writer.writerow([_san(cell) for cell in row])
+        csv_bytes = buf.getvalue().encode("utf-8-sig")
+        return (
+            csv_bytes,
+            "text/csv; charset=utf-8",
+            f"qc_testcase_sample_{clean_lang}.csv",
+        )
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    header_align = Alignment(vertical="center", wrap_text=True)
+    body_align = Alignment(vertical="top", wrap_text=True)
+
+    def _style_headers(ws: Any, cols: Sequence[str], widths: Sequence[int]) -> None:
+        ws.append([_san(h) for h in cols])
+        for c_idx in range(1, len(cols) + 1):
+            cell = ws.cell(1, c_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = header_align
+            width = widths[c_idx - 1] if (c_idx - 1) < len(widths) else 20
+            ws.column_dimensions[get_column_letter(c_idx)].width = width
+        ws.freeze_panes = "A2"
+
+    def _append_row(ws: Any, values: Sequence[Any]) -> None:
+        r_idx = ws.max_row + 1
+        for c_idx, val in enumerate(values, start=1):
+            cell = ws.cell(r_idx, c_idx, _san(val))
+            cell.alignment = body_align
+
+    # Sheet 1: TestCases
+    ws_tc = wb.active
+    ws_tc.title = "TestCases"
+    _style_headers(ws_tc, headers, _SAMPLE_COL_WIDTHS)
+    for row in rows:
+        _append_row(ws_tc, row)
+
+    # Sheet 2: Column_Guide
+    ws_guide = wb.create_sheet("Column_Guide")
+    _style_headers(
+        ws_guide,
+        (
+            "Canonical Key",
+            "English (EN)",
+            "Vietnamese (VI)",
+            "Japanese (JA)",
+            "Accepted Aliases / Allowed Values",
+        ),
+        (18, 20, 24, 18, 60),
+    )
+    en_hdrs = _SAMPLE_HEADERS_BY_LANG["en"]
+    vi_hdrs = _SAMPLE_HEADERS_BY_LANG["vi"]
+    ja_hdrs = _SAMPLE_HEADERS_BY_LANG["ja"]
+    for idx, canon_key in enumerate(_SAMPLE_CANONICAL_FIELDS):
+        aliases = list(MULTILINGUAL_HEADER_ALIASES.get(canon_key, ())) + list(
+            _EXTRA_CANONICAL_HEADER_ALIASES.get(canon_key, ())
+        )
+        dedup_aliases: List[str] = []
+        seen_a: Set[str] = set()
+        for a in aliases:
+            if a not in seen_a:
+                seen_a.add(a)
+                dedup_aliases.append(a)
+        _append_row(
+            ws_guide,
+            (
+                canon_key,
+                en_hdrs[idx],
+                vi_hdrs[idx],
+                ja_hdrs[idx],
+                ", ".join(dedup_aliases),
+            ),
+        )
+
+    # Priority & Severity reference rows in Column_Guide
+    _append_row(
+        ws_guide,
+        (
+            "priority_values",
+            "P0 / P1 / P2 / P3",
+            "Khẩn cấp (P0) / Cao (P1) / Trung bình (P2) / Thấp (P3)",
+            "緊急 (P0) / 高 (P1) / 中 (P2) / 低 (P3)",
+            "P0 (Critical/Blocker), P1 (High/Major), P2 (Medium/Normal), P3 (Low/Minor)",
+        ),
+    )
+    _append_row(
+        ws_guide,
+        (
+            "severity_values",
+            "Critical / High / Medium / Low",
+            "Nghiêm trọng / Cao / Trung bình / Thấp",
+            "致命的 / 高 / 中 / 低",
+            "Normalized to: critical, high, medium, low",
+        ),
+    )
+    _append_row(
+        ws_guide,
+        (
+            "boundary_rules",
+            "B1..B8 Coverage",
+            "Quy tắc vượt biên B1..B8",
+            "境界値ルール B1..B8",
+            "Include Happy Path (P1), Boundary N+1 (B1), Security/RBAC 403 (B5, P0), Concurrency/Idempotency (B7)",
+        ),
+    )
+
+    out = io.BytesIO()
+    wb.save(out)
+    return (
+        out.getvalue(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        f"qc_testcase_sample_{clean_lang}.xlsx",
+    )
+
+
 __all__ = [
     "ALLOWED_COMPARE_EXTENSIONS",
     "MACRO_OFFICE_EXTENSIONS",
@@ -3088,6 +3446,7 @@ __all__ = [
     "detect_canonical_header_map",
     "export_comparison_markdown",
     "export_comparison_xlsx",
+    "generate_testcase_sample_bytes",
     "get_comparison",
     "get_testcase_set",
     "list_comparisons",

@@ -172,14 +172,19 @@ def _authorize_translate(
     project_id: Optional[str],
     capability: Optional[str] = None,
     source_id: Optional[str] = None,
+    require_project: bool = True,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    proj = _require_project_id(project_id)
+    proj = (
+        _require_project_id(project_id)
+        if require_project
+        else str(project_id or "").strip()
+    )
     eff_source = str(source_id).strip() or None if source_id is not None else None
     account = auth._require_capability(
         request,
         min_role=min_role,
         capability=capability,
-        project_id=proj,
+        project_id=proj or None,
         source_id=eff_source,
     )
     if account is not None:
@@ -191,7 +196,7 @@ def _authorize_translate(
             auth._record_capability_denial(
                 account,
                 request,
-                project_id=proj,
+                project_id=proj or None,
                 source_id=eff_source,
                 reason="portal_only_blocked",
                 detail=detail,
@@ -1141,6 +1146,35 @@ async def get_translation_glossary(
         return _handle_domain_error(exc, "get_translation_glossary")
 
 
+@router.get("/glossary/sample")
+async def download_glossary_sample(
+    request: Request,
+    format: str = Query(default="xlsx"),
+    style: str = Query(default="multilingual_ja_vi_en"),
+    project_id: Optional[str] = Query(default=None),
+):
+    """Download a CWE-1236-sanitized sample glossary template (`.xlsx`, `.csv`, or `.json`)."""
+    _authorize_translate(
+        request,
+        min_role="reader",
+        project_id=project_id,
+        require_project=bool(project_id and project_id.strip()),
+    )
+    try:
+        data, media_type, dl_name = await asyncio.to_thread(
+            translator.generate_glossary_sample_bytes,
+            format,
+            style=style,
+        )
+        return StreamingResponse(
+            io.BytesIO(data),
+            media_type=media_type,
+            headers=_safe_download_headers(dl_name),
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "download_glossary_sample")
+
+
 @router.get("/glossary/export")
 async def export_translation_glossary(
     request: Request,
@@ -1178,9 +1212,10 @@ async def export_translation_glossary(
 async def import_translation_glossary(
     request: Request,
     project_id: str = Form(..., min_length=1),
+    bidirectional: bool = Form(default=False),
     file: UploadFile = File(...),
 ):
-    """Import glossary entries from a UTF-8 `.csv` or `.json` file (max 5,000 rows)."""
+    """Import glossary entries from a `.csv`, `.xlsx`, or `.json` file (max 5,000 rows)."""
     _check_read_only()
     proj, account = _authorize_translate(
         request,
@@ -1207,6 +1242,7 @@ async def import_translation_glossary(
             filename,
             data,
             actor_username=_actor_username(account),
+            bidirectional=bool(bidirectional),
         )
         return {"project_id": proj, **result}
     except Exception as exc:

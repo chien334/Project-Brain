@@ -477,9 +477,15 @@ def _compile_term_regex(term: str, *, case_sensitive: bool) -> re.Pattern[str]:
     prefix = ""
     suffix = ""
     if term:
-        if not _is_cjk_char(term[0]) and (term[0].isalnum() or term[0] == "_"):
+        first_ch = term[0]
+        last_ch = term[-1]
+        if first_ch.isascii() and (first_ch.isalnum() or first_ch == "_"):
+            prefix = r"(?<![A-Za-z0-9_])"
+        elif not _is_cjk_char(first_ch) and (first_ch.isalnum() or first_ch == "_"):
             prefix = r"(?<!\w)"
-        if not _is_cjk_char(term[-1]) and (term[-1].isalnum() or term[-1] == "_"):
+        if last_ch.isascii() and (last_ch.isalnum() or last_ch == "_"):
+            suffix = r"(?![A-Za-z0-9_])"
+        elif not _is_cjk_char(last_ch) and (last_ch.isalnum() or last_ch == "_"):
             suffix = r"(?!\w)"
     flags = 0 if case_sensitive else re.IGNORECASE
     return re.compile(f"{prefix}{re.escape(term)}{suffix}", flags)
@@ -3598,75 +3604,615 @@ def _parse_bool_cell(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+_GLOSSARY_CLASSIC_SOURCE_HEADERS: frozenset[str] = frozenset(
+    {"source_term", "source", "term"}
+)
+_GLOSSARY_MATRIX_LANG_HEADERS: Dict[str, str] = {
+    alias: lang
+    for lang, aliases in (
+        (
+            "ja",
+            (
+                "ja",
+                "jp",
+                "japanese",
+                "tiếng nhật",
+                "tieng nhat",
+                "日本語",
+                "日本語 (ja)",
+                "日本語(ja)",
+                "ja (japanese)",
+                "ja(japanese)",
+                "tiếng nhật (ja)",
+            ),
+        ),
+        (
+            "vi",
+            (
+                "vi",
+                "vn",
+                "vietnamese",
+                "tiếng việt",
+                "tieng viet",
+                "ベトナム語",
+                "tiếng việt (vi)",
+                "tieng viet (vi)",
+                "tiếng việt(vi)",
+                "vi (vietnamese)",
+                "ベトナム語 (vi)",
+            ),
+        ),
+        (
+            "en",
+            (
+                "en",
+                "english",
+                "tiếng anh",
+                "tieng anh",
+                "英語",
+                "english (en)",
+                "english(en)",
+                "en (english)",
+                "tiếng anh (en)",
+                "英語 (en)",
+            ),
+        ),
+        (
+            "ko",
+            (
+                "ko",
+                "kr",
+                "korean",
+                "tiếng hàn",
+                "tieng han",
+                "韓国語",
+                "한국어",
+                "korean (ko)",
+                "한국어 (ko)",
+            ),
+        ),
+        (
+            "zh",
+            (
+                "zh",
+                "cn",
+                "chinese",
+                "tiếng trung",
+                "tieng trung",
+                "中国語",
+                "中文",
+                "chinese (zh)",
+                "中文 (zh)",
+            ),
+        ),
+    )
+    for alias in aliases
+}
+_GLOSSARY_MATRIX_META_HEADERS: Dict[str, str] = {
+    alias: key
+    for key, aliases in (
+        (
+            "context_note",
+            (
+                "context_note",
+                "note",
+                "notes",
+                "ghi chú",
+                "ghi chu",
+                "ghi chú ngữ cảnh",
+                "ghi chú ngữ cảnh (context_note)",
+                "備考",
+                "備考 (context_note)",
+            ),
+        ),
+        (
+            "do_not_translate",
+            (
+                "do_not_translate",
+                "dnt",
+                "không dịch",
+                "khong dich",
+                "không dịch (do_not_translate)",
+                "翻訳不可",
+                "翻訳不可 (do_not_translate)",
+            ),
+        ),
+        (
+            "domain_role",
+            (
+                "domain_role",
+                "domain",
+                "nhóm nghiệp vụ",
+                "nhom nghiep vu",
+                "nhóm nghiệp vụ (domain_role)",
+                "領域",
+                "領域 (domain_role)",
+            ),
+        ),
+        (
+            "case_sensitive",
+            (
+                "case_sensitive",
+                "phân biệt hoa/thường",
+                "phan biet hoa/thuong",
+                "phân biệt hoa/thường (case_sensitive)",
+                "大文字小文字を区別",
+            ),
+        ),
+        (
+            "is_active",
+            (
+                "is_active",
+                "active",
+                "kích hoạt",
+                "trạng thái",
+            ),
+        ),
+    )
+    for alias in aliases
+}
+_GLOSSARY_MATRIX_PIVOT_ORDER: Tuple[str, ...] = ("ja", "en", "vi", "ko", "zh")
+
+# Realistic ODC / BrSE sample entries: (ja, vi, en, context_note, dnt, domain_role, case_sensitive)
+_GLOSSARY_SAMPLE_ROWS: Tuple[Tuple[str, str, str, str, bool, str, bool], ...] = (
+    (
+        "検収",
+        "Nghiệm thu",
+        "Acceptance Inspection",
+        "ODC delivery acceptance milestone",
+        False,
+        "business_pm",
+        False,
+    ),
+    (
+        "基本設計",
+        "Thiết kế cơ bản",
+        "Basic Design",
+        "System architecture & external spec (BD)",
+        False,
+        "technical_spec",
+        False,
+    ),
+    (
+        "詳細設計",
+        "Thiết kế chi tiết",
+        "Detailed Design",
+        "Module-level internal design (DD)",
+        False,
+        "technical_spec",
+        False,
+    ),
+    (
+        "結合テスト",
+        "Kiểm thử tích hợp",
+        "Integration Testing",
+        "IT phase across connected subsystems",
+        False,
+        "qa_testcase",
+        False,
+    ),
+    (
+        "画面遷移図",
+        "Sơ đồ chuyển màn hình",
+        "Screen Transition Diagram",
+        "UI flow and state navigation spec",
+        False,
+        "technical_spec",
+        False,
+    ),
+    (
+        "Project-Brain",
+        "Project-Brain",
+        "Project-Brain",
+        "Product brand name — keep verbatim",
+        True,
+        "general",
+        True,
+    ),
+)
+
+_GLOSSARY_SAMPLE_GUIDE_ROWS: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "Format / Định dạng",
+        "Hỗ trợ bảng đa ngôn ngữ (JA/VI/EN) hoặc bảng cặp nguồn-đích (source_term/target_term). Hệ thống tự nhận diện theo tiêu đề cột ở dòng 1.",
+        "Supports either Multi-Column Matrix (JA/VI/EN) or Classic Pair (source_term/target_term) schema, auto-detected from row 1 headers.",
+    ),
+    (
+        "Language columns / Cột ngôn ngữ",
+        "Các cột ja/vi/en (và tuỳ chọn ko/zh). Khi có JA sẽ tạo cặp JA->VI và JA->EN; khi JA trống sẽ tạo cặp EN->VI.",
+        "Columns ja/vi/en (plus optional ko/zh). When JA is present, emits JA->VI and JA->EN pairs; when JA is empty, emits EN->VI.",
+    ),
+    (
+        "do_not_translate (DNT)",
+        "Đặt true/1/yes để khóa thuật ngữ giữ nguyên văn (ví dụ: tên sản phẩm, mã API). Tự tạo bản ghi source_lang=auto, target_lang=auto.",
+        "Set true/1/yes to lock the primary non-empty term verbatim (ja -> en -> vi) with source_lang=auto, target_lang=auto.",
+    ),
+    (
+        "Bidirectional / Hai chiều",
+        "Bật tùy chọn hai chiều khi import để sinh thêm các cặp đảo ngược (vi->ja, en->ja, vi->en).",
+        "Enable the bidirectional option during import to additionally emit reverse pairs (vi->ja, en->ja, vi->en).",
+    ),
+    (
+        "domain_role",
+        "Giá trị hợp lệ: general, technical_spec, business_pm, qa_testcase.",
+        "Allowed values: general, technical_spec, business_pm, qa_testcase.",
+    ),
+    (
+        "case_sensitive",
+        "Đặt true/1 để phân biệt chữ hoa/thường khi khớp thuật ngữ.",
+        "Set true/1 to enforce exact case matching for the term.",
+    ),
+    (
+        "Limits & Security / Giới hạn",
+        "Tối đa 5.000 dòng (hoặc mục sau khi mở rộng ma trận). Chặn file macro (.xlsm) và làm sạch công thức Excel (CWE-1236).",
+        "Maximum 5,000 rows (and expanded entries). Macro-enabled workbooks (.xlsm) are rejected and formula triggers are neutralized (CWE-1236).",
+    ),
+)
+
+
+def _normalize_glossary_header(val: Any) -> str:
+    s = str(val if val is not None else "").replace("\ufeff", "").strip().lower()
+    return re.sub(r"\s+", " ", s)
+
+
+def _detect_glossary_matrix_columns(
+    headers: Sequence[str],
+) -> Tuple[bool, Dict[str, str], Dict[str, str]]:
+    """Detect whether a header row uses the Multi-Column BrSE Matrix schema."""
+    has_source_col = any(h in _GLOSSARY_CLASSIC_SOURCE_HEADERS for h in headers)
+    lang_col_map: Dict[str, str] = {}
+    meta_col_map: Dict[str, str] = {}
+    for h in headers:
+        if not h:
+            continue
+        lang = _GLOSSARY_MATRIX_LANG_HEADERS.get(h)
+        if lang and lang not in lang_col_map:
+            lang_col_map[lang] = h
+        meta_key = _GLOSSARY_MATRIX_META_HEADERS.get(h)
+        if meta_key and meta_key not in meta_col_map:
+            meta_col_map[meta_key] = h
+    is_matrix = (not has_source_col) and len(lang_col_map) >= 2
+    return is_matrix, lang_col_map, meta_col_map
+
+
+def _load_glossary_xlsx_records(
+    filename: str,
+    raw: bytes,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Validate and read rows from the first sheet of an uploaded ``.xlsx`` glossary."""
+    _assert_no_office_macros(filename, raw)
+    try:
+        validated_ext = _security_guards.validate_upload_bytes(filename, raw)
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or detail.get("error") or detail)
+            code = str(detail.get("error") or "invalid_upload")
+        else:
+            msg = str(detail)
+            code = "invalid_upload"
+        raise TranslatorValidationError(msg, error_code=code, status_code=400) from exc
+    if validated_ext != ".xlsx":
+        raise TranslatorValidationError("Glossary Excel import only supports .xlsx files")
+
+    import openpyxl
+
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(
+            io.BytesIO(raw),
+            data_only=True,
+            read_only=True,
+        )
+        if not wb.worksheets:
+            raise TranslatorValidationError("Glossary Excel workbook contains no sheets")
+        ws = wb.worksheets[0]
+
+        headers: Optional[List[str]] = None
+        records: List[Dict[str, Any]] = []
+        for raw_row in ws.iter_rows(values_only=True):
+            row_vals = list(raw_row or ())
+            for cell in row_vals:
+                if isinstance(cell, str) and "\x00" in cell:
+                    raise TranslatorValidationError(
+                        "Binary NUL bytes are not allowed in glossary import"
+                    )
+            is_blank = all(
+                cell is None or (isinstance(cell, str) and not cell.strip())
+                for cell in row_vals
+            )
+            if is_blank:
+                continue
+            if headers is None:
+                headers = [_normalize_glossary_header(c) for c in row_vals]
+                if not any(headers):
+                    headers = None
+                continue
+            if len(records) >= MAX_GLOSSARY_IMPORT_ROWS:
+                raise TranslatorValidationError(
+                    f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                )
+            rec: Dict[str, Any] = {}
+            for idx, h in enumerate(headers):
+                if not h or h in rec:
+                    continue
+                val = row_vals[idx] if idx < len(row_vals) else None
+                rec[h] = "" if val is None else val
+            records.append(rec)
+        if headers is None:
+            raise TranslatorValidationError("Glossary Excel sheet is missing a header row")
+        return headers, records
+    except TranslatorError:
+        raise
+    except Exception as exc:
+        raise TranslatorValidationError(f"Invalid glossary Excel file: {exc}") from exc
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+
+def _expand_glossary_matrix_records(
+    raw_records: Sequence[Dict[str, Any]],
+    lang_col_map: Dict[str, str],
+    meta_col_map: Dict[str, str],
+    *,
+    bidirectional: bool,
+) -> Tuple[List[Dict[str, Any]], int, List[str]]:
+    """Expand Multi-Column BrSE Matrix rows into classic pair/DNT glossary records."""
+    expanded: List[Dict[str, Any]] = []
+    skipped_count = 0
+    errors: List[str] = []
+
+    def _cell_str(val: Any) -> str:
+        if val is None:
+            return ""
+        return str(val).strip()
+
+    def _meta(rec: Dict[str, Any], key: str) -> Any:
+        col = meta_col_map.get(key)
+        return rec.get(col) if col is not None else None
+
+    for row_num, rec in enumerate(raw_records, start=1):
+        vals: Dict[str, str] = {}
+        for lang, col in lang_col_map.items():
+            txt = _cell_str(rec.get(col))
+            if txt:
+                vals[lang] = txt
+
+        dnt = _parse_bool_cell(_meta(rec, "do_not_translate"))
+        cs = _parse_bool_cell(_meta(rec, "case_sensitive"))
+        note = _cell_str(_meta(rec, "context_note"))
+        role = _cell_str(_meta(rec, "domain_role")) or "general"
+        active_raw = _meta(rec, "is_active")
+        active = (
+            True
+            if active_raw is None or _cell_str(active_raw) == ""
+            else _parse_bool_cell(active_raw)
+        )
+
+        if not vals:
+            has_meta = bool(note or dnt or cs or _cell_str(_meta(rec, "domain_role")))
+            if has_meta:
+                skipped_count += 1
+                if len(errors) < MAX_IMPORT_ERRORS_REPORTED:
+                    errors.append(f"Row {row_num}: missing language terms")
+            continue
+
+        if dnt:
+            primary_term = ""
+            for lang in _GLOSSARY_MATRIX_PIVOT_ORDER:
+                if vals.get(lang):
+                    primary_term = vals[lang]
+                    break
+            if not primary_term:
+                primary_term = next(iter(vals.values()))
+            if len(expanded) >= MAX_GLOSSARY_IMPORT_ROWS:
+                raise TranslatorValidationError(
+                    f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                )
+            expanded.append(
+                {
+                    "__row_num__": row_num,
+                    "source_term": primary_term,
+                    "target_term": primary_term,
+                    "source_lang": "auto",
+                    "target_lang": "auto",
+                    "do_not_translate": True,
+                    "context_note": note,
+                    "domain_role": role,
+                    "case_sensitive": cs,
+                    "is_active": active,
+                }
+            )
+            continue
+
+        pairs: List[Tuple[str, str, str, str]] = []
+        ja = vals.get("ja", "")
+        vi = vals.get("vi", "")
+        en = vals.get("en", "")
+        ko = vals.get("ko", "")
+        zh = vals.get("zh", "")
+
+        if ja:
+            if vi:
+                pairs.append(("ja", "vi", ja, vi))
+            if en:
+                pairs.append(("ja", "en", ja, en))
+            if ko:
+                pairs.append(("ja", "ko", ja, ko))
+            if zh:
+                pairs.append(("ja", "zh", ja, zh))
+        elif en and vi:
+            pairs.append(("en", "vi", en, vi))
+        elif ko and vi:
+            pairs.append(("ko", "vi", ko, vi))
+        elif zh and vi:
+            pairs.append(("zh", "vi", zh, vi))
+        elif ko and en:
+            pairs.append(("ko", "en", ko, en))
+        elif zh and en:
+            pairs.append(("zh", "en", zh, en))
+
+        if not pairs:
+            skipped_count += 1
+            if len(errors) < MAX_IMPORT_ERRORS_REPORTED:
+                errors.append(
+                    f"Row {row_num}: need at least 2 language terms or do_not_translate=true"
+                )
+            continue
+
+        if bidirectional:
+            reverse_pairs = [
+                (t_lang, s_lang, t_term, s_term)
+                for s_lang, t_lang, s_term, t_term in pairs
+            ]
+            pairs.extend(reverse_pairs)
+
+        for s_lang, t_lang, s_term, t_term in pairs:
+            if len(expanded) >= MAX_GLOSSARY_IMPORT_ROWS:
+                raise TranslatorValidationError(
+                    f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                )
+            expanded.append(
+                {
+                    "__row_num__": row_num,
+                    "source_term": s_term,
+                    "target_term": t_term,
+                    "source_lang": s_lang,
+                    "target_lang": t_lang,
+                    "do_not_translate": False,
+                    "context_note": note,
+                    "domain_role": role,
+                    "case_sensitive": cs,
+                    "is_active": active,
+                }
+            )
+
+    return expanded, skipped_count, errors
+
+
 def import_glossary_file(
     project_id: str,
     filename: str,
     data: bytes,
     *,
     actor_username: str = "system",
+    bidirectional: bool = False,
 ) -> Dict[str, Any]:
-    """Import glossary entries from ``.csv`` or ``.json`` (UTF-8, no NUL, max 5,000 rows)."""
+    """Import glossary entries from ``.csv``, ``.xlsx``, or ``.json`` (max 5,000 rows)."""
     proj = _normalize_project_id(project_id)
     if not isinstance(filename, str) or not filename.strip():
         raise TranslatorValidationError("filename is required")
+    _assert_no_office_macros(
+        filename,
+        bytes(data) if isinstance(data, (bytes, bytearray)) else b"",
+    )
     ext = Path(filename.strip()).suffix.lower()
-    if ext not in (".csv", ".json"):
-        raise TranslatorValidationError("Glossary import only supports .csv or .json files")
+    if ext not in (".csv", ".json", ".xlsx"):
+        raise TranslatorValidationError(
+            "Glossary import only supports .csv, .xlsx, or .json files"
+        )
     if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
         raise TranslatorValidationError("Uploaded glossary file is empty")
     raw = bytes(data)
-    if b"\x00" in raw:
-        raise TranslatorValidationError("Binary NUL bytes are not allowed in glossary import")
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise TranslatorValidationError(f"Glossary file must be valid UTF-8: {exc}") from exc
 
     records: List[Dict[str, Any]] = []
-    if ext == ".json":
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise TranslatorValidationError(f"Invalid glossary JSON: {exc}") from exc
-        if isinstance(payload, dict) and isinstance(payload.get("terms"), list):
-            items = payload["terms"]
-        elif isinstance(payload, list):
-            items = payload
+    detected_format = "pair"
+    skipped_count = 0
+    errors: List[str] = []
+
+    if ext == ".xlsx":
+        headers, raw_records = _load_glossary_xlsx_records(filename, raw)
+        is_matrix, lang_col_map, meta_col_map = _detect_glossary_matrix_columns(headers)
+        if is_matrix:
+            detected_format = "multilingual_matrix"
+            records, skipped_count, errors = _expand_glossary_matrix_records(
+                raw_records,
+                lang_col_map,
+                meta_col_map,
+                bidirectional=bool(bidirectional),
+            )
         else:
-            raise TranslatorValidationError("Glossary JSON must be a list or {\"terms\": [...]}")
-        if len(items) > MAX_GLOSSARY_IMPORT_ROWS:
-            raise TranslatorValidationError(
-                f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
-            )
-        for item in items:
-            if isinstance(item, dict):
-                records.append(item)
-            else:
-                records.append({"__invalid__": True})
+            records = raw_records
     else:
-        delim = _sniff_csv_delimiter(text)
-        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delim)
-        if not reader.fieldnames:
-            raise TranslatorValidationError("Glossary CSV is missing a header row")
-        raw_rows = list(reader)
-        if len(raw_rows) > MAX_GLOSSARY_IMPORT_ROWS:
+        if b"\x00" in raw:
             raise TranslatorValidationError(
-                f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                "Binary NUL bytes are not allowed in glossary import"
             )
-        for r in raw_rows:
-            norm = {str(k or "").strip().lower(): v for k, v in r.items()}
-            records.append(norm)
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise TranslatorValidationError(
+                f"Glossary file must be valid UTF-8: {exc}"
+            ) from exc
+
+        if ext == ".json":
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise TranslatorValidationError(f"Invalid glossary JSON: {exc}") from exc
+            if isinstance(payload, dict) and isinstance(payload.get("terms"), list):
+                items = payload["terms"]
+            elif isinstance(payload, list):
+                items = payload
+            else:
+                raise TranslatorValidationError(
+                    'Glossary JSON must be a list or {"terms": [...]}'
+                )
+            if len(items) > MAX_GLOSSARY_IMPORT_ROWS:
+                raise TranslatorValidationError(
+                    f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                )
+            for item in items:
+                if isinstance(item, dict):
+                    records.append(item)
+                else:
+                    records.append({"__invalid__": True})
+        else:
+            delim = _sniff_csv_delimiter(text)
+            reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delim)
+            if not reader.fieldnames:
+                raise TranslatorValidationError("Glossary CSV is missing a header row")
+            norm_headers = [_normalize_glossary_header(h) for h in reader.fieldnames]
+            raw_rows = list(reader)
+            if len(raw_rows) > MAX_GLOSSARY_IMPORT_ROWS:
+                raise TranslatorValidationError(
+                    f"Glossary import exceeds maximum limit ({MAX_GLOSSARY_IMPORT_ROWS} rows)"
+                )
+            raw_records = []
+            for r in raw_rows:
+                norm = {
+                    _normalize_glossary_header(k): v
+                    for k, v in r.items()
+                    if k is not None
+                }
+                raw_records.append(norm)
+            is_matrix, lang_col_map, meta_col_map = _detect_glossary_matrix_columns(
+                norm_headers
+            )
+            if is_matrix:
+                detected_format = "multilingual_matrix"
+                records, skipped_count, errors = _expand_glossary_matrix_records(
+                    raw_records,
+                    lang_col_map,
+                    meta_col_map,
+                    bidirectional=bool(bidirectional),
+                )
+            else:
+                records = raw_records
 
     imported_count = 0
     updated_count = 0
-    skipped_count = 0
-    errors: List[str] = []
     actor = str(actor_username or "system").strip() or "system"
     now_ms = _now_ms()
 
     validated_rows: List[Tuple[Tuple[str, str, str, str], Tuple[Any, ...]]] = []
 
-    for row_num, rec in enumerate(records, start=1):
+    for idx_num, rec in enumerate(records, start=1):
+        row_num = int(rec.get("__row_num__") or idx_num)
         if rec.get("__invalid__"):
             skipped_count += 1
             if len(errors) < MAX_IMPORT_ERRORS_REPORTED:
@@ -3695,9 +4241,10 @@ def import_glossary_file(
         cs = _parse_bool_cell(rec.get("case_sensitive"))
         note = str(rec.get("context_note") or rec.get("note") or "").strip()
         role = str(rec.get("domain_role") or "general").strip() or "general"
+        active_val = rec.get("is_active")
         active = (
-            _parse_bool_cell(rec["is_active"])
-            if "is_active" in rec and str(rec["is_active"]).strip() != ""
+            _parse_bool_cell(active_val)
+            if "is_active" in rec and active_val is not None and str(active_val).strip() != ""
             else True
         )
         try:
@@ -3772,7 +4319,273 @@ def import_glossary_file(
         "updated_count": updated_count,
         "skipped_count": skipped_count,
         "errors": errors,
+        "detected_format": detected_format,
+        "bidirectional": bool(bidirectional),
     }
+
+
+def _build_sample_pair_dicts() -> List[Dict[str, Any]]:
+    """Build classic pair + DNT dictionaries from ``_GLOSSARY_SAMPLE_ROWS``."""
+    terms: List[Dict[str, Any]] = []
+    for ja, vi, en, note, dnt, role, cs in _GLOSSARY_SAMPLE_ROWS:
+        if dnt:
+            terms.append(
+                {
+                    "source_term": en or ja or vi,
+                    "target_term": en or ja or vi,
+                    "source_lang": "auto",
+                    "target_lang": "auto",
+                    "do_not_translate": True,
+                    "context_note": note,
+                    "domain_role": role,
+                    "case_sensitive": cs,
+                    "is_active": True,
+                }
+            )
+        else:
+            terms.append(
+                {
+                    "source_term": ja,
+                    "target_term": vi,
+                    "source_lang": "ja",
+                    "target_lang": "vi",
+                    "do_not_translate": False,
+                    "context_note": note,
+                    "domain_role": role,
+                    "case_sensitive": cs,
+                    "is_active": True,
+                }
+            )
+            terms.append(
+                {
+                    "source_term": ja,
+                    "target_term": en,
+                    "source_lang": "ja",
+                    "target_lang": "en",
+                    "do_not_translate": False,
+                    "context_note": note,
+                    "domain_role": role,
+                    "case_sensitive": cs,
+                    "is_active": True,
+                }
+            )
+    return terms
+
+
+def generate_glossary_sample_bytes(
+    fmt: str = "xlsx",
+    *,
+    style: str = "multilingual_ja_vi_en",
+) -> Tuple[bytes, str, str]:
+    """Generate a CWE-1236-sanitized sample glossary file (``.xlsx``, ``.csv``, or ``.json``)."""
+    eff_fmt = str(fmt or "xlsx").strip().lower()
+    if eff_fmt not in ("xlsx", "csv", "json"):
+        raise TranslatorValidationError("Sample format must be 'xlsx', 'csv', or 'json'")
+    eff_style = str(style or "multilingual_ja_vi_en").strip().lower()
+    if eff_style not in ("multilingual_ja_vi_en", "pair"):
+        raise TranslatorValidationError(
+            "Sample style must be 'multilingual_ja_vi_en' or 'pair'"
+        )
+
+    suffix = "ja_vi_en" if eff_style == "multilingual_ja_vi_en" else "pair"
+
+    if eff_fmt == "json":
+        payload = json.dumps(
+            {"terms": _build_sample_pair_dicts()},
+            ensure_ascii=False,
+            indent=2,
+        )
+        return (
+            payload.encode("utf-8"),
+            MEDIA_TYPE_BY_EXT[".json"],
+            sanitize_download_filename(f"glossary_sample_{suffix}.json"),
+        )
+
+    if eff_fmt == "csv":
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL)
+        if eff_style == "multilingual_ja_vi_en":
+            writer.writerow(
+                [
+                    "ja",
+                    "vi",
+                    "en",
+                    "context_note",
+                    "do_not_translate",
+                    "domain_role",
+                    "case_sensitive",
+                ]
+            )
+            for ja, vi, en, note, dnt, role, cs in _GLOSSARY_SAMPLE_ROWS:
+                writer.writerow(
+                    [
+                        sanitize_spreadsheet_cell(ja),
+                        sanitize_spreadsheet_cell(vi),
+                        sanitize_spreadsheet_cell(en),
+                        sanitize_spreadsheet_cell(note),
+                        "true" if dnt else "false",
+                        sanitize_spreadsheet_cell(role),
+                        "true" if cs else "false",
+                    ]
+                )
+        else:
+            writer.writerow(
+                [
+                    "source_term",
+                    "target_term",
+                    "source_lang",
+                    "target_lang",
+                    "do_not_translate",
+                    "context_note",
+                    "domain_role",
+                    "case_sensitive",
+                    "is_active",
+                ]
+            )
+            for t in _build_sample_pair_dicts():
+                writer.writerow(
+                    [
+                        sanitize_spreadsheet_cell(t["source_term"]),
+                        sanitize_spreadsheet_cell(t["target_term"]),
+                        sanitize_spreadsheet_cell(t["source_lang"]),
+                        sanitize_spreadsheet_cell(t["target_lang"]),
+                        "true" if t["do_not_translate"] else "false",
+                        sanitize_spreadsheet_cell(t["context_note"]),
+                        sanitize_spreadsheet_cell(t["domain_role"]),
+                        "true" if t["case_sensitive"] else "false",
+                        "true" if t["is_active"] else "false",
+                    ]
+                )
+        return (
+            buf.getvalue().encode("utf-8-sig"),
+            MEDIA_TYPE_BY_EXT[".csv"],
+            sanitize_download_filename(f"glossary_sample_{suffix}.csv"),
+        )
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    stripe_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    thin_side = Side(style="thin", color="CBD5E1")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws = wb.active
+    if eff_style == "multilingual_ja_vi_en":
+        ws.title = "Glossary_JA_VI_EN"
+        headers = [
+            "日本語 (JA)",
+            "Tiếng Việt (VI)",
+            "English (EN)",
+            "Ghi chú ngữ cảnh (context_note)",
+            "Không dịch (do_not_translate)",
+            "Nhóm nghiệp vụ (domain_role)",
+            "Phân biệt hoa/thường (case_sensitive)",
+        ]
+        col_widths = [22, 26, 28, 38, 28, 28, 34]
+        data_rows: List[List[str]] = [
+            [
+                sanitize_spreadsheet_cell(ja),
+                sanitize_spreadsheet_cell(vi),
+                sanitize_spreadsheet_cell(en),
+                sanitize_spreadsheet_cell(note),
+                "true" if dnt else "false",
+                sanitize_spreadsheet_cell(role),
+                "true" if cs else "false",
+            ]
+            for ja, vi, en, note, dnt, role, cs in _GLOSSARY_SAMPLE_ROWS
+        ]
+    else:
+        ws.title = "Glossary_Pair"
+        headers = [
+            "source_term",
+            "target_term",
+            "source_lang",
+            "target_lang",
+            "do_not_translate",
+            "context_note",
+            "domain_role",
+            "case_sensitive",
+            "is_active",
+        ]
+        col_widths = [24, 28, 14, 14, 18, 38, 18, 16, 12]
+        data_rows = [
+            [
+                sanitize_spreadsheet_cell(t["source_term"]),
+                sanitize_spreadsheet_cell(t["target_term"]),
+                sanitize_spreadsheet_cell(t["source_lang"]),
+                sanitize_spreadsheet_cell(t["target_lang"]),
+                "true" if t["do_not_translate"] else "false",
+                sanitize_spreadsheet_cell(t["context_note"]),
+                sanitize_spreadsheet_cell(t["domain_role"]),
+                "true" if t["case_sensitive"] else "false",
+                "true" if t["is_active"] else "false",
+            ]
+            for t in _build_sample_pair_dicts()
+        ]
+
+    for col_idx, text in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=sanitize_spreadsheet_cell(text))
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        cell.border = cell_border
+        ws.column_dimensions[get_column_letter(col_idx)].width = col_widths[col_idx - 1]
+    ws.row_dimensions[1].height = 28
+
+    for row_idx, row_vals in enumerate(data_rows, start=2):
+        for col_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=sanitize_spreadsheet_cell(val))
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cell.border = cell_border
+            if row_idx % 2 == 1:
+                cell.fill = stripe_fill
+        ws.row_dimensions[row_idx].height = 22
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    ws_guide = wb.create_sheet(title="Guide")
+    guide_headers = ["Topic / Mục", "Tiếng Việt (VI)", "English (EN)"]
+    guide_widths = [30, 56, 56]
+    for col_idx, text in enumerate(guide_headers, start=1):
+        cell = ws_guide.cell(row=1, column=col_idx, value=sanitize_spreadsheet_cell(text))
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        cell.border = cell_border
+        ws_guide.column_dimensions[get_column_letter(col_idx)].width = guide_widths[
+            col_idx - 1
+        ]
+    ws_guide.row_dimensions[1].height = 26
+
+    for row_idx, (topic, vi_text, en_text) in enumerate(
+        _GLOSSARY_SAMPLE_GUIDE_ROWS, start=2
+    ):
+        for col_idx, val in enumerate((topic, vi_text, en_text), start=1):
+            cell = ws_guide.cell(
+                row=row_idx, column=col_idx, value=sanitize_spreadsheet_cell(val)
+            )
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = cell_border
+            if row_idx % 2 == 1:
+                cell.fill = stripe_fill
+            if col_idx == 1:
+                cell.font = Font(bold=True, color="0F172A")
+        ws_guide.row_dimensions[row_idx].height = 38
+    ws_guide.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return (
+        buf.getvalue(),
+        MEDIA_TYPE_BY_EXT[".xlsx"],
+        sanitize_download_filename(f"glossary_sample_{suffix}.xlsx"),
+    )
 
 
 def export_glossary_bytes(
@@ -4131,6 +4944,7 @@ __all__ = [
     "delete_glossary_term",
     "detect_source_language",
     "export_glossary_bytes",
+    "generate_glossary_sample_bytes",
     "get_translation_artifacts_root",
     "get_translation_job",
     "import_glossary_file",

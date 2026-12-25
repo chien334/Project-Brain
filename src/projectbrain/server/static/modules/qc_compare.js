@@ -7,6 +7,7 @@
  *
  * Backend contracts (`routes/qa_uat.py` + `graphify_engine/qc_compare.py`):
  * - `GET    /qa/testcase-sets?project_id=...`
+ * - `GET    /qa/testcase-sets/sample?format=xlsx|csv&lang=vi|en|ja`
  * - `POST   /qa/testcase-sets/upload` (multipart)
  * - `DELETE /qa/testcase-sets/{set_id}?project_id=...`
  * - `GET    /qa/uat/cycles?project_id=...`
@@ -57,6 +58,13 @@ function t(vi, en, ja) {
     if (loc.startsWith('ja') && ja) return ja;
     if (loc.startsWith('en')) return en;
     return vi;
+}
+
+function clampSampleLang(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s.startsWith('en')) return 'en';
+    if (s.startsWith('ja')) return 'ja';
+    return 'vi';
 }
 
 function canMutateQc() {
@@ -246,6 +254,10 @@ function injectStyles() {
         .qcc-col-title { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
         .qcc-dropzone { border: 2px dashed var(--border-strong); border-radius: var(--radius-sm); padding: 0.9rem 0.65rem; text-align: center; background: var(--bg-surface); cursor: pointer; font-size: 0.8rem; color: var(--text-muted); }
         .qcc-dropzone.is-dragover { border-color: var(--brand); background: var(--brand-tint); color: var(--brand); }
+        .qcc-sample-bar { display: flex; flex-direction: column; gap: 0.4rem; padding: 0.5rem 0.55rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .qcc-sample-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+        .qcc-sample-lang { padding: 0.24rem 0.4rem; font-size: 0.74rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-canvas); color: var(--text-primary); }
+        .qcc-sample-hint { font-size: 0.71rem; line-height: 1.35; color: var(--text-muted); }
         .qcc-scroll-list { display: flex; flex-direction: column; gap: 0.4rem; max-height: 240px; overflow-y: auto; padding-right: 0.15rem; }
         .qcc-item-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.45rem; padding: 0.45rem 0.55rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); font-size: 0.79rem; }
         .qcc-item-row.is-selected { border-color: var(--brand); background: var(--brand-tint); }
@@ -354,6 +366,8 @@ const state = {
     historyExpanded: true,
     // Source Picker state
     stagedFiles: [], // [{ uid, file, authorMember, saving }]
+    sampleLang: '',
+    sampleDownloading: '',
     selectedSetIds: new Set(),
     selectedCycleIds: new Set(),
     picker: {
@@ -859,6 +873,42 @@ async function runMergeGoldenSuite() {
     }
 }
 
+async function downloadSampleTemplate(format) {
+    const fmt = format === 'csv' ? 'csv' : 'xlsx';
+    if (state.sampleDownloading) return;
+    const lang = clampSampleLang(state.sampleLang || getLocale());
+    state.sampleDownloading = fmt;
+    render();
+    try {
+        const params = new URLSearchParams({
+            format: fmt,
+            lang,
+            project_id: state.projectId || 'default'
+        });
+        const res = await PBWorkbench.apiFetch(`/qa/testcase-sets/sample?${params.toString()}`);
+        if (!res.ok) {
+            const msg = await PBWorkbench.extractApiError(res, `HTTP ${res.status}`);
+            throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const fallbackName = `qc_testcase_sample_${lang}.${fmt}`;
+        const filename = parseContentDispositionFilename(res.headers.get('content-disposition'), fallbackName);
+        triggerBlobDownload(blob, filename);
+        PBWorkbench.showToast(
+            `${t('Đã tải tệp mẫu', 'Downloaded sample template', 'サンプルをダウンロードしました')}: ${filename}`,
+            'success'
+        );
+    } catch (err) {
+        PBWorkbench.showToast(
+            err?.message || t('Tải tệp mẫu thất bại.', 'Failed to download sample template.', 'サンプルのダウンロードに失敗しました。'),
+            'error'
+        );
+    } finally {
+        state.sampleDownloading = '';
+        render();
+    }
+}
+
 async function runExportComparison() {
     const comp = state.activeComparison;
     const compId = comp?.id || comp?.comparison_id;
@@ -981,6 +1031,7 @@ function renderSourcePickerPanel(canWrite) {
     const total = getTotalSelectedSources();
     const countValid = total >= MIN_SOURCES && total <= MAX_SOURCES;
     const countPillCls = countValid ? 'qcc-pill-ok' : (total > MAX_SOURCES ? 'qcc-pill-danger' : 'qcc-pill-warn');
+    const activeSampleLang = clampSampleLang(state.sampleLang || getLocale());
 
     return `
         <div class="qcc-panel">
@@ -1017,6 +1068,27 @@ function renderSourcePickerPanel(canWrite) {
                         <div style="font-weight:600;margin-top:0.25rem;">${esc(t('Chọn nhiều tệp test case', 'Drop or browse files'))}</div>
                         <div class="qcc-muted">.xlsx, .csv, .json, .md, .docx</div>
                         <input type="file" id="qccFileInput" accept=".xlsx,.csv,.json,.md,.docx" multiple hidden ${!canWrite ? 'disabled' : ''}>
+                    </div>
+                    <div class="qcc-sample-bar">
+                        <div class="qcc-sample-row">
+                            <select id="qccSampleLangSel" class="qcc-sample-lang" aria-label="${esc(t('Ngôn ngữ tệp mẫu', 'Sample template language', 'サンプル言語'))}">
+                                <option value="vi"${activeSampleLang === 'vi' ? ' selected' : ''}>VI</option>
+                                <option value="en"${activeSampleLang === 'en' ? ' selected' : ''}>EN</option>
+                                <option value="ja"${activeSampleLang === 'ja' ? ' selected' : ''}>JA</option>
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" id="qccSampleXlsxBtn" ${state.sampleDownloading ? 'disabled' : ''}>
+                                <i class="fa-solid fa-file-excel" aria-hidden="true"></i>
+                                ${esc(state.sampleDownloading === 'xlsx' ? t('Đang tải...', 'Downloading...', 'ダウンロード中...') : t('Tải mẫu Excel (.xlsx)', 'Download Excel Sample (.xlsx)', 'Excelサンプル (.xlsx)'))}
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" id="qccSampleCsvBtn" ${state.sampleDownloading ? 'disabled' : ''}>
+                                <i class="fa-solid fa-file-csv" aria-hidden="true"></i>
+                                ${esc(state.sampleDownloading === 'csv' ? t('Đang tải...', 'Downloading...', 'ダウンロード中...') : t('Tải mẫu CSV (.csv)', 'Download CSV Sample (.csv)', 'CSVサンプル (.csv)'))}
+                            </button>
+                        </div>
+                        <div class="qcc-sample-hint">
+                            <strong>${esc(t('Cột hỗ trợ', 'Accepted columns', '対応列'))}:</strong>
+                            ${esc('Case ID / Mã TC · Title / Tiêu đề · Preconditions · Steps / Các bước · Expected Result / Kết quả mong đợi · Priority / Độ ưu tiên · Category / Loại')}
+                        </div>
                     </div>
                     <div class="qcc-scroll-list">
                         ${state.stagedFiles.length ? state.stagedFiles.map((f) => `
@@ -1717,6 +1789,17 @@ function bindEvents() {
             stageFiles(e.target.files);
             e.target.value = '';
         }
+    });
+
+    // Sample template download bar
+    hostContainer.querySelector('#qccSampleLangSel')?.addEventListener('change', (e) => {
+        state.sampleLang = clampSampleLang(e.target.value);
+    });
+    hostContainer.querySelector('#qccSampleXlsxBtn')?.addEventListener('click', () => {
+        downloadSampleTemplate('xlsx');
+    });
+    hostContainer.querySelector('#qccSampleCsvBtn')?.addEventListener('click', () => {
+        downloadSampleTemplate('csv');
     });
 
     // Staged files controls

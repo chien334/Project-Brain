@@ -39,6 +39,7 @@ const state = {
         extractFlow: true,
         syncToStore: true,
         loading: false,
+        sampleDownloading: '',
         error: '',
         result: null,
         selectedIntentIdx: null
@@ -249,6 +250,61 @@ function parseDownloadFilename(headerVal, fallback) {
     }
     const mPlain = headerVal.match(/filename="?([^";\n]+)"?/i);
     return mPlain && mPlain[1] ? mPlain[1].trim() : fallback;
+}
+
+function getEtlSampleLang() {
+    try {
+        const raw = window?.PBI18n?.getLocale?.()
+            || window?.PB_I18N?.getLocale?.()
+            || (typeof localStorage !== 'undefined' ? localStorage.getItem('pb_locale') : '')
+            || 'vi';
+        const loc = String(raw).trim().toLowerCase();
+        if (loc.startsWith('en')) return 'en';
+        if (loc.startsWith('ja')) return 'ja';
+    } catch (_) {
+        // Ignore storage errors
+    }
+    return 'vi';
+}
+
+async function downloadEtlSample(format) {
+    const fmt = format === 'csv' ? 'csv' : 'xlsx';
+    if (state.etl.sampleDownloading) return;
+    const lang = getEtlSampleLang();
+    state.etl.sampleDownloading = fmt;
+    renderTab();
+    try {
+        const params = new URLSearchParams({
+            format: fmt,
+            lang,
+            project_id: state.projectId || 'default'
+        });
+        const res = await PBWorkbench.apiFetch(`/qa/testcase-sets/sample?${params.toString()}`);
+        if (!res.ok) {
+            const msg = await PBWorkbench.extractApiError(res, `HTTP ${res.status}`);
+            throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const fallbackName = `qc_testcase_sample_${lang}.${fmt}`;
+        const filename = parseDownloadFilename(res.headers.get('content-disposition'), fallbackName);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+            a.remove();
+            URL.revokeObjectURL(url);
+        }, 1000);
+        PBWorkbench.showToast(`Downloaded ${filename}`, 'success');
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || `Failed to download sample (.${fmt}).`, 'error');
+    } finally {
+        state.etl.sampleDownloading = '';
+        renderTab();
+    }
 }
 
 function normalizeDraftStepList(steps) {
@@ -477,8 +533,14 @@ function renderEtlSubTab() {
                         <input type="checkbox" id="qcEtlSyncStore" ${etl.syncToStore ? 'checked' : ''}> Sync Graph Delta to Store
                     </label>
                 </div>
-                <div style="display:flex;gap:0.5rem;">
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
                     <button type="button" class="btn btn-secondary btn-sm" id="qcEtlSampleBtn">Load Sample CSV</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="qcEtlDownloadXlsxBtn" ${etl.sampleDownloading ? 'disabled' : ''}>
+                        <i class="fa-solid fa-file-excel" aria-hidden="true"></i> ${etl.sampleDownloading === 'xlsx' ? 'Downloading...' : 'Download Sample (.xlsx)'}
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="qcEtlDownloadCsvBtn" ${etl.sampleDownloading ? 'disabled' : ''}>
+                        <i class="fa-solid fa-file-csv" aria-hidden="true"></i> ${etl.sampleDownloading === 'csv' ? 'Downloading...' : 'Download Sample (.csv)'}
+                    </button>
                     <button type="button" class="btn btn-primary" id="qcEtlRunBtn" ${etl.loading ? 'disabled' : ''}>
                         <i class="fa-solid fa-play" aria-hidden="true"></i> ${etl.loading ? 'Ingesting...' : 'Run ETL Importer'}
                     </button>
@@ -1856,6 +1918,8 @@ function bindDynamicEvents() {
             state.etl.content = 'id,title,priority,preconditions,steps,expected\nTC-CHK-01,Checkout with valid card,P0,User logged in; Cart has 1 item,Submit payment,HTTP 200 Order confirmed\nTC-CHK-02,Checkout exceeding daily limit,P1,User logged in,Submit amount > 10000,HTTP 400 ERR_LIMIT_EXCEEDED';
             renderTab();
         });
+        hostContainer.querySelector('#qcEtlDownloadXlsxBtn')?.addEventListener('click', () => downloadEtlSample('xlsx'));
+        hostContainer.querySelector('#qcEtlDownloadCsvBtn')?.addEventListener('click', () => downloadEtlSample('csv'));
         hostContainer.querySelector('#qcEtlRunBtn')?.addEventListener('click', runEtlIngest);
     } else if (state.activeSubTab === 'flow') {
         hostContainer.querySelector('#qcFlowVersionTag')?.addEventListener('input', (e) => { state.flow.versionTag = e.target.value; });

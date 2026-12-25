@@ -557,8 +557,15 @@ function injectStyles() {
         .trs-char-counter.is-over { color: var(--danger); font-weight: 700; }
         .trs-section-stack { display: flex; flex-direction: column; gap: 1rem; }
         .trs-hidden-input { display: none; }
+        .trs-gl-hint { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: var(--text-muted); padding: 0.35rem 0.65rem; border-radius: var(--radius-sm, 6px); background: var(--bg-elevated); border: 1px solid var(--border-subtle); }
+        .trs-compact-toggle { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.24rem 0.55rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm, 6px); background: var(--bg-elevated); font-size: 0.78rem; color: var(--text-primary); cursor: pointer; }
+        .trs-mode-switch { display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; padding: 0.2rem 0.35rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-canvas); }
+        .trs-mode-pill { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.22rem 0.55rem; border-radius: var(--radius-sm, 6px); border: 1px solid transparent; background: transparent; color: var(--text-muted); font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+        .trs-mode-pill.is-active { background: var(--brand-tint); color: var(--brand); border-color: var(--brand); }
+        .trs-field-span-2 { grid-column: span 2; }
         @media (max-width: 960px) {
             .trs-split-grid, .trs-form-grid { grid-template-columns: 1fr; }
+            .trs-field-span-2 { grid-column: auto; }
         }
     `;
     document.head.appendChild(style);
@@ -655,7 +662,9 @@ const state = {
         editingId: null,
         saving: false,
         importing: false,
+        importBidirectional: false,
         importSummary: null,
+        quickMultiMode: false,
         form: {
             source_term: '',
             target_term: '',
@@ -665,6 +674,16 @@ const state = {
             do_not_translate: false,
             case_sensitive: false,
             context_note: ''
+        },
+        multiForm: {
+            ja_term: '',
+            vi_term: '',
+            en_term: '',
+            domain_role: 'general',
+            context_note: '',
+            do_not_translate: false,
+            case_sensitive: false,
+            bidirectional: false
         }
     },
 
@@ -1164,6 +1183,7 @@ async function loadGlossary() {
 
 function resetGlossaryForm() {
     state.glossary.editingId = null;
+    state.glossary.quickMultiMode = false;
     state.glossary.form = {
         source_term: '',
         target_term: '',
@@ -1174,12 +1194,23 @@ function resetGlossaryForm() {
         case_sensitive: false,
         context_note: ''
     };
+    state.glossary.multiForm = {
+        ja_term: '',
+        vi_term: '',
+        en_term: '',
+        domain_role: 'general',
+        context_note: '',
+        do_not_translate: false,
+        case_sensitive: false,
+        bidirectional: false
+    };
 }
 
 function openGlossaryEdit(termId) {
     const found = state.glossary.terms.find((item) => item.id === termId);
     if (!found) return;
     state.glossary.editingId = found.id;
+    state.glossary.quickMultiMode = false;
     state.glossary.showForm = true;
     state.glossary.form = {
         source_term: String(found.source_term || ''),
@@ -1194,9 +1225,178 @@ function openGlossaryEdit(termId) {
     render();
 }
 
+async function saveMultiGlossaryTerms() {
+    const gl = state.glossary;
+    if (gl.saving) return;
+    const mf = gl.multiForm;
+    const jaTerm = String(mf.ja_term || '').trim();
+    const viTerm = String(mf.vi_term || '').trim();
+    const enTerm = String(mf.en_term || '').trim();
+    const isDnt = Boolean(mf.do_not_translate);
+    const isBidir = Boolean(mf.bidirectional) && !isDnt;
+    const domainRole = mf.domain_role || 'general';
+    const contextNote = String(mf.context_note || '').trim();
+    const caseSensitive = Boolean(mf.case_sensitive);
+
+    if (!jaTerm) {
+        gl.error = t('Thuật ngữ Tiếng Nhật (JA) là bắt buộc.', 'Japanese (JA) term is required.');
+        render();
+        return;
+    }
+    if (!isDnt && !viTerm && !enTerm) {
+        gl.error = t(
+            'Vui lòng nhập ít nhất bản dịch Tiếng Việt (VI) hoặc Tiếng Anh (EN), hoặc bật "Không dịch (DNT)".',
+            'Enter at least a Vietnamese (VI) or English (EN) translation, or enable "Do Not Translate (DNT)".'
+        );
+        render();
+        return;
+    }
+
+    const entries = [];
+    if (isDnt) {
+        entries.push({
+            label: 'DNT',
+            body: {
+                project_id: state.projectId,
+                source_term: jaTerm,
+                target_term: '',
+                source_lang: 'auto',
+                target_lang: 'auto',
+                domain_role: domainRole,
+                do_not_translate: true,
+                case_sensitive: caseSensitive,
+                context_note: contextNote
+            }
+        });
+    } else {
+        if (viTerm) {
+            entries.push({
+                label: 'JA→VI',
+                body: {
+                    project_id: state.projectId,
+                    source_term: jaTerm,
+                    target_term: viTerm,
+                    source_lang: 'ja',
+                    target_lang: 'vi',
+                    domain_role: domainRole,
+                    do_not_translate: false,
+                    case_sensitive: caseSensitive,
+                    context_note: contextNote
+                }
+            });
+        }
+        if (enTerm) {
+            entries.push({
+                label: 'JA→EN',
+                body: {
+                    project_id: state.projectId,
+                    source_term: jaTerm,
+                    target_term: enTerm,
+                    source_lang: 'ja',
+                    target_lang: 'en',
+                    domain_role: domainRole,
+                    do_not_translate: false,
+                    case_sensitive: caseSensitive,
+                    context_note: contextNote
+                }
+            });
+        }
+        if (isBidir) {
+            if (viTerm) {
+                entries.push({
+                    label: 'VI→JA',
+                    body: {
+                        project_id: state.projectId,
+                        source_term: viTerm,
+                        target_term: jaTerm,
+                        source_lang: 'vi',
+                        target_lang: 'ja',
+                        domain_role: domainRole,
+                        do_not_translate: false,
+                        case_sensitive: caseSensitive,
+                        context_note: contextNote
+                    }
+                });
+            }
+            if (enTerm) {
+                entries.push({
+                    label: 'EN→JA',
+                    body: {
+                        project_id: state.projectId,
+                        source_term: enTerm,
+                        target_term: jaTerm,
+                        source_lang: 'en',
+                        target_lang: 'ja',
+                        domain_role: domainRole,
+                        do_not_translate: false,
+                        case_sensitive: caseSensitive,
+                        context_note: contextNote
+                    }
+                });
+            }
+        }
+    }
+
+    gl.saving = true;
+    gl.error = '';
+    render();
+
+    const savedLabels = [];
+    const failedMessages = [];
+
+    try {
+        for (const item of entries) {
+            try {
+                await apiJson('/translate/glossary', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(item.body)
+                });
+                savedLabels.push(item.label);
+            } catch (err) {
+                failedMessages.push(`${item.label}: ${err?.message || t('Lỗi lưu', 'Save failed')}`);
+            }
+        }
+
+        if (failedMessages.length === 0) {
+            const summaryMsg = isDnt
+                ? t(`Đã lưu khóa không dịch (DNT) cho "${jaTerm}".`, `Saved Do Not Translate lock for "${jaTerm}".`)
+                : t(
+                    `Đã lưu ${savedLabels.length} cặp thuật ngữ (${savedLabels.join(', ')}) cho "${jaTerm}".`,
+                    `Saved ${savedLabels.length} glossary pairs (${savedLabels.join(', ')}) for "${jaTerm}".`
+                );
+            showToast(summaryMsg, 'success', 3500);
+            resetGlossaryForm();
+            gl.showForm = false;
+            await loadGlossary();
+        } else {
+            gl.error = failedMessages.join(' | ');
+            if (savedLabels.length > 0) {
+                showToast(
+                    t(
+                        `Đã lưu ${savedLabels.length}/${entries.length} cặp (${savedLabels.join(', ')}), một số cặp gặp lỗi.`,
+                        `Saved ${savedLabels.length}/${entries.length} pairs (${savedLabels.join(', ')}); some failed.`
+                    ),
+                    'warning',
+                    4000
+                );
+                await loadGlossary();
+            } else {
+                gl.saving = false;
+                render();
+            }
+        }
+    } finally {
+        gl.saving = false;
+    }
+}
+
 async function saveGlossaryTerm() {
     const gl = state.glossary;
     if (gl.saving) return;
+    if (!gl.editingId && gl.quickMultiMode) {
+        return saveMultiGlossaryTerms();
+    }
     const f = gl.form;
     const srcTerm = String(f.source_term || '').trim();
     const tgtTerm = String(f.target_term || '').trim();
@@ -1299,6 +1499,7 @@ async function importGlossaryFile(file) {
     try {
         const fd = new FormData();
         fd.append('project_id', state.projectId);
+        fd.append('bidirectional', String(Boolean(gl.importBidirectional)));
         fd.append('file', file);
         const res = await apiJson('/translate/glossary/import', {
             method: 'POST',
@@ -1320,6 +1521,28 @@ async function importGlossaryFile(file) {
         render();
     } finally {
         gl.importing = false;
+    }
+}
+
+async function downloadGlossarySample(fmt) {
+    const safeFmt = fmt === 'csv' ? 'csv' : 'xlsx';
+    const params = new URLSearchParams({
+        format: safeFmt,
+        style: 'multilingual_ja_vi_en'
+    });
+    if (state.projectId) params.set('project_id', state.projectId);
+    const fallbackName = safeFmt === 'csv'
+        ? 'glossary_sample_ja_vi_en.csv'
+        : 'glossary_sample_ja_vi_en.xlsx';
+
+    try {
+        const dlName = await authenticatedDownload(
+            `/translate/glossary/sample?${params.toString()}`,
+            fallbackName
+        );
+        showToast(`${t('Đã tải tệp mẫu glossary', 'Downloaded glossary sample')}: ${dlName}`, 'success', 2500);
+    } catch (err) {
+        showToast(err?.message || t('Tải tệp mẫu glossary thất bại.', 'Glossary sample download failed.'), 'error');
     }
 }
 
@@ -1848,10 +2071,22 @@ function renderGlossaryAndHistorySubTab() {
                             </button>
                             <button type="button" class="btn btn-secondary btn-sm" id="trsGlImportBtn" ${gl.importing ? 'disabled' : ''}>
                                 <i class="fa-solid fa-file-import" aria-hidden="true"></i>
-                                ${esc(gl.importing ? t('Đang nhập...', 'Importing...') : t('Nhập CSV/JSON', 'Import CSV/JSON'))}
+                                ${esc(gl.importing ? t('Đang nhập...', 'Importing...') : t('Nhập Excel/CSV/JSON', 'Import XLSX/CSV/JSON'))}
                             </button>
-                            <input type="file" id="trsGlImportInput" class="trs-hidden-input" accept=".csv,.json">
+                            <input type="file" id="trsGlImportInput" class="trs-hidden-input" accept=".xlsx,.csv,.json">
+                            <label class="trs-compact-toggle" title="${esc(t('Tự động tạo thêm cặp ngược chiều khi nhập file đa cột (VI→JA, EN→JA)', 'Automatically generate reverse pairs during multi-column import (VI→JA, EN→JA)'))}">
+                                <input type="checkbox" id="trsGlImportBidirectional" ${gl.importBidirectional ? 'checked' : ''} ${gl.importing ? 'disabled' : ''}>
+                                <span>${esc(t('Sinh 2 chiều (JA⇄VI/EN)', 'Bidirectional (JA⇄VI/EN)'))}</span>
+                            </label>
                         ` : ''}
+                        <button type="button" class="btn btn-secondary btn-sm" id="trsGlSampleXlsxBtn" title="${esc(t('Tải tệp Excel mẫu đa cột JA/VI/EN', 'Download multilingual JA/VI/EN Excel template'))}">
+                            <i class="fa-solid fa-file-excel" aria-hidden="true"></i>
+                            ${esc(t('Tải mẫu Excel (JA/VI/EN)', 'Sample Excel (JA/VI/EN)'))}
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="trsGlSampleCsvBtn" title="${esc(t('Tải tệp CSV mẫu đa cột JA/VI/EN', 'Download multilingual JA/VI/EN CSV template'))}">
+                            <i class="fa-solid fa-file-arrow-down" aria-hidden="true"></i>
+                            ${esc(t('Tải mẫu CSV', 'Sample CSV'))}
+                        </button>
                         <button type="button" class="btn btn-secondary btn-sm" id="trsGlExportCsvBtn">
                             <i class="fa-solid fa-file-csv" aria-hidden="true"></i> CSV
                         </button>
@@ -1861,60 +2096,128 @@ function renderGlossaryAndHistorySubTab() {
                     </div>
                 </div>
 
+                <div class="trs-gl-hint">
+                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <span>${esc(t(
+                        'Hỗ trợ upload trực tiếp file Excel .xlsx đa cột 日本語 (JA) | Tiếng Việt (VI) | English (EN), CSV hoặc JSON — hoặc tải file mẫu ở trên.',
+                        'Supports direct upload of multi-column Excel .xlsx (日本語 (JA) | Tiếng Việt (VI) | English (EN)), CSV, or JSON — or download a sample template above.'
+                    ))}</span>
+                </div>
+
                 ${gl.showForm && !writeLocked ? `
                     <form id="trsGlTermForm" class="trs-section-stack" style="padding:0.85rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm, 6px);background:var(--bg-elevated);">
                         <div class="trs-pane-head">
-                            <strong>${esc(gl.editingId ? t('Chỉnh sửa thuật ngữ', 'Edit Glossary Term') : t('Thêm thuật ngữ mới', 'New Glossary Term'))}</strong>
+                            <div class="trs-actions-row">
+                                <strong>${esc(gl.editingId ? t('Chỉnh sửa thuật ngữ', 'Edit Glossary Term') : t('Thêm thuật ngữ mới', 'New Glossary Term'))}</strong>
+                                ${!gl.editingId ? `
+                                    <div class="trs-mode-switch" role="group" aria-label="${esc(t('Chế độ nhập thuật ngữ', 'Term entry mode'))}">
+                                        <button type="button" id="trsGlModeSingleBtn" class="trs-mode-pill${!gl.quickMultiMode ? ' is-active' : ''}">
+                                            ${esc(t('Cặp 1-1', '1-to-1 Pair'))}
+                                        </button>
+                                        <label class="trs-mode-pill${gl.quickMultiMode ? ' is-active' : ''}">
+                                            <input type="checkbox" id="trsGlQuickMultiCheck" ${gl.quickMultiMode ? 'checked' : ''}>
+                                            <span>${esc(t('Đa ngôn ngữ (JA → VI + EN)', 'Multi-Language (JA → VI + EN)'))}</span>
+                                        </label>
+                                    </div>
+                                ` : ''}
+                            </div>
                             <button type="button" class="btn btn-secondary btn-sm" id="trsGlFormCancelBtn">${esc(t('Hủy', 'Cancel'))}</button>
                         </div>
-                        <div class="trs-form-grid">
-                            <div class="trs-field">
-                                <label for="trsGlSourceTerm">${esc(t('Thuật ngữ nguồn *', 'Source Term *'))}</label>
-                                <input type="text" id="trsGlSourceTerm" value="${esc(gl.form.source_term)}" required placeholder="e.g. Acceptance Criteria">
+                        ${!gl.editingId && gl.quickMultiMode ? `
+                            <div class="trs-form-grid">
+                                <div class="trs-field">
+                                    <label for="trsGlMultiJaTerm">${esc(t('Thuật ngữ Tiếng Nhật (JA) *', 'Japanese Term (JA) *'))}</label>
+                                    <input type="text" id="trsGlMultiJaTerm" value="${esc(gl.multiForm.ja_term)}" required placeholder="e.g. 基本設計書">
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlMultiViTerm">${esc(t('Dịch Tiếng Việt (VI)', 'Vietnamese Translation (VI)'))}</label>
+                                    <input type="text" id="trsGlMultiViTerm" value="${esc(gl.multiForm.vi_term)}" ${gl.multiForm.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.multiForm.do_not_translate ? t('Đã khóa không dịch', 'Locked (DNT)') : 'e.g. Tài liệu thiết kế cơ bản')}">
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlMultiEnTerm">${esc(t('Dịch Tiếng Anh (EN)', 'English Translation (EN)'))}</label>
+                                    <input type="text" id="trsGlMultiEnTerm" value="${esc(gl.multiForm.en_term)}" ${gl.multiForm.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.multiForm.do_not_translate ? t('Đã khóa không dịch', 'Locked (DNT)') : 'e.g. Basic Design Document')}">
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlMultiDomainRole">${esc(t('Nhóm nghiệp vụ', 'Domain Role'))}</label>
+                                    <select id="trsGlMultiDomainRole">
+                                        ${renderSelectOptions(DOMAIN_ROLE_OPTIONS, gl.multiForm.domain_role)}
+                                    </select>
+                                </div>
+                                <div class="trs-field trs-field-span-2">
+                                    <label for="trsGlMultiContextNote">${esc(t('Ghi chú ngữ cảnh', 'Context Note'))}</label>
+                                    <input type="text" id="trsGlMultiContextNote" value="${esc(gl.multiForm.context_note)}" placeholder="${esc(t('Ghi chú cho nhóm / LLM...', 'Usage note...'))}">
+                                </div>
                             </div>
-                            <div class="trs-field">
-                                <label for="trsGlTargetTerm">${esc(t('Thuật ngữ đích', 'Target Term'))}</label>
-                                <input type="text" id="trsGlTargetTerm" value="${esc(gl.form.target_term)}" ${gl.form.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.form.do_not_translate ? t('Đã khóa không dịch', 'Locked (Do Not Translate)') : 'e.g. Tiêu chí nghiệm thu')}">
+                            <div class="trs-pane-head">
+                                <div class="trs-toggles">
+                                    <label class="trs-toggle-label">
+                                        <input type="checkbox" id="trsGlMultiDntCheck" ${gl.multiForm.do_not_translate ? 'checked' : ''}>
+                                        <i class="fa-solid fa-lock" aria-hidden="true"></i>
+                                        ${esc(t('Không dịch (DNT)', 'Do Not Translate (DNT)'))}
+                                    </label>
+                                    <label class="trs-toggle-label">
+                                        <input type="checkbox" id="trsGlMultiBidirCheck" ${gl.multiForm.bidirectional && !gl.multiForm.do_not_translate ? 'checked' : ''} ${gl.multiForm.do_not_translate ? 'disabled' : ''}>
+                                        ${esc(t('Sinh 2 chiều (VI→JA / EN→JA)', 'Bidirectional (VI→JA / EN→JA)'))}
+                                    </label>
+                                    <label class="trs-toggle-label">
+                                        <input type="checkbox" id="trsGlMultiCaseCheck" ${gl.multiForm.case_sensitive ? 'checked' : ''}>
+                                        ${esc(t('Phân biệt hoa/thường', 'Case sensitive'))}
+                                    </label>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm" id="trsGlSaveBtn" ${gl.saving ? 'disabled' : ''}>
+                                    ${esc(gl.saving ? t('Đang lưu...', 'Saving...') : t('Lưu bộ thuật ngữ', 'Save Terms'))}
+                                </button>
                             </div>
-                            <div class="trs-field">
-                                <label for="trsGlDomainRole">${esc(t('Ngữ cảnh', 'Domain Role'))}</label>
-                                <select id="trsGlDomainRole">
-                                    ${renderSelectOptions(DOMAIN_ROLE_OPTIONS, gl.form.domain_role)}
-                                </select>
+                        ` : `
+                            <div class="trs-form-grid">
+                                <div class="trs-field">
+                                    <label for="trsGlSourceTerm">${esc(t('Thuật ngữ nguồn *', 'Source Term *'))}</label>
+                                    <input type="text" id="trsGlSourceTerm" value="${esc(gl.form.source_term)}" required placeholder="e.g. Acceptance Criteria">
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlTargetTerm">${esc(t('Thuật ngữ đích', 'Target Term'))}</label>
+                                    <input type="text" id="trsGlTargetTerm" value="${esc(gl.form.target_term)}" ${gl.form.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.form.do_not_translate ? t('Đã khóa không dịch', 'Locked (Do Not Translate)') : 'e.g. Tiêu chí nghiệm thu')}">
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlDomainRole">${esc(t('Ngữ cảnh', 'Domain Role'))}</label>
+                                    <select id="trsGlDomainRole">
+                                        ${renderSelectOptions(DOMAIN_ROLE_OPTIONS, gl.form.domain_role)}
+                                    </select>
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlSourceLang">${esc(t('Ngôn ngữ nguồn', 'Source Lang'))}</label>
+                                    <select id="trsGlSourceLang">
+                                        ${renderLangOptions(SOURCE_LANG_OPTIONS, gl.form.source_lang)}
+                                    </select>
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlTargetLang">${esc(t('Ngôn ngữ đích', 'Target Lang'))}</label>
+                                    <select id="trsGlTargetLang">
+                                        ${renderLangOptions(TARGET_LANG_OPTIONS, gl.form.target_lang)}
+                                    </select>
+                                </div>
+                                <div class="trs-field">
+                                    <label for="trsGlContextNote">${esc(t('Ghi chú ngữ cảnh', 'Context Note'))}</label>
+                                    <input type="text" id="trsGlContextNote" value="${esc(gl.form.context_note)}" placeholder="${esc(t('Ghi chú cho nhóm / LLM...', 'Usage note...'))}">
+                                </div>
                             </div>
-                            <div class="trs-field">
-                                <label for="trsGlSourceLang">${esc(t('Ngôn ngữ nguồn', 'Source Lang'))}</label>
-                                <select id="trsGlSourceLang">
-                                    ${renderLangOptions(SOURCE_LANG_OPTIONS, gl.form.source_lang)}
-                                </select>
+                            <div class="trs-pane-head">
+                                <div class="trs-toggles">
+                                    <label class="trs-toggle-label">
+                                        <input type="checkbox" id="trsGlDntCheck" ${gl.form.do_not_translate ? 'checked' : ''}>
+                                        <i class="fa-solid fa-lock" aria-hidden="true"></i>
+                                        ${esc(t('Không dịch (Do Not Translate)', 'Do Not Translate (Lock verbatim)'))}
+                                    </label>
+                                    <label class="trs-toggle-label">
+                                        <input type="checkbox" id="trsGlCaseCheck" ${gl.form.case_sensitive ? 'checked' : ''}>
+                                        ${esc(t('Phân biệt hoa/thường', 'Case sensitive'))}
+                                    </label>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm" id="trsGlSaveBtn" ${gl.saving ? 'disabled' : ''}>
+                                    ${esc(gl.saving ? t('Đang lưu...', 'Saving...') : (gl.editingId ? t('Cập nhật', 'Update Term') : t('Lưu thuật ngữ', 'Save Term')))}
+                                </button>
                             </div>
-                            <div class="trs-field">
-                                <label for="trsGlTargetLang">${esc(t('Ngôn ngữ đích', 'Target Lang'))}</label>
-                                <select id="trsGlTargetLang">
-                                    ${renderLangOptions(TARGET_LANG_OPTIONS, gl.form.target_lang)}
-                                </select>
-                            </div>
-                            <div class="trs-field">
-                                <label for="trsGlContextNote">${esc(t('Ghi chú ngữ cảnh', 'Context Note'))}</label>
-                                <input type="text" id="trsGlContextNote" value="${esc(gl.form.context_note)}" placeholder="${esc(t('Ghi chú cho nhóm / LLM...', 'Usage note...'))}">
-                            </div>
-                        </div>
-                        <div class="trs-pane-head">
-                            <div class="trs-toggles">
-                                <label class="trs-toggle-label">
-                                    <input type="checkbox" id="trsGlDntCheck" ${gl.form.do_not_translate ? 'checked' : ''}>
-                                    <i class="fa-solid fa-lock" aria-hidden="true"></i>
-                                    ${esc(t('Không dịch (Do Not Translate)', 'Do Not Translate (Lock verbatim)'))}
-                                </label>
-                                <label class="trs-toggle-label">
-                                    <input type="checkbox" id="trsGlCaseCheck" ${gl.form.case_sensitive ? 'checked' : ''}>
-                                    ${esc(t('Phân biệt hoa/thường', 'Case sensitive'))}
-                                </label>
-                            </div>
-                            <button type="submit" class="btn btn-primary btn-sm" id="trsGlSaveBtn" ${gl.saving ? 'disabled' : ''}>
-                                ${esc(gl.saving ? t('Đang lưu...', 'Saving...') : (gl.editingId ? t('Cập nhật', 'Update Term') : t('Lưu thuật ngữ', 'Save Term')))}
-                            </button>
-                        </div>
+                        `}
                     </form>
                 ` : ''}
 
@@ -2470,8 +2773,52 @@ function bindGlossaryAndHistoryEvents(host) {
         });
     }
 
+    host.querySelector('#trsGlImportBidirectional')?.addEventListener('change', (e) => {
+        gl.importBidirectional = Boolean(e.target.checked);
+    });
+    host.querySelector('#trsGlSampleXlsxBtn')?.addEventListener('click', () => downloadGlossarySample('xlsx'));
+    host.querySelector('#trsGlSampleCsvBtn')?.addEventListener('click', () => downloadGlossarySample('csv'));
     host.querySelector('#trsGlExportCsvBtn')?.addEventListener('click', () => exportGlossary('csv'));
     host.querySelector('#trsGlExportJsonBtn')?.addEventListener('click', () => exportGlossary('json'));
+
+    host.querySelector('#trsGlModeSingleBtn')?.addEventListener('click', () => {
+        if (gl.quickMultiMode) {
+            gl.quickMultiMode = false;
+            gl.error = '';
+            render();
+        }
+    });
+    host.querySelector('#trsGlQuickMultiCheck')?.addEventListener('change', (e) => {
+        gl.quickMultiMode = Boolean(e.target.checked);
+        gl.error = '';
+        render();
+    });
+
+    host.querySelector('#trsGlMultiJaTerm')?.addEventListener('input', (e) => {
+        gl.multiForm.ja_term = e.target.value;
+    });
+    host.querySelector('#trsGlMultiViTerm')?.addEventListener('input', (e) => {
+        gl.multiForm.vi_term = e.target.value;
+    });
+    host.querySelector('#trsGlMultiEnTerm')?.addEventListener('input', (e) => {
+        gl.multiForm.en_term = e.target.value;
+    });
+    host.querySelector('#trsGlMultiDomainRole')?.addEventListener('change', (e) => {
+        gl.multiForm.domain_role = e.target.value;
+    });
+    host.querySelector('#trsGlMultiContextNote')?.addEventListener('input', (e) => {
+        gl.multiForm.context_note = e.target.value;
+    });
+    host.querySelector('#trsGlMultiDntCheck')?.addEventListener('change', (e) => {
+        gl.multiForm.do_not_translate = Boolean(e.target.checked);
+        render();
+    });
+    host.querySelector('#trsGlMultiBidirCheck')?.addEventListener('change', (e) => {
+        gl.multiForm.bidirectional = Boolean(e.target.checked);
+    });
+    host.querySelector('#trsGlMultiCaseCheck')?.addEventListener('change', (e) => {
+        gl.multiForm.case_sensitive = Boolean(e.target.checked);
+    });
 
     host.querySelector('#trsGlFormCancelBtn')?.addEventListener('click', () => {
         resetGlossaryForm();

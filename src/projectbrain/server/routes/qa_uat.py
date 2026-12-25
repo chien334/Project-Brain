@@ -356,14 +356,19 @@ def _authorize_qa(
     capability: Optional[str] = None,
     source_id: Optional[str] = None,
     block_default_seed_token: bool = False,
+    require_project_id: bool = True,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    proj = _require_project_id(project_id)
+    proj = (
+        _require_project_id(project_id)
+        if require_project_id
+        else str(project_id or "").strip()
+    )
     eff_source = str(source_id).strip() or None if source_id is not None else None
     account = auth._require_capability(
         request,
         min_role=min_role,
         capability=capability,
-        project_id=proj,
+        project_id=proj or None,
         source_id=eff_source,
         block_default_seed_token=block_default_seed_token,
     )
@@ -376,7 +381,7 @@ def _authorize_qa(
             auth._record_capability_denial(
                 account,
                 request,
-                project_id=proj,
+                project_id=proj or None,
                 source_id=eff_source,
                 reason="portal_only_blocked",
                 detail=detail,
@@ -2378,6 +2383,35 @@ async def post_upload_testcase_set(
         )
     except Exception as exc:
         return _handle_domain_error(exc, "post_upload_testcase_set")
+
+
+@router.get("/testcase-sets/sample")
+async def get_testcase_set_sample(
+    request: Request,
+    project_id: Optional[str] = Query(default=None),
+    format: str = Query(default="xlsx"),
+    lang: str = Query(default="vi"),
+):
+    """Download a multilingual (`.xlsx` or `.csv`) sample QC test case template."""
+    _authorize_qa(
+        request,
+        min_role="reader",
+        project_id=project_id,
+        require_project_id=False,
+    )
+    try:
+        data_bytes, media_type, filename = await asyncio.to_thread(
+            qc_compare.generate_testcase_sample_bytes,
+            format,
+            lang=lang,
+        )
+        return StreamingResponse(
+            io.BytesIO(data_bytes),
+            media_type=media_type,
+            headers=_safe_download_headers(filename),
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_testcase_set_sample")
 
 
 @router.get("/testcase-sets/{set_id}")

@@ -3285,6 +3285,638 @@ def delete_hub_template(
     return {"status": "deleted", "id": str(template_id)}
 
 
+# ---------------------------------------------------------------------------
+# Corporate Starter Template Generators (Sample Pack)
+# ---------------------------------------------------------------------------
+
+STARTER_TEMPLATE_CATALOG: Tuple[Dict[str, Any], ...] = (
+    {
+        "kind": "pm_docx",
+        "filename": "PM_Status_Report_Template.docx",
+        "title": "PM Status Report Template",
+        "category": "pm",
+        "target_persona": "pm",
+        "doc_role": "status_report",
+        "format_type": "docx",
+        "media_type": MEDIA_TYPE_BY_FORMAT["docx"],
+        "description": (
+            "Corporate Project Status Report (.docx) with styled title, running header, "
+            "Executive Summary, Milestones & Deliverables, Risks & Blockers table, "
+            "Next Sprint Plan, and {{project_name}} / {{report_date}} / {{owner}} placeholders."
+        ),
+        "variables": ["project_name", "report_date", "owner", "overall_status"],
+        "download_path": "/templates/samples/pm_docx",
+    },
+    {
+        "kind": "ba_docx",
+        "filename": "BA_Functional_Spec_Template.docx",
+        "title": "BA Functional Specification (SRS) Template",
+        "category": "ba",
+        "target_persona": "ba",
+        "doc_role": "srs",
+        "format_type": "docx",
+        "media_type": MEDIA_TYPE_BY_FORMAT["docx"],
+        "description": (
+            "Software Requirements Specification (.docx) with {{feature_name}}, {{version}}, "
+            "{{author}}, Overview, Business Rules, Functional Requirements table, and "
+            "Gherkin Acceptance Criteria."
+        ),
+        "variables": ["feature_name", "version", "author"],
+        "download_path": "/templates/samples/ba_docx",
+    },
+    {
+        "kind": "qc_xlsx",
+        "filename": "QC_TestCase_Corporate_Template.xlsx",
+        "title": "QC Test Case Suite Template",
+        "category": "qc",
+        "target_persona": "qc",
+        "doc_role": "test_plan",
+        "format_type": "xlsx",
+        "media_type": MEDIA_TYPE_BY_FORMAT["xlsx"],
+        "description": (
+            "Corporate QC Test Case workbook (.xlsx) with merged title banner (A1:I1), "
+            "metadata row, 9 styled canonical columns, freeze panes at A4, 2 sample rows, "
+            "and COUNTA summary formula."
+        ),
+        "variables": ["title", "project_name", "version", "author"],
+        "download_path": "/templates/samples/qc_xlsx",
+    },
+    {
+        "kind": "ba_rtm_xlsx",
+        "filename": "BA_RTM_Template.xlsx",
+        "title": "BA Requirements Traceability Matrix (RTM) Template",
+        "category": "ba",
+        "target_persona": "ba",
+        "doc_role": "brd",
+        "format_type": "xlsx",
+        "media_type": MEDIA_TYPE_BY_FORMAT["xlsx"],
+        "description": (
+            "Requirements Traceability Matrix (.xlsx) with merged title banner (A1:G1), "
+            "7 styled canonical columns, freeze panes at A4, 2 sample requirements, and "
+            "COUNTA summary formula."
+        ),
+        "variables": ["title", "project_name", "version", "owner"],
+        "download_path": "/templates/samples/ba_rtm_xlsx",
+    },
+    {
+        "kind": "pm_md",
+        "filename": "PM_BA_Markdown_Template.md",
+        "title": "PM / BA Markdown Specification Template",
+        "category": "general",
+        "target_persona": "pm",
+        "doc_role": "prd",
+        "format_type": "markdown",
+        "media_type": MEDIA_TYPE_BY_FORMAT["markdown"],
+        "description": (
+            "Clean Markdown PRD / Project Brief template with {{project_name}}, {{date}}, "
+            "{{author}}, structured headings, and a deliverables Markdown table."
+        ),
+        "variables": ["project_name", "date", "author"],
+        "download_path": "/templates/samples/pm_md",
+    },
+)
+
+_STARTER_CATALOG_BY_KIND: Dict[str, Dict[str, Any]] = {
+    str(entry["kind"]): entry for entry in STARTER_TEMPLATE_CATALOG
+}
+
+
+def list_starter_templates() -> List[Dict[str, Any]]:
+    """Return metadata for all ready-to-edit corporate starter templates."""
+    return [copy.deepcopy(entry) for entry in STARTER_TEMPLATE_CATALOG]
+
+
+def _docx_set_cell_shading(cell: Any, fill_hex: str) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    tc_pr.append(shd)
+
+
+def _docx_style_table(
+    doc: Any,
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    header_fill: str = "1F4E78",
+    stripe_fill: str = "F4F7FA",
+) -> Any:
+    from docx.shared import Pt, RGBColor
+
+    tbl = doc.add_table(rows=1 + len(rows), cols=len(headers))
+    try:
+        tbl.style = "Table Grid"
+    except KeyError:
+        pass
+
+    for col_idx, htext in enumerate(headers):
+        cell = tbl.rows[0].cells[col_idx]
+        _docx_set_cell_shading(cell, header_fill)
+        p = cell.paragraphs[0]
+        run = p.add_run(str(htext))
+        run.bold = True
+        run.font.size = Pt(10)
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+
+    for row_idx, row_vals in enumerate(rows, start=1):
+        for col_idx, val in enumerate(row_vals):
+            cell = tbl.rows[row_idx].cells[col_idx]
+            if row_idx % 2 == 0:
+                _docx_set_cell_shading(cell, stripe_fill)
+            p = cell.paragraphs[0]
+            run = p.add_run(str(val))
+            run.font.size = Pt(9.5)
+    return tbl
+
+
+def _build_starter_pm_docx() -> bytes:
+    import docx
+    from docx.shared import Pt, RGBColor
+
+    doc = docx.Document()
+
+    # Running header & footer
+    section = doc.sections[0]
+    hp = section.header.paragraphs[0]
+    hrun = hp.add_run("{{project_name}} | {{report_date}}")
+    hrun.font.size = Pt(9)
+    hrun.font.color.rgb = RGBColor(0x4A, 0x55, 0x68)
+
+    fp = section.footer.paragraphs[0]
+    frun = fp.add_run("Project Owner: {{owner}} | Confidential")
+    frun.font.size = Pt(8.5)
+    frun.font.color.rgb = RGBColor(0x71, 0x80, 0x96)
+
+    # Styled Title
+    title_p = doc.add_paragraph(style="Title")
+    title_run = title_p.add_run("{{project_name}} — Project Status Report")
+    title_run.bold = True
+    title_run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x78)
+
+    meta_p = doc.add_paragraph()
+    meta_run = meta_p.add_run(
+        "Report Date: {{report_date}}  |  Owner: {{owner}}  |  Overall Status: {{overall_status}}"
+    )
+    meta_run.italic = True
+    meta_run.font.size = Pt(10)
+    meta_run.font.color.rgb = RGBColor(0x4A, 0x55, 0x68)
+
+    # Section 1
+    doc.add_heading("1. Executive Summary", level=1)
+    doc.add_paragraph(
+        "Summarize delivery progress, key executive decisions, budget/schedule health, "
+        "and stakeholder highlights for {{project_name}} as of {{report_date}}."
+    )
+
+    # Section 2
+    doc.add_heading("2. Milestones & Deliverables", level=1)
+    _docx_style_table(
+        doc,
+        headers=["ID", "Title", "Owner", "Target Date", "Status", "Notes"],
+        rows=[
+            [
+                "M-01",
+                "Architecture & Security Sign-Off",
+                "{{owner}}",
+                "2026-05-01",
+                "Completed",
+                "Approved by architecture review board",
+            ],
+            [
+                "M-02",
+                "Beta Release & UAT Readiness",
+                "{{owner}}",
+                "2026-05-15",
+                "In Progress",
+                "Core integration tests at 92% pass rate",
+            ],
+        ],
+    )
+
+    # Section 3
+    doc.add_heading("3. Risks & Blockers", level=1)
+    _docx_style_table(
+        doc,
+        headers=["ID", "Title", "Severity", "Owner", "Status", "Notes"],
+        rows=[
+            [
+                "R-01",
+                "Third-party SSO sandbox rate limits",
+                "High",
+                "{{owner}}",
+                "Mitigating",
+                "Fallback local OIDC mock enabled for CI/UAT",
+            ],
+            [
+                "R-02",
+                "Legacy data migration volume spike",
+                "Medium",
+                "{{owner}}",
+                "Open",
+                "Batch window tuning scheduled for next sprint",
+            ],
+        ],
+    )
+
+    # Section 4
+    doc.add_heading("4. Next Sprint Plan", level=1)
+    doc.add_paragraph(
+        "Outline priority deliverables, dependencies, and release readiness checkpoints "
+        "owned by {{owner}} for the upcoming sprint."
+    )
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _build_starter_ba_docx() -> bytes:
+    import docx
+    from docx.shared import Pt, RGBColor
+
+    doc = docx.Document()
+
+    section = doc.sections[0]
+    hp = section.header.paragraphs[0]
+    hrun = hp.add_run("{{feature_name}} — Functional Specification v{{version}}")
+    hrun.font.size = Pt(9)
+    hrun.font.color.rgb = RGBColor(0x4A, 0x55, 0x68)
+
+    fp = section.footer.paragraphs[0]
+    frun = fp.add_run("Author: {{author}} | Version {{version}}")
+    frun.font.size = Pt(8.5)
+    frun.font.color.rgb = RGBColor(0x71, 0x80, 0x96)
+
+    title_p = doc.add_paragraph(style="Title")
+    title_run = title_p.add_run("{{feature_name}} — Functional Specification (SRS)")
+    title_run.bold = True
+    title_run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x78)
+
+    meta_p = doc.add_paragraph()
+    meta_run = meta_p.add_run("Feature: {{feature_name}}  |  Version: {{version}}  |  Author: {{author}}")
+    meta_run.italic = True
+    meta_run.font.size = Pt(10)
+    meta_run.font.color.rgb = RGBColor(0x4A, 0x55, 0x68)
+
+    # Section 1
+    doc.add_heading("1. Overview", level=1)
+    doc.add_paragraph(
+        "Describe business goals, target personas, in-scope workflows, and explicit "
+        "out-of-scope boundaries for {{feature_name}} (v{{version}})."
+    )
+
+    # Section 2
+    doc.add_heading("2. Business Rules", level=1)
+    doc.add_paragraph("BR-01: All mutations must enforce role-based access control and audit logging.")
+    doc.add_paragraph("BR-02: Inputs exceeding corporate policy limits must fail fast with actionable messages.")
+
+    # Section 3
+    doc.add_heading("3. Functional Requirements", level=1)
+    _docx_style_table(
+        doc,
+        headers=["Req ID", "Module", "Requirement", "Priority", "Owner", "Status"],
+        rows=[
+            [
+                "FR-001",
+                "Core Workflow",
+                "Users can create and version {{feature_name}} records with validation.",
+                "P1",
+                "{{author}}",
+                "Approved",
+            ],
+            [
+                "FR-002",
+                "Reporting",
+                "Export filtered summaries in corporate DOCX/XLSX formats.",
+                "P2",
+                "{{author}}",
+                "Draft",
+            ],
+        ],
+    )
+
+    # Section 4
+    doc.add_heading("4. Acceptance Criteria (Gherkin)", level=1)
+    doc.add_paragraph(
+        "Feature: {{feature_name}}\n"
+        "  Scenario: Authorized user completes primary workflow\n"
+        "    Given an authenticated user with collaborator permissions\n"
+        "    When the user submits valid input for {{feature_name}}\n"
+        "    Then the system persists the changes and records an audit trail entry."
+    )
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _build_starter_qc_xlsx() -> bytes:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "QC_Test_Cases"
+
+    thin_side = Side(style="thin", color="CBD5E0")
+    grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    summary_border = Border(
+        left=thin_side,
+        right=thin_side,
+        top=Side(style="medium", color="1F4E78"),
+        bottom=Side(style="double", color="1F4E78"),
+    )
+
+    # Row 1: Merged Banner A1:I1
+    ws.merge_cells("A1:I1")
+    ws["A1"] = "{{title}} — QC Test Case Suite"
+    ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws["A1"].fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    # Row 2: Metadata row
+    meta_fill = PatternFill(start_color="EDF2F7", end_color="EDF2F7", fill_type="solid")
+    meta_label_font = Font(name="Calibri", size=10, bold=True, color="2D3748")
+    meta_val_font = Font(name="Calibri", size=10, italic=True, color="1A202C")
+    for c_idx in range(1, 10):
+        cell = ws.cell(2, c_idx)
+        cell.fill = meta_fill
+        cell.alignment = Alignment(vertical="center")
+    ws.cell(2, 1, "Project:").font = meta_label_font
+    ws.cell(2, 2, "{{project_name}}").font = meta_val_font
+    ws.cell(2, 4, "Version:").font = meta_label_font
+    ws.cell(2, 5, "{{version}}").font = meta_val_font
+    ws.cell(2, 7, "Prepared By:").font = meta_label_font
+    ws.cell(2, 8, "{{author}}").font = meta_val_font
+    ws.row_dimensions[2].height = 20
+
+    # Row 3: Styled Headers
+    headers = [
+        "Case ID",
+        "Module",
+        "Title",
+        "Preconditions",
+        "Steps",
+        "Expected Result",
+        "Priority",
+        "Severity",
+        "Category",
+    ]
+    hdr_fill = PatternFill(start_color="2B6CB0", end_color="2B6CB0", fill_type="solid")
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    for c_idx, htext in enumerate(headers, start=1):
+        cell = ws.cell(3, c_idx, htext)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = grid_border
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[3].height = 24
+
+    widths = [14.0, 18.0, 30.0, 26.0, 38.0, 34.0, 12.0, 12.0, 16.0]
+    for c_idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+    ws.freeze_panes = "A4"
+
+    # Rows 4-5: 2 sample rows
+    sample_rows = [
+        [
+            "TC-001",
+            "Authentication",
+            "Verify valid user login with MFA",
+            "Active account exists with MFA enrolled",
+            "1. Open /login\n2. Enter valid username and password\n3. Submit valid OTP code",
+            "User is authenticated (HTTP 200) and redirected to dashboard",
+            "P1",
+            "Critical",
+            "Functional",
+        ],
+        [
+            "TC-002",
+            "Authentication",
+            "Reject login with invalid password",
+            "Active account exists",
+            "1. Open /login\n2. Enter valid username and wrong password\n3. Click Sign In",
+            "Error banner shown (HTTP 401) and failed attempt logged",
+            "P2",
+            "High",
+            "Negative",
+        ],
+    ]
+    alt_fill = PatternFill(start_color="F7FAFC", end_color="F7FAFC", fill_type="solid")
+    body_font = Font(name="Calibri", size=10, color="1A202C")
+    for offset, row_vals in enumerate(sample_rows):
+        r_idx = 4 + offset
+        ws.row_dimensions[r_idx].height = 42
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(r_idx, c_idx, val)
+            cell.font = body_font
+            cell.border = grid_border
+            if offset % 2 == 1:
+                cell.fill = alt_fill
+            cell.alignment = Alignment(
+                horizontal="center" if c_idx in (1, 7, 8, 9) else "left",
+                vertical="top",
+                wrap_text=True,
+            )
+
+    # Row 6: Summary formula row
+    sum_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    sum_font = Font(name="Calibri", size=10, bold=True, color="1A202C")
+    for c_idx in range(1, 10):
+        cell = ws.cell(6, c_idx)
+        cell.fill = sum_fill
+        cell.font = sum_font
+        cell.border = summary_border
+        cell.alignment = Alignment(vertical="center")
+    ws.cell(6, 1, "Total Cases")
+    ws.cell(6, 2, "=COUNTA(A4:A5)")
+    ws.row_dimensions[6].height = 22
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _build_starter_ba_rtm_xlsx() -> bytes:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Traceability_Matrix"
+
+    thin_side = Side(style="thin", color="CBD5E0")
+    grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    summary_border = Border(
+        left=thin_side,
+        right=thin_side,
+        top=Side(style="medium", color="1F4E78"),
+        bottom=Side(style="double", color="1F4E78"),
+    )
+
+    # Row 1: Merged Banner A1:G1
+    ws.merge_cells("A1:G1")
+    ws["A1"] = "{{title}} — Traceability Matrix"
+    ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws["A1"].fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    # Row 2: Metadata row
+    meta_fill = PatternFill(start_color="EDF2F7", end_color="EDF2F7", fill_type="solid")
+    meta_label_font = Font(name="Calibri", size=10, bold=True, color="2D3748")
+    meta_val_font = Font(name="Calibri", size=10, italic=True, color="1A202C")
+    for c_idx in range(1, 8):
+        cell = ws.cell(2, c_idx)
+        cell.fill = meta_fill
+        cell.alignment = Alignment(vertical="center")
+    ws.cell(2, 1, "Project:").font = meta_label_font
+    ws.cell(2, 2, "{{project_name}}").font = meta_val_font
+    ws.cell(2, 4, "Version:").font = meta_label_font
+    ws.cell(2, 5, "{{version}}").font = meta_val_font
+    ws.cell(2, 6, "Maintainer:").font = meta_label_font
+    ws.cell(2, 7, "{{owner}}").font = meta_val_font
+    ws.row_dimensions[2].height = 20
+
+    # Row 3: Styled Headers
+    headers = [
+        "Req ID",
+        "Requirement",
+        "Priority",
+        "Module",
+        "Test Case Ref",
+        "Status",
+        "Owner",
+    ]
+    hdr_fill = PatternFill(start_color="2B6CB0", end_color="2B6CB0", fill_type="solid")
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    for c_idx, htext in enumerate(headers, start=1):
+        cell = ws.cell(3, c_idx, htext)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = grid_border
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[3].height = 24
+
+    widths = [14.0, 42.0, 12.0, 20.0, 18.0, 15.0, 20.0]
+    for c_idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+    ws.freeze_panes = "A4"
+
+    # Rows 4-5: 2 sample rows
+    sample_rows = [
+        [
+            "REQ-001",
+            "Support enterprise SSO login with MFA enforcement",
+            "P1",
+            "Authentication",
+            "TC-001, TC-002",
+            "Approved",
+            "BA Lead",
+        ],
+        [
+            "REQ-002",
+            "Enforce project-scoped RBAC on document template downloads",
+            "P1",
+            "Governance",
+            "TC-014",
+            "In Review",
+            "Security Architect",
+        ],
+    ]
+    alt_fill = PatternFill(start_color="F7FAFC", end_color="F7FAFC", fill_type="solid")
+    body_font = Font(name="Calibri", size=10, color="1A202C")
+    for offset, row_vals in enumerate(sample_rows):
+        r_idx = 4 + offset
+        ws.row_dimensions[r_idx].height = 30
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(r_idx, c_idx, val)
+            cell.font = body_font
+            cell.border = grid_border
+            if offset % 2 == 1:
+                cell.fill = alt_fill
+            cell.alignment = Alignment(
+                horizontal="center" if c_idx in (1, 3, 5, 6) else "left",
+                vertical="top",
+                wrap_text=True,
+            )
+
+    # Row 6: Summary formula row
+    sum_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    sum_font = Font(name="Calibri", size=10, bold=True, color="1A202C")
+    for c_idx in range(1, 8):
+        cell = ws.cell(6, c_idx)
+        cell.fill = sum_fill
+        cell.font = sum_font
+        cell.border = summary_border
+        cell.alignment = Alignment(vertical="center")
+    ws.cell(6, 1, "Total Requirements")
+    ws.cell(6, 2, "=COUNTA(A4:A5)")
+    ws.row_dimensions[6].height = 22
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _build_starter_pm_md() -> bytes:
+    content = (
+        "# {{project_name}} — Product & Project Specification\n\n"
+        "- **Project**: {{project_name}}\n"
+        "- **Date**: {{date}}\n"
+        "- **Author**: {{author}}\n\n"
+        "## 1. Executive Summary\n\n"
+        "Provide a concise overview of business objectives, target outcomes, and release timeline "
+        "for {{project_name}}.\n\n"
+        "## 2. Scope & Deliverables\n\n"
+        "| Req ID | Deliverable | Owner | Target Date | Status |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| REQ-001 | Core API & Schema Baseline | {{author}} | {{date}} | Planned |\n"
+        "| REQ-002 | UAT Sign-Off & Runbook | {{author}} | {{date}} | Draft |\n\n"
+        "## 3. Risks & Open Questions\n\n"
+        "- Document key technical dependencies, operational risks, and mitigation owners.\n\n"
+        "## 4. Acceptance Criteria\n\n"
+        "- All critical requirements are verified with automated tests and stakeholder sign-off.\n"
+    )
+    return content.encode("utf-8")
+
+
+_STARTER_BUILDERS: Dict[str, Any] = {
+    "pm_docx": _build_starter_pm_docx,
+    "ba_docx": _build_starter_ba_docx,
+    "qc_xlsx": _build_starter_qc_xlsx,
+    "ba_rtm_xlsx": _build_starter_ba_rtm_xlsx,
+    "pm_md": _build_starter_pm_md,
+}
+
+
+def generate_starter_template_bytes(kind: str) -> Tuple[bytes, str, str]:
+    """Generate `(content_bytes, media_type, sanitized_filename)` for a corporate starter template."""
+    norm_kind = str(kind or "").strip().lower()
+    entry = _STARTER_CATALOG_BY_KIND.get(norm_kind)
+    builder = _STARTER_BUILDERS.get(norm_kind)
+    if entry is None or builder is None:
+        allowed = ", ".join(e["kind"] for e in STARTER_TEMPLATE_CATALOG)
+        raise TemplateValidationError(
+            f"Unknown starter template kind '{kind}'. Allowed: {allowed}.",
+            code="invalid_sample_kind",
+        )
+    content_bytes = builder()
+    filename = security_guards.sanitize_download_filename(str(entry["filename"]))
+    media_type = str(entry["media_type"])
+    return content_bytes, media_type, filename
+
+
 __all__ = [
     "ALLOWED_TEMPLATE_EXTENSIONS",
     "EXT_BY_FORMAT",
@@ -3292,6 +3924,7 @@ __all__ = [
     "MACRO_OFFICE_EXTENSIONS",
     "MEDIA_TYPE_BY_FORMAT",
     "MULTILINGUAL_HEADER_ALIASES",
+    "STARTER_TEMPLATE_CATALOG",
     "VALID_CATEGORIES",
     "TemplateHubError",
     "TemplateNotFoundError",
@@ -3304,9 +3937,11 @@ __all__ = [
     "extract_template_schema",
     "format_template_prompt_block",
     "format_template_record",
+    "generate_starter_template_bytes",
     "get_hub_template",
     "get_templates_blob_root",
     "list_hub_templates",
+    "list_starter_templates",
     "read_template_bytes",
     "render_csv_template",
     "render_docx_template",

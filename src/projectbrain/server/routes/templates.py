@@ -4,6 +4,8 @@ Provides project-scoped and global (`__global__`) template management:
   GET    /templates
   POST   /templates/upload
   POST   /templates
+  GET    /templates/samples
+  GET    /templates/samples/{kind}
   GET    /templates/{template_id}
   PUT    /templates/{template_id}
   POST   /templates/{template_id}/set-default
@@ -579,6 +581,48 @@ def _reauthorize_for_resolved_template(
             require_admin_if_global=False,
         )
     return None
+
+
+@router.get("/samples")
+async def list_starter_templates_route(
+    project_id: Optional[str] = None,
+    request: Request = None,
+):
+    _authorize_templates(
+        request,
+        min_role="reader",
+        project_id=project_id,
+        is_write=False,
+    )
+    try:
+        return {"samples": template_hub.list_starter_templates()}
+    except Exception as exc:
+        return _handle_template_error(exc, "list_starter_templates")
+
+
+@router.get("/samples/{kind}")
+async def download_starter_template_route(
+    kind: str,
+    project_id: Optional[str] = None,
+    request: Request = None,
+):
+    _authorize_templates(
+        request,
+        min_role="reader",
+        project_id=project_id,
+        is_write=False,
+    )
+    try:
+        content_bytes, media_type, filename = await asyncio.to_thread(
+            template_hub.generate_starter_template_bytes, kind
+        )
+        return StreamingResponse(
+            io.BytesIO(content_bytes),
+            media_type=media_type,
+            headers=_safe_download_headers(filename),
+        )
+    except Exception as exc:
+        return _handle_template_error(exc, "download_starter_template")
 
 
 @router.get("/{template_id}")

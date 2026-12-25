@@ -57,6 +57,59 @@ const DOC_ROLE_SUGGESTIONS = [
     'api_contract', 'adr', 'release_notes', 'status_report', 'roadmap', 'general'
 ];
 
+const DEFAULT_STARTER_SAMPLES = [
+    {
+        kind: 'pm_docx',
+        filename: 'PM_Status_Report_Template.docx',
+        format_type: 'docx',
+        shortVi: 'PM Status (.docx)',
+        shortEn: 'PM Status (.docx)',
+        title: 'PM Status Report Template',
+        description: 'Corporate Project Status Report (.docx) with styled header, milestones & risks table.',
+        icon: 'fa-file-word'
+    },
+    {
+        kind: 'ba_docx',
+        filename: 'BA_Functional_Spec_Template.docx',
+        format_type: 'docx',
+        shortVi: 'BA SRS (.docx)',
+        shortEn: 'BA SRS (.docx)',
+        title: 'BA Functional Specification (SRS) Template',
+        description: 'Software Requirements Specification (.docx) with business rules & Gherkin acceptance criteria.',
+        icon: 'fa-file-word'
+    },
+    {
+        kind: 'qc_xlsx',
+        filename: 'QC_TestCase_Corporate_Template.xlsx',
+        format_type: 'xlsx',
+        shortVi: 'QC Test Case (.xlsx)',
+        shortEn: 'QC Test Case (.xlsx)',
+        title: 'QC Test Case Suite Template',
+        description: 'Corporate QC Test Case workbook (.xlsx) with 9 canonical columns & summary formula.',
+        icon: 'fa-file-excel'
+    },
+    {
+        kind: 'ba_rtm_xlsx',
+        filename: 'BA_RTM_Template.xlsx',
+        format_type: 'xlsx',
+        shortVi: 'BA RTM (.xlsx)',
+        shortEn: 'BA RTM (.xlsx)',
+        title: 'BA Requirements Traceability Matrix (RTM) Template',
+        description: 'Requirements Traceability Matrix (.xlsx) with 7 canonical columns & summary formula.',
+        icon: 'fa-file-excel'
+    },
+    {
+        kind: 'pm_md',
+        filename: 'PM_BA_Markdown_Template.md',
+        format_type: 'markdown',
+        shortVi: 'Markdown (.md)',
+        shortEn: 'Markdown (.md)',
+        title: 'PM / BA Markdown Specification Template',
+        description: 'Clean Markdown PRD / Project Brief template with {{variables}} and deliverables table.',
+        icon: 'fa-file-code'
+    }
+];
+
 const RESTRICTED_WRITE_PERSONAS = new Set(['client', 'auditor', 'trainee']);
 const RESTRICTED_WRITE_MEMBERSHIPS = new Set(['kb_reader', 'doc_reader']);
 const ADMIN_ROLES = new Set(['admin', 'superadmin', 'owner', 'system_admin']);
@@ -83,6 +136,11 @@ const state = {
         viewMode: 'cards' // cards | table
     },
     busyActionId: '',
+    starterSamples: DEFAULT_STARTER_SAMPLES.slice(),
+    starterSamplesLoaded: false,
+    starterSamplesLoading: false,
+    starterBarOpen: true,
+    downloadingSampleKind: '',
     inspector: {
         open: false,
         loading: false,
@@ -145,6 +203,19 @@ function formatBadgeClass(fmt) {
     if (norm === 'csv') return 'tph-fmt-csv';
     if (norm === 'txt') return 'tph-fmt-txt';
     return 'tph-fmt-md';
+}
+
+function iconForSampleFormat(fmt) {
+    const norm = String(fmt || 'markdown').trim().toLowerCase();
+    if (norm === 'docx') return 'fa-file-word';
+    if (norm === 'xlsx') return 'fa-file-excel';
+    return 'fa-file-code';
+}
+
+function getStarterSamples() {
+    return Array.isArray(state.starterSamples) && state.starterSamples.length > 0
+        ? state.starterSamples
+        : DEFAULT_STARTER_SAMPLES;
 }
 
 function categoryLabel(cat) {
@@ -440,6 +511,85 @@ export async function previewTemplate(templateId, opts = {}) {
     }
 }
 
+export async function loadStarterSamples() {
+    if (PBWorkbench.isPortalOnly() || state.starterSamplesLoaded || state.starterSamplesLoading) {
+        return getStarterSamples();
+    }
+    state.starterSamplesLoading = true;
+    try {
+        const params = new URLSearchParams();
+        const proj = effectiveProjectId();
+        if (proj) params.set('project_id', proj);
+        const query = params.toString() ? `?${params.toString()}` : '';
+        const data = await apiJsonSafe(`/templates/samples${query}`);
+        const remote = Array.isArray(data?.samples) ? data.samples : [];
+        if (remote.length > 0) {
+            const defaultsByKind = new Map(DEFAULT_STARTER_SAMPLES.map((item) => [item.kind, item]));
+            const merged = remote
+                .map((entry) => {
+                    const kind = String(entry?.kind || '').trim().toLowerCase();
+                    const base = defaultsByKind.get(kind) || {};
+                    return {
+                        ...base,
+                        ...entry,
+                        kind: kind || base.kind || '',
+                        filename: entry?.filename || base.filename || `${kind || 'sample'}_template`,
+                        format_type: entry?.format_type || base.format_type || 'markdown',
+                        shortVi: base.shortVi || entry?.title || kind,
+                        shortEn: base.shortEn || entry?.title || kind,
+                        icon: base.icon || iconForSampleFormat(entry?.format_type)
+                    };
+                })
+                .filter((item) => Boolean(item.kind));
+            if (merged.length > 0) {
+                state.starterSamples = merged;
+                state.starterSamplesLoaded = true;
+                renderMainView();
+            }
+        }
+    } catch (_) {
+        // Silent fallback to DEFAULT_STARTER_SAMPLES
+    } finally {
+        state.starterSamplesLoading = false;
+    }
+    return getStarterSamples();
+}
+
+export async function downloadStarterSample(kind) {
+    const normKind = String(kind || '').trim().toLowerCase();
+    if (!normKind) return;
+    const sample = getStarterSamples().find((item) => item.kind === normKind);
+    const fallbackName = sample?.filename || `${normKind}_template`;
+
+    if (state.modal.type === 'upload') {
+        syncUploadFormFromDom();
+    }
+    state.downloadingSampleKind = normKind;
+    renderMainView();
+
+    try {
+        const params = new URLSearchParams();
+        const proj = effectiveProjectId();
+        if (proj) params.set('project_id', proj);
+        const query = params.toString() ? `?${params.toString()}` : '';
+        const res = await PBWorkbench.apiFetch(`/templates/samples/${encodeURIComponent(normKind)}${query}`);
+        const fname = await downloadResponseBlob(res, fallbackName);
+        PBWorkbench.showToast(
+            t(`Đã tải file mẫu ${fname}.`, `Downloaded starter sample ${fname}.`),
+            'success',
+            2800
+        );
+    } catch (err) {
+        PBWorkbench.showToast(
+            err?.message || t('Không thể tải file mẫu khởi tạo.', 'Failed to download starter template.'),
+            'error'
+        );
+    } finally {
+        state.downloadingSampleKind = '';
+        renderMainView();
+    }
+}
+
 export function openUploadModal(defaults = {}) {
     if (!canWriteTemplates()) {
         PBWorkbench.showToast(
@@ -448,6 +598,7 @@ export function openUploadModal(defaults = {}) {
         );
         return;
     }
+    void loadStarterSamples();
     pendingUploadFile = null;
     state.modal = {
         type: 'upload',
@@ -1412,6 +1563,77 @@ function renderInspectorDrawerHtml() {
     `;
 }
 
+function renderStarterSampleButtonsHtml() {
+    const samples = getStarterSamples();
+    const busyAny = Boolean(state.downloadingSampleKind);
+    return `
+        <div class="tph-starter-btn-row" style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center;">
+            ${samples.map((sample) => {
+                const isDownloading = state.downloadingSampleKind === sample.kind;
+                const label = t(sample.shortVi || sample.title || sample.kind, sample.shortEn || sample.title || sample.kind);
+                const tooltip = `${sample.title || label}${sample.filename ? ` (${sample.filename})` : ''}${sample.description ? ` — ${sample.description}` : ''}`;
+                const iconCls = isDownloading ? 'fa-spinner fa-spin' : (sample.icon || iconForSampleFormat(sample.format_type));
+                return `
+                    <button type="button"
+                        class="btn btn-secondary btn-sm tph-starter-btn"
+                        data-tph-action="download-sample"
+                        data-sample-kind="${esc(sample.kind)}"
+                        title="${esc(tooltip)}"
+                        ${busyAny ? 'disabled' : ''}
+                        style="display:inline-flex;align-items:center;gap:0.35rem;">
+                        <i class="fa-solid ${esc(iconCls)}" aria-hidden="true"></i>
+                        <span>${esc(label)}</span>
+                        <i class="fa-solid fa-download" aria-hidden="true" style="opacity:0.65;font-size:0.75em;"></i>
+                    </button>
+                `;
+            }).join('')}
+        </div>
+    `;
+}
+
+function renderUploadModalStarterSamplesHtml() {
+    return `
+        <div class="tph-upload-starter-box" style="display:flex;flex-direction:column;gap:0.45rem;padding:0.7rem 0.85rem;border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:var(--bg-canvas);">
+            <div style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;color:var(--text-primary);font-weight:600;">
+                <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true" style="color:var(--brand);"></i>
+                <span>${esc(t(
+                    'Chưa có mẫu chuẩn? Tải file mẫu khởi tạo để sửa logo/cột rồi upload lại:',
+                    'Need a starter template? Download a corporate starter file to customize logo/columns, then upload it back:'
+                ))}</span>
+            </div>
+            ${renderStarterSampleButtonsHtml()}
+        </div>
+    `;
+}
+
+function renderMainStarterSamplesBarHtml() {
+    const samples = getStarterSamples();
+    const isOpen = Boolean(state.starterBarOpen);
+    return `
+        <section class="card tph-starter-bar" aria-label="${esc(t('Tải mẫu khởi tạo (Starter Samples)', 'Starter Samples'))}" style="padding:0.65rem 0.9rem;margin-bottom:0.85rem;display:flex;flex-direction:column;gap:0.5rem;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                    <i class="fa-solid fa-box-archive" aria-hidden="true" style="color:var(--brand);"></i>
+                    <strong style="font-size:0.86rem;">${esc(t('Tải mẫu khởi tạo (Starter Samples)', 'Starter Samples (1-Click Download)'))}</strong>
+                    <span class="status-tag muted">${esc(samples.length)} ${esc(t('mẫu chuẩn', 'files'))}</span>
+                    <span class="field-hint" style="font-size:0.78rem;">${esc(t('Tải nhanh mẫu doanh nghiệp .docx / .xlsx / .md để tùy biến logo, cột rồi tải lên lại.', 'Grab ready-to-edit corporate .docx / .xlsx / .md templates in 1 click.'))}</span>
+                </div>
+                <button type="button"
+                    class="btn btn-secondary btn-sm"
+                    data-tph-action="toggle-starter-bar"
+                    aria-expanded="${isOpen ? 'true' : 'false'}"
+                    aria-controls="tphStarterSamplesBody">
+                    <i class="fa-solid ${isOpen ? 'fa-chevron-up' : 'fa-chevron-down'}" aria-hidden="true"></i>
+                    ${esc(isOpen ? t('Thu gọn', 'Hide') : t('Hiện mẫu', 'Show'))}
+                </button>
+            </div>
+            <div id="tphStarterSamplesBody"${isOpen ? '' : ' hidden'}>
+                ${renderStarterSampleButtonsHtml()}
+            </div>
+        </section>
+    `;
+}
+
 function renderModalHtml() {
     const m = state.modal;
     if (!m.type) return '';
@@ -1471,6 +1693,8 @@ function renderModalHtml() {
                                     </div>
                                 </div>
                             ` : ''}
+
+                            ${renderUploadModalStarterSamplesHtml()}
 
                             <div class="tph-dropzone" id="tphDropzone">
                                 <input type="file" id="tphUploadFileInput" accept=".docx,.xlsx,.md,.txt,.csv" class="tph-file-input">
@@ -1790,6 +2014,8 @@ function renderMainView() {
             <div class="tph-kpi-pill"><span>${esc(t('Mặc định', 'Defaults'))}</span><strong>${esc(defaultCount)}</strong></div>
         </div>
 
+        ${renderMainStarterSamplesBarHtml()}
+
         <div class="card tph-filter-bar">
             <div class="tph-filter-group">
                 <label class="tph-filter-label" for="tphFilterCategory">${esc(t('Vai trò', 'Category'))}</label>
@@ -1957,6 +2183,12 @@ function bindContainerEvents(container) {
         } else if (action === 'download') {
             const tpl = findTemplateById(templateId);
             await handleDownloadTemplate(tpl);
+        } else if (action === 'download-sample') {
+            const kind = actionEl.getAttribute('data-sample-kind') || '';
+            await downloadStarterSample(kind);
+        } else if (action === 'toggle-starter-bar') {
+            state.starterBarOpen = !state.starterBarOpen;
+            renderMainView();
         } else if (action === 'set-default') {
             const tpl = findTemplateById(templateId);
             await handleSetDefault(tpl);
@@ -2080,8 +2312,10 @@ export async function onActivate(payload = {}) {
 
     if (ctxChanged || contextDirty || state.templates.length === 0) {
         contextDirty = false;
+        void loadStarterSamples();
         await loadTemplates();
     } else {
+        void loadStarterSamples();
         renderMainView();
     }
 }
@@ -2132,6 +2366,8 @@ const PBTemplateHubApi = {
     init,
     onActivate,
     loadTemplates,
+    loadStarterSamples,
+    downloadStarterSample,
     openUploadModal,
     previewTemplate
 };
