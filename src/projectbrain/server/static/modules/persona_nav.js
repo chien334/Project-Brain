@@ -32,7 +32,7 @@ const SHORT_ROLE_LABELS = {
     developer: { vi: 'Lập trình viên', en: 'Developer' },
     dev_fe: { vi: 'Frontend Dev', en: 'Frontend Dev' },
     dev_be: { vi: 'Backend Dev', en: 'Backend Dev' },
-    qc: { vi: 'QC / QA', en: 'QC / QA' },
+    qc: { vi: 'QC / Tester', en: 'QC / Tester' },
     trainee: { vi: 'Thực tập sinh', en: 'Trainee' },
     auditor: { vi: 'Kiểm toán', en: 'Auditor' },
     client: { vi: 'Khách hàng', en: 'Client' }
@@ -76,8 +76,8 @@ const PERSONA_META = {
     },
     qc: {
         icon: 'fa-flask-vial',
-        defaultRoute: '/app/copilot',
-        labels: { vi: 'Kiểm thử (QC / QA)', en: 'QC / QA' }
+        defaultRoute: '/app/qa/workbench',
+        labels: { vi: 'Kiểm thử (QC / Tester)', en: 'QC / Tester' }
     },
     trainee: {
         icon: 'fa-graduation-cap',
@@ -97,7 +97,7 @@ const PERSONA_META = {
 };
 
 /**
- * Core ODC sidebar organized into 3 labeled primary sections inside `#gesCoreNavList`.
+ * Core ODC sidebar organized into 4 labeled primary sections inside `#gesCoreNavList`.
  * Empty sections are hidden automatically per role/RBAC.
  */
 const CORE_NAV_SECTIONS = [
@@ -113,6 +113,19 @@ const CORE_NAV_SECTIONS = [
             { id: 'btnTabKb', vi: 'Unified KB & Trace', en: 'Unified KB & Trace' },
             { id: 'btnTabLearningHub', vi: 'AI Learning Hub', en: 'AI Learning Hub' },
             { id: 'btnTabDashboard', vi: 'Trung tâm Điều hành', en: 'Command Center' }
+        ]
+    },
+    {
+        key: 'quality_assurance',
+        vi: 'Kiểm thử & Công cụ',
+        en: 'Quality & Tools',
+        items: [
+            { id: 'btnTabQcWorkbench', vi: 'Kiểm thử & UAT', en: 'QC Workbench' },
+            { id: 'btnTabQcCompare', vi: 'So sánh Test Case', en: 'Test Case Compare' },
+            { id: 'btnTabQcUat', vi: 'Chu kỳ UAT', en: 'UAT Cycles' },
+            { id: 'btnTabQcRca', vi: 'Phân loại RCA', en: 'RCA Triage' },
+            { id: 'btnTabTranslate', vi: 'Dịch thuật', en: 'Translation Studio' },
+            { id: 'btnTabTemplates', vi: 'Quản lý Template', en: 'Template Hub' }
         ]
     },
     {
@@ -225,10 +238,7 @@ const SECONDARY_NAV_ORDER = [
     { id: 'btnTabPmReleaseHub', vi: 'PM Release Hub', en: 'PM Release Hub' },
     { id: 'btnTabBaWorkspace', vi: 'Không gian BA & Spec', en: 'BA Workspace & Spec' },
     { id: 'btnTabBaRtm', vi: 'Ma trận RTM', en: 'RTM Matrix' },
-    { id: 'btnTabBaSpecStudio', vi: 'Spec Studio', en: 'Spec Studio' },
-    { id: 'btnTabQcUat', vi: 'Chu kỳ UAT', en: 'UAT Cycles' },
-    { id: 'btnTabQcWorkbench', vi: 'Kiểm thử & UAT', en: 'Testing & UAT' },
-    { id: 'btnTabQcRca', vi: 'Phân loại RCA', en: 'RCA Triage' }
+    { id: 'btnTabBaSpecStudio', vi: 'Spec Studio', en: 'Spec Studio' }
 ];
 
 const ALL_NAV_LINK_IDS = Array.from(new Set([
@@ -268,10 +278,15 @@ function writeMoreNavExpanded(expanded) {
     }
 }
 
+function normalizePersonaAlias(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    return clean === 'tester' ? 'qc' : clean;
+}
+
 function readAdminPreviewPersona() {
     try {
         if (typeof localStorage !== 'undefined') {
-            const val = String(localStorage.getItem(ADMIN_PREVIEW_STORAGE_KEY) || '').trim().toLowerCase();
+            const val = normalizePersonaAlias(localStorage.getItem(ADMIN_PREVIEW_STORAGE_KEY));
             if (val) return val;
         }
         return '';
@@ -313,7 +328,7 @@ function isLinkMatchingCurrentPath(el) {
 }
 
 function getShortRoleLabel(personaKey) {
-    const key = String(personaKey || 'developer').trim().toLowerCase();
+    const key = normalizePersonaAlias(personaKey || 'developer');
     const lang = getUiLang();
     const entry = SHORT_ROLE_LABELS[key];
     if (entry) return entry[lang] || entry.vi;
@@ -351,7 +366,7 @@ export function resolveEffectiveRole(accountInput = null) {
     if (!account) return 'developer';
 
     const baseRole = String(account.role || '').trim().toLowerCase();
-    const activePersona = String(account.active_persona || account.primary_persona || '').trim().toLowerCase();
+    const activePersona = normalizePersonaAlias(account.active_persona || account.primary_persona);
 
     if (baseRole === 'admin') {
         const preview = readAdminPreviewPersona();
@@ -371,7 +386,7 @@ export function resolveEffectiveRole(accountInput = null) {
 }
 
 export function getPersonaLabel(personaKey) {
-    const key = String(personaKey || 'developer').trim().toLowerCase();
+    const key = normalizePersonaAlias(personaKey || 'developer');
     const lang = getUiLang();
     const meta = PERSONA_META[key];
     if (meta && meta.labels) {
@@ -383,7 +398,7 @@ export function getPersonaLabel(personaKey) {
 export function getPersonaDefaultRoute(personaOrAccount) {
     const key = (personaOrAccount && typeof personaOrAccount === 'object')
         ? resolveEffectiveRole(personaOrAccount)
-        : String(personaOrAccount || 'developer').trim().toLowerCase();
+        : normalizePersonaAlias(personaOrAccount || 'developer');
     return PERSONA_META[key]?.defaultRoute || '/app/copilot';
 }
 

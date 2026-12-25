@@ -95,11 +95,44 @@ const state = {
     },
     previewMode: 'rendered', // rendered | raw
     generating: false,
+    exportingNative: false,
     templatesLoading: false,
     lastPrompt: '',
     lastResult: null,
     error: ''
 };
+
+function formatBadgeText(fmt) {
+    const norm = String(fmt || 'markdown').trim().toLowerCase();
+    if (norm === 'markdown' || norm === 'md') return 'MD';
+    return norm.toUpperCase();
+}
+
+function extensionForTemplateFormat(fmt) {
+    const norm = String(fmt || 'markdown').trim().toLowerCase();
+    if (norm === 'docx') return '.docx';
+    if (norm === 'xlsx') return '.xlsx';
+    if (norm === 'csv') return '.csv';
+    if (norm === 'txt') return '.txt';
+    return '.md';
+}
+
+function parseDispositionFilename(headerVal, fallbackName) {
+    const raw = String(headerVal || '');
+    const utf8Match = raw.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+    if (utf8Match && utf8Match[1]) {
+        try {
+            return decodeURIComponent(utf8Match[1]).replace(/[/\\]/g, '_');
+        } catch (_) {
+            // Fall through
+        }
+    }
+    const stdMatch = raw.match(/filename\s*=\s*"([^"]+)"/i) || raw.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (stdMatch && stdMatch[1]) {
+        return stdMatch[1].trim().replace(/^["']|["']$/g, '').replace(/[/\\]/g, '_');
+    }
+    return fallbackName;
+}
 
 function effectiveBranch() {
     return state.branch === '%' ? 'main' : (state.branch || 'main');
@@ -114,11 +147,20 @@ function canPublishDoc() {
 
 function mergeTemplates(apiTemplates) {
     const byKey = new Map();
-    FALLBACK_TEMPLATES.forEach(t => byKey.set(t.template_key, { ...t, is_fallback_seed: true }));
+    FALLBACK_TEMPLATES.forEach(t => byKey.set(t.template_key, {
+        ...t,
+        format_type: 'markdown',
+        is_default: false,
+        version: 1,
+        is_fallback_seed: true
+    }));
     (Array.isArray(apiTemplates) ? apiTemplates : []).forEach((t) => {
         const key = String(t?.template_key || '').trim().toLowerCase();
         if (!key) return;
         const prev = byKey.get(key) || {};
+        const rawFmt = String(t.format_type || prev.format_type || 'markdown').trim().toLowerCase();
+        const normFmt = (rawFmt === '' || rawFmt === 'md') ? 'markdown' : rawFmt;
+        const parsedVer = Number(t.version ?? prev.version ?? 1);
         byKey.set(key, {
             ...prev,
             ...t,
@@ -127,6 +169,9 @@ function mergeTemplates(apiTemplates) {
             doc_role: t.doc_role || prev.doc_role || 'spec',
             target_persona: t.target_persona || prev.target_persona || 'ba',
             description: t.description || prev.description || '',
+            format_type: normFmt,
+            is_default: Boolean(t.is_default),
+            version: Number.isFinite(parsedVer) && parsedVer >= 1 ? parsedVer : 1,
             variables: Array.isArray(t.variables) ? t.variables : [],
             is_fallback_seed: false
         });
@@ -164,6 +209,8 @@ function renderTemplateCardsHtml() {
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:0.45rem;max-height:215px;overflow-y:auto;padding-right:0.25rem;">
             ${state.templates.map((tpl) => {
                 const active = tpl.template_key === state.selectedTemplateKey;
+                const fmtLabel = formatBadgeText(tpl.format_type);
+                const verNum = Number(tpl.version || 1);
                 return `
                     <button type="button"
                         class="dh-doc-item${active ? ' is-selected' : ''}"
@@ -175,6 +222,11 @@ function renderTemplateCardsHtml() {
                             <span class="dh-role-pill">${esc(tpl.doc_role || 'spec')}</span>
                         </div>
                         <div style="font-size:0.8rem;font-weight:600;margin-top:0.15rem;">${esc(tpl.title || tpl.template_key)}</div>
+                        <div style="display:flex;align-items:center;gap:0.25rem;flex-wrap:wrap;margin-top:0.2rem;">
+                            <span class="status-tag info dh-tag-xs">${esc(fmtLabel)}</span>
+                            <span class="dh-ver-chip code-font" style="font-size:0.68rem;">v${esc(verNum)}</span>
+                            ${tpl.is_default ? '<span class="status-tag success dh-tag-xs">Default</span>' : ''}
+                        </div>
                         ${tpl.description ? `<div class="field-hint" style="font-size:0.71rem;line-height:1.3;">${esc(String(tpl.description).slice(0, 62))}${String(tpl.description).length > 62 ? '…' : ''}</div>` : ''}
                     </button>
                 `;
@@ -226,6 +278,9 @@ function renderResultPanelHtml() {
     const sourceMemories = Array.isArray(res.source_memories) ? res.source_memories : [];
     const graphMatches = Array.isArray(res.graph_matches) ? res.graph_matches : [];
     const appliedRules = Array.isArray(res.applied_learned_rules) ? res.applied_learned_rules : [];
+    const activeTpl = getSelectedTemplate();
+    const exportTemplateId = res.template_applied?.id || activeTpl?.id || '';
+    const exportFormatType = res.template_applied?.format_type || activeTpl?.format_type || 'markdown';
 
     return `
         <div class="card" style="display:flex;flex-direction:column;gap:0.85rem;">
@@ -243,6 +298,12 @@ function renderResultPanelHtml() {
                     <button type="button" class="btn btn-secondary btn-sm" data-ss-action="copy-md">
                         <i class="fa-regular fa-copy" aria-hidden="true"></i> Copy Markdown
                     </button>
+                    ${exportTemplateId ? `
+                        <button type="button" class="btn btn-secondary btn-sm" data-ss-action="export-native-template" data-template-id="${esc(exportTemplateId)}" data-format-type="${esc(exportFormatType)}" ${state.exportingNative ? 'disabled' : ''}>
+                            <i class="fa-solid ${state.exportingNative ? 'fa-spinner fa-spin' : 'fa-file-export'}" aria-hidden="true"></i>
+                            ${esc(state.exportingNative ? 'Exporting...' : `Export Native Format (${formatBadgeText(exportFormatType)})`)}
+                        </button>
+                    ` : ''}
                 </div>
             </div>
 
@@ -573,6 +634,7 @@ async function generateSpecification() {
         relation_depth: Number(state.form.relationDepth || 1),
         save_as_doc: saveAsDoc
     };
+    if (activeTpl?.id) payload.template_id = activeTpl.id;
     if (state.form.sourceId) payload.source_id = state.form.sourceId;
     if (saveAsDoc) {
         if (state.form.docKey) payload.doc_key = state.form.docKey;
@@ -596,6 +658,92 @@ async function generateSpecification() {
         PBWorkbench.showToast(state.error, 'error');
     } finally {
         state.generating = false;
+        renderMainView();
+    }
+}
+
+async function exportNativeTemplateFormat(explicitTemplateId = '', explicitFormatType = '') {
+    const activeTpl = getSelectedTemplate();
+    const tplId = explicitTemplateId || state.lastResult?.template_applied?.id || activeTpl?.id || '';
+    if (!tplId) {
+        PBWorkbench.showToast('Select a saved template with an ID to export in native format.', 'warning');
+        return;
+    }
+
+    const docMarkdown = String(state.lastResult?.document || '');
+    if (!docMarkdown.trim()) {
+        PBWorkbench.showToast('Generate a specification first before exporting.', 'warning');
+        return;
+    }
+
+    const savedDoc = state.lastResult?.saved_document || state.lastResult?.saved_doc || null;
+    const exportTitle = (
+        state.form.title ||
+        savedDoc?.title ||
+        state.lastResult?.title ||
+        activeTpl?.title ||
+        activeTpl?.template_key ||
+        'specification'
+    );
+    const fmt = explicitFormatType || state.lastResult?.template_applied?.format_type || activeTpl?.format_type || 'markdown';
+
+    state.exportingNative = true;
+    renderMainView();
+
+    try {
+        const res = await PBWorkbench.apiFetch(`/templates/${encodeURIComponent(tplId)}/render-export`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                title: exportTitle,
+                markdown_content: docMarkdown,
+                output_format: 'native'
+            })
+        });
+        if (!res.ok) {
+            let errMsg = `Export failed (HTTP ${res.status})`;
+            try {
+                const errData = await res.clone().json();
+                if (errData?.detail && typeof errData.detail === 'object') {
+                    errMsg = String(errData.detail.message || errData.detail.error || errMsg);
+                } else if (errData?.detail) {
+                    errMsg = String(errData.detail);
+                } else if (errData?.message) {
+                    errMsg = String(errData.message);
+                }
+            } catch (_) {
+                // Non-JSON error body
+            }
+            throw new Error(errMsg);
+        }
+
+        const slug = String(exportTitle || activeTpl?.template_key || 'specification')
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^[_-]+|[_-]+$/g, '')
+            .slice(0, 64) || 'specification';
+        const fallbackName = `${slug}${extensionForTemplateFormat(fmt)}`;
+        const filename = parseDispositionFilename(res.headers?.get?.('Content-Disposition') || '', fallbackName);
+
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objUrl;
+        link.download = filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => {
+            try { URL.revokeObjectURL(objUrl); } catch (_) {}
+        }, 2000);
+
+        PBWorkbench.showToast(`Exported ${filename}.`, 'success', 2800);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Native template export failed.', 'error');
+    } finally {
+        state.exportingNative = false;
         renderMainView();
     }
 }
@@ -645,6 +793,11 @@ function bindContainerEvents(container) {
             } else {
                 PBWorkbench.showToast('Clipboard copy failed.', 'error');
             }
+        } else if (action === 'export-native-template') {
+            await exportNativeTemplateFormat(
+                btn.getAttribute('data-template-id') || '',
+                btn.getAttribute('data-format-type') || 'markdown'
+            );
         } else if (action === 'open-in-dochub') {
             const dk = btn.getAttribute('data-doc-key');
             const ver = btn.getAttribute('data-doc-version');

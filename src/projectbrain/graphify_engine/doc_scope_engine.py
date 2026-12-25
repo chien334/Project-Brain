@@ -40,6 +40,7 @@ from ..core.tenant_manager import (
     tenant_manager,
 )
 from ..server.security_guards import validate_doc_key
+from . import doc_fts
 from .doc_governance import (
     ConflictError,
     GovernancePermissionError,
@@ -65,6 +66,8 @@ VALID_ACCESS_LEVELS: Tuple[str, ...] = ("read", "comment", "write", "approve")
 DEFAULT_MAX_DOCS_LIMIT: int = 50
 ABSOLUTE_MAX_DOCS_LIMIT: int = 500
 _UNIT_BATCH_SIZE: int = 200
+_FTS_ACCELERATION_MIN_DOCS: int = 50
+_META_PREFILTER_TOP_K: int = 40
 
 _CJK_RUN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]+"
@@ -274,16 +277,25 @@ def _tokenize_multilingual(text: str) -> List[str]:
         return []
     # Split camelCase before lowercasing so e.g. RefundWebhook -> refund webhook
     pre = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", str(text))
-    norm = unicodedata.normalize("NFKC", pre).lower()
+    is_ascii = pre.isascii()
+    norm = pre.lower() if is_ascii else unicodedata.normalize("NFKC", pre).lower()
     tokens: List[str] = []
+
+    if is_ascii:
+        for match in _WORD_RUN_RE.finditer(norm):
+            tok = match.group(0)
+            if len(tok) >= 2 or tok.isdigit():
+                tokens.append(tok)
+        return tokens
 
     for match in _WORD_RUN_RE.finditer(norm):
         tok = match.group(0)
         if len(tok) >= 2:
             tokens.append(tok)
-            folded = _fold_diacritics(tok)
-            if folded != tok and len(folded) >= 2:
-                tokens.append(folded)
+            if not tok.isascii():
+                folded = _fold_diacritics(tok)
+                if folded != tok and len(folded) >= 2:
+                    tokens.append(folded)
         elif tok.isdigit():
             tokens.append(tok)
 
@@ -742,6 +754,7 @@ def resolve_authorized_doc_keys(
     branch: str = "main",
     source_id: Optional[str] = None,
     approved_only: bool = False,
+    preloaded_candidates: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Evaluate Layer 2 document-level ACL for a user over active project documents.
 
@@ -757,12 +770,15 @@ def resolve_authorized_doc_keys(
     norm_persona = str(persona or "developer").strip().lower() or "developer"
     eff_approved_only = bool(approved_only or norm_persona in ("client", "trainee"))
 
-    candidate_docs = _load_candidate_documents(
-        proj,
-        branch=eff_branch,
-        source_id=source_id,
-        approved_only=eff_approved_only,
-    )
+    if preloaded_candidates is not None:
+        candidate_docs = list(preloaded_candidates)
+    else:
+        candidate_docs = _load_candidate_documents(
+            proj,
+            branch=eff_branch,
+            source_id=source_id,
+            approved_only=eff_approved_only,
+        )
     all_candidate_keys: Set[str] = {
         str(d.get("doc_key") or "").strip()
         for d in candidate_docs
@@ -960,6 +976,8 @@ def resolve_effective_doc_scope(
     doc_role: Optional[str] = None,
     doc_roles: Optional[Sequence[str]] = None,
     folder_prefix: Optional[str] = None,
+    preloaded_auth: Optional[Dict[str, Any]] = None,
+    preloaded_candidates: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute strict server-side `effective_doc_keys = requested ∩ authorized`.
 
@@ -972,15 +990,19 @@ def resolve_effective_doc_scope(
     clean_user = str(username or "anonymous").strip() or "anonymous"
     norm_role = str(role or "collaborator").strip().lower() or "collaborator"
 
-    auth = resolve_authorized_doc_keys(
-        proj,
-        username=clean_user,
-        role=norm_role,
-        persona=persona,
-        branch=eff_branch,
-        source_id=source_id,
-        approved_only=approved_only,
-    )
+    if preloaded_auth is not None:
+        auth = preloaded_auth
+    else:
+        auth = resolve_authorized_doc_keys(
+            proj,
+            username=clean_user,
+            role=norm_role,
+            persona=persona,
+            branch=eff_branch,
+            source_id=source_id,
+            approved_only=approved_only,
+            preloaded_candidates=preloaded_candidates,
+        )
     authorized_pool: Set[str] = {
         str(d.get("doc_key") or "").strip()
         for d in auth["authorized_docs"]
@@ -1199,6 +1221,86 @@ def _fetch_units_for_authorized_docs(
     return units_map
 
 
+def _score_metadata_prefilter(
+    docs: Sequence[Dict[str, Any]],
+    query_lower: str,
+    query_folded: str,
+    unique_q_tokens: Sequence[str],
+    top_k: int = _META_PREFILTER_TOP_K,
+) -> Set[str]:
+    """Fast header-only scoring over doc metadata (no `markdown_text`) for FTS5 candidate seeding."""
+    if not docs or not unique_q_tokens:
+        return set()
+    hits: List[Tuple[float, str]] = []
+    q_tok_set = set(unique_q_tokens)
+    q_check_list: List[str] = []
+    for qt in unique_q_tokens:
+        if not qt:
+            continue
+        q_check_list.append(qt)
+        if not qt.isascii():
+            qf = _fold_diacritics(qt)
+            if qf and qf != qt:
+                q_check_list.append(qf)
+    q_check = tuple(dict.fromkeys(q_check_list))
+    for d in docs:
+        dk = str(d.get("doc_key") or "").strip()
+        if not dk:
+            continue
+        title = str(d.get("title") or "")
+        filename = str(d.get("filename") or "")
+        folder = str(d.get("folder_path") or "/").replace("/", " ")
+        parsed_tags = d.get("tags")
+        if isinstance(parsed_tags, list):
+            tags = " ".join(str(t) for t in parsed_tags)
+        else:
+            raw_tj = d.get("tags_json")
+            tags = " ".join(str(t) for t in _safe_json_list(raw_tj)) if raw_tj and raw_tj != "[]" else ""
+        summary = str(d.get("change_summary") or "")
+
+        combined = f"{title} {dk} {filename} {folder} {tags} {summary}"
+        combined_l = combined.lower()
+        combined_check = (
+            combined_l if combined_l.isascii() else _fold_diacritics(unicodedata.normalize("NFKC", combined_l))
+        )
+        # Ultra-fast rejection when none of the query tokens appear in doc metadata
+        if not any(t in combined_check for t in q_check):
+            continue
+
+        score = 0.0
+        dk_l = dk.lower()
+        fn_l = filename.lower()
+        title_l = title.lower() if title.isascii() else unicodedata.normalize("NFKC", title).lower()
+        if query_lower and (query_lower in fn_l or query_lower in dk_l):
+            score += 12.0
+        if query_lower and (
+            query_lower in title_l
+            or (not title_l.isascii() and query_folded and query_folded in _fold_diacritics(title_l))
+        ):
+            score += 10.0
+
+        key_text = dk.replace("_", " ").replace("-", " ")
+        fname_text = filename.replace("_", " ").replace("-", " ").replace(".", " ")
+        meta_toks = set(
+            _tokenize_multilingual(f"{title} {key_text} {fname_text} {folder} {tags} {summary}")
+        )
+        overlap = meta_toks & q_tok_set
+        if overlap:
+            score += len(overlap) * 2.5
+            id_toks = set(_tokenize_multilingual(f"{key_text} {fname_text}"))
+            id_overlap = id_toks & q_tok_set
+            if id_overlap:
+                score += len(id_overlap) * 3.0
+
+        if score > 0.0:
+            hits.append((score, dk))
+
+    if not hits:
+        return set()
+    hits.sort(key=lambda x: (-x[0], x[1]))
+    return {dk for _, dk in hits[:top_k]}
+
+
 def discover_relevant_documents(
     project_id: str,
     query: str,
@@ -1215,20 +1317,26 @@ def discover_relevant_documents(
     folder_prefix: Optional[str] = None,
     approved_only: bool = False,
     top_k: int = 20,
+    preloaded_auth: Optional[Dict[str, Any]] = None,
+    preloaded_candidates: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Fast metadata + unit triage STRICTLY over ACL-authorized documents."""
     proj, eff_branch = _normalize_branch(project_id, branch)
     safe_top_k = max(1, min(int(top_k or 20), 200))
 
-    auth = resolve_authorized_doc_keys(
-        proj,
-        username=username,
-        role=role,
-        persona=persona,
-        branch=eff_branch,
-        source_id=source_id,
-        approved_only=approved_only,
-    )
+    if preloaded_auth is not None:
+        auth = preloaded_auth
+    else:
+        auth = resolve_authorized_doc_keys(
+            proj,
+            username=username,
+            role=role,
+            persona=persona,
+            branch=eff_branch,
+            source_id=source_id,
+            approved_only=approved_only,
+            preloaded_candidates=preloaded_candidates,
+        )
 
     authorized_docs: List[Dict[str, Any]] = list(auth["authorized_docs"])
     total_project_docs = int(auth["total_project_docs"])
@@ -1295,9 +1403,6 @@ def discover_relevant_documents(
             "candidates": candidates_empty_q,
         }
 
-    # Strictly fetch units ONLY for authorized docs
-    units_map = _fetch_units_for_authorized_docs(proj, dedup_docs)
-
     query_lower = unicodedata.normalize("NFKC", clean_query).lower()
     query_folded = _fold_diacritics(query_lower)
     q_tokens_raw = _tokenize_multilingual(clean_query)
@@ -1306,11 +1411,62 @@ def discover_relevant_documents(
     unique_q_tokens = list(dict.fromkeys(q_tokens_raw))
     q_token_set = set(unique_q_tokens)
 
-    # Pre-tokenize metadata & units across authorized docs to compute IDF
+    # Accelerate large corpora on SQLite via metadata prefilter + FTS5 candidate narrowing
+    docs_to_score = dedup_docs
+    fts_cap = doc_fts.get_fts_candidate_docs_limit()
+    if (len(dedup_docs) > _FTS_ACCELERATION_MIN_DOCS or len(dedup_docs) > fts_cap) and doc_fts.is_fts5_available(db):
+        meta_keys = _score_metadata_prefilter(
+            dedup_docs, query_lower, query_folded, unique_q_tokens, top_k=_META_PREFILTER_TOP_K
+        )
+        groups: Dict[Tuple[Optional[str], str], List[str]] = {}
+        for d in dedup_docs:
+            src = str(d.get("source_id") or "__default__")
+            br = str(d.get("branch") or eff_branch)
+            dk = str(d.get("doc_key") or "").strip()
+            if not dk:
+                continue
+            ctx_src = None if src in ("__default__", "__shared__") else src
+            groups.setdefault((ctx_src, br), []).append(dk)
+
+        fts_keys: Set[str] = set()
+        fts_ok = True
+        for (ctx_src, br), allowed_group_keys in groups.items():
+            cand_keys = doc_fts.search_candidate_doc_keys_or_none(
+                db,
+                proj,
+                br,
+                clean_query,
+                limit=fts_cap,
+                allowed_doc_keys=allowed_group_keys,
+                source_id=ctx_src,
+            )
+            if cand_keys is None:
+                fts_ok = False
+                break
+            fts_keys.update(cand_keys)
+
+        if fts_ok:
+            candidate_key_set = meta_keys | fts_keys
+            if not candidate_key_set:
+                return {
+                    "query": clean_query,
+                    "total_project_docs": total_project_docs,
+                    "authorized_docs_count": authorized_docs_count,
+                    "matched_docs_count": 0,
+                    "candidates": [],
+                }
+            docs_to_score = [
+                d for d in dedup_docs if str(d.get("doc_key") or "").strip() in candidate_key_set
+            ]
+
+    # Strictly fetch units ONLY for authorized (and FTS5-narrowed) docs
+    units_map = _fetch_units_for_authorized_docs(proj, docs_to_score)
+
+    # Pre-tokenize metadata & units across candidate docs to compute IDF
     doc_payloads: List[Dict[str, Any]] = []
     doc_freq: Counter[str] = Counter()
 
-    for d in dedup_docs:
+    for d in docs_to_score:
         src = str(d.get("source_id") or "__default__")
         br = str(d.get("branch") or eff_branch)
         dk = str(d.get("doc_key") or "")
@@ -1404,12 +1560,18 @@ def discover_relevant_documents(
                 matched_q_toks.add(tok)
 
         # Exact phrase bonus across metadata fields
-        title_lower = unicodedata.normalize("NFKC", item["title_text"]).lower()
-        key_lower = unicodedata.normalize("NFKC", item["key_text"]).lower()
-        summary_lower = unicodedata.normalize("NFKC", item["summary_text"]).lower()
-        tags_lower = unicodedata.normalize("NFKC", item["tags_text"]).lower()
+        t_raw = item["title_text"]
+        title_lower = t_raw.lower() if t_raw.isascii() else unicodedata.normalize("NFKC", t_raw).lower()
+        k_raw = item["key_text"]
+        key_lower = k_raw.lower() if k_raw.isascii() else unicodedata.normalize("NFKC", k_raw).lower()
+        s_raw = item["summary_text"]
+        summary_lower = s_raw.lower() if s_raw.isascii() else unicodedata.normalize("NFKC", s_raw).lower()
+        tg_raw = item["tags_text"]
+        tags_lower = tg_raw.lower() if tg_raw.isascii() else unicodedata.normalize("NFKC", tg_raw).lower()
 
-        if query_lower in title_lower or (query_folded and query_folded in _fold_diacritics(title_lower)):
+        if query_lower in title_lower or (
+            not title_lower.isascii() and query_folded and query_folded in _fold_diacritics(title_lower)
+        ):
             raw_score += 4.5
         if query_lower in key_lower:
             raw_score += 3.5
@@ -1431,14 +1593,16 @@ def discover_relevant_documents(
                     u_score += 1.0 * w * (1.0 + math.log(b_cnt))
                     matched_q_toks.add(tok)
 
-            u_title_l = unicodedata.normalize("NFKC", u["unit_title"]).lower()
-            u_body_l = unicodedata.normalize("NFKC", u["markdown_text"]).lower()
+            ut_raw = u["unit_title"]
+            ub_raw = u["markdown_text"]
+            u_title_l = ut_raw.lower() if ut_raw.isascii() else unicodedata.normalize("NFKC", ut_raw).lower()
+            u_body_l = ub_raw.lower() if ub_raw.isascii() else unicodedata.normalize("NFKC", ub_raw).lower()
             if query_lower in u_title_l or (
-                query_folded and query_folded in _fold_diacritics(u_title_l)
+                not u_title_l.isascii() and query_folded and query_folded in _fold_diacritics(u_title_l)
             ):
                 u_score += 3.0
             if query_lower in u_body_l or (
-                query_folded and query_folded in _fold_diacritics(u_body_l)
+                not u_body_l.isascii() and query_folded and query_folded in _fold_diacritics(u_body_l)
             ):
                 u_score += 2.0
 

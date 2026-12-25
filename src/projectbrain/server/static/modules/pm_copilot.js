@@ -171,8 +171,114 @@ const PCOP_LABELS = {
     evidenceWorkingSetHint: { vi: 'Phạm vi đang lọc: {n} tài liệu', en: 'Active scope: {n} document(s)' },
     evidenceTurnSelectAria: { vi: 'Chọn lượt trả lời để xem dẫn chứng', en: 'Select answer turn to inspect evidence' },
     evidenceTabsAria: { vi: 'Lọc loại dẫn chứng', en: 'Filter evidence type' },
-    evidenceShowAllBtn: { vi: 'Xem tất cả', en: 'Show all' }
+    evidenceShowAllBtn: { vi: 'Xem tất cả', en: 'Show all' },
+    retrievalToggle: { vi: 'Truy xuất', en: 'Retrieval' },
+    retrievalTitle: { vi: 'Cài đặt truy xuất ngữ cảnh', en: 'Retrieval & Context Settings' },
+    retrievalPresetStd: { vi: 'Chuẩn (20)', en: 'Standard (20)' },
+    retrievalPresetLarge: { vi: 'Dự án lớn (80)', en: 'Large (80)' },
+    retrievalPresetDeep: { vi: 'Chuyên sâu (200)', en: 'Deep (200)' },
+    retrievalLimitLabel: { vi: 'Số nguồn tham chiếu (limit)', en: 'Source limit' },
+    retrievalMinScoreLabel: { vi: 'Ngưỡng điểm tối thiểu', en: 'Min score threshold' },
+    retrievalAuto: { vi: 'Tự động', en: 'Auto' },
+    retrievalBudgetLabel: { vi: 'Ngân sách ngữ cảnh', en: 'Context budget' },
+    retrievalChunksPerDocLabel: { vi: 'Tối đa đoạn / tài liệu', en: 'Max chunks / doc' },
+    retrievalReset: { vi: 'Mặc định', en: 'Reset' },
+    retrievalDone: { vi: 'Xong', en: 'Done' },
+    retrievalCloseAria: { vi: 'Đóng cài đặt truy xuất', en: 'Close retrieval settings' }
 };
+
+const RETRIEVAL_STORAGE_KEY = 'pb_copilot_retrieval_v1';
+const RETRIEVAL_BUDGET_OPTIONS = [12000, 24000, 48000, 64000, 96000];
+const RETRIEVAL_CHUNKS_OPTIONS = [0, 2, 3, 5, 8];
+const RETRIEVAL_DEFAULTS = {
+    limit: 20,
+    minScore: 0.20,
+    maxContextTokens: 24000,
+    maxChunksPerDoc: 0
+};
+
+function clampRetrievalSettings(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const parsedLimit = Math.round(Number(src.limit));
+    const limit = Number.isFinite(parsedLimit)
+        ? Math.max(5, Math.min(300, parsedLimit))
+        : RETRIEVAL_DEFAULTS.limit;
+    const parsedMinScore = Number(src.minScore);
+    const minScore = Number.isFinite(parsedMinScore)
+        ? Math.max(0, Math.min(0.80, Math.round(parsedMinScore * 20) / 20))
+        : RETRIEVAL_DEFAULTS.minScore;
+    const parsedBudget = Number(src.maxContextTokens);
+    const maxContextTokens = RETRIEVAL_BUDGET_OPTIONS.includes(parsedBudget)
+        ? parsedBudget
+        : RETRIEVAL_DEFAULTS.maxContextTokens;
+    const parsedChunks = Number(src.maxChunksPerDoc);
+    const maxChunksPerDoc = RETRIEVAL_CHUNKS_OPTIONS.includes(parsedChunks)
+        ? parsedChunks
+        : RETRIEVAL_DEFAULTS.maxChunksPerDoc;
+    return { limit, minScore, maxContextTokens, maxChunksPerDoc };
+}
+
+function loadRetrievalSettings() {
+    try {
+        if (typeof localStorage === 'undefined') return { ...RETRIEVAL_DEFAULTS };
+        const raw = localStorage.getItem(RETRIEVAL_STORAGE_KEY);
+        if (!raw) return { ...RETRIEVAL_DEFAULTS };
+        return clampRetrievalSettings(JSON.parse(raw));
+    } catch (_) {
+        return { ...RETRIEVAL_DEFAULTS };
+    }
+}
+
+function saveRetrievalSettings(qaState = state.qa) {
+    try {
+        if (typeof localStorage === 'undefined' || !qaState) return;
+        const clean = clampRetrievalSettings({
+            limit: qaState.limit,
+            minScore: qaState.minScore,
+            maxContextTokens: qaState.maxContextTokens,
+            maxChunksPerDoc: qaState.maxChunksPerDoc
+        });
+        localStorage.setItem(RETRIEVAL_STORAGE_KEY, JSON.stringify(clean));
+    } catch (_) {
+        // Ignore storage quota errors
+    }
+}
+
+function formatTokenShort(tokens) {
+    const num = Number(tokens);
+    if (!Number.isFinite(num) || num <= 0) return '0';
+    if (num >= 1000) {
+        const k = num / 1000;
+        return `${Number.isInteger(k) || k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
+    }
+    return String(Math.round(num));
+}
+
+function formatRetrievalSummary(qaState = state.qa) {
+    const cfg = clampRetrievalSettings(qaState);
+    const scoreTxt = cfg.minScore > 0 ? `≥${cfg.minScore.toFixed(2)}` : trCop('retrievalAuto');
+    return `Top ${cfg.limit} · ${scoreTxt} · ${formatTokenShort(cfg.maxContextTokens)} tok`;
+}
+
+function formatRetrievalMetaBadge(meta) {
+    if (!meta || typeof meta !== 'object') return '';
+    const parts = [];
+    const matchedDocsCount = Array.isArray(meta.matched_docs) ? meta.matched_docs.length : meta.matched_docs;
+    const rawSourceCount = meta.packed_memories ?? matchedDocsCount ?? meta.packed_docs ?? meta.source_count;
+    const sourceCount = Number(rawSourceCount);
+    if (Number.isFinite(sourceCount) && sourceCount > 0) {
+        parts.push(`${sourceCount} ${getCopilotLocale() === 'vi' ? 'nguồn' : 'src'}`);
+    }
+    const estTokens = Number(meta.estimated_context_tokens ?? meta.context_tokens);
+    const budgetTokens = Number(meta.budget_tokens ?? meta.max_context_tokens);
+    if (Number.isFinite(estTokens) && estTokens > 0) {
+        const budgetPart = Number.isFinite(budgetTokens) && budgetTokens > 0
+            ? `/${formatTokenShort(budgetTokens)}`
+            : '';
+        parts.push(`~${formatTokenShort(estTokens)}${budgetPart} tok`);
+    }
+    return parts.join(' · ');
+}
 
 const VALID_LEARNING_FEEDBACK_TYPES = [
     'domain_rule',
@@ -214,12 +320,35 @@ function injectCopilotStyles() {
     const style = document.createElement('style');
     style.id = PCOP_STYLE_ID;
     style.textContent = `
-        .pcop-header-card { padding: 0.75rem 1rem; gap: 0.55rem; }
+        .pcop-header-card {
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 0.55rem;
+            padding: 0.72rem 0.95rem;
+        }
+        .pcop-header-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 0.5rem 0.75rem;
+        }
+        .pcop-title {
+            font-size: 1.02rem;
+            gap: 0.42rem;
+        }
+        .pcop-header-subtitle {
+            margin: 0.1rem 0 0;
+            font-size: 0.76rem;
+            color: var(--ges-muted, var(--text-muted));
+        }
         .pcop-search-bar {
             display: flex;
             flex-wrap: wrap;
             gap: 0.45rem;
             align-items: center;
+            width: 100%;
         }
         .pcop-search-input-main {
             flex: 1 1 260px;
@@ -238,13 +367,13 @@ function injectCopilotStyles() {
             max-width: 280px;
         }
         .pcop-filter-toggle-btn.has-active-filter {
-            border-color: var(--brand);
-            color: var(--brand);
-            background: var(--brand-tint);
+            border-color: var(--ges-accent, var(--brand));
+            color: var(--ges-accent, var(--brand));
+            background: var(--ges-accent-soft, var(--brand-tint));
         }
         .pcop-pinned-bar.is-empty {
-            padding: 0.3rem 0.65rem;
-            font-size: 0.76rem;
+            padding: 0.28rem 0.62rem;
+            font-size: 0.75rem;
         }
         .pcop-silent-rag-pill {
             display: inline-flex;
@@ -255,51 +384,27 @@ function injectCopilotStyles() {
         .ges-starter-chips {
             display: flex;
             flex-wrap: wrap;
-            gap: 0.5rem;
-            margin-top: 0.65rem;
+            gap: 0.45rem;
+            margin-top: 0.55rem;
         }
         .ges-starter-chip {
             cursor: pointer;
         }
         .pcop-shell {
-            gap: 0.65rem;
-        }
-        .pcop-header-card {
-            padding: 0.62rem 0.85rem;
-            gap: 0.48rem;
-        }
-        .pcop-header-top {
-            align-items: center;
-            gap: 0.55rem;
-        }
-        .pcop-title {
-            font-size: 1.06rem;
-            gap: 0.4rem;
-        }
-        .pcop-header-subtitle {
-            margin: 0.1rem 0 0;
-            font-size: 0.78rem;
-            color: var(--text-muted);
-        }
-        .pcop-search-bar {
-            grid-template-columns: minmax(0, 1fr) auto auto;
-            gap: 0.4rem;
-        }
-        .pcop-search-filters-row {
-            grid-column: 1 / -1;
+            gap: 0.6rem;
         }
         .pcop-search-bar input,
         .pcop-search-bar select {
             min-height: 34px;
-            font-size: 0.84rem;
+            font-size: 0.83rem;
         }
         .pcop-subnav {
-            gap: 0.3rem;
-            padding-bottom: 0.35rem;
+            gap: 0.28rem;
+            padding-bottom: 0.32rem;
         }
         .pcop-subnav-btn {
-            padding: 0.38rem 0.78rem;
-            font-size: 0.82rem;
+            padding: 0.36rem 0.76rem;
+            font-size: 0.81rem;
         }
         .pcop-tab-body {
             gap: 0.65rem;
@@ -310,40 +415,41 @@ function injectCopilotStyles() {
         .pcop-ask-card {
             display: flex;
             flex-direction: column;
-            gap: 0.65rem;
+            gap: 0.6rem;
         }
         .pcop-ask-card .pcop-ask-field {
             margin: 0;
         }
         .pcop-ask-card textarea {
-            min-height: 84px;
+            min-height: 78px;
             resize: vertical;
         }
         .pcop-starter-chips {
             margin-top: 0;
-            gap: 0.45rem;
+            gap: 0.4rem;
         }
         .pcop-starter-chips .ges-starter-chip {
-            padding: 0.42rem 0.72rem;
-            font-size: 0.8rem;
+            padding: 0.38rem 0.68rem;
+            font-size: 0.78rem;
             border-radius: 8px;
-            border: 1px solid color-mix(in oklab, var(--brand) 22%, var(--border-subtle));
-            background: var(--bg-elevated);
+            border: 1px solid var(--ges-border, var(--border-subtle));
+            background: var(--ges-subtle, var(--bg-elevated));
         }
         .pcop-controls-row {
             margin-top: 0;
+            align-items: center;
         }
         .pcop-answer-card {
             padding: 0.85rem 0.95rem;
         }
         .pcop-tab-body .pb-citations-panel {
-            padding: 0.75rem 0.85rem;
-            gap: 0.6rem;
+            padding: 0.65rem 0.75rem;
+            gap: 0.5rem;
         }
         .pcop-tab-body .pb-citation-actions .btn {
-            min-height: 32px;
-            padding: 0.34rem 0.66rem;
-            font-size: 0.78rem;
+            min-height: 28px;
+            padding: 0.24rem 0.58rem;
+            font-size: 0.75rem;
         }
     `;
     document.head.appendChild(style);
@@ -419,12 +525,17 @@ const state = {
     // Project docs cache (for QC dropdowns & version lookups)
     projectDocs: [],
     docVersionsCache: new Map(), // docKey -> string[]
+    projectTemplates: [], // Dynamic templates loaded from GET /templates
+    templatesCache: new Map(), // projectId -> template[]
+    templatesLoading: false,
 
     // Tab 1: Hỏi đáp & Phân tích (ChatGPT-Style Multi-Turn Thread)
     qa: {
         prompt: '',
         includeSourceCode: true,
         graphLimit: 24,
+        ...loadRetrievalSettings(),
+        retrievalPopoverOpen: false,
         useWorkingSet: true,
         useStreaming: true,
         streamingOverridden: false,
@@ -452,6 +563,7 @@ const state = {
     // Tab 2: Tạo Tài liệu PM / BA
     doc: {
         templateKey: 'prd',
+        templateId: '',
         prompt: '',
         includeSourceCode: true,
         useWorkingSet: true,
@@ -467,7 +579,8 @@ const state = {
         abortController: null,
         error: '',
         result: null,
-        lastPrompt: ''
+        lastPrompt: '',
+        exportingTemplate: false
     },
 
     // Tab 3: Tạo Testcase cho QC
@@ -477,6 +590,7 @@ const state = {
         docVersion: '',
         fromVersion: '',
         toVersion: '',
+        templateId: '',
         prompt: '',
         includeSourceCode: true,
         useWorkingSet: true,
@@ -492,6 +606,11 @@ const state = {
         quickCycleName: '',
         quickCycleTag: '',
         quickCycleSaving: false,
+        saveSetOpen: false,
+        saveSetTitle: '',
+        saveSetAuthor: '',
+        savingMemberSet: false,
+        lastSavedSetId: '',
         pushingUat: false,
         pushProgressText: '',
         exportingXlsx: false
@@ -1165,23 +1284,22 @@ function renderSourceDocumentCardHtml(doc, originalIndex, scope, turnId = '') {
         <article class="pb-citation-card" data-citation-card-index="${originalIndex}" data-doc-key="${esc(doc.doc_key)}">
             <div class="pb-citation-head">
                 <div class="pb-citation-title-wrap">
-                    <div class="pb-citation-title">${esc(titleText)}</div>
-                    ${showFilename ? `<div class="pb-citation-filename code-font">${esc(doc.filename)}</div>` : ''}
+                    <div class="pb-citation-title" title="${esc(titleText)}">${esc(titleText)}</div>
+                    ${showFilename ? `<div class="pb-citation-filename code-font" title="${esc(doc.filename)}">${esc(doc.filename)}</div>` : ''}
                 </div>
                 <div class="pb-citation-badges">
-                    <span class="pb-citation-folder-badge" title="Thư mục tài liệu"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(doc.folder_path || '/')}</span>
-                    ${doc.version ? `<span class="status-tag info pb-citation-version-pill code-font" title="${esc(trCop('version'))}">${esc(trCop('version'))}: ${esc(doc.version)}</span>` : ''}
+                    ${doc.version ? `<span class="status-tag info pb-citation-version-pill code-font" title="${esc(trCop('version'))}">${esc(doc.version)}</span>` : ''}
                     <span class="status-tag ${statusMeta.cls} pb-citation-status-badge">${esc(statusMeta.label)}</span>
                 </div>
             </div>
 
-            <div class="pb-citation-provenance">
+            <div class="pb-citation-meta-strip">
+                <span class="pb-citation-folder-inline" title="${esc(doc.folder_path || '/')}"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> ${esc(doc.folder_path || '/')}</span>
+                <span class="pb-citation-meta-sep" aria-hidden="true">·</span>
                 ${renderCitationProvenanceHtml(doc)}
             </div>
 
-            <div class="pb-citation-changes">
-                ${renderCitationChangesHtml(doc)}
-            </div>
+            ${(doc.has_changes || doc.is_new_version || doc.change_summary) ? `<div class="pb-citation-changes">${renderCitationChangesHtml(doc)}</div>` : ''}
 
             ${renderCitationSectionsHtml(doc)}
 
@@ -1890,6 +2008,159 @@ async function loadAiSettings() {
     }
 }
 
+function formatTemplateFormatBadge(formatType) {
+    const fmt = String(formatType || 'markdown').trim().toLowerCase();
+    if (fmt === 'docx') return '[DOCX]';
+    if (fmt === 'xlsx') return '[XLSX]';
+    if (fmt === 'csv') return '[CSV]';
+    if (fmt === 'txt') return '[TXT]';
+    return '[MD]';
+}
+
+function extensionForTemplateFormat(formatType) {
+    const fmt = String(formatType || 'markdown').trim().toLowerCase();
+    if (fmt === 'docx') return '.docx';
+    if (fmt === 'xlsx') return '.xlsx';
+    if (fmt === 'csv') return '.csv';
+    if (fmt === 'txt') return '.txt';
+    return '.md';
+}
+
+function parseContentDispositionFilename(headerVal, fallbackName) {
+    const raw = String(headerVal || '').trim();
+    if (raw) {
+        const starMatch = raw.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
+        if (starMatch && starMatch[1]) {
+            try {
+                return decodeURIComponent(starMatch[1].trim()).replace(/[\\/:*?"<>|]+/g, '_');
+            } catch (_) {
+                // Fall through to standard filename parsing
+            }
+        }
+        const match = raw.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+        const extracted = match ? (match[1] || match[2] || '').trim() : '';
+        if (extracted) {
+            return extracted.replace(/[\\/:*?"<>|]+/g, '_');
+        }
+    }
+    return fallbackName;
+}
+
+function formatTemplateOptionLabel(tpl) {
+    if (!tpl || typeof tpl !== 'object') return '';
+    const fmtBadge = formatTemplateFormatBadge(tpl.format_type);
+    const defaultTag = tpl.is_default ? ' [Default]' : '';
+    const title = String(tpl.title || tpl.template_key || tpl.id || 'Template').trim();
+    return `${fmtBadge}${defaultTag} ${title}`;
+}
+
+function findProjectTemplateById(templateId) {
+    const id = String(templateId || '').trim();
+    if (!id) return null;
+    return state.projectTemplates.find(t => String(t?.id || '') === id) || null;
+}
+
+function findProjectTemplateByKey(templateKey) {
+    const key = String(templateKey || '').trim().toLowerCase();
+    if (!key) return null;
+    const projectMatch = state.projectTemplates.find(
+        t => String(t?.template_key || '').trim().toLowerCase() === key && t.project_id && t.project_id !== '__global__'
+    );
+    if (projectMatch) return projectMatch;
+    return state.projectTemplates.find(
+        t => String(t?.template_key || '').trim().toLowerCase() === key
+    ) || null;
+}
+
+function getQcFilteredTemplates() {
+    const allowedFormats = new Set(['xlsx', 'markdown', 'md', 'docx', 'csv']);
+    return state.projectTemplates
+        .filter((tpl) => {
+            if (!tpl || !tpl.id) return false;
+            const cat = String(tpl.category || '').trim().toLowerCase();
+            const persona = String(tpl.target_persona || '').trim().toLowerCase();
+            const fmt = String(tpl.format_type || 'markdown').trim().toLowerCase();
+            return cat === 'qc' || persona === 'qc' || allowedFormats.has(fmt);
+        })
+        .sort((a, b) => {
+            const aQc = (String(a.category || '').toLowerCase() === 'qc' || String(a.target_persona || '').toLowerCase() === 'qc') ? 1 : 0;
+            const bQc = (String(b.category || '').toLowerCase() === 'qc' || String(b.target_persona || '').toLowerCase() === 'qc') ? 1 : 0;
+            if (bQc !== aQc) return bQc - aQc;
+            const aDef = a.is_default ? 1 : 0;
+            const bDef = b.is_default ? 1 : 0;
+            if (bDef !== aDef) return bDef - aDef;
+            const aProj = (a.project_id && a.project_id !== '__global__') ? 1 : 0;
+            const bProj = (b.project_id && b.project_id !== '__global__') ? 1 : 0;
+            if (bProj !== aProj) return bProj - aProj;
+            return String(a.title || a.template_key || '').localeCompare(String(b.title || b.template_key || ''));
+        });
+}
+
+function getCurrentActorName() {
+    const acct = PBWorkbench.getAccount();
+    return String(acct?.username || acct?.display_name || 'qc_member').trim() || 'qc_member';
+}
+
+function navigateToQcCompare() {
+    if (typeof PBWorkbench.navigateTo === 'function') {
+        PBWorkbench.navigateTo('/app/qa/compare');
+    } else if (typeof PBWorkbench.navigate === 'function') {
+        PBWorkbench.navigate('/app/qa/compare');
+    } else if (typeof window !== 'undefined' && window.location) {
+        window.location.href = '/app/qa/compare';
+    }
+}
+
+async function loadProjectTemplates({ force = false } = {}) {
+    const projectId = state.projectId || 'default';
+    if (!force && state.templatesCache.has(projectId)) {
+        state.projectTemplates = state.templatesCache.get(projectId) || [];
+        return state.projectTemplates;
+    }
+
+    state.templatesLoading = true;
+    try {
+        const params = new URLSearchParams({
+            project_id: projectId,
+            active_only: 'true'
+        });
+        const data = await PBWorkbench.apiJson(`/templates?${params.toString()}`, { silentAuth: true });
+        const rawList = Array.isArray(data?.templates)
+            ? data.templates
+            : (Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []));
+        const normalized = rawList
+            .filter(item => item && typeof item === 'object' && item.id)
+            .map(item => ({
+                ...item,
+                id: String(item.id),
+                project_id: String(item.project_id || '__global__'),
+                template_key: String(item.template_key || ''),
+                title: String(item.title || item.template_key || item.id),
+                category: String(item.category || 'general').toLowerCase(),
+                target_persona: String(item.target_persona || 'ba').toLowerCase(),
+                doc_role: String(item.doc_role || 'spec').toLowerCase(),
+                format_type: String(item.format_type || 'markdown').toLowerCase(),
+                is_builtin: Boolean(item.is_builtin),
+                is_default: Boolean(item.is_default),
+                is_active: item.is_active !== false
+            }));
+        state.templatesCache.set(projectId, normalized);
+        if ((state.projectId || 'default') === projectId) {
+            state.projectTemplates = normalized;
+        }
+        return normalized;
+    } catch (_) {
+        // Offline / endpoint unavailable: keep cached list or fall back gracefully to PM_DOC_TEMPLATES
+        const cached = state.templatesCache.get(projectId) || [];
+        if ((state.projectId || 'default') === projectId) {
+            state.projectTemplates = cached;
+        }
+        return cached;
+    } finally {
+        state.templatesLoading = false;
+    }
+}
+
 async function loadSourcesAndDocs() {
     const projectId = state.projectId || 'default';
     const params = new URLSearchParams({ project_id: projectId });
@@ -1897,7 +2168,8 @@ async function loadSourcesAndDocs() {
     const [srcRes, docRes, cycleRes] = await Promise.allSettled([
         PBWorkbench.apiJson(`/master/sources?${params.toString()}`, { silentAuth: true }),
         PBWorkbench.apiJson(`/sources/documents?${params.toString()}`, { silentAuth: true }),
-        PBWorkbench.apiJson(`/qa/uat/cycles?${params.toString()}`, { silentAuth: true })
+        PBWorkbench.apiJson(`/qa/uat/cycles?${params.toString()}`, { silentAuth: true }),
+        loadProjectTemplates({ force: true })
     ]);
 
     if (srcRes.status === 'fulfilled') {
@@ -2145,6 +2417,7 @@ async function runQaAnalysis() {
     state.qa.thread.push(userTurn, assistantTurn);
     const conversationHistory = buildConversationHistoryBefore(state.qa.thread.length - 2);
 
+    const retrievalCfg = clampRetrievalSettings(state.qa);
     const payload = {
         project_id: state.projectId || 'default',
         branch: getSafeBranch(state.search.branchFilter || state.branch),
@@ -2155,6 +2428,10 @@ async function runQaAnalysis() {
         doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
         include_source_code: Boolean(state.qa.includeSourceCode),
         graph_limit: Number(state.qa.graphLimit) || 24,
+        limit: retrievalCfg.limit,
+        min_score: retrievalCfg.minScore,
+        max_context_tokens: retrievalCfg.maxContextTokens,
+        max_chunks_per_doc: retrievalCfg.maxChunksPerDoc > 0 ? retrievalCfg.maxChunksPerDoc : null,
         include_shared_docs: true,
         use_active_working_set: Boolean(state.qa.useWorkingSet),
         working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
@@ -2314,6 +2591,7 @@ async function runTurnRewrite(turnId) {
     const prevDraft = String(turn.content || '');
     const prevIdx = turn.activeVersionIdx;
 
+    const retrievalCfg = clampRetrievalSettings(state.qa);
     const payload = {
         project_id: state.projectId || 'default',
         branch: getSafeBranch(state.search.branchFilter || state.branch),
@@ -2326,6 +2604,10 @@ async function runTurnRewrite(turnId) {
         doc_versions: Object.keys(docVersions).length ? docVersions : undefined,
         include_source_code: Boolean(state.qa.includeSourceCode),
         graph_limit: Number(state.qa.graphLimit) || 24,
+        limit: retrievalCfg.limit,
+        min_score: retrievalCfg.minScore,
+        max_context_tokens: retrievalCfg.maxContextTokens,
+        max_chunks_per_doc: retrievalCfg.maxChunksPerDoc > 0 ? retrievalCfg.maxChunksPerDoc : null,
         include_shared_docs: true,
         use_active_working_set: Boolean(state.qa.useWorkingSet),
         working_set_id: state.qa.useWorkingSet ? (wbCtx.workingSetId || null) : null
@@ -2726,6 +3008,9 @@ async function runGeneratePmDoc(options = {}) {
         working_set_id: state.doc.useWorkingSet ? (wbCtx.workingSetId || null) : null,
         save_as_doc: Boolean(state.doc.saveAsDoc)
     };
+    if (state.doc.templateId) {
+        payload.template_id = state.doc.templateId;
+    }
     if (isContinuation) {
         payload.continue_from_text = continueText;
     }
@@ -2872,6 +3157,80 @@ async function runGeneratePmDoc(options = {}) {
     }
 }
 
+async function exportDocViaTemplate() {
+    const d = state.doc;
+    const res = d.result;
+    const docMarkdown = String(res?.document ?? res?.results ?? '').trim();
+    if (!docMarkdown) {
+        PBWorkbench.showToast('Chưa có nội dung tài liệu để xuất theo Template.', 'warning');
+        return;
+    }
+
+    const applied = res?.template_applied && typeof res.template_applied === 'object' ? res.template_applied : null;
+    const matchedByKey = findProjectTemplateByKey(d.templateKey);
+    const tplId = String(d.templateId || applied?.id || matchedByKey?.id || '').trim();
+    if (!tplId) {
+        PBWorkbench.showToast('Vui lòng chọn một Template từ Template Hub để xuất theo định dạng gốc.', 'warning');
+        return;
+    }
+
+    const tplObj = findProjectTemplateById(tplId) || applied || matchedByKey;
+    const fmt = String(tplObj?.format_type || 'markdown').trim().toLowerCase();
+    const exportTitle = String(
+        d.title.trim()
+        || res?.saved_doc?.title
+        || res?.title
+        || tplObj?.title
+        || d.templateKey
+        || 'document'
+    ).trim();
+
+    d.exportingTemplate = true;
+    render();
+    try {
+        const resp = await PBWorkbench.apiFetch(`/templates/${encodeURIComponent(tplId)}/render-export`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                title: exportTitle,
+                markdown_content: docMarkdown,
+                output_format: 'native'
+            })
+        });
+        if (!resp.ok) {
+            throw new Error(await PBWorkbench.extractApiError(resp, `Xuất theo Template thất bại (${resp.status})`));
+        }
+
+        const safeSlug = exportTitle
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^[_-]+|[_-]+$/g, '')
+            .slice(0, 64) || 'document';
+        const fallbackName = `${safeSlug}${extensionForTemplateFormat(fmt)}`;
+        const filename = parseContentDispositionFilename(
+            resp.headers?.get?.('Content-Disposition') || '',
+            fallbackName
+        );
+
+        const blob = await resp.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+        PBWorkbench.showToast(`Đã xuất tài liệu theo Template (${filename}).`, 'success', 3000);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Không thể xuất tài liệu theo Template.', 'error');
+    } finally {
+        d.exportingTemplate = false;
+        render();
+    }
+}
+
 async function runGenerateQcTestcases() {
     const qc = state.qc;
     const wbCtx = PBWorkbench.getContext();
@@ -2919,7 +3278,8 @@ async function runGenerateQcTestcases() {
             use_active_working_set: Boolean(qc.useWorkingSet),
             working_set_id: qc.useWorkingSet ? (wbCtx.workingSetId || null) : null,
             max_cases: Math.max(1, Math.min(100, Number(qc.maxCases) || 15)),
-            max_testcases: Math.max(1, Math.min(100, Number(qc.maxCases) || 15))
+            max_testcases: Math.max(1, Math.min(100, Number(qc.maxCases) || 15)),
+            template_id: qc.templateId || undefined
         };
 
         let data = null;
@@ -3086,6 +3446,7 @@ async function exportTestcasesXlsx() {
                 title: qc.docKey ? `Testcases - ${qc.docKey}` : `Testcases - ${state.projectId}`,
                 doc_key: qc.docKey || undefined,
                 doc_version: (qc.mode === 'doc_diff' ? qc.toVersion : qc.docVersion) || undefined,
+                template_id: qc.templateId || undefined,
                 testcases: list.map((tc) => ({
                     id: tc.id,
                     title: tc.title,
@@ -3107,7 +3468,10 @@ async function exportTestcasesXlsx() {
         const a = document.createElement('a');
         a.href = url;
         const safeName = (qc.docKey || state.projectId || 'testcases').replace(/[^a-zA-Z0-9_-]+/g, '_');
-        a.download = `${safeName}_testcases.xlsx`;
+        a.download = parseContentDispositionFilename(
+            res.headers?.get?.('Content-Disposition') || '',
+            `${safeName}_testcases.xlsx`
+        );
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -3117,6 +3481,69 @@ async function exportTestcasesXlsx() {
         PBWorkbench.showToast(err?.message || 'Không thể tải tệp Excel (.xlsx).', 'error');
     } finally {
         qc.exportingXlsx = false;
+        render();
+    }
+}
+
+async function saveTestcasesAsMemberSet() {
+    const qc = state.qc;
+    const chosen = getSelectedTestcases();
+    const list = chosen.length > 0 ? chosen : qc.testcases;
+    if (list.length === 0) {
+        PBWorkbench.showToast('Chưa có testcase để lưu thành Member Set.', 'warning');
+        return;
+    }
+
+    const authorMember = String(qc.saveSetAuthor || getCurrentActorName()).trim();
+    if (!authorMember) {
+        PBWorkbench.showToast('Vui lòng nhập tên thành viên (author_member).', 'warning');
+        return;
+    }
+    const setTitle = String(
+        qc.saveSetTitle || (qc.docKey ? `Testcases - ${qc.docKey}` : `AI Testcases - ${state.projectId}`)
+    ).trim();
+
+    qc.savingMemberSet = true;
+    render();
+    try {
+        const saved = await PBWorkbench.apiJson('/qa/testcase-sets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                branch: getSafeBranch(state.search.branchFilter || state.branch),
+                source_id: (state.search.sourceFilter || state.sourceId) || '__default__',
+                title: setTitle,
+                author_member: authorMember,
+                source_type: 'ai_generated',
+                template_id: qc.templateId || undefined,
+                source_ref: qc.docKey ? `${qc.docKey}${qc.docVersion ? `@${qc.docVersion}` : ''}` : undefined,
+                testcases: list.map((tc) => ({
+                    case_id: tc.id,
+                    id: tc.id,
+                    title: tc.title,
+                    priority: tc.priority,
+                    severity: tc.severity,
+                    category: tc.category,
+                    preconditions: tc.preconditions,
+                    steps: tc.steps,
+                    expected_result: tc.expected_result,
+                    doc_ref: tc.doc_source_ref !== '—' ? tc.doc_source_ref : ''
+                }))
+            })
+        });
+        const savedSet = saved?.set || saved;
+        qc.lastSavedSetId = String(savedSet?.id || '');
+        qc.saveSetOpen = false;
+        PBWorkbench.showToast(
+            `Đã lưu ${list.length} testcase thành Member Set "${setTitle}" (${authorMember}).`,
+            'success',
+            3800
+        );
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Không thể lưu Member Set.', 'error');
+    } finally {
+        qc.savingMemberSet = false;
         render();
     }
 }
@@ -3597,7 +4024,8 @@ function renderCitationsHtml(res, { turnId = '', isLatest = true, filterTab = 'a
 
     const silentRag = Boolean(state.aiSettings?.silent_rag || res?.silent_rag);
     const hideEmptyDocsInPane = openInEvidencePane && rawMems.length === 0;
-    const docsSectionHtml = (!showDocsTab || silentRag || hideEmptyDocsInPane || (!isLatest && rawMems.length === 0))
+    const shouldHideDocsSection = !showDocsTab || hideEmptyDocsInPane || (!isLatest && rawMems.length === 0);
+    const docsSectionHtml = silentRag ? '' : (shouldHideDocsSection
         ? ''
         : `
             <details class="pcop-accordion" ${((isLatest || openInEvidencePane) && rawMems.length > 0) ? 'open' : ''}>
@@ -3606,7 +4034,7 @@ function renderCitationsHtml(res, { turnId = '', isLatest = true, filterTab = 'a
                     <span class="status-tag info mono-num">${rawMems.length}</span>
                 </summary>
                 <div class="pcop-accordion-body">${docsBody}</div>
-            </details>`;
+            </details>`);
 
     const hasUserCodeInteraction = Boolean(
         turnId && (
@@ -3657,6 +4085,33 @@ function renderCitationsHtml(res, { turnId = '', isLatest = true, filterTab = 'a
     `;
 }
 
+function renderTemplateAppliedBadgeHtml(templateApplied) {
+    if (!templateApplied) return '';
+    if (typeof templateApplied === 'string') {
+        const label = templateApplied.trim();
+        if (!label) return '';
+        return `
+            <span class="status-tag info" title="Template áp dụng">
+                <i class="fa-solid fa-file-contract" aria-hidden="true"></i>
+                Template: ${esc(label)}
+            </span>
+        `;
+    }
+    if (typeof templateApplied === 'object') {
+        const title = String(templateApplied.title || templateApplied.template_key || templateApplied.id || '').trim();
+        if (!title) return '';
+        const fmtBadge = templateApplied.format_type ? ` ${formatTemplateFormatBadge(templateApplied.format_type)}` : '';
+        const verTag = templateApplied.version ? ` v${templateApplied.version}` : '';
+        return `
+            <span class="status-tag info" title="Template áp dụng">
+                <i class="fa-solid fa-file-contract" aria-hidden="true"></i>
+                Template: ${esc(title)}${esc(fmtBadge)}${esc(verTag)}
+            </span>
+        `;
+    }
+    return '';
+}
+
 function renderAnswerBadgesHtml(res, { streaming = false, docType = '' } = {}) {
     if (!res) return '';
     const providerBadgeText = res.provider_label
@@ -3670,6 +4125,7 @@ function renderAnswerBadgesHtml(res, { streaming = false, docType = '' } = {}) {
             ${esc(providerBadgeText)}
         </span>
         ${docType ? `<span class="status-tag muted">${esc(docType)}</span>` : ''}
+        ${renderTemplateAppliedBadgeHtml(res.template_applied)}
         ${streaming ? `<span class="pcop-stream-pill"><span class="pcop-stream-dot" aria-hidden="true"></span> Đang hiển thị dần...</span>` : ''}
         ${Number(res.continuations_used || 0) > 0 ? `<span class="status-tag info mono-num">Nối tiếp x${esc(res.continuations_used)}</span>` : ''}
         ${res.stopped_by_user ? `<span class="status-tag warning">Đã dừng</span>` : ''}
@@ -3987,6 +4443,7 @@ function renderTurnBadgesHtml(turn) {
                 : 'AI'));
     const providerCls = (turn.providerUsed === 'local_rag' || turn.providerUsed === 'streaming') ? 'info' : 'success';
     const rulesCount = Array.isArray(turn.appliedRules) ? turn.appliedRules.length : 0;
+    const retrievalMetaTxt = formatRetrievalMetaBadge(ref.retrieval_meta);
 
     return `
         <span class="status-tag ${providerCls}">
@@ -3999,6 +4456,7 @@ function renderTurnBadgesHtml(turn) {
         ${Number(ref.continuations_used || 0) > 0 ? `<span class="status-tag info mono-num">Nối tiếp x${esc(ref.continuations_used)}</span>` : ''}
         ${ref.stopped_by_user ? `<span class="status-tag warning">Đã dừng</span>` : ''}
         ${!turn.streaming && !ref.stopped_by_user && ref.truncated ? `<span class="status-tag warning">Còn dang dở</span>` : ''}
+        ${retrievalMetaTxt ? `<span class="status-tag muted mono-num pcop-retrieval-meta-pill"><i class="fa-solid fa-layer-group" aria-hidden="true"></i> ${esc(retrievalMetaTxt)}</span>` : ''}
         ${typeof ref.elapsed_ms === 'number' ? `<span class="status-tag muted mono-num">${esc((ref.elapsed_ms / 1000).toFixed(1))}s</span>` : ''}
         ${renderScopeSummaryHtml(ref.active_scope)}
     `;
@@ -4159,6 +4617,75 @@ function renderChatAssistantTurnHtml(turn, isLatest, { isSelectedEvidence = fals
     `;
 }
 
+function renderRetrievalControlsHtml(qa) {
+    const cfg = clampRetrievalSettings(qa);
+    const isPresetStd = cfg.limit === 20 && cfg.minScore === 0.20 && cfg.maxContextTokens === 24000;
+    const isPresetLarge = cfg.limit === 80 && cfg.minScore === 0.15 && cfg.maxContextTokens === 48000;
+    const isPresetDeep = cfg.limit === 200 && cfg.minScore === 0.10 && cfg.maxContextTokens === 64000;
+    const minScoreLabel = cfg.minScore > 0 ? cfg.minScore.toFixed(2) : `0.00 (${trCop('retrievalAuto')})`;
+    return `
+        <div class="pcop-retrieval-wrap">
+            <button type="button" id="pcopRetrievalToggleBtn" class="pcop-retrieval-toggle${qa.retrievalPopoverOpen ? ' is-open' : ''}" data-pcop-action="toggle-retrieval-popover" aria-expanded="${qa.retrievalPopoverOpen ? 'true' : 'false'}" aria-controls="pcopRetrievalPopover" ${qa.loading ? 'disabled' : ''}>
+                <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                <span class="pcop-retrieval-toggle-label">${esc(trCop('retrievalToggle'))}</span>
+                <span id="pcopRetrievalSummaryChip" class="pcop-retrieval-summary mono-num">${esc(formatRetrievalSummary(cfg))}</span>
+            </button>
+            <div id="pcopRetrievalPopover" class="pcop-retrieval-popover" role="dialog" aria-label="${esc(trCop('retrievalTitle'))}"${qa.retrievalPopoverOpen ? '' : ' hidden'}>
+                <div class="pcop-retrieval-popover-head">
+                    <span class="pcop-retrieval-popover-title">
+                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        ${esc(trCop('retrievalTitle'))}
+                    </span>
+                    <button type="button" class="pcop-retrieval-icon-btn" data-pcop-action="close-retrieval-popover" aria-label="${esc(trCop('retrievalCloseAria'))}">
+                        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                    </button>
+                </div>
+                <div class="pcop-retrieval-presets" role="group" aria-label="Retrieval presets">
+                    <button type="button" class="pcop-retrieval-preset-btn${isPresetStd ? ' is-active' : ''}" data-pcop-action="retrieval-preset" data-preset="std">${esc(trCop('retrievalPresetStd'))}</button>
+                    <button type="button" class="pcop-retrieval-preset-btn${isPresetLarge ? ' is-active' : ''}" data-pcop-action="retrieval-preset" data-preset="large">${esc(trCop('retrievalPresetLarge'))}</button>
+                    <button type="button" class="pcop-retrieval-preset-btn${isPresetDeep ? ' is-active' : ''}" data-pcop-action="retrieval-preset" data-preset="deep">${esc(trCop('retrievalPresetDeep'))}</button>
+                </div>
+                <div class="pcop-retrieval-field">
+                    <div class="pcop-retrieval-field-head">
+                        <label for="pcopRetrievalLimitNum">${esc(trCop('retrievalLimitLabel'))}</label>
+                        <input type="number" id="pcopRetrievalLimitNum" class="pcop-retrieval-num mono-num" min="5" max="300" step="1" value="${cfg.limit}" inputmode="numeric">
+                    </div>
+                    <input type="range" id="pcopRetrievalLimitRange" class="pcop-retrieval-range" min="5" max="300" step="5" value="${cfg.limit}">
+                </div>
+                <div class="pcop-retrieval-field">
+                    <div class="pcop-retrieval-field-head">
+                        <label for="pcopRetrievalMinScoreRange">${esc(trCop('retrievalMinScoreLabel'))}</label>
+                        <span id="pcopRetrievalMinScoreVal" class="pcop-retrieval-val mono-num">${esc(minScoreLabel)}</span>
+                    </div>
+                    <input type="range" id="pcopRetrievalMinScoreRange" class="pcop-retrieval-range" min="0" max="0.80" step="0.05" value="${cfg.minScore.toFixed(2)}">
+                </div>
+                <div class="pcop-retrieval-grid-2">
+                    <div class="pcop-retrieval-field">
+                        <label for="pcopRetrievalBudget">${esc(trCop('retrievalBudgetLabel'))}</label>
+                        <select id="pcopRetrievalBudget" class="pcop-retrieval-select">
+                            ${RETRIEVAL_BUDGET_OPTIONS.map((tok) => `<option value="${tok}"${cfg.maxContextTokens === tok ? ' selected' : ''}>${formatTokenShort(tok)} tokens</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="pcop-retrieval-field">
+                        <label for="pcopRetrievalChunks">${esc(trCop('retrievalChunksPerDocLabel'))}</label>
+                        <select id="pcopRetrievalChunks" class="pcop-retrieval-select">
+                            ${RETRIEVAL_CHUNKS_OPTIONS.map((val) => `<option value="${val}"${cfg.maxChunksPerDoc === val ? ' selected' : ''}>${esc(val === 0 ? trCop('retrievalAuto') : String(val))}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+                <div class="pcop-retrieval-popover-foot">
+                    <button type="button" class="btn btn-secondary btn-sm" data-pcop-action="retrieval-reset">
+                        <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> ${esc(trCop('retrievalReset'))}
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm" data-pcop-action="close-retrieval-popover">
+                        ${esc(trCop('retrievalDone'))}
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
 function renderTab1QaHtml() {
     const qa = state.qa;
     const thread = Array.isArray(qa.thread) ? qa.thread : [];
@@ -4305,6 +4832,7 @@ function renderTab1QaHtml() {
                                 <input type="checkbox" id="pcopQaStream" ${qa.useStreaming ? 'checked' : ''} ${qa.loading ? 'disabled' : ''}>
                                 <span>${esc(trCop('streamLabel'))}</span>
                             </label>
+                            ${renderRetrievalControlsHtml(qa)}
                         </div>
                         <div class="pcop-action-btns">
                             ${qa.streaming ? `
@@ -4329,6 +4857,40 @@ function renderTab1QaHtml() {
     `;
 }
 
+function renderDocTemplateOptionsHtml(selectedTemplateId, selectedTemplateKey) {
+    const projectUploaded = state.projectTemplates.filter(
+        t => !t.is_builtin || (t.project_id && t.project_id !== '__global__')
+    );
+    const globalBuiltins = state.projectTemplates.filter(
+        t => t.is_builtin && (!t.project_id || t.project_id === '__global__')
+    );
+    const activeVal = selectedTemplateId ? `tpl:${selectedTemplateId}` : selectedTemplateKey;
+
+    if (projectUploaded.length === 0 && globalBuiltins.length === 0) {
+        return PM_DOC_TEMPLATES.map(
+            t => `<option value="${esc(t.value)}"${selectedTemplateKey === t.value ? ' selected' : ''}>${esc(t.label)}</option>`
+        ).join('');
+    }
+
+    const parts = [];
+    if (projectUploaded.length > 0) {
+        parts.push(`<optgroup label="Template dự án (Đã tải lên)">${projectUploaded.map(t => {
+            const val = `tpl:${t.id}`;
+            return `<option value="${esc(val)}"${activeVal === val ? ' selected' : ''}>${esc(formatTemplateOptionLabel(t))}</option>`;
+        }).join('')}</optgroup>`);
+    }
+    if (globalBuiltins.length > 0) {
+        parts.push(`<optgroup label="Template hệ thống (Template Hub)">${globalBuiltins.map(t => {
+            const val = `tpl:${t.id}`;
+            return `<option value="${esc(val)}"${activeVal === val ? ' selected' : ''}>${esc(formatTemplateOptionLabel(t))}</option>`;
+        }).join('')}</optgroup>`);
+    }
+    parts.push(`<optgroup label="Mẫu Copilot tiêu chuẩn">${PM_DOC_TEMPLATES.map(
+        t => `<option value="${esc(t.value)}"${activeVal === t.value ? ' selected' : ''}>${esc(t.label)}</option>`
+    ).join('')}</optgroup>`);
+    return parts.join('');
+}
+
 function renderTab2DocHtml() {
     const d = state.doc;
     const res = d.result;
@@ -4337,14 +4899,21 @@ function renderTab2DocHtml() {
     const savedDocVer = savedDoc?.version || savedDoc?.version_label || '';
     const docText = res ? String(res.document ?? res.results ?? '') : '';
     const mdDisplay = docText || (d.streaming ? '_Đang chờ phản hồi từ mô hình AI..._' : '');
+    const appliedTpl = res?.template_applied && typeof res.template_applied === 'object' ? res.template_applied : null;
+    const resolvedExportTplId = String(d.templateId || appliedTpl?.id || findProjectTemplateByKey(d.templateKey)?.id || '').trim();
+    const resolvedExportTpl = findProjectTemplateById(resolvedExportTplId) || appliedTpl;
+    const exportFmtBadge = resolvedExportTpl?.format_type ? ` ${formatTemplateFormatBadge(resolvedExportTpl.format_type)}` : '';
 
     return `
         <div class="card pcop-panel-card">
             <div class="pcop-grid-2">
                 <div class="form-group">
-                    <label for="pcopDocTemplate">Mẫu tài liệu PM / BA (v3.1.0 Suite)</label>
+                    <label for="pcopDocTemplate">
+                        Mẫu tài liệu PM / BA (v3.1.0 Suite)
+                        <a href="/app/templates" data-route="/app/templates" data-route-link style="margin-left:0.5rem;font-size:0.74rem;font-weight:500;">Quản lý Template</a>
+                    </label>
                     <select id="pcopDocTemplate">
-                        ${PM_DOC_TEMPLATES.map(t => `<option value="${esc(t.value)}"${d.templateKey === t.value ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}
+                        ${renderDocTemplateOptionsHtml(d.templateId, d.templateKey)}
                     </select>
                 </div>
                 <div class="pcop-checkboxes" style="align-self:end;padding-bottom:0.35rem;">
@@ -4443,6 +5012,10 @@ function renderTab2DocHtml() {
                                 <button type="button" class="btn btn-secondary btn-sm" id="pcopCopyDocMdBtn">
                                     <i class="fa-regular fa-copy" aria-hidden="true"></i> Sao chép Markdown
                                 </button>
+                                <button type="button" class="btn btn-secondary btn-sm" id="pcopExportDocViaTemplateBtn" ${(!resolvedExportTplId || d.streaming || d.exportingTemplate || !docText.trim()) ? 'disabled' : ''} title="${esc(resolvedExportTplId ? 'Xuất tài liệu theo định dạng gốc của Template' : 'Chọn một Template từ Template Hub để xuất theo định dạng gốc')}">
+                                    <i class="fa-solid ${d.exportingTemplate ? 'fa-spinner fa-spin' : 'fa-file-export'}" aria-hidden="true"></i>
+                                    ${d.exportingTemplate ? 'Đang xuất...' : `Export via Template${esc(exportFmtBadge)}`}
+                                </button>
                                 ${savedDocKey ? `
                                     <a href="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" class="btn btn-primary btn-sm" data-route="/app/docs?doc_key=${encodeURIComponent(savedDocKey)}" data-route-link>
                                         <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Mở trong Document Hub
@@ -4489,6 +5062,9 @@ function renderTab3QcHtml() {
 
     const selectedCount = qc.selectedIndices.size;
     const totalCount = qc.testcases.length;
+    const qcTemplates = getQcFilteredTemplates();
+    const defaultSetAuthor = qc.saveSetAuthor || getCurrentActorName();
+    const defaultSetTitle = qc.saveSetTitle || (qc.docKey ? `Testcases - ${qc.docKey}` : `AI Testcases - ${state.projectId}`);
 
     return `
         <div class="card pcop-panel-card">
@@ -4553,6 +5129,17 @@ function renderTab3QcHtml() {
                 </div>
             `}
 
+            <div class="form-group" style="margin-top:0.65rem;">
+                <label for="pcopQcTemplateSelect">
+                    QC Template (tùy chọn — áp dụng cấu trúc khi sinh &amp; xuất Excel)
+                    <a href="/app/templates" data-route="/app/templates" data-route-link style="margin-left:0.5rem;font-size:0.74rem;font-weight:500;">Quản lý Template</a>
+                </label>
+                <select id="pcopQcTemplateSelect">
+                    <option value="">— Tự động / Mặc định (không ép template) —</option>
+                    ${qcTemplates.map(tpl => `<option value="${esc(tpl.id)}"${String(qc.templateId) === String(tpl.id) ? ' selected' : ''}>${esc(formatTemplateOptionLabel(tpl))}</option>`).join('')}
+                </select>
+            </div>
+
             <div class="pcop-controls-row" style="margin-top:0.75rem;">
                 <div class="pcop-checkboxes">
                     <label class="pcop-check-label">
@@ -4580,6 +5167,7 @@ function renderTab3QcHtml() {
                         <button type="button" class="btn btn-secondary btn-sm" id="pcopQcSelectAllBtn">Chọn tất cả</button>
                         <button type="button" class="btn btn-secondary btn-sm" id="pcopQcDeselectAllBtn">Bỏ chọn</button>
                         <span class="status-tag info mono-num">Đã chọn: ${selectedCount} / ${totalCount}</span>
+                        ${renderTemplateAppliedBadgeHtml(qc.result?.template_applied)}
                     </div>
                     <div class="pcop-qc-export-group">
                         <select id="pcopQcCycleSelect" aria-label="Chọn UAT Cycle" style="min-width:190px;">
@@ -4593,6 +5181,12 @@ function renderTab3QcHtml() {
                             <i class="fa-solid ${qc.pushingUat ? 'fa-spinner fa-spin' : 'fa-upload'}" aria-hidden="true"></i>
                             <span id="pcopPushProgressLabel">${qc.pushingUat ? `Đang đẩy ${esc(qc.pushProgressText)}...` : 'Đẩy vào UAT Cycle'}</span>
                         </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="pcopQcToggleSaveSetBtn" ${qc.savingMemberSet ? 'disabled' : ''}>
+                            <i class="fa-solid ${qc.savingMemberSet ? 'fa-spinner fa-spin' : 'fa-users-rectangle'}" aria-hidden="true"></i> Save as Member Set
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="pcopQcOpenCompareBtn" title="Mở trang so sánh Test Case giữa nhiều thành viên">
+                            <i class="fa-solid fa-code-compare" aria-hidden="true"></i> So sánh Member Sets
+                        </button>
                         <button type="button" class="btn btn-secondary btn-sm" id="pcopQcExportXlsxBtn" ${qc.exportingXlsx ? 'disabled' : ''}>
                             <i class="fa-solid ${qc.exportingXlsx ? 'fa-spinner fa-spin' : 'fa-file-excel'}" aria-hidden="true"></i> Tải Excel (.xlsx)
                         </button>
@@ -4601,6 +5195,24 @@ function renderTab3QcHtml() {
                         </button>
                     </div>
                 </div>
+
+                ${qc.saveSetOpen ? `
+                    <div class="pcop-quick-cycle-form" id="pcopQcSaveSetForm">
+                        <input type="text" id="pcopQcSaveSetAuthor" value="${esc(defaultSetAuthor)}" placeholder="Thành viên thực hiện (author_member)" aria-label="Thành viên thực hiện">
+                        <input type="text" id="pcopQcSaveSetTitle" value="${esc(defaultSetTitle)}" placeholder="Tên bộ Test Case (VD: AI Testcases - Login)" aria-label="Tên bộ Test Case">
+                        <button type="button" class="btn btn-primary btn-sm" id="pcopQcSaveSetSubmitBtn" ${qc.savingMemberSet ? 'disabled' : ''}>
+                            ${qc.savingMemberSet ? 'Đang lưu...' : 'Lưu Member Set'}
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="pcopQcSaveSetCancelBtn">Hủy</button>
+                    </div>
+                ` : ''}
+
+                ${qc.lastSavedSetId ? `
+                    <div class="pcop-saved-banner" style="margin-bottom:0.65rem;">
+                        <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                        <span>Đã lưu Member Set (<code class="code-font">${esc(qc.lastSavedSetId)}</code>). Mở <a href="/app/qa/compare" data-route="/app/qa/compare" data-route-link>So sánh Test Case</a> để đối chiếu với các thành viên khác.</span>
+                    </div>
+                ` : ''}
 
                 ${qc.quickCycleOpen ? `
                     <div class="pcop-quick-cycle-form">
@@ -4658,7 +5270,7 @@ function renderTab3QcHtml() {
 
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;margin-top:0.65rem;">
                     <span class="description-text" style="margin:0;font-size:0.78rem;">
-                        Sau khi đẩy, xem tiến độ thực thi tại <a href="/app/qa/uat" data-route="/app/qa/uat" data-route-link>UAT Cycles</a>.
+                        Sau khi đẩy, xem tiến độ thực thi tại <a href="/app/qa/uat" data-route="/app/qa/uat" data-route-link>UAT Cycles</a> hoặc đối chiếu nhiều thành viên tại <a href="/app/qa/compare" data-route="/app/qa/compare" data-route-link>So sánh Test Case</a>.
                     </span>
                 </div>
                 <div id="pcopQcFeedbackMount"></div>
@@ -4762,11 +5374,87 @@ function render() {
     bindEvents();
 }
 
+function syncRetrievalUiDom() {
+    if (!rootEl) return;
+    const cfg = clampRetrievalSettings(state.qa);
+    state.qa.limit = cfg.limit;
+    state.qa.minScore = cfg.minScore;
+    state.qa.maxContextTokens = cfg.maxContextTokens;
+    state.qa.maxChunksPerDoc = cfg.maxChunksPerDoc;
+    saveRetrievalSettings(state.qa);
+
+    const summaryEl = rootEl.querySelector('#pcopRetrievalSummaryChip');
+    if (summaryEl) summaryEl.textContent = formatRetrievalSummary(cfg);
+    const numEl = rootEl.querySelector('#pcopRetrievalLimitNum');
+    if (numEl && document.activeElement !== numEl) numEl.value = String(cfg.limit);
+    const rangeEl = rootEl.querySelector('#pcopRetrievalLimitRange');
+    if (rangeEl) rangeEl.value = String(cfg.limit);
+    const scoreRange = rootEl.querySelector('#pcopRetrievalMinScoreRange');
+    if (scoreRange) scoreRange.value = cfg.minScore.toFixed(2);
+    const scoreVal = rootEl.querySelector('#pcopRetrievalMinScoreVal');
+    if (scoreVal) scoreVal.textContent = cfg.minScore > 0 ? cfg.minScore.toFixed(2) : `0.00 (${trCop('retrievalAuto')})`;
+    const budgetSel = rootEl.querySelector('#pcopRetrievalBudget');
+    if (budgetSel) budgetSel.value = String(cfg.maxContextTokens);
+    const chunksSel = rootEl.querySelector('#pcopRetrievalChunks');
+    if (chunksSel) chunksSel.value = String(cfg.maxChunksPerDoc);
+
+    const isStd = cfg.limit === 20 && cfg.minScore === 0.20 && cfg.maxContextTokens === 24000;
+    const isLarge = cfg.limit === 80 && cfg.minScore === 0.15 && cfg.maxContextTokens === 48000;
+    const isDeep = cfg.limit === 200 && cfg.minScore === 0.10 && cfg.maxContextTokens === 64000;
+    rootEl.querySelectorAll('[data-pcop-action="retrieval-preset"]').forEach((pBtn) => {
+        const key = pBtn.getAttribute('data-preset');
+        const active = (key === 'std' && isStd) || (key === 'large' && isLarge) || (key === 'deep' && isDeep);
+        pBtn.classList.toggle('is-active', active);
+    });
+}
+
+function setRetrievalPopoverOpen(isOpen) {
+    state.qa.retrievalPopoverOpen = Boolean(isOpen);
+    const pop = rootEl?.querySelector('#pcopRetrievalPopover');
+    const tog = rootEl?.querySelector('#pcopRetrievalToggleBtn');
+    if (pop) pop.hidden = !state.qa.retrievalPopoverOpen;
+    if (tog) {
+        tog.classList.toggle('is-open', state.qa.retrievalPopoverOpen);
+        tog.setAttribute('aria-expanded', state.qa.retrievalPopoverOpen ? 'true' : 'false');
+    }
+}
+
 async function handleChatActionClick(event) {
     const btn = event.target && event.target.closest ? event.target.closest('[data-pcop-action]') : null;
     if (!btn || !rootEl || !rootEl.contains(btn)) return;
     const action = btn.getAttribute('data-pcop-action');
     const turnId = btn.getAttribute('data-turn-id') || '';
+
+    if (action === 'toggle-retrieval-popover') {
+        event.preventDefault();
+        setRetrievalPopoverOpen(!state.qa.retrievalPopoverOpen);
+        return;
+    }
+    if (action === 'close-retrieval-popover') {
+        event.preventDefault();
+        setRetrievalPopoverOpen(false);
+        return;
+    }
+    if (action === 'retrieval-preset') {
+        event.preventDefault();
+        const preset = btn.getAttribute('data-preset');
+        const map = {
+            std: { limit: 20, minScore: 0.20, maxContextTokens: 24000, maxChunksPerDoc: 0 },
+            large: { limit: 80, minScore: 0.15, maxContextTokens: 48000, maxChunksPerDoc: 0 },
+            deep: { limit: 200, minScore: 0.10, maxContextTokens: 64000, maxChunksPerDoc: 0 }
+        };
+        if (map[preset]) {
+            Object.assign(state.qa, map[preset]);
+            syncRetrievalUiDom();
+        }
+        return;
+    }
+    if (action === 'retrieval-reset') {
+        event.preventDefault();
+        Object.assign(state.qa, RETRIEVAL_DEFAULTS);
+        syncRetrievalUiDom();
+        return;
+    }
 
     if (action === 'new-thread') {
         event.preventDefault();
@@ -4971,11 +5659,30 @@ function handleChatInput(event) {
         state.qa.editingDraft = target.value;
     } else if (target.matches('.ges-chat-rewrite-input')) {
         state.qa.rewriteInput = target.value;
+    } else if (target.id === 'pcopRetrievalLimitRange') {
+        state.qa.limit = Math.max(5, Math.min(300, Math.round(Number(target.value) || RETRIEVAL_DEFAULTS.limit)));
+        const numEl = rootEl?.querySelector('#pcopRetrievalLimitNum');
+        if (numEl) numEl.value = String(state.qa.limit);
+        syncRetrievalUiDom();
+    } else if (target.id === 'pcopRetrievalLimitNum') {
+        const val = Number(target.value);
+        if (Number.isFinite(val) && val >= 5 && val <= 300) {
+            state.qa.limit = Math.round(val);
+            syncRetrievalUiDom();
+        }
+    } else if (target.id === 'pcopRetrievalMinScoreRange') {
+        const val = Number(target.value);
+        state.qa.minScore = Number.isFinite(val) ? Math.max(0, Math.min(0.80, Math.round(val * 20) / 20)) : RETRIEVAL_DEFAULTS.minScore;
+        syncRetrievalUiDom();
     }
 }
 
 function handleChatKeydown(event) {
     const target = event.target;
+    if (event.key === 'Escape' && state.qa.retrievalPopoverOpen) {
+        setRetrievalPopoverOpen(false);
+        return;
+    }
     if (!target || !target.matches) return;
     if (target.matches('.ges-chat-rewrite-input') && event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
@@ -4986,7 +5693,27 @@ function handleChatKeydown(event) {
 
 function handleChatChange(event) {
     const target = event.target;
-    if (!target || target.id !== 'pcopEvidenceTurnSelect') return;
+    if (!target) return;
+    if (target.id === 'pcopRetrievalLimitNum') {
+        const val = Number(target.value);
+        state.qa.limit = Number.isFinite(val) ? Math.max(5, Math.min(300, Math.round(val))) : RETRIEVAL_DEFAULTS.limit;
+        target.value = String(state.qa.limit);
+        syncRetrievalUiDom();
+        return;
+    }
+    if (target.id === 'pcopRetrievalBudget') {
+        const val = Number(target.value);
+        state.qa.maxContextTokens = RETRIEVAL_BUDGET_OPTIONS.includes(val) ? val : RETRIEVAL_DEFAULTS.maxContextTokens;
+        syncRetrievalUiDom();
+        return;
+    }
+    if (target.id === 'pcopRetrievalChunks') {
+        const val = Number(target.value);
+        state.qa.maxChunksPerDoc = RETRIEVAL_CHUNKS_OPTIONS.includes(val) ? val : RETRIEVAL_DEFAULTS.maxChunksPerDoc;
+        syncRetrievalUiDom();
+        return;
+    }
+    if (target.id !== 'pcopEvidenceTurnSelect') return;
     const turnId = String(target.value || '').trim();
     if (!turnId || !findQaTurn(turnId)) return;
     state.qa.selectedEvidenceTurnId = turnId;
@@ -5189,7 +5916,19 @@ function bindEvents() {
 
     // Tab 2 bindings
     if (state.activeTab === 'doc') {
-        rootEl.querySelector('#pcopDocTemplate')?.addEventListener('change', (e) => { state.doc.templateKey = e.target.value; });
+        rootEl.querySelector('#pcopDocTemplate')?.addEventListener('change', (e) => {
+            const rawVal = String(e.target.value || '').trim();
+            if (rawVal.startsWith('tpl:')) {
+                const tplId = rawVal.slice(4);
+                const tplObj = findProjectTemplateById(tplId);
+                state.doc.templateId = tplId;
+                state.doc.templateKey = tplObj?.template_key || tplObj?.doc_role || state.doc.templateKey || 'prd';
+            } else {
+                state.doc.templateId = '';
+                state.doc.templateKey = rawVal || 'prd';
+            }
+            if (state.doc.result) render();
+        });
         rootEl.querySelector('#pcopDocIncludeSource')?.addEventListener('change', (e) => { state.doc.includeSourceCode = e.target.checked; });
         rootEl.querySelector('#pcopDocUseWs')?.addEventListener('change', (e) => { state.doc.useWorkingSet = e.target.checked; });
         rootEl.querySelector('#pcopDocStream')?.addEventListener('change', (e) => {
@@ -5228,6 +5967,7 @@ function bindEvents() {
                 PBWorkbench.showToast('Sao chép thất bại: Clipboard không khả dụng', 'error');
             }
         });
+        rootEl.querySelector('#pcopExportDocViaTemplateBtn')?.addEventListener('click', exportDocViaTemplate);
         const docFbMount = rootEl.querySelector('#pcopDocFeedbackMount');
         if (docFbMount && state.doc.result && !state.doc.streaming) {
             const savedKey = state.doc.result?.saved_doc?.doc_key || state.doc.docKey || state.pinnedDocs[0]?.docKey;
@@ -5277,6 +6017,9 @@ function bindEvents() {
         rootEl.querySelector('#pcopQcToVer')?.addEventListener('input', (e) => { state.qc.toVersion = e.target.value; });
         rootEl.querySelector('#pcopQcMaxCases')?.addEventListener('input', (e) => { state.qc.maxCases = Number(e.target.value) || 15; });
         rootEl.querySelector('#pcopQcPrompt')?.addEventListener('input', (e) => { state.qc.prompt = e.target.value; });
+        rootEl.querySelector('#pcopQcTemplateSelect')?.addEventListener('change', (e) => {
+            state.qc.templateId = String(e.target.value || '').trim();
+        });
         rootEl.querySelector('#pcopQcIncludeSource')?.addEventListener('change', (e) => { state.qc.includeSourceCode = e.target.checked; });
         rootEl.querySelector('#pcopQcUseWs')?.addEventListener('change', (e) => { state.qc.useWorkingSet = e.target.checked; });
         rootEl.querySelector('#pcopQcGenerateBtn')?.addEventListener('click', runGenerateQcTestcases);
@@ -5319,6 +6062,24 @@ function bindEvents() {
             render();
         });
         rootEl.querySelector('#pcopQcPushUatBtn')?.addEventListener('click', pushSelectedToUatCycle);
+        rootEl.querySelector('#pcopQcToggleSaveSetBtn')?.addEventListener('click', () => {
+            state.qc.saveSetOpen = !state.qc.saveSetOpen;
+            if (state.qc.saveSetOpen) {
+                if (!state.qc.saveSetAuthor) state.qc.saveSetAuthor = getCurrentActorName();
+                if (!state.qc.saveSetTitle) {
+                    state.qc.saveSetTitle = state.qc.docKey ? `Testcases - ${state.qc.docKey}` : `AI Testcases - ${state.projectId}`;
+                }
+            }
+            render();
+        });
+        rootEl.querySelector('#pcopQcSaveSetAuthor')?.addEventListener('input', (e) => { state.qc.saveSetAuthor = e.target.value; });
+        rootEl.querySelector('#pcopQcSaveSetTitle')?.addEventListener('input', (e) => { state.qc.saveSetTitle = e.target.value; });
+        rootEl.querySelector('#pcopQcSaveSetSubmitBtn')?.addEventListener('click', saveTestcasesAsMemberSet);
+        rootEl.querySelector('#pcopQcSaveSetCancelBtn')?.addEventListener('click', () => {
+            state.qc.saveSetOpen = false;
+            render();
+        });
+        rootEl.querySelector('#pcopQcOpenCompareBtn')?.addEventListener('click', navigateToQcCompare);
         rootEl.querySelector('#pcopQcExportXlsxBtn')?.addEventListener('click', exportTestcasesXlsx);
         rootEl.querySelector('#pcopQcCopyMdBtn')?.addEventListener('click', copyTestcasesMarkdownGherkin);
 
@@ -5368,6 +6129,11 @@ function ensureSubscribersBound() {
             state.pinnedDocs = [];
             state.projectDocs = [];
             state.docVersionsCache.clear();
+            state.projectTemplates = state.templatesCache.get(nextProj) || [];
+            state.doc.templateId = '';
+            state.qc.templateId = '';
+            state.qc.saveSetOpen = false;
+            state.qc.lastSavedSetId = '';
             state.qc.uatCycles = [];
             state.qc.selectedCycleId = '';
             loadQaThreadFromStorage(nextProj);
@@ -5388,6 +6154,15 @@ function ensureSubscribersBound() {
         });
         window.addEventListener('pb:locale-changed', () => {
             if (rootEl) render();
+        });
+    }
+    if (typeof document !== 'undefined') {
+        document.addEventListener('click', (event) => {
+            if (!state.qa.retrievalPopoverOpen) return;
+            const target = event.target;
+            if (!target || !target.closest || !target.closest('.pcop-retrieval-wrap')) {
+                setRetrievalPopoverOpen(false);
+            }
         });
     }
 }

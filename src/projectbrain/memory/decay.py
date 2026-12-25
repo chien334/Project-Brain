@@ -188,29 +188,40 @@ async def apply_decay():
     dur = (time.time() - t0) * 1000
     print(f"[decay] {tot_chg}/{tot_proc} | tiers: {tier_counts} | comp={tot_comp} fp={tot_fp} | {dur:.1f}ms")
 
-async def on_query_hit(mem_id: str, sector: str, reembed_fn = None):
-    if not cfg.regeneration_enabled and not cfg.reinforce_on_query: return
+async def on_query_hit(
+    mem_id: str,
+    sector: str,
+    reembed_fn=None,
+    defer_commit: bool = False,
+    mem: Optional[Dict[str, Any]] = None,
+    pending_updates: Optional[List[tuple]] = None,
+):
+    if not cfg.regeneration_enabled and not cfg.reinforce_on_query:
+        return
 
-    m = q.get_mem(mem_id)
-    if not m: return
+    m = mem if mem is not None else q.get_mem(mem_id)
+    if not m:
+        return
 
-    updated = False
     if cfg.regeneration_enabled and reembed_fn:
         vec_row = await store.getVector(mem_id, sector)
         if vec_row and vec_row.vector and len(vec_row.vector) <= 64:
-             try:
-                 base = m.get("summary") or m.get("content") or ""
-                 new_vec = await reembed_fn(base)
-                 await store.storeVector(mem_id, sector, new_vec, len(new_vec))
-                 updated = True
-             except Exception:
-                 pass
+            try:
+                base = m.get("summary") or m.get("content") or ""
+                new_vec = await reembed_fn(base)
+                await store.storeVector(mem_id, sector, new_vec, len(new_vec))
+            except Exception:
+                pass
     if cfg.reinforce_on_query:
         new_sal = min(1.0, (m["salience"] or 0.5) + 0.5)
+        now_ts = int(time.time() * 1000)
+        if pending_updates is not None:
+            pending_updates.append((new_sal, now_ts, mem_id))
+            return
 
-        db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (new_sal, int(time.time()*1000), mem_id))
-        db.commit()
-        updated = True
-
-    if updated:
-        pass
+        db.execute(
+            "UPDATE memories SET salience=?, last_seen_at=? WHERE id=?",
+            (new_sal, now_ts, mem_id),
+        )
+        if not defer_commit:
+            db.commit()

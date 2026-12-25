@@ -1665,17 +1665,20 @@ function injectStyles() {
         }
         .ges-gw-unlock-actions { margin-top: 0.25rem; display: flex; justify-content: center; }
         .ges-gw-modal-overlay {
-            position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center;
-            padding: 1rem; background: rgba(15, 23, 42, 0.45);
+            position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center;
+            padding: 20px; background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(2px);
+            overflow-y: auto; overscroll-behavior: contain;
         }
         .ges-gw-modal {
-            width: min(920px, 96vw); max-height: 90vh; overflow-y: auto;
-            border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
-            background: var(--bg-surface); color: var(--text-primary);
-            padding: 1rem 1.1rem; display: flex; flex-direction: column; gap: 0.8rem;
+            width: min(920px, calc(100vw - 40px)); max-height: calc(100dvh - 40px); overflow-y: auto;
+            border: 1px solid var(--ges-border-strong, var(--border-strong)); border-radius: 12px;
+            background: var(--ges-surface, var(--bg-surface)); color: var(--ges-text, var(--text-primary));
+            box-shadow: var(--ges-shadow-popover, var(--shadow-overlay));
+            padding: 1.1rem 1.25rem; display: flex; flex-direction: column; gap: 0.85rem;
+            overscroll-behavior: contain;
         }
-        .ges-gw-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
-        .ges-gw-modal-title { margin: 0; font-size: 1rem; font-weight: 700; color: var(--text-primary); }
+        .ges-gw-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding-bottom: 0.65rem; border-bottom: 1px solid var(--ges-border, var(--border-subtle)); }
+        .ges-gw-modal-title { margin: 0; font-size: 1rem; font-weight: 700; color: var(--ges-text, var(--text-primary)); }
         .ges-gw-role-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
         .ges-gw-role-id { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-muted); word-break: break-word; }
         .ges-gw-role-meta { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
@@ -4012,10 +4015,73 @@ function renderTabButton(panel, icon, label, count) {
     `;
 }
 
+function isHostTabVisible() {
+    if (!hostContainer || typeof document === 'undefined') return false;
+    if (!document.body || !document.body.contains(hostContainer)) return false;
+    if (hostContainer.hidden) return false;
+    if (hostContainer.classList && hostContainer.classList.contains('tab-content') && !hostContainer.classList.contains('active')) {
+        return false;
+    }
+    return true;
+}
+
+function clearRoleModalPortal() {
+    if (typeof document === 'undefined') return;
+    const portal = document.getElementById('gesGwModalPortal');
+    if (portal) {
+        portal.innerHTML = '';
+        portal.hidden = true;
+    }
+}
+
+function observeHostVisibility(container) {
+    if (typeof window === 'undefined' || !container) return;
+    if (hostVisibilityObserver && hostVisibilityObserver._target === container) return;
+    if (hostVisibilityObserver) {
+        try { hostVisibilityObserver.disconnect(); } catch (_) { /* ignore */ }
+        hostVisibilityObserver = null;
+    }
+    if (typeof MutationObserver === 'function') {
+        const observer = new MutationObserver(() => {
+            if (!isHostTabVisible()) {
+                clearRoleModalPortal();
+            } else if (!state.denied && state.roleModal) {
+                syncRoleModalPortal();
+            }
+        });
+        observer.observe(container, { attributes: true, attributeFilter: ['class', 'hidden'] });
+        observer._target = container;
+        hostVisibilityObserver = observer;
+    }
+}
+
+let hostVisibilityObserver = null;
+
+function syncRoleModalPortal() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const html = (!state.denied && state.roleModal && isHostTabVisible()) ? renderRoleEditorModalHtml() : '';
+    if (!html) {
+        clearRoleModalPortal();
+        return;
+    }
+    let portal = document.getElementById('gesGwModalPortal');
+    if (!portal) {
+        portal = document.createElement('div');
+        portal.id = 'gesGwModalPortal';
+        document.body.appendChild(portal);
+    } else if (portal.parentNode !== document.body) {
+        document.body.appendChild(portal);
+    }
+    bindEvents(portal);
+    portal.hidden = false;
+    portal.innerHTML = html;
+}
+
 function render() {
     if (!hostContainer || typeof document === 'undefined') return;
     if (state.denied) {
         hostContainer.innerHTML = renderDeniedState();
+        syncRoleModalPortal();
         return;
     }
     const triggerId = state.activePanel === 'upstreams'
@@ -4053,9 +4119,9 @@ function render() {
             ${renderPoliciesPanel()}
             ${renderRolesPanel()}
             ${renderSettingsPanel()}
-            ${renderRoleEditorModalHtml()}
         </div>
     `;
+    syncRoleModalPortal();
 }
 
 async function apiRequest(path, options = {}) {
@@ -4664,20 +4730,22 @@ function updateUserPermItemDom(capId) {
 }
 
 function updateRoleMcpCountDom() {
-    if (!state.roleModal || !hostContainer) return;
+    const portal = (typeof document !== 'undefined') ? document.getElementById('gesGwModalPortal') : null;
+    const modalRoot = portal || hostContainer;
+    if (!state.roleModal || !modalRoot) return;
     const draft = state.roleModal.draft || {};
     const mode = draft.mcp_mode || mcpScopeFromTools(draft.mcp_tools).mode;
     const allIds = adminMcpAllIds([draft.mcp_tools]);
     const count = mode === 'all'
         ? allIds.length
         : (mode === 'custom' ? parseMcpList(draft.mcp_tools).length : 0);
-    hostContainer.querySelectorAll('[data-role-mcp-count]').forEach((el) => {
+    modalRoot.querySelectorAll('[data-role-mcp-count]').forEach((el) => {
         el.textContent = String(count);
     });
-    hostContainer.querySelectorAll('[data-role-mcp-summary]').forEach((el) => {
+    modalRoot.querySelectorAll('[data-role-mcp-summary]').forEach((el) => {
         el.textContent = tr('roles.mcpToolCount', { count });
     });
-    hostContainer.querySelectorAll('[data-action="role-mcp-quick"]').forEach((btn) => {
+    modalRoot.querySelectorAll('[data-action="role-mcp-quick"]').forEach((btn) => {
         btn.classList.toggle('ges-gw-btn-primary', mode === 'all' && btn.getAttribute('data-mcp-mode') === 'all');
     });
 }
@@ -5619,8 +5687,10 @@ async function handleChange(event) {
         && (field === 'smart_context_profile' || field === 'smart_context_auto_enrich')) {
         const focusId = el.id || '';
         render();
-        if (focusId && hostContainer && typeof hostContainer.querySelector === 'function') {
-            const restored = hostContainer.querySelector(`#${focusId}`);
+        if (focusId) {
+            const portal = (typeof document !== 'undefined') ? document.getElementById('gesGwModalPortal') : null;
+            const restored = (portal && portal.querySelector(`#${focusId}`))
+                || (hostContainer && typeof hostContainer.querySelector === 'function' ? hostContainer.querySelector(`#${focusId}`) : null);
             if (restored && typeof restored.focus === 'function') {
                 restored.focus();
             }
@@ -5825,6 +5895,7 @@ export async function init({ workbench: workbenchArg, container, route } = {}) {
     if (target) {
         hostContainer = target;
         bindEvents(hostContainer);
+        observeHostVisibility(hostContainer);
     }
     if (route && route.path) {
         const path = String(route.path);
@@ -5846,6 +5917,7 @@ export async function onActivate(payload = {}) {
     if (target) {
         hostContainer = target;
         bindEvents(hostContainer);
+        observeHostVisibility(hostContainer);
     }
     if (!hostContainer) return;
     if (!workbench) workbench = PBWorkbench;

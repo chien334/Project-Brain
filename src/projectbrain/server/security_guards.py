@@ -86,6 +86,33 @@ ALLOWED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
 
 _TEXT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".csv", ".json", ".yaml", ".yml"})
 _OFFICE_ZIP_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pptx"})
+MACRO_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
+    {".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm"}
+)
+_OFFICE_MACRO_CHECK_EXTENSIONS: frozenset[str] = _OFFICE_ZIP_EXTENSIONS | frozenset(
+    {".dotx", ".xltx", ".potx"}
+)
+_OFFICE_MACRO_PATH_RE = re.compile(
+    r"^(?:word|xl|ppt)/.*(?:vba|macros?).*\.bin$",
+    re.IGNORECASE,
+)
+_OFFICE_MACROSHEET_PATH_RE = re.compile(
+    r"^xl/(?:intl)?macrosheets/",
+    re.IGNORECASE,
+)
+_OFFICE_EMBEDDING_MACRO_RE = re.compile(
+    r"(?:^|/)embeddings/.*(?:\.(?:docm|xlsm|pptm|dotm|xltm|potm)|(?:vba|macro).*\.bin)$",
+    re.IGNORECASE,
+)
+_OFFICE_CONTENT_TYPE_MACRO_RE = re.compile(
+    r"(?:macroenabled|vbaproject)",
+    re.IGNORECASE,
+)
+_OFFICE_REL_MACRO_RE = re.compile(
+    r"(?:vbaProject|xlMacrosheet|xlIntlMacrosheet)",
+    re.IGNORECASE,
+)
+_MAX_OFFICE_MACRO_XML_BYTES = 2 * 1024 * 1024
 
 _FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 
@@ -170,16 +197,39 @@ def safe_parse_xml(xml_bytes_or_str: Union[bytes, str]) -> Any:
         raise HTTPException(status_code=400, detail=f"Unsafe or malformed XML: {exc}") from exc
 
 
+def _parse_int_env(name: str, default: int, *, low: int, high: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        val = default
+    else:
+        try:
+            val = int(str(raw).strip())
+        except (TypeError, ValueError):
+            val = default
+    return max(low, min(high, val))
+
+
+def get_max_zip_entries() -> int:
+    """Return dynamic ZIP / Office archive entry limit (``PB_MAX_ZIP_ENTRIES``)."""
+    return _parse_int_env("PB_MAX_ZIP_ENTRIES", 5000, low=100, high=50000)
+
+
+def get_max_pdf_pages() -> int:
+    """Return dynamic PDF page limit (``PB_MAX_PDF_PAGES``)."""
+    return _parse_int_env("PB_MAX_PDF_PAGES", 1000, low=10, high=20000)
+
+
 def validate_zip_archive(
     zip_bytes: bytes,
     max_uncompressed_bytes: int = 100 * 1024 * 1024,
     max_ratio: float = 20.0,
-    max_entries: int = 1000,
+    max_entries: Optional[int] = None,
 ) -> List[str]:
     """Inspect a ZIP archive for Zip Slip, symlinks, entry caps, and ZIP bombs."""
     if not isinstance(zip_bytes, (bytes, bytearray)) or len(zip_bytes) == 0:
         raise HTTPException(status_code=400, detail="Empty or invalid ZIP payload")
 
+    eff_max_entries = get_max_zip_entries() if max_entries is None else int(max_entries)
     compressed_len = max(len(zip_bytes), 1)
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
@@ -188,10 +238,10 @@ def validate_zip_archive(
 
     with zf:
         infos = zf.infolist()
-        if len(infos) > max_entries:
+        if len(infos) > eff_max_entries:
             raise HTTPException(
                 status_code=400,
-                detail=f"ZIP archive exceeds maximum entry limit ({max_entries})",
+                detail=f"ZIP archive exceeds maximum entry limit ({eff_max_entries})",
             )
 
         declared_total = 0
@@ -296,21 +346,135 @@ def _check_pdf_page_count(data: bytes, max_pdf_pages: int) -> None:
         )
 
 
-def validate_upload_bytes(filename: str, data: bytes, max_pdf_pages: int = 500) -> str:
+def _raise_macros_forbidden() -> None:
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error": "macros_forbidden",
+            "message": "Macro-enabled Office files are forbidden.",
+        },
+    )
+
+
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    """Read a ZIP member up to `max_bytes`, failing closed with HTTP 400 on oversized entries."""
+    if info.file_size < 0 or info.file_size > max_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_office_xml",
+                "message": "Office XML metadata entry exceeds maximum inspection size.",
+            },
+        )
+    chunks: List[bytes] = []
+    total = 0
+    with zf.open(info, "r") as member:
+        while True:
+            chunk = member.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "invalid_office_xml",
+                        "message": "Office XML metadata entry exceeds maximum inspection size.",
+                    },
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _decode_ooxml_xml_bytes(raw_xml: bytes) -> str:
+    if raw_xml.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_xml.decode("utf-16", errors="ignore")
+    return raw_xml.decode("utf-8", errors="ignore")
+
+
+def _xml_contains_macro_marker(raw_xml: bytes, pattern: re.Pattern[str]) -> bool:
+    """Parse OOXML metadata safely (resolving entities, rejecting DTD/XXE) and scan attributes/text."""
+    text = _decode_ooxml_xml_bytes(raw_xml)
+    try:
+        root = safe_parse_xml(text)
+    except HTTPException:
+        if pattern.search(text):
+            return True
+        raise
+    for elem in root.iter():
+        for attr_val in elem.attrib.values():
+            if pattern.search(str(attr_val)):
+                return True
+        if elem.text and pattern.search(str(elem.text)):
+            return True
+    return False
+
+
+def validate_no_office_macros(filename: str, data: bytes) -> None:
+    """Reject macro-enabled Office extensions and VBA/macro payloads inside OOXML ZIP archives."""
+    ext = Path(str(filename or "").strip()).suffix.lower()
+    if ext in MACRO_OFFICE_EXTENSIONS:
+        _raise_macros_forbidden()
+    if (
+        ext in _OFFICE_MACRO_CHECK_EXTENSIONS
+        and isinstance(data, (bytes, bytearray))
+        and bytes(data).startswith(b"PK\x03\x04")
+    ):
+        try:
+            with zipfile.ZipFile(io.BytesIO(bytes(data))) as zf:
+                for info in zf.infolist():
+                    low = info.filename.replace("\\", "/").lower()
+                    base = PurePosixPath(low).name
+                    if (
+                        base in ("vbaproject.bin", "vbaprojectsignature.bin", "vbadata.xml")
+                        or _OFFICE_MACRO_PATH_RE.match(low)
+                        or _OFFICE_MACROSHEET_PATH_RE.match(low)
+                        or _OFFICE_EMBEDDING_MACRO_RE.search(low)
+                    ):
+                        _raise_macros_forbidden()
+                    if info.is_dir():
+                        continue
+                    is_content_types = (
+                        low == "[content_types].xml"
+                        or low.endswith("/[content_types].xml")
+                    )
+                    is_rels = low.endswith(".rels")
+                    if is_content_types:
+                        raw_xml = _read_zip_entry_bounded(zf, info, _MAX_OFFICE_MACRO_XML_BYTES)
+                        if _xml_contains_macro_marker(raw_xml, _OFFICE_CONTENT_TYPE_MACRO_RE):
+                            _raise_macros_forbidden()
+                    elif is_rels:
+                        raw_xml = _read_zip_entry_bounded(zf, info, _MAX_OFFICE_MACRO_XML_BYTES)
+                        if _xml_contains_macro_marker(raw_xml, _OFFICE_REL_MACRO_RE):
+                            _raise_macros_forbidden()
+        except HTTPException:
+            raise
+        except zipfile.BadZipFile:
+            # Invalid archive structure is rejected separately by validate_zip_archive / magic checks.
+            return
+
+
+def validate_upload_bytes(
+    filename: str,
+    data: bytes,
+    max_pdf_pages: Optional[int] = None,
+) -> str:
     """Validate uploaded filename extension allowlist, magic bytes, ZIP bombs, PDF page caps, and XML XXE."""
     if not isinstance(filename, str) or not filename.strip():
         raise HTTPException(status_code=400, detail="Missing upload filename")
     if not isinstance(data, (bytes, bytearray)):
         raise HTTPException(status_code=400, detail="Invalid upload payload")
 
+    eff_max_pdf_pages = get_max_pdf_pages() if max_pdf_pages is None else int(max_pdf_pages)
     ext = Path(filename.strip()).suffix.lower()
+    raw = bytes(data)
+    if ext in MACRO_OFFICE_EXTENSIONS:
+        validate_no_office_macros(filename, raw)
     if ext not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=f"File extension '{ext or '(none)'}' is not allowed",
         )
-
-    raw = bytes(data)
     if ext in _TEXT_EXTENSIONS:
         if b"\x00" in raw:
             raise HTTPException(
@@ -320,7 +484,7 @@ def validate_upload_bytes(filename: str, data: bytes, max_pdf_pages: int = 500) 
     elif ext == ".pdf":
         if not raw.startswith(b"%PDF-"):
             raise HTTPException(status_code=400, detail="Invalid PDF magic bytes")
-        _check_pdf_page_count(raw, max_pdf_pages)
+        _check_pdf_page_count(raw, eff_max_pdf_pages)
     elif ext in _OFFICE_ZIP_EXTENSIONS:
         if not raw.startswith(b"PK\x03\x04"):
             raise HTTPException(
@@ -332,8 +496,9 @@ def validate_upload_bytes(filename: str, data: bytes, max_pdf_pages: int = 500) 
             raw,
             max_uncompressed_bytes=100 * 1024 * 1024,
             max_ratio=35.0,
-            max_entries=1000,
+            max_entries=get_max_zip_entries(),
         )
+        validate_no_office_macros(filename, raw)
     elif ext == ".png":
         if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
             raise HTTPException(status_code=400, detail="Invalid PNG magic bytes")
@@ -951,6 +1116,7 @@ default_rate_limiter = SlidingWindowRateLimiter()
 
 __all__ = [
     "ALLOWED_UPLOAD_EXTENSIONS",
+    "MACRO_OFFICE_EXTENSIONS",
     "SlidingWindowRateLimiter",
     "clear_webhook_nonce_cache",
     "compute_hmac_webhook_signature",
@@ -967,6 +1133,7 @@ __all__ = [
     "strip_prompt_injection_delimiters",
     "validate_doc_key",
     "validate_doc_version",
+    "validate_no_office_macros",
     "validate_outbound_url",
     "_validate_outbound_url",
     "validate_upload_bytes",

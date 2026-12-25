@@ -31,7 +31,9 @@ from ...graphify_engine.doc_build_runner import (
     DocBuildJobNotFoundError,
     DocBuildLockConflictError,
     DocBuildTargetNotFoundError,
+    get_default_preview_max_files,
     get_doc_build_runner,
+    get_max_scan_docs_cap,
     redact_doc_job_for_caller,
     redact_doc_target_for_caller,
 )
@@ -102,7 +104,7 @@ class DocBuildDryRunRequest(BaseModel):
     selected_groups: Optional[List[str]] = None
     selected_files: Optional[List[Any]] = None
     recursive: bool = True
-    max_files: int = Field(default=500, ge=1, le=5000)
+    max_files: Optional[int] = Field(default=None, ge=1, le=100000)
 
 
 class DocBuildJobCreateRequest(BaseModel):
@@ -714,6 +716,16 @@ async def _run_dry_run(req: DocBuildDryRunRequest, request: Request) -> Dict[str
     if not eff_root_id and not (req.target_id and req.target_id.strip()):
         eff_root_id = "primary" if caller_is_admin else "project"
 
+    scan_cap = get_max_scan_docs_cap()
+    if req.max_files is not None and req.max_files > scan_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=f"max_files ({req.max_files}) exceeds PB_MAX_SCAN_DOCS_CAP ({scan_cap})",
+        )
+    eff_max_files = (
+        req.max_files if req.max_files is not None else get_default_preview_max_files()
+    )
+
     runner = get_doc_build_runner()
     try:
         return await asyncio.to_thread(
@@ -730,7 +742,7 @@ async def _run_dry_run(req: DocBuildDryRunRequest, request: Request) -> Dict[str
             selected_groups=req.selected_groups,
             selected_files=req.selected_files,
             recursive=req.recursive,
-            max_files=req.max_files,
+            max_files=eff_max_files,
             is_admin=caller_is_admin,
         )
     except (

@@ -30,6 +30,7 @@ from ...gateway.presets import (
     PM_ASSIGNABLE_PRESETS,
     TRAINEE_ALLOWED_CAPABILITIES,
     PolicyViolation,
+    _PRESET_ALIASES,
     validate_pm_target_scope,
 )
 from ...graphify_engine.v31_contracts import NoOpAuditHook, get_audit_hook
@@ -132,6 +133,13 @@ _AUDITOR_ALLOWED_CAPABILITIES: frozenset[str] = AUDITOR_ALLOWED_CAPABILITIES
 _READER_INTERNAL_CAPABILITIES: frozenset[str] = frozenset(
     {"doc:read_approved", "export:download"}
 )
+
+
+def _normalize_persona_alias(persona: str) -> str:
+    """Normalize persona alias inputs (e.g. ``tester`` -> ``qc``) via ``_PRESET_ALIASES``."""
+    key = (persona or "").strip().lower()
+    canonical = _PRESET_ALIASES.get(key, key)
+    return canonical if canonical in PERSONA_CAPABILITIES else key
 
 _auth_rate_limiter = SlidingWindowRateLimiter()
 
@@ -854,15 +862,15 @@ def _resolve_persona_for_account(
         has_profile = False
     else:
         has_profile = True
-        cand_persona = (profile_row.get("primary_persona") or "").strip().lower()
+        cand_persona = _normalize_persona_alias(profile_row.get("primary_persona") or "")
         if cand_persona not in PERSONA_CAPABILITIES:
             cand_persona = "client" if base_role == "reader" else "developer"
         primary_persona = cand_persona
 
         parsed_allowed = [
-            p.lower()
+            _normalize_persona_alias(p)
             for p in _safe_json_list(profile_row.get("allowed_personas_json"))
-            if p.lower() in PERSONA_CAPABILITIES
+            if _normalize_persona_alias(p) in PERSONA_CAPABILITIES
         ]
         if not parsed_allowed:
             parsed_allowed = [primary_persona]
@@ -2085,7 +2093,7 @@ async def switch_active_persona(req: ActivePersonaSwitchRequest, request: Reques
     ensure_auth_schema()
     account = require_authenticated_user(request)
     username = account["username"]
-    target_persona = (req.persona or req.primary_persona or "").strip().lower()
+    target_persona = _normalize_persona_alias(req.persona or req.primary_persona or "")
     if target_persona not in PERSONA_CAPABILITIES:
         raise HTTPException(
             status_code=400,
@@ -2358,14 +2366,14 @@ async def update_persona_profile(
     fields_set = getattr(req, "model_fields_set", set())
 
     if req.primary_persona is not None:
-        primary_persona = req.primary_persona.strip().lower()
+        primary_persona = _normalize_persona_alias(req.primary_persona)
         if primary_persona not in PERSONA_CAPABILITIES:
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid primary_persona '{primary_persona}'.",
             )
-    elif existing_prof and (existing_prof.get("primary_persona") or "").strip().lower() in PERSONA_CAPABILITIES:
-        primary_persona = existing_prof["primary_persona"].strip().lower()
+    elif existing_prof and _normalize_persona_alias(existing_prof.get("primary_persona") or "") in PERSONA_CAPABILITIES:
+        primary_persona = _normalize_persona_alias(existing_prof["primary_persona"])
     else:
         primary_persona = "client" if base_role == "reader" else "developer"
 
@@ -2381,7 +2389,11 @@ async def update_persona_profile(
             if req.allowed_personas is not None
             else _safe_json_list(req.allowed_personas_json)
         )
-        allowed_personas = [str(p).strip().lower() for p in (raw_allowed or []) if str(p).strip()]
+        allowed_personas = [
+            _normalize_persona_alias(str(p))
+            for p in (raw_allowed or [])
+            if str(p).strip()
+        ]
         invalid_p = [p for p in allowed_personas if p not in PERSONA_CAPABILITIES]
         if invalid_p:
             raise HTTPException(
@@ -2398,9 +2410,9 @@ async def update_persona_profile(
         allowed_personas = list(dict.fromkeys(allowed_personas))
     elif existing_prof:
         allowed_personas = [
-            p.lower()
+            _normalize_persona_alias(p)
             for p in _safe_json_list(existing_prof.get("allowed_personas_json"))
-            if p.lower() in PERSONA_CAPABILITIES
+            if _normalize_persona_alias(p) in PERSONA_CAPABILITIES
         ]
         if primary_persona not in allowed_personas:
             allowed_personas.insert(0, primary_persona)
@@ -3093,7 +3105,7 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
                 ),
             )
         if req.primary_persona is not None:
-            req_persona = req.primary_persona.strip().lower()
+            req_persona = _normalize_persona_alias(req.primary_persona)
             if req_persona not in PERSONA_CAPABILITIES:
                 raise HTTPException(
                     status_code=400,

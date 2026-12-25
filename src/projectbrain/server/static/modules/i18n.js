@@ -198,7 +198,18 @@ export const DICTIONARY = {
         'shell.toggleSidebar': 'Toggle navigation sidebar',
         'shell.themeToggle': 'Switch color theme',
         'shell.notifications': 'Notifications',
-        'shell.selectedProject': 'Active project'
+        'shell.selectedProject': 'Active project',
+
+        // Quality Assurance, Compare, Translation Studio & Template Hub
+        'nav.section.quality_assurance': 'Quality & Tools',
+        'nav.btnTabQcCompare': 'Compare Test Cases',
+        'nav.btnTabTranslate': 'Translation Studio',
+        'nav.btnTabTemplates': 'Template Hub',
+        'role.qc': 'QC / Tester',
+        'role.qcShort': 'QC / Tester',
+        'qc.compare': 'Compare Test Cases',
+        'translate.title': 'Translation Studio',
+        'templates.title': 'Template Hub'
     },
 
     vi: {
@@ -379,7 +390,18 @@ export const DICTIONARY = {
         'shell.toggleSidebar': 'Thu gọn / mở rộng thanh điều hướng',
         'shell.themeToggle': 'Chuyển giao diện sáng / tối',
         'shell.notifications': 'Thông báo',
-        'shell.selectedProject': 'Dự án đang chọn'
+        'shell.selectedProject': 'Dự án đang chọn',
+
+        // Quality Assurance, Compare, Translation Studio & Template Hub
+        'nav.section.quality_assurance': 'Kiểm thử & Công cụ',
+        'nav.btnTabQcCompare': 'So sánh Test Case',
+        'nav.btnTabTranslate': 'Dịch thuật',
+        'nav.btnTabTemplates': 'Quản lý Template',
+        'role.qc': 'Kiểm thử (QC / Tester)',
+        'role.qcShort': 'QC / Tester',
+        'qc.compare': 'So sánh Test Case',
+        'translate.title': 'Dịch thuật',
+        'templates.title': 'Quản lý Template'
     },
 
     ja: {
@@ -560,7 +582,18 @@ export const DICTIONARY = {
         'shell.toggleSidebar': 'サイドバーを切り替え',
         'shell.themeToggle': 'カラーテーマ切り替え',
         'shell.notifications': '通知',
-        'shell.selectedProject': '選択中のプロジェクト'
+        'shell.selectedProject': '選択中のプロジェクト',
+
+        // Quality Assurance, Compare, Translation Studio & Template Hub
+        'nav.section.quality_assurance': '品質保証 & ツール',
+        'nav.btnTabQcCompare': 'テストケース比較',
+        'nav.btnTabTranslate': '翻訳スタジオ',
+        'nav.btnTabTemplates': 'テンプレートハブ',
+        'role.qc': '品質保証 (QC / Tester)',
+        'role.qcShort': 'QC / Tester',
+        'qc.compare': 'テストケース比較',
+        'translate.title': '翻訳スタジオ',
+        'templates.title': 'テンプレートハブ'
     }
 };
 

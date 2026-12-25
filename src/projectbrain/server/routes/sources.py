@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...core.config import pb_getenv
 from ...core.tenant_manager import (
@@ -439,10 +439,9 @@ def _parse_supersedes_list(raw: Any) -> Optional[List[str]]:
 
 
 def _max_pdf_pages() -> int:
-    try:
-        return int(os.getenv("PB_MAX_PDF_PAGES", "500") or 500)
-    except ValueError:
-        return 500
+    from ..security_guards import get_max_pdf_pages
+
+    return get_max_pdf_pages()
 
 
 def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
@@ -1550,7 +1549,30 @@ async def upload_batch(
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _OPAQUE_ROOT_PREFIX_RE = re.compile(r"^(primary|extra_\d+):(.*)$")
 _MAX_BROWSE_DOC_COUNT_SCAN = 500
-_MAX_SCAN_DOCS_CAP = 2000
+_MAX_SCAN_DOCS_CAP = 10000
+
+
+def _get_max_scan_docs_cap() -> int:
+    raw = pb_getenv("PB_MAX_SCAN_DOCS_CAP")
+    try:
+        val = (
+            int(str(raw).strip())
+            if raw is not None and str(raw).strip() != ""
+            else _MAX_SCAN_DOCS_CAP
+        )
+    except (TypeError, ValueError):
+        val = _MAX_SCAN_DOCS_CAP
+    return max(100, min(100000, val))
+
+
+def _get_default_preview_max_files() -> int:
+    cap = _get_max_scan_docs_cap()
+    raw = pb_getenv("PB_DEFAULT_PREVIEW_MAX_FILES")
+    try:
+        val = int(str(raw).strip()) if raw is not None and str(raw).strip() != "" else cap
+    except (TypeError, ValueError):
+        val = cap
+    return max(1, min(cap, val))
 
 _FOLDER_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -1690,10 +1712,32 @@ def _require_all_capabilities(
 
 def _parse_import_limits() -> Tuple[int, int, int, float]:
     """Return ``(max_file_bytes, max_import_files, max_total_bytes, max_total_mb)``."""
-    max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
+    from ...graphify_engine.doc_build_runner import (
+        _get_max_import_total_mb_cap,
+        get_max_scan_docs_cap,
+    )
+
+    try:
+        max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
+    except (TypeError, ValueError):
+        max_mb = 50.0
+    max_mb = min(500.0, max_mb)
     max_file_bytes = max(1, int(max_mb * 1024 * 1024))
-    max_import_files = max(1, int(pb_getenv("PB_MAX_IMPORT_FILES", "200")))
-    max_total_mb = float(pb_getenv("PB_MAX_IMPORT_TOTAL_MB", "100"))
+
+    try:
+        max_import_files = int(pb_getenv("PB_MAX_IMPORT_FILES", "200"))
+    except (TypeError, ValueError):
+        max_import_files = 200
+    max_import_files = max(1, min(max(10000, get_max_scan_docs_cap()), max_import_files))
+
+    max_total_mb_cap = _get_max_import_total_mb_cap()
+    try:
+        max_total_mb = float(pb_getenv("PB_MAX_IMPORT_TOTAL_MB", "100"))
+    except (TypeError, ValueError):
+        max_total_mb = 100.0
+    if max_total_mb <= 0:
+        max_total_mb = 100.0
+    max_total_mb = min(max_total_mb_cap, max_total_mb)
     max_total_bytes = max(1, int(max_total_mb * 1024 * 1024))
     return max_file_bytes, max_import_files, max_total_bytes, max_total_mb
 
@@ -2478,7 +2522,13 @@ def _scan_workspace_docs(
 
     max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
     max_bytes = int(max_mb * 1024 * 1024)
-    cap = max(1, min(_MAX_SCAN_DOCS_CAP, int(max_files or 500)))
+    scan_cap = _get_max_scan_docs_cap()
+    eff_max_files = (
+        int(max_files)
+        if max_files is not None and int(max_files) > 0
+        else _get_default_preview_max_files()
+    )
+    cap = max(1, min(scan_cap, eff_max_files))
 
     norm_ext_filter = {
         (e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}")
@@ -2668,6 +2718,7 @@ def _apply_doc_scope_filter(
     approved_only: bool,
     eff_ws_id: Optional[str] = None,
     parsed_doc_keys: Optional[List[str]] = None,
+    preloaded_candidates: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], int, int]:
     """Apply Document ACL + working set scope filtering consistently across listing routes."""
     from ...graphify_engine.doc_scope_engine import resolve_effective_doc_scope
@@ -2698,6 +2749,7 @@ def _apply_doc_scope_filter(
         doc_keys=parsed_doc_keys,
         use_active_working_set=False,
         approved_only=approved_only,
+        preloaded_candidates=preloaded_candidates,
     )
     allowed_keys = active_scope.get("allowed_doc_keys")
     denied_set = {
@@ -2738,7 +2790,7 @@ class WorkspaceScanDocsRequest(BaseModel):
     branch: str = "main"
     source_id: Optional[str] = None
     recursive: bool = True
-    max_files: int = 500
+    max_files: Optional[int] = Field(default=None, ge=1)
     include_unsupported: bool = False
     ext_filter: Optional[List[str]] = None
     keyword: str = ""
@@ -3338,6 +3390,11 @@ async def get_document_folders(
                     approved_only=approved_only,
                 )
             )
+        preloaded_active = (
+            [d for d in raw_docs if str(d.get("status") or "").strip().lower() == "active"]
+            if include_shared
+            else None
+        )
         scoped_docs, _, _, _ = _apply_doc_scope_filter(
             raw_docs,
             base_proj=base_proj,
@@ -3345,6 +3402,7 @@ async def get_document_folders(
             cap_source=cap_source,
             account=account,
             approved_only=approved_only,
+            preloaded_candidates=preloaded_active,
         )
         folders = await asyncio.to_thread(
             list_project_folders,
@@ -3556,7 +3614,7 @@ class FolderScanRequest(BaseModel):
     project_id: str = "default"
     source_id: Optional[str] = None
     recursive: bool = True
-    max_files: int = 500
+    max_files: Optional[int] = Field(default=None, ge=1)
     include_unsupported: bool = True
 
 
@@ -3592,7 +3650,13 @@ def _scan_existing_folder(
 
     max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
     max_bytes = int(max_mb * 1024 * 1024)
-    cap = max(1, min(_MAX_SCAN_DOCS_CAP, int(max_files or 500)))
+    scan_cap = _get_max_scan_docs_cap()
+    eff_max_files = (
+        int(max_files)
+        if max_files is not None and int(max_files) > 0
+        else _get_default_preview_max_files()
+    )
+    cap = max(1, min(scan_cap, eff_max_files))
 
     items: List[Dict[str, Any]] = []
     ext_counts: Dict[str, int] = {}
@@ -3984,6 +4048,20 @@ async def get_documents(
             q_filter=q,
             approved_only=approved_only,
         )
+        can_reuse_docs_as_candidates = (
+            eff_status == "active"
+            and include_shared
+            and not eff_approval
+            and not doc_role
+            and not parsed_doc_roles
+            and not doc_group
+            and not parsed_doc_groups
+            and not tag
+            and not folder_path
+            and not folder_prefix
+            and not language
+            and not q
+        )
         docs, active_scope, total_project_docs, authorized_docs_count = _apply_doc_scope_filter(
             docs,
             base_proj=base_proj,
@@ -3993,6 +4071,7 @@ async def get_documents(
             approved_only=approved_only,
             eff_ws_id=eff_ws_id,
             parsed_doc_keys=parsed_doc_keys,
+            preloaded_candidates=docs if can_reuse_docs_as_candidates else None,
         )
 
         return {

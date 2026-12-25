@@ -216,6 +216,55 @@ async def _async_doc_lock(project_id: str, source_id: str, branch: str, doc_key:
 # =====================================================================
 
 
+from . import doc_fts
+
+
+def _sync_doc_fts_safe(
+    target_proj: str,
+    target_branch: str,
+    effective_source: Optional[str],
+    doc_key: str,
+    version: str,
+    filename: Optional[str],
+    title: Optional[str],
+    units: Sequence[Dict[str, Any]],
+) -> None:
+    try:
+        doc_fts.sync_doc_version_fts(
+            db,
+            target_proj,
+            target_branch,
+            effective_source,
+            doc_key,
+            version,
+            filename,
+            title,
+            units,
+        )
+    except Exception as exc:
+        logger.debug("FTS5 sync skipped for %s@%s: %s", doc_key, version, exc)
+
+
+def _delete_doc_fts_safe(
+    target_proj: str,
+    target_branch: str,
+    effective_source: Optional[str],
+    doc_key: str,
+    version: Optional[str] = None,
+) -> None:
+    try:
+        doc_fts.delete_doc_version_fts(
+            db,
+            target_proj,
+            target_branch,
+            effective_source,
+            doc_key,
+            version=version,
+        )
+    except Exception as exc:
+        logger.debug("FTS5 delete skipped for %s@%s: %s", doc_key, version, exc)
+
+
 def _escape_like(term: str) -> str:
     """Escape SQL LIKE metacharacters (`\\`, `%`, `_`) for safe `ESCAPE '\\'` matching."""
     return (
@@ -1598,20 +1647,39 @@ async def _embed_unit_text(
     eff_doc_role: str,
     tag_json: str,
     author: Optional[str] = None,
+    title: Optional[str] = None,
 ) -> List[str]:
     """Chunk and embed a single unit into HSG memory and finalize tenant metadata."""
     clean_md = (unit_md or "").strip()
     if not clean_md:
         return []
-    unit_chunks = chunk_text(clean_md, tgt=768, ovr=0.1)
+    eff_title = (title or "").strip() or filename or doc_key
+    header_parts: List[str] = []
+    if filename:
+        header_parts.append(f"File: {filename}")
+    if eff_title and eff_title != filename:
+        header_parts.append(f"Doc: {eff_title}")
+    elif doc_key:
+        header_parts.append(f"Doc: {doc_key}")
+    if unit_title:
+        header_parts.append(f"Section: {unit_title}")
+    header_prefix = ("[" + " | ".join(header_parts) + "]\n") if header_parts else ""
+
+    unit_chunks = chunk_text(clean_md, ovr=0.1)
     unit_mids: List[str] = []
     for c_idx, c in enumerate(unit_chunks):
-        c_text = (c.get("text") or "").strip()
-        if not c_text:
+        raw_chunk = (c.get("text") or "").strip()
+        if not raw_chunk:
             continue
+        c_text = (
+            raw_chunk
+            if (not header_prefix or raw_chunk.startswith("[File:"))
+            else f"{header_prefix}{raw_chunk}"
+        )
         unit_meta: Dict[str, Any] = {
             "source": "document_versioning",
             "filename": filename,
+            "title": eff_title,
             "sha256": file_sha256,
             "doc_key": doc_key,
             "doc_version": doc_version,
@@ -2039,6 +2107,7 @@ async def ingest_document_versioned(
                         (now_sup_ms, target_proj, effective_source, target_branch, d_key),
                     )
                     db.commit()
+                _delete_doc_fts_safe(target_proj, target_branch, effective_source, d_key)
             elif cross_branch_update:
                 if not is_child_src:
                     if base_branch and base_branch != target_branch:
@@ -2215,6 +2284,20 @@ async def ingest_document_versioned(
                     doc_role=eff_doc_role,
                 )
             db.commit()
+
+        if row_status == "active":
+            _sync_doc_fts_safe(
+                target_proj,
+                target_branch,
+                effective_source,
+                d_key,
+                d_ver,
+                filename,
+                eff_title,
+                planned_units,
+            )
+        else:
+            _delete_doc_fts_safe(target_proj, target_branch, effective_source, d_key, version=d_ver)
 
         shared_binding: Optional[Dict[str, Any]] = None
         if effective_scope == "project_shared" or effective_source == "__shared__":
@@ -2556,6 +2639,21 @@ async def activate_document_version(
             )
             db.commit()
 
+        if superseded_version:
+            _delete_doc_fts_safe(
+                target_proj, target_branch, effective_source, doc_key, version=superseded_version
+            )
+        _sync_doc_fts_safe(
+            target_proj,
+            target_branch,
+            effective_source,
+            doc_key,
+            version,
+            filename,
+            target_row.get("title"),
+            target_units,
+        )
+
         _hsg_mod.invalidate_query_cache()
 
         audit_id = _record_audit_safe(
@@ -2694,7 +2792,12 @@ def _fetch_doc_version_row(
     return None
 
 
-def _compute_translation_staleness(row: Dict[str, Any], target_proj: str) -> bool:
+def _compute_translation_staleness(
+    row: Dict[str, Any],
+    target_proj: str,
+    *,
+    _cache: Optional[Dict[Tuple[str, str, str], Optional[Dict[str, Any]]]] = None,
+) -> bool:
     """Detect whether a translated document's `translation_source_ref` points to an outdated source version."""
     ref = str(row.get("translation_source_ref") or "").strip()
     if not ref:
@@ -2723,18 +2826,24 @@ def _compute_translation_staleness(row: Dict[str, Any], target_proj: str) -> boo
 
     check_src = ref_src or row.get("source_id") or "__default__"
     check_branch = row.get("branch") or "main"
-    ctx_src = _ctx_source_arg(check_src)
-    try:
-        with tenant_context(target_proj, check_branch, source_id=ctx_src):
-            active_src = db.fetchone(
-                "SELECT version, created_at, updated_at FROM document_versions "
-                "WHERE project_id=? AND COALESCE(source_id, '__default__')=? "
-                "AND branch=? AND doc_key=? AND status='active' "
-                "ORDER BY created_at DESC LIMIT 1",
-                (target_proj, check_src, check_branch, ref_doc_key),
-            )
-    except Exception:
-        return False
+    cache_key = (check_src, check_branch, ref_doc_key)
+    if _cache is not None and cache_key in _cache:
+        active_src = _cache[cache_key]
+    else:
+        ctx_src = _ctx_source_arg(check_src)
+        try:
+            with tenant_context(target_proj, check_branch, source_id=ctx_src):
+                active_src = db.fetchone(
+                    "SELECT version, created_at, updated_at FROM document_versions "
+                    "WHERE project_id=? AND COALESCE(source_id, '__default__')=? "
+                    "AND branch=? AND doc_key=? AND status='active' "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (target_proj, check_src, check_branch, ref_doc_key),
+                )
+        except Exception:
+            active_src = None
+        if _cache is not None:
+            _cache[cache_key] = active_src
 
     if not active_src:
         return False
@@ -3048,6 +3157,7 @@ def list_documents(
     merged: List[Dict[str, Any]] = []
     seen_ids: set = set()
     seen_sigs: set = set()
+    staleness_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
     for r in source_rows:
         rid = r.get("id")
         sig = (
@@ -3099,7 +3209,11 @@ def list_documents(
             if ql not in hay:
                 continue
 
-        r["is_translation_stale"] = _compute_translation_staleness(r, target_proj)
+        r["is_translation_stale"] = (
+            _compute_translation_staleness(r, target_proj, _cache=staleness_cache)
+            if str(r.get("translation_source_ref") or "").strip()
+            else False
+        )
         merged.append(r)
 
     merged.sort(key=lambda r: int(r.get("created_at") or 0), reverse=True)
@@ -4388,6 +4502,22 @@ async def rollback_document_version(
                 )
             db.commit()
 
+        if current_active and effective_activate:
+            _delete_doc_fts_safe(
+                target_proj, target_branch, effective_source, doc_key, version=current_active["version"]
+            )
+        if new_status == "active":
+            _sync_doc_fts_safe(
+                target_proj,
+                target_branch,
+                effective_source,
+                doc_key,
+                d_ver,
+                filename,
+                target_row.get("title"),
+                planned_units,
+            )
+
         if effective_activate:
             _hsg_mod.invalidate_query_cache()
 
@@ -4623,7 +4753,32 @@ def update_document_metadata(
             )
 
         updated_doc = _tag_doc_row(refreshed or row, default_source=eff_source)
-        updated_doc["is_translation_stale"] = _compute_translation_staleness(updated_doc, target_proj)
+        if (title is not None or doc_role is not None or scope is not None) and str(updated_doc.get("status") or "").lower() == "active":
+            try:
+                with tenant_context(target_proj, eff_branch, source_id=ctx_src):
+                    u_rows = db.fetchall(
+                        "SELECT unit_index, unit_title, markdown_text FROM document_units "
+                        "WHERE project_id=? AND COALESCE(source_id, '__default__')=? "
+                        "AND branch=? AND doc_key=? AND version=? ORDER BY unit_index ASC",
+                        (target_proj, eff_source, eff_branch, doc_key, target_ver),
+                    )
+                _sync_doc_fts_safe(
+                    target_proj,
+                    eff_branch,
+                    eff_source,
+                    doc_key,
+                    target_ver,
+                    updated_doc.get("filename"),
+                    updated_doc.get("title"),
+                    u_rows,
+                )
+            except Exception:
+                pass
+        updated_doc["is_translation_stale"] = (
+            _compute_translation_staleness(updated_doc, target_proj)
+            if str(updated_doc.get("translation_source_ref") or "").strip()
+            else False
+        )
 
         audit_id = _record_audit_safe(
             project_id=target_proj,
@@ -4789,6 +4944,7 @@ async def archive_document(
                     (now_ms, row["id"]),
                 )
                 db.commit()
+            _delete_doc_fts_safe(target_proj, eff_branch, eff_source, doc_key, version=target_ver)
             new_status = "deprecated"
         else:
             with tenant_context(target_proj, eff_branch, source_id=ctx_src):
@@ -4826,6 +4982,7 @@ async def archive_document(
                 record_memory_tombstone(target_proj, eff_branch, "doc", doc_key)
                 db.commit()
 
+            _delete_doc_fts_safe(target_proj, eff_branch, eff_source, doc_key, version=target_ver)
             _hsg_mod.invalidate_query_cache()
             new_status = "archived"
 
@@ -5122,13 +5279,57 @@ def search_document_history(
             branches_to_scan = []
 
     raw_hits: List[Dict[str, Any]] = []
+    has_meta_filters = bool(
+        has_group_filter
+        or (doc_role and str(doc_role).strip())
+        or doc_roles
+        or (folder_path and str(folder_path).strip())
+        or (folder_prefix and str(folder_prefix).strip())
+    )
+    term_low = term.lower()
+
+    def _run_sql_history_scan(br_arg: Optional[str], extra_clause: Optional[str] = None) -> List[Dict[str, Any]]:
+        if extra_clause:
+            eff_sql = sql.replace(
+                "dv.status != 'archived'",
+                f"dv.status != 'archived' AND {extra_clause}",
+                1,
+            )
+        else:
+            eff_sql = sql
+        if br_arg is not None:
+            with tenant_context(target_proj, br_arg, source_id=ctx_src):
+                return db.fetchall(eff_sql, query_params)
+        with tenant_context(None):
+            return db.fetchall(eff_sql, query_params)
+
     if branches_to_scan:
         for br in branches_to_scan:
-            with tenant_context(target_proj, br, source_id=ctx_src):
-                raw_hits.extend(db.fetchall(sql, query_params))
+            used_fts = False
+            if not has_meta_filters and doc_fts.is_fts5_available(db):
+                fts_window = max(eff_limit * 4, 200)
+                fts_rows = doc_fts.search_unit_matches_fts_or_none(
+                    db,
+                    target_proj,
+                    br,
+                    term,
+                    limit=fts_window,
+                    source_id=eff_source,
+                    doc_key=doc_key,
+                )
+                if fts_rows is not None:
+                    exact_active = [
+                        r for r in fts_rows if term_low in str(r.get("markdown_text") or "").lower()
+                    ]
+                    if len(fts_rows) < fts_window or len(exact_active) >= eff_limit:
+                        raw_hits.extend(exact_active)
+                        if include_superseded:
+                            raw_hits.extend(_run_sql_history_scan(br, "dv.status != 'active'"))
+                        used_fts = True
+            if not used_fts:
+                raw_hits.extend(_run_sql_history_scan(br))
     elif not is_child_src:
-        with tenant_context(None):
-            raw_hits.extend(db.fetchall(sql, query_params))
+        raw_hits.extend(_run_sql_history_scan(None))
 
     deduped: List[Dict[str, Any]] = []
     seen_ids: Set[Any] = set()
@@ -5811,6 +6012,9 @@ async def promote_branch_documents(
                         (now_ms, target_active["id"]),
                     )
                     db.commit()
+                _delete_doc_fts_safe(
+                    target_proj, target_branch, d_src, d_key, version=target_active["version"]
+                )
         else:
             for idx, su in enumerate(s_units):
                 cloned_unit_records.append(
@@ -5884,6 +6088,18 @@ async def promote_branch_documents(
                     doc_role=sdoc["doc_role"],
                 )
             db.commit()
+
+        if d_status == "active":
+            _sync_doc_fts_safe(
+                target_proj,
+                target_branch,
+                d_src,
+                d_key,
+                d_ver,
+                sdoc["filename"],
+                sdoc.get("title"),
+                cloned_unit_records,
+            )
 
         promotion_snapshot["created_doc_versions"].append(
             {
@@ -5971,6 +6187,9 @@ async def promote_branch_documents(
             )
             db.commit()
 
+        _delete_doc_fts_safe(
+            target_proj, target_branch, d_src, d_key, version=target_active["version"]
+        )
         deleted_docs_out.append(
             {
                 "source_id": d_src,
@@ -6138,6 +6357,9 @@ async def rollback_promoted_documents(
             )
             db.execute("DELETE FROM document_versions WHERE id=?", (created["id"],))
             db.commit()
+        _delete_doc_fts_safe(
+            target_proj, target_branch, d_src, created["doc_key"], version=created["version"]
+        )
         reverted_docs += 1
 
     restored_target_docs = 0
@@ -6203,6 +6425,31 @@ async def rollback_promoted_documents(
                 (sup.get("previous_status") or "active", sup.get("previous_archived_at"), now_ms, sup["id"]),
             )
             db.commit()
+        if (sup.get("previous_status") or "active") == "active":
+            try:
+                with tenant_context(target_proj, target_branch, source_id=d_ctx):
+                    dv_row = db.fetchone(
+                        "SELECT filename, title FROM document_versions WHERE id=?", (sup["id"],)
+                    )
+                    u_rows = db.fetchall(
+                        "SELECT unit_index, unit_title, markdown_text FROM document_units "
+                        "WHERE project_id=? AND COALESCE(source_id, '__default__')=? "
+                        "AND branch=? AND doc_key=? AND version=? ORDER BY unit_index ASC",
+                        (target_proj, d_src, target_branch, sup["doc_key"], sup["version"]),
+                    )
+                if dv_row:
+                    _sync_doc_fts_safe(
+                        target_proj,
+                        target_branch,
+                        d_src,
+                        sup["doc_key"],
+                        sup["version"],
+                        dv_row.get("filename"),
+                        dv_row.get("title"),
+                        u_rows,
+                    )
+            except Exception:
+                pass
         restored_target_docs += 1
 
     reverted_requirements = 0

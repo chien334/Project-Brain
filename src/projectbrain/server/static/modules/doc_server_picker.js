@@ -1864,8 +1864,7 @@ async function runPickerDryRun11Folders(relPathOverride = null) {
             folder_mode: pickerState.folderMode || 'taxonomy',
             target_folder_path: normalizeVirtualFolderPath(pickerState.targetFolderPath || '/'),
             default_doc_role: pickerState.batchRole || 'general',
-            recursive: Boolean(pickerState.recursive),
-            max_files: 500
+            recursive: Boolean(pickerState.recursive)
         };
         const res = await PBWorkbench.apiFetch('/sources/doc-build/dry-run', {
             method: 'POST',
@@ -2083,7 +2082,6 @@ async function scanPickerDirectory(relPathOverride = null) {
             branch: pickerState.branch,
             source_id: pickerState.sourceId || null,
             recursive: Boolean(pickerState.recursive),
-            max_files: 500,
             ext_filter: [],
             keyword: '',
             doc_group_filter: null

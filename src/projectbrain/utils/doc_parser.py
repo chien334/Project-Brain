@@ -701,7 +701,15 @@ def _extract_pptx_items_sync(file_bytes: bytes) -> List[Tuple[str, Any]]:
     items: List[Tuple[str, Any]] = []
     for i, slide in enumerate(prs.slides):
         items.append(("text", f"\n## Slide {i+1}\n"))
-        shapes = sorted(slide.shapes, key=lambda x: x.top)
+        shapes = sorted(
+            slide.shapes,
+            key=lambda x: (
+                x.top is None,
+                x.top if x.top is not None else 0,
+                x.left is None,
+                x.left if x.left is not None else 0,
+            ),
+        )
         for shape in shapes:
             if shape.has_text_frame:
                 if shape.is_placeholder and shape.placeholder_format.type in [1, 13, 14, 15, 16]:
@@ -965,7 +973,15 @@ def inspect_pptx_slides_pre_ocr(file_bytes: bytes) -> List[Dict[str, Any]]:
         slide_title = f"Slide {i + 1}"
         title_found = False
 
-        shapes = sorted(slide.shapes, key=lambda x: x.top)
+        shapes = sorted(
+            slide.shapes,
+            key=lambda x: (
+                x.top is None,
+                x.top if x.top is not None else 0,
+                x.left is None,
+                x.left if x.left is not None else 0,
+            ),
+        )
         for shape in shapes:
             if shape.has_text_frame:
                 if shape.is_placeholder and shape.placeholder_format.type in [1, 13, 14, 15, 16]:

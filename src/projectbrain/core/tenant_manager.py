@@ -114,6 +114,22 @@ _MASTER_SOURCE_BUILD_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("last_built_at", "BIGINT"),
 )
 
+_TEMPLATE_HUB_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("format_type", "TEXT NOT NULL DEFAULT 'markdown'"),
+    ("category", "TEXT NOT NULL DEFAULT 'general'"),
+    ("original_filename", "TEXT DEFAULT ''"),
+    ("file_storage_key", "TEXT DEFAULT ''"),
+    ("file_sha256", "TEXT DEFAULT ''"),
+    ("file_size_bytes", "BIGINT NOT NULL DEFAULT 0"),
+    ("schema_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("sample_preview_md", "TEXT NOT NULL DEFAULT ''"),
+    ("is_default", "INTEGER NOT NULL DEFAULT 0"),
+    ("is_active", "INTEGER NOT NULL DEFAULT 1"),
+    ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("updated_by", "TEXT NOT NULL DEFAULT 'system'"),
+)
+
 _current_tenant: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
     "pb_current_tenant", default=None
 )
@@ -460,6 +476,45 @@ def _adapt_ddl_for_postgres(stmt: str) -> str:
     return out
 
 
+def apply_sqlite_pragmas(conn: sqlite3.Connection) -> None:
+    """Apply performance-tuned SQLite PRAGMAs reading env vars dynamically.
+
+    - ``PB_SQLITE_CACHE_KB``: default ``-65536`` (negative = KiB, so 64 MB;
+      positive = page count).
+    - ``PB_SQLITE_MMAP_MB``: default ``256`` (``0`` disables mmap).
+    """
+    raw_cache = os.getenv("PB_SQLITE_CACHE_KB", "-65536")
+    try:
+        cache_kb = int(str(raw_cache).strip()) if str(raw_cache).strip() else -65536
+    except (TypeError, ValueError):
+        cache_kb = -65536
+
+    raw_mmap = os.getenv("PB_SQLITE_MMAP_MB", "256")
+    try:
+        mmap_mb = int(str(raw_mmap).strip()) if str(raw_mmap).strip() else 256
+    except (TypeError, ValueError):
+        mmap_mb = 256
+    mmap_bytes = max(0, mmap_mb) * 1024 * 1024
+
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA cache_size={cache_kb}")
+    try:
+        conn.execute(f"PRAGMA mmap_size={mmap_bytes}")
+    except Exception as exc:
+        logger.debug("SQLite mmap_size pragma skipped: %s", exc)
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=OFF")
+
+
+_PERF_INDEX_STATEMENTS: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_vectors_sector_user ON vectors(sector, user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_units_proj_branch_doc_ver ON document_units(project_id, branch, doc_key, version)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_segment_col ON memories(segment)",
+)
+
+
 _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS memories (
@@ -491,6 +546,7 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_memories_sector ON memories(primary_sector)",
     "CREATE INDEX IF NOT EXISTS idx_memories_segment ON memories(simhash)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_segment_col ON memories(segment)",
     "CREATE INDEX IF NOT EXISTS idx_memories_ts ON memories(last_seen_at)",
     "CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id)",
     """
@@ -505,6 +561,7 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_vectors_user ON vectors(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_vectors_sector_user ON vectors(sector, user_id)",
     """
     CREATE TABLE IF NOT EXISTS users (
         user_id TEXT PRIMARY KEY,
@@ -631,6 +688,7 @@ _TENANT_COMMON_STATEMENTS: Tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_doc_units_lookup ON document_units(project_id, doc_key, unit_sha256)",
     "CREATE INDEX IF NOT EXISTS idx_doc_units_version ON document_units(project_id, source_id, branch, doc_key, version, unit_index)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_units_proj_branch_doc_ver ON document_units(project_id, branch, doc_key, version)",
     """
     CREATE TABLE IF NOT EXISTS project_doc_folders (
         id TEXT PRIMARY KEY,
@@ -1317,6 +1375,115 @@ _V2_PROJECT_ROOT_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_living_pages_proj_slug ON project_living_pages(project_id, slug, updated_at)",
+    """
+    CREATE TABLE IF NOT EXISTS qc_testcase_sets (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        title TEXT NOT NULL,
+        author_member TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'upload',
+        source_filename TEXT DEFAULT '',
+        source_ref TEXT DEFAULT '',
+        template_id TEXT,
+        testcases_json TEXT NOT NULL DEFAULT '[]',
+        testcase_count INTEGER NOT NULL DEFAULT 0,
+        header_mapping_json TEXT NOT NULL DEFAULT '{}',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_qc_tc_sets_proj_branch ON qc_testcase_sets(project_id, branch, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_qc_tc_sets_member ON qc_testcase_sets(project_id, author_member)",
+    """
+    CREATE TABLE IF NOT EXISTS qc_testcase_comparisons (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'completed',
+        similarity_threshold REAL NOT NULL DEFAULT 0.65,
+        match_strategy TEXT NOT NULL DEFAULT 'hybrid_deterministic',
+        members_json TEXT NOT NULL DEFAULT '[]',
+        summary_metrics_json TEXT NOT NULL DEFAULT '{}',
+        clusters_json TEXT NOT NULL DEFAULT '[]',
+        resolutions_json TEXT NOT NULL DEFAULT '{}',
+        merged_set_id TEXT,
+        target_cycle_id TEXT,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_qc_cmp_proj_branch ON qc_testcase_comparisons(project_id, branch, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_qc_cmp_status ON qc_testcase_comparisons(project_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS translation_glossary (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_term TEXT NOT NULL,
+        target_term TEXT NOT NULL DEFAULT '',
+        source_lang TEXT NOT NULL DEFAULT 'auto',
+        target_lang TEXT NOT NULL DEFAULT 'vi',
+        do_not_translate INTEGER NOT NULL DEFAULT 0,
+        context_note TEXT NOT NULL DEFAULT '',
+        domain_role TEXT NOT NULL DEFAULT 'general',
+        case_sensitive INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(project_id, source_lang, target_lang, source_term, domain_role)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_trans_glossary_lookup ON translation_glossary(project_id, source_lang, target_lang, is_active)",
+    """
+    CREATE TABLE IF NOT EXISTS translation_jobs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        source_id TEXT NOT NULL DEFAULT '__default__',
+        input_type TEXT NOT NULL,
+        source_lang TEXT NOT NULL DEFAULT 'auto',
+        detected_source_lang TEXT,
+        target_lang TEXT NOT NULL,
+        tone_preset TEXT NOT NULL DEFAULT 'technical_spec',
+        glossary_terms_applied INTEGER NOT NULL DEFAULT 0,
+        source_filename TEXT DEFAULT '',
+        source_doc_key TEXT,
+        source_doc_version TEXT,
+        saved_doc_key TEXT,
+        saved_doc_version TEXT,
+        output_mode TEXT NOT NULL DEFAULT 'replace',
+        output_format TEXT NOT NULL DEFAULT 'md',
+        output_artifact_key TEXT DEFAULT '',
+        output_sha256 TEXT DEFAULT '',
+        output_size_bytes BIGINT NOT NULL DEFAULT 0,
+        source_char_count INTEGER NOT NULL DEFAULT 0,
+        translated_char_count INTEGER NOT NULL DEFAULT 0,
+        chunk_count INTEGER NOT NULL DEFAULT 1,
+        continuations_used INTEGER NOT NULL DEFAULT 0,
+        provider_used TEXT NOT NULL DEFAULT '',
+        model_used TEXT NOT NULL DEFAULT '',
+        fallback_reason TEXT,
+        is_partial_offline INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'completed',
+        error_detail TEXT,
+        source_preview TEXT NOT NULL DEFAULT '',
+        translated_preview TEXT NOT NULL DEFAULT '',
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_trans_jobs_proj_created ON translation_jobs(project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_trans_jobs_doc ON translation_jobs(project_id, source_doc_key, source_doc_version)",
 )
 
 _ROOT_ONLY_STATEMENTS: Tuple[str, ...] = (
@@ -1653,6 +1820,19 @@ class ProjectDatabaseManager:
         self._memory_id_hints.clear()
         self._memory_source_hints.clear()
         self._master_catalog_ensured_conn_id = None
+        try:
+            from .db import clear_ensured_ddl_cache, reset_conn_change_tracking
+
+            clear_ensured_ddl_cache()
+            reset_conn_change_tracking()
+        except Exception:
+            pass
+        try:
+            from .vector_store import invalidate_vector_cache
+
+            invalidate_vector_cache()
+        except Exception:
+            pass
 
     def reset(self) -> None:
         """Close all cached tenant connections and clear provisioning/routing caches."""
@@ -1822,6 +2002,7 @@ class ProjectDatabaseManager:
                 self._master_execute(sql)
             self._ensure_doc_v2_columns_on_conn(conn, is_pg=is_pg)
             self._ensure_workspace_and_build_columns_on_conn(conn, is_pg=is_pg)
+            self._ensure_template_hub_columns_on_conn(conn, is_pg=is_pg)
             self._master_catalog_ensured_conn_id = conn_id
 
     def _resolve_sqlite_projects_root(self, master_url: str) -> Optional[Path]:
@@ -1842,10 +2023,7 @@ class ProjectDatabaseManager:
             sqlite_target, check_same_thread=False, isolation_level=None
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA cache_size=-4000")
-        conn.execute("PRAGMA foreign_keys=OFF")
+        apply_sqlite_pragmas(conn)
         self._init_tenant_tables_sqlite(conn, include_root=include_root)
         return conn
 
@@ -2244,6 +2422,56 @@ class ProjectDatabaseManager:
         else:
             self._ensure_workspace_and_build_columns_sqlite(conn)
 
+    def _ensure_template_hub_columns_sqlite(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add Template Hub columns & default index to SQLite `document_templates`."""
+        try:
+            existing_cols = self._sqlite_table_columns(conn, "document_templates")
+            if not existing_cols:
+                return
+            for col_name, col_def in _TEMPLATE_HUB_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE document_templates ADD COLUMN {col_name} {col_def}"
+                    )
+                    existing_cols.add(col_name)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_doc_tpl_default "
+                "ON document_templates(project_id, target_persona, doc_role, is_default)"
+            )
+        except Exception as exc:
+            logger.debug(
+                "SQLite Template Hub column upgrader skipped for document_templates: %s",
+                exc,
+            )
+
+    def _ensure_template_hub_columns_pg(self, cur: Any) -> None:
+        """Idempotently add Template Hub columns & default index to PostgreSQL `document_templates`."""
+        for col_name, col_def in _TEMPLATE_HUB_COLUMNS:
+            cur.execute(
+                _adapt_ddl_for_postgres(
+                    f"ALTER TABLE IF EXISTS document_templates "
+                    f"ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
+                )
+            )
+        cur.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            ("document_templates",),
+        )
+        if cur.fetchone():
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_doc_tpl_default "
+                "ON document_templates(project_id, target_persona, doc_role, is_default);"
+            )
+
+    def _ensure_template_hub_columns_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently extend Master DB `document_templates` with Template Hub v2 columns."""
+        if is_pg:
+            with conn.cursor() as cur:
+                self._ensure_template_hub_columns_pg(cur)
+        else:
+            self._ensure_template_hub_columns_sqlite(conn)
+
     def _ensure_v2_project_root_tables_sqlite(self, conn: sqlite3.Connection) -> None:
         table_stmts, index_stmts = self._split_ddl_tables_and_indexes(
             _V2_PROJECT_ROOT_STATEMENTS
@@ -2286,6 +2514,18 @@ class ProjectDatabaseManager:
         else:
             self._ensure_v2_project_root_tables_sqlite(conn)
 
+    def _ensure_perf_indexes_on_conn(self, conn: Any, is_pg: bool) -> None:
+        """Idempotently create high-impact retrieval indexes on vectors, document_units, and memories."""
+        for stmt in _PERF_INDEX_STATEMENTS:
+            try:
+                if is_pg:
+                    with conn.cursor() as cur:
+                        cur.execute(stmt)
+                else:
+                    conn.execute(stmt)
+            except Exception as exc:
+                logger.debug("Perf index skipped (%s): %s", stmt, exc)
+
     def _init_tenant_tables_sqlite(
         self, conn: sqlite3.Connection, include_root: bool
     ) -> None:
@@ -2300,6 +2540,7 @@ class ProjectDatabaseManager:
         self._ensure_doc_v2_columns_sqlite(conn)
         for stmt in common_indexes:
             conn.execute(stmt)
+        self._ensure_perf_indexes_on_conn(conn, is_pg=False)
         if include_root:
             root_tables, root_indexes = self._split_ddl_tables_and_indexes(
                 _ROOT_ONLY_STATEMENTS
@@ -3395,6 +3636,47 @@ class ProjectDatabaseManager:
             )
             if self._master_table_exists("projects"):
                 self._master_execute("DELETE FROM projects WHERE id = ?", (proj,))
+
+            # Best-effort cleanup of project-jailed template & translation blob directories
+            for env_var, default_rel in (
+                ("PB_TEMPLATES_DIR", ".projectbrain/template_blobs"),
+                ("PB_TRANSLATION_ARTIFACTS_DIR", ".projectbrain/translation_blobs"),
+            ):
+                try:
+                    raw_base = (os.getenv(env_var) or "").strip()
+                    base_root = (
+                        Path(raw_base).resolve()
+                        if raw_base
+                        else (Path.cwd() / default_rel).resolve()
+                    )
+                    if not base_root.exists() or not base_root.is_dir():
+                        continue
+                    raw_slug = proj.strip() if isinstance(proj, str) else ""
+                    if not raw_slug or "\x00" in raw_slug or raw_slug in (".", ".."):
+                        continue
+                    slug = re.sub(r"[^A-Za-z0-9._-]", "_", raw_slug)
+                    while ".." in slug:
+                        slug = slug.replace("..", "_")
+                    slug = slug.strip("._ ")[:128]
+                    if not slug or slug in (".", ".."):
+                        continue
+                    target_raw = base_root / slug
+                    if target_raw.is_symlink() or not target_raw.exists():
+                        continue
+                    target_resolved = target_raw.resolve()
+                    if (
+                        target_resolved != base_root
+                        and target_resolved.is_relative_to(base_root)
+                        and target_resolved.is_dir()
+                    ):
+                        shutil.rmtree(target_resolved, ignore_errors=True)
+                except Exception as exc:
+                    logger.debug(
+                        "Blob directory cleanup skipped for %s (%s): %s",
+                        proj,
+                        env_var,
+                        exc,
+                    )
 
             return {
                 "status": "dropped",
@@ -5652,6 +5934,11 @@ def _ensure_v2_project_root_tables_on_conn(conn: Any, is_pg: bool) -> None:
 def _ensure_workspace_and_build_columns_on_conn(conn: Any, is_pg: bool) -> None:
     """Module-level wrapper for idempotent workspace isolation & build-binding column upgrades."""
     tenant_manager._ensure_workspace_and_build_columns_on_conn(conn, is_pg)
+
+
+def _ensure_template_hub_columns_on_conn(conn: Any, is_pg: bool) -> None:
+    """Module-level wrapper for idempotent Template Hub column & index upgrades."""
+    tenant_manager._ensure_template_hub_columns_on_conn(conn, is_pg)
 
 
 def analyze_cross_source_impact(

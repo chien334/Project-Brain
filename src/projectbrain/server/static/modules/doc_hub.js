@@ -49,6 +49,7 @@ let docBuildStripController = null;
 let docBuildStripKey = '';
 
 const MODAL_ID = 'docHubActionDialog';
+const CROSS_PROJECT_DIALOG_ID = 'dhCrossProjectImportDialog';
 const TECH_LEAD_PRIORITY_ROLES = new Set(['adr', 'architecture', 'api_contract', 'tech_spec', 'spec', 'srs', 'prd']);
 const LANGUAGES = [
     { value: '', label: 'All Languages' },
@@ -1854,6 +1855,7 @@ function renderDetailPaneHtml() {
     if (!state.selectedDocKey) {
         const { canWrite: canUpload } = getDocHubPermissions();
         const hasAnyDocs = Array.isArray(state.documents) && state.documents.length > 0;
+        const isVi = getDocLocale() === 'vi';
         return `
             <div class="dh-empty-state card">
                 <i class="fa-regular fa-folder-open dh-empty-icon" aria-hidden="true"></i>
@@ -1866,6 +1868,9 @@ function renderDetailPaneHtml() {
                     <div class="dh-empty-actions">
                         <button type="button" class="btn btn-primary" data-dh-action="open-knowledge-intake">
                             <i class="fa-solid fa-circle-plus" aria-hidden="true"></i> ${esc(tr('intakeCta'))}
+                        </button>
+                        <button type="button" class="btn btn-secondary" data-dh-action="open-import-from-project">
+                            <i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? 'Lấy tài liệu từ Project khác' : 'Import Docs from Another Project')}
                         </button>
                     </div>
                 ` : ''}
@@ -2767,6 +2772,9 @@ function renderMainView() {
                         </button>
                     ` : ''}
                     ${canWrite ? `
+                        <button type="button" class="btn btn-secondary btn-sm" id="dhImportFromProjectBtn" data-dh-action="open-import-from-project" title="${esc(isVi ? 'Lấy tài liệu đã parse từ Project khác (không cần OCR / Parse lại)' : 'Import parsed documents from another project')}">
+                            <i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? 'Từ Project khác' : 'From Project')}
+                        </button>
                         <button type="button" class="btn btn-primary btn-sm" id="dhKnowledgeIntakeBtn" data-dh-action="open-knowledge-intake">
                             <i class="fa-solid fa-circle-plus" aria-hidden="true"></i> ${esc(tr('intakeCta'))}
                         </button>
@@ -3211,6 +3219,9 @@ function openKnowledgeIntakeModal() {
                     <button type="button" class="btn btn-secondary btn-sm" id="dhIntakeRagBtn">
                         <i class="fa-solid fa-folder-plus" aria-hidden="true"></i> ${esc(isVi ? 'Upload nhiều file / ZIP từ trình duyệt' : 'Upload local files / ZIP / folder')}
                     </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhIntakeImportProjectBtn">
+                        <i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? 'Lấy tài liệu đã parse từ Project khác (Không cần OCR / Parse lại)' : 'Import Parsed Docs from Another Project (No Re-OCR / Parse)')}
+                    </button>
                 </div>
             </section>
             <section class="dh-intake-card">
@@ -3242,6 +3253,10 @@ function openKnowledgeIntakeModal() {
         dialog.close();
         openBatchUploadModal();
     });
+    dialog.querySelector('#dhIntakeImportProjectBtn')?.addEventListener('click', () => {
+        dialog.close();
+        openCrossProjectImportModal();
+    });
     dialog.querySelector('#dhIntakeCopyCliBtn')?.addEventListener('click', async () => {
         const ok = await copyDocTextSafe(cliCommand, dialog);
         PBWorkbench.showToast(ok ? tr('intakeCopied') : tr('intakeCopyFailed'), ok ? 'success' : 'error', ok ? 2200 : 4200);
@@ -3252,6 +3267,791 @@ function openKnowledgeIntakeModal() {
     });
 
     dialog.showModal();
+}
+
+function getCrossProjectImportDialog() {
+    let dialog = document.getElementById(CROSS_PROJECT_DIALOG_ID);
+    if (!dialog) {
+        dialog = document.createElement('dialog');
+        dialog.id = CROSS_PROJECT_DIALOG_ID;
+        dialog.className = 'wb-dialog wb-dialog-lg dh-cross-import-dialog';
+        dialog.setAttribute('aria-labelledby', 'dhCpDialogTitle');
+        document.body.appendChild(dialog);
+        dialog.addEventListener('click', (e) => {
+            if (e.target === dialog && dialog.dataset.submitting !== 'true') dialog.close('cancel');
+        });
+    }
+    return dialog;
+}
+
+function formatCrossProjectRoleBadge(roleRaw, isVi) {
+    const role = String(roleRaw || '').trim().toLowerCase();
+    if (!role) return isVi ? 'Thành viên' : 'Member';
+    const labels = {
+        admin: 'Admin',
+        owner: isVi ? 'Chủ sở hữu' : 'Owner',
+        maintainer: 'Maintainer',
+        pm: 'PM',
+        tech_lead: 'Tech Lead',
+        ba: 'BA',
+        qc: 'QC',
+        developer: 'Developer',
+        member: isVi ? 'Thành viên' : 'Member',
+        kb_reader: 'KB Reader',
+        doc_reader: 'Doc Reader',
+        reader: isVi ? 'Chỉ đọc' : 'Reader'
+    };
+    return labels[role] || role;
+}
+
+export async function openCrossProjectImportModal(options = {}) {
+    injectDocHubStyles();
+    const isVi = getDocLocale() === 'vi';
+    const targetProjectId = String(
+        options?.targetProjectId || resolveDocHubProjectId({}, null) || state.projectId || 'default'
+    ).trim() || 'default';
+    if (options?.targetProjectId && state.projectId !== targetProjectId) {
+        state.projectId = targetProjectId;
+    }
+    const { canWrite } = getDocHubPermissions();
+    if (!canWrite) {
+        PBWorkbench.showToast(
+            isVi ? 'Vai trò hiện tại chỉ có quyền xem tài liệu trên dự án này.' : 'Current role has read-only document permissions on this project.',
+            'warning'
+        );
+        return;
+    }
+
+    const dialog = getCrossProjectImportDialog();
+    dialog.dataset.submitting = 'false';
+    const targetBranch = String(
+        options?.targetBranch || (state.branch && state.branch !== '%' ? state.branch : 'main')
+    ).trim() || 'main';
+
+    const cpState = {
+        targetProjectId,
+        targetBranch,
+        targetSourceId: '__default__',
+        loadingProjects: true,
+        projectsError: '',
+        projects: [],
+        sourceProjectId: '',
+        sourceBranch: 'main',
+        sourceId: '',
+        q: '',
+        docRole: '',
+        folderPath: '',
+        loadingDocs: false,
+        docsError: '',
+        total: 0,
+        documents: [],
+        selectedDocKeys: new Set(),
+        importAllFiltered: false,
+        onConflict: 'skip',
+        preserveFolders: true,
+        copyRawBlobs: true,
+        submitting: false,
+        statusText: '',
+        statusTone: 'muted',
+        docsRequestSeq: 0
+    };
+
+    const roleOptionsHtml = renderDocRoleOptionsHtml('', {
+        includeBlank: true,
+        blankLabel: isVi ? 'Tất cả nhóm / loại tài liệu' : 'All Groups / Roles'
+    });
+
+    dialog.innerHTML = `
+        <div class="dh-cp-header">
+            <div class="dh-cp-header-text">
+                <h3 id="dhCpDialogTitle">
+                    <i class="fa-solid fa-file-import" aria-hidden="true"></i>
+                    ${esc(isVi ? 'Lấy tài liệu đã parse từ Project khác' : 'Import Parsed Documents from Another Project')}
+                </h3>
+                <div class="dh-cp-banner">
+                    <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+                    <span>${esc(isVi
+                        ? 'Sao chép trực tiếp nội dung đã parse & vector — không cần OCR hay embedding lại'
+                        : 'Directly copies parsed units & embeddings — no OCR or re-embedding required')}</span>
+                </div>
+            </div>
+            <button type="button" class="btn-icon-only dh-cp-close-btn" id="dhCpCloseBtn" aria-label="${esc(isVi ? 'Đóng hộp thoại' : 'Close dialog')}">
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+        </div>
+
+        <section class="dh-cp-section dh-cp-controls" aria-label="${esc(isVi ? 'Bước 1: Chọn dự án nguồn và bộ lọc' : 'Step 1: Source Project and Filters')}">
+            <div class="dh-cp-step-label">
+                <span class="dh-cp-step-num">1</span>
+                <span>${esc(isVi ? 'Chọn Project nguồn & bộ lọc' : 'Source Project & Scope')}</span>
+                <span class="dh-cp-source-meta" id="dhCpSourceMeta"></span>
+            </div>
+            <div class="dh-cp-controls-grid">
+                <div class="dh-cp-field dh-cp-field-project">
+                    <label for="dhCpSourceProject">${esc(isVi ? 'Project nguồn' : 'Source Project')}</label>
+                    <select id="dhCpSourceProject" disabled>
+                        <option value="">${esc(isVi ? 'Đang tải danh sách project...' : 'Loading projects...')}</option>
+                    </select>
+                </div>
+                <div class="dh-cp-field dh-cp-field-branch">
+                    <label for="dhCpSourceBranch">${esc(isVi ? 'Nhánh nguồn' : 'Source Branch')}</label>
+                    <select id="dhCpSourceBranch" disabled>
+                        <option value="main">main</option>
+                    </select>
+                </div>
+                <div class="dh-cp-field dh-cp-field-search">
+                    <label for="dhCpSearchInput">${esc(isVi ? 'Tìm kiếm' : 'Search')}</label>
+                    <input type="search" id="dhCpSearchInput" placeholder="${esc(isVi ? 'Tìm tiêu đề, tên file, thư mục...' : 'Search title, filename, folder...')}">
+                </div>
+                <div class="dh-cp-field dh-cp-field-role">
+                    <label for="dhCpRoleFilter">${esc(isVi ? 'Nhóm / Loại tài liệu' : 'Group / Doc Role')}</label>
+                    <select id="dhCpRoleFilter">${roleOptionsHtml}</select>
+                </div>
+                <div class="dh-cp-field dh-cp-field-refresh">
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhCpRefreshBtn" title="${esc(isVi ? 'Làm mới danh sách tài liệu' : 'Refresh documents')}">
+                        <i class="fa-solid fa-rotate" aria-hidden="true"></i> ${esc(isVi ? 'Làm mới' : 'Refresh')}
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <section class="dh-cp-section dh-cp-list-section" aria-label="${esc(isVi ? 'Bước 2: Chọn tài liệu đã parse' : 'Step 2: Select Parsed Documents')}">
+            <div class="dh-cp-bulk-bar">
+                <div class="dh-cp-bulk-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhCpSelectNewBtn">
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> ${esc(isVi ? 'Chọn tất cả tài liệu mới' : 'Select All New')}
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhCpSelectAllBtn">
+                        ${esc(isVi ? 'Chọn tất cả' : 'Select All')}
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="dhCpClearSelectionBtn">
+                        ${esc(isVi ? 'Bỏ chọn' : 'Clear')}
+                    </button>
+                </div>
+                <div class="dh-cp-bulk-right">
+                    <label class="checkbox-row dh-cp-import-all-wrap" id="dhCpImportAllWrap" hidden for="dhCpImportAllFiltered">
+                        <input type="checkbox" id="dhCpImportAllFiltered">
+                        <span id="dhCpImportAllLabel">${esc(isVi ? 'Import toàn bộ kết quả đang lọc' : 'Import all filtered results')}</span>
+                    </label>
+                    <span class="dh-cp-counter mono-num" id="dhCpSelectionCounter"></span>
+                </div>
+            </div>
+            <div class="dh-cp-list" id="dhCpDocsList" role="list"></div>
+        </section>
+
+        <section class="dh-cp-section dh-cp-options" aria-label="${esc(isVi ? 'Bước 3: Tùy chọn lưu vào dự án đích' : 'Step 3: Target Options')}">
+            <div class="dh-cp-options-grid">
+                <div class="dh-cp-field">
+                    <label for="dhCpConflictMode">${esc(isVi ? 'Xử lý trùng lặp' : 'On Conflict')}</label>
+                    <select id="dhCpConflictMode">
+                        <option value="skip" selected>${esc(isVi ? 'Bỏ qua nếu đã có' : 'Skip if already exists')}</option>
+                        <option value="new_version">${esc(isVi ? 'Tạo phiên bản mới' : 'Create new version')}</option>
+                        <option value="rename">${esc(isVi ? 'Đổi mã tài liệu' : 'Rename document key')}</option>
+                    </select>
+                </div>
+                <div class="dh-cp-field">
+                    <label for="dhCpTargetScope">${esc(isVi ? 'Phạm vi đích' : 'Target Scope')}</label>
+                    <select id="dhCpTargetScope">
+                        <option value="__default__" selected>${esc(isVi ? 'Tài liệu dự án (__default__)' : 'Project Documents (__default__)')}</option>
+                        <option value="__shared__">${esc(isVi ? 'Dùng chung toàn dự án (__shared__)' : 'Project-Wide Shared (__shared__)')}</option>
+                    </select>
+                </div>
+                <div class="dh-cp-checks">
+                    <label class="checkbox-row" for="dhCpPreserveFolders">
+                        <input type="checkbox" id="dhCpPreserveFolders" checked>
+                        <span>${esc(isVi ? 'Giữ cấu trúc thư mục' : 'Preserve folder structure')}</span>
+                    </label>
+                    <label class="checkbox-row" for="dhCpCopyRawBlobs">
+                        <input type="checkbox" id="dhCpCopyRawBlobs" checked>
+                        <span id="dhCpCopyRawLabel">${esc(isVi ? 'Sao chép cả file gốc (nếu có quyền)' : 'Copy original raw files (if permitted)')}</span>
+                    </label>
+                </div>
+            </div>
+        </section>
+
+        <div class="dh-cp-footer">
+            <div class="dh-cp-status" id="dhCpStatusLine" role="status" aria-live="polite"></div>
+            <div class="dh-cp-footer-actions">
+                <button type="button" class="btn btn-secondary" id="dhCpCancelBtn">${esc(isVi ? 'Hủy' : 'Cancel')}</button>
+                <button type="button" class="btn btn-primary" id="dhCpSubmitBtn" disabled>
+                    <i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? 'Lấy 0 tài liệu đã chọn' : 'Import 0 Selected Docs')}
+                </button>
+            </div>
+        </div>
+    `;
+
+    const sourceProjectEl = dialog.querySelector('#dhCpSourceProject');
+    const sourceBranchEl = dialog.querySelector('#dhCpSourceBranch');
+    const sourceMetaEl = dialog.querySelector('#dhCpSourceMeta');
+    const searchInputEl = dialog.querySelector('#dhCpSearchInput');
+    const roleFilterEl = dialog.querySelector('#dhCpRoleFilter');
+    const refreshBtn = dialog.querySelector('#dhCpRefreshBtn');
+    const selectNewBtn = dialog.querySelector('#dhCpSelectNewBtn');
+    const selectAllBtn = dialog.querySelector('#dhCpSelectAllBtn');
+    const clearSelBtn = dialog.querySelector('#dhCpClearSelectionBtn');
+    const importAllWrapEl = dialog.querySelector('#dhCpImportAllWrap');
+    const importAllCheckEl = dialog.querySelector('#dhCpImportAllFiltered');
+    const importAllLabelEl = dialog.querySelector('#dhCpImportAllLabel');
+    const counterEl = dialog.querySelector('#dhCpSelectionCounter');
+    const docsListEl = dialog.querySelector('#dhCpDocsList');
+    const conflictModeEl = dialog.querySelector('#dhCpConflictMode');
+    const targetScopeEl = dialog.querySelector('#dhCpTargetScope');
+    const preserveFoldersEl = dialog.querySelector('#dhCpPreserveFolders');
+    const copyRawBlobsEl = dialog.querySelector('#dhCpCopyRawBlobs');
+    const copyRawLabelEl = dialog.querySelector('#dhCpCopyRawLabel');
+    const statusLineEl = dialog.querySelector('#dhCpStatusLine');
+    const cancelBtn = dialog.querySelector('#dhCpCancelBtn');
+    const closeBtn = dialog.querySelector('#dhCpCloseBtn');
+    const submitBtn = dialog.querySelector('#dhCpSubmitBtn');
+
+    let searchDebounceTimer = null;
+
+    function getSelectedProjectObj() {
+        return cpState.projects.find((p) => String(p.project_id) === String(cpState.sourceProjectId)) || null;
+    }
+
+    function renderSourceSelects() {
+        if (cpState.loadingProjects) {
+            sourceProjectEl.disabled = true;
+            sourceProjectEl.innerHTML = `<option value="">${esc(isVi ? 'Đang tải danh sách project...' : 'Loading projects...')}</option>`;
+            sourceBranchEl.disabled = true;
+            sourceBranchEl.innerHTML = '<option value="main">main</option>';
+            sourceMetaEl.innerHTML = '';
+            return;
+        }
+
+        if (cpState.projectsError || cpState.projects.length === 0) {
+            sourceProjectEl.disabled = true;
+            sourceProjectEl.innerHTML = `<option value="">${esc(isVi ? 'Không có project nguồn khả dụng' : 'No readable source projects')}</option>`;
+            sourceBranchEl.disabled = true;
+            sourceBranchEl.innerHTML = '<option value="main">main</option>';
+            sourceMetaEl.innerHTML = '';
+            return;
+        }
+
+        sourceProjectEl.disabled = cpState.submitting;
+        sourceProjectEl.innerHTML = cpState.projects.map((p) => {
+            const pid = String(p.project_id || '');
+            const labelName = p.name && p.name !== pid ? `${p.name} (${pid})` : pid;
+            const docCount = Number(p.active_doc_count ?? 0);
+            const roleLabel = formatCrossProjectRoleBadge(p.membership_role, isVi);
+            const text = `${labelName} · ${docCount} ${isVi ? 'tài liệu' : 'docs'} · ${roleLabel}`;
+            return `<option value="${esc(pid)}"${pid === cpState.sourceProjectId ? ' selected' : ''}>${esc(text)}</option>`;
+        }).join('');
+
+        const activeProj = getSelectedProjectObj();
+        const branches = (Array.isArray(activeProj?.branches) && activeProj.branches.length > 0)
+            ? activeProj.branches
+            : ['main'];
+        if (!branches.includes(cpState.sourceBranch)) {
+            cpState.sourceBranch = branches.includes('main') ? 'main' : String(branches[0] || 'main');
+        }
+        sourceBranchEl.disabled = cpState.submitting;
+        sourceBranchEl.innerHTML = branches.map((b) => {
+            const br = String(b || 'main');
+            return `<option value="${esc(br)}"${br === cpState.sourceBranch ? ' selected' : ''}>${esc(br)}</option>`;
+        }).join('');
+
+        if (activeProj) {
+            const docCount = Number(activeProj.active_doc_count ?? 0);
+            const roleLabel = formatCrossProjectRoleBadge(activeProj.membership_role, isVi);
+            sourceMetaEl.innerHTML = `
+                <span class="dh-cp-meta-pill">${esc(roleLabel)}</span>
+                <span class="dh-cp-meta-pill mono-num">${esc(docCount)} ${esc(isVi ? 'tài liệu hoạt động' : 'active docs')}</span>
+            `;
+            if (copyRawLabelEl) {
+                copyRawLabelEl.textContent = activeProj.can_download_raw === false
+                    ? (isVi ? 'Sao chép cả file gốc (project nguồn không cấp quyền tải file gốc)' : 'Copy raw files (source project restricts raw download)')
+                    : (isVi ? 'Sao chép cả file gốc (nếu có quyền)' : 'Copy original raw files (if permitted)');
+            }
+        } else {
+            sourceMetaEl.innerHTML = '';
+        }
+    }
+
+    function renderBulkBar() {
+        const docs = cpState.documents || [];
+        const totalDisplay = Math.max(Number(cpState.total || 0), docs.length);
+        const selectedCount = cpState.importAllFiltered ? totalDisplay : cpState.selectedDocKeys.size;
+        const hasNewDocs = docs.some((d) => String(d.target_status || 'new') === 'new');
+        const controlsDisabled = cpState.submitting || cpState.loadingProjects || cpState.loadingDocs || docs.length === 0;
+
+        selectNewBtn.disabled = controlsDisabled || !hasNewDocs;
+        selectAllBtn.disabled = controlsDisabled;
+        clearSelBtn.disabled = cpState.submitting || (cpState.selectedDocKeys.size === 0 && !cpState.importAllFiltered);
+
+        const showImportAll = totalDisplay > 500 || (cpState.total > docs.length && docs.length > 0);
+        if (importAllWrapEl) {
+            importAllWrapEl.hidden = !showImportAll;
+        }
+        if (importAllCheckEl) {
+            importAllCheckEl.checked = Boolean(cpState.importAllFiltered && showImportAll);
+            importAllCheckEl.disabled = cpState.submitting || cpState.loadingDocs;
+        }
+        if (importAllLabelEl && showImportAll) {
+            importAllLabelEl.textContent = isVi
+                ? `Import toàn bộ kết quả đang lọc (${totalDisplay})`
+                : `Import all filtered results (${totalDisplay})`;
+        }
+
+        if (counterEl) {
+            counterEl.textContent = isVi
+                ? `Đã chọn ${selectedCount} / ${totalDisplay} tài liệu`
+                : `Selected ${selectedCount} / ${totalDisplay} docs`;
+        }
+    }
+
+    function renderDocsList() {
+        if (cpState.loadingProjects) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty">
+                    <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>
+                    <span>${esc(isVi ? 'Đang tải danh sách project bạn có quyền đọc...' : 'Loading readable projects...')}</span>
+                </div>
+            `;
+            return;
+        }
+
+        if (cpState.projectsError) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty is-error">
+                    <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                    <span>${esc(cpState.projectsError)}</span>
+                </div>
+            `;
+            return;
+        }
+
+        if (cpState.projects.length === 0) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty">
+                    <i class="fa-regular fa-folder-open" aria-hidden="true"></i>
+                    <div>
+                        <strong>${esc(isVi ? 'Chưa có Project nguồn nào khả dụng' : 'No readable source projects available')}</strong>
+                        <p>${esc(isVi
+                            ? 'Tài khoản của bạn chưa có quyền đọc trên project khác ngoài project hiện tại, hoặc chưa có project nào khác trong hệ thống.'
+                            : 'Your account has no read access to other projects besides the current project.')}</p>
+                    </div>
+                </div>
+            `;
+            return;
+        }
+
+        if (cpState.loadingDocs) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty">
+                    <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>
+                    <span>${esc(isVi ? 'Đang tải danh sách tài liệu đã parse...' : 'Loading parsed documents...')}</span>
+                </div>
+            `;
+            return;
+        }
+
+        if (cpState.docsError) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty is-error">
+                    <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                    <span>${esc(cpState.docsError)}</span>
+                </div>
+            `;
+            return;
+        }
+
+        if (!cpState.documents || cpState.documents.length === 0) {
+            docsListEl.innerHTML = `
+                <div class="dh-cp-empty">
+                    <i class="fa-regular fa-file-lines" aria-hidden="true"></i>
+                    <div>
+                        <strong>${esc(isVi ? 'Không tìm thấy tài liệu phù hợp' : 'No matching parsed documents')}</strong>
+                        <p>${esc(isVi
+                            ? 'Hãy thử chọn project nguồn / nhánh khác hoặc xóa bớt bộ lọc tìm kiếm.'
+                            : 'Try choosing another source project / branch or clearing the search filters.')}</p>
+                    </div>
+                </div>
+            `;
+            return;
+        }
+
+        docsListEl.innerHTML = cpState.documents.map((doc) => {
+            const docKey = String(doc.doc_key || '');
+            const title = String(doc.title || doc.filename || docKey);
+            const filename = String(doc.filename || docKey);
+            const folderPath = normalizeFolderPath(doc.folder_path || '/');
+            const version = String(doc.version || 'v1');
+            const totalUnits = Number(doc.total_units ?? 0);
+            const targetStatus = String(doc.target_status || 'new').toLowerCase();
+            const isChecked = cpState.importAllFiltered || cpState.selectedDocKeys.has(docKey);
+
+            let badgeClass = 'is-new';
+            let badgeText = isVi ? 'Mới' : 'New';
+            let badgeTitle = isVi ? 'Chưa tồn tại trong dự án đích' : 'Not yet present in target project';
+            if (targetStatus === 'unchanged') {
+                badgeClass = 'is-unchanged';
+                badgeText = isVi ? 'Đã có (trùng nội dung)' : 'Exists (identical)';
+                badgeTitle = isVi
+                    ? `Nội dung trùng khớp với dự án đích${doc.target_version ? ` (${doc.target_version})` : ''}`
+                    : `Identical content exists in target${doc.target_version ? ` (${doc.target_version})` : ''}`;
+            } else if (targetStatus === 'conflict') {
+                badgeClass = 'is-conflict';
+                badgeText = isVi ? 'Khác phiên bản' : 'Different version';
+                badgeTitle = isVi
+                    ? `Đã có mã tài liệu này ở dự án đích${doc.target_version ? ` (${doc.target_version})` : ''} với nội dung khác`
+                    : `Document key exists in target${doc.target_version ? ` (${doc.target_version})` : ''} with different content`;
+            }
+
+            const roleMeta = doc.doc_role ? getDocRoleMeta(doc.doc_role) : null;
+            const roleText = roleMeta
+                ? (isVi ? (roleMeta.label_vi || roleMeta.label_en || doc.doc_role) : (roleMeta.label_en || doc.doc_role))
+                : String(doc.doc_role || '');
+
+            return `
+                <label class="dh-cp-row${isChecked ? ' is-selected' : ''}" role="listitem">
+                    <input type="checkbox" class="dh-cp-row-check" data-doc-key="${esc(docKey)}" ${isChecked ? 'checked' : ''} ${cpState.importAllFiltered || cpState.submitting ? 'disabled' : ''}>
+                    <div class="dh-cp-row-main">
+                        <div class="dh-cp-row-headline">
+                            <span class="dh-cp-row-title" title="${esc(title)}">${esc(title)}</span>
+                            ${filename && filename !== title ? `<span class="dh-cp-row-filename" title="${esc(filename)}">${esc(filename)}</span>` : ''}
+                        </div>
+                        <div class="dh-cp-row-meta">
+                            <span class="dh-cp-chip" title="${esc(folderPath)}">
+                                <i class="fa-regular fa-folder" aria-hidden="true"></i> ${esc(folderPath)}
+                            </span>
+                            ${roleText ? `<span class="dh-cp-chip">${esc(roleText)}</span>` : ''}
+                            <span class="dh-cp-chip mono-num">${esc(version)}</span>
+                            <span class="dh-cp-chip mono-num">${esc(totalUnits)} ${esc(isVi ? 'đoạn' : 'units')}</span>
+                        </div>
+                    </div>
+                    <span class="dh-cp-status-badge ${badgeClass}" title="${esc(badgeTitle)}">${esc(badgeText)}</span>
+                </label>
+            `;
+        }).join('');
+    }
+
+    function renderFooter() {
+        const totalDisplay = Math.max(Number(cpState.total || 0), (cpState.documents || []).length);
+        const count = cpState.importAllFiltered ? totalDisplay : cpState.selectedDocKeys.size;
+        const canSubmit = !cpState.submitting
+            && !cpState.loadingProjects
+            && !cpState.loadingDocs
+            && Boolean(cpState.sourceProjectId)
+            && (cpState.importAllFiltered ? totalDisplay > 0 : cpState.selectedDocKeys.size > 0);
+
+        submitBtn.disabled = !canSubmit;
+        cancelBtn.disabled = cpState.submitting;
+        refreshBtn.disabled = cpState.submitting || cpState.loadingProjects || !cpState.sourceProjectId;
+
+        if (cpState.submitting) {
+            submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(isVi ? 'Đang sao chép tài liệu...' : 'Importing documents...')}`;
+        } else if (cpState.importAllFiltered) {
+            submitBtn.innerHTML = `<i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? `Lấy toàn bộ ${count} tài liệu đang lọc` : `Import All ${count} Filtered Docs`)}`;
+        } else {
+            submitBtn.innerHTML = `<i class="fa-solid fa-file-import" aria-hidden="true"></i> ${esc(isVi ? `Lấy ${count} tài liệu đã chọn` : `Import ${count} Selected Docs`)}`;
+        }
+
+        if (statusLineEl) {
+            const defaultInfo = isVi
+                ? `Đích: ${cpState.targetProjectId} · nhánh ${cpState.targetBranch}`
+                : `Target: ${cpState.targetProjectId} · branch ${cpState.targetBranch}`;
+            const text = cpState.statusText || defaultInfo;
+            statusLineEl.textContent = text;
+            statusLineEl.className = `dh-cp-status is-${cpState.statusTone || 'muted'}`;
+        }
+    }
+
+    function renderAllParts() {
+        renderSourceSelects();
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+    }
+
+    async function fetchSourceDocuments() {
+        if (!cpState.sourceProjectId) {
+            cpState.documents = [];
+            cpState.total = 0;
+            cpState.selectedDocKeys.clear();
+            cpState.importAllFiltered = false;
+            renderAllParts();
+            return;
+        }
+        const seq = ++cpState.docsRequestSeq;
+        cpState.loadingDocs = true;
+        cpState.docsError = '';
+        cpState.selectedDocKeys.clear();
+        cpState.importAllFiltered = false;
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+
+        try {
+            const params = new URLSearchParams({
+                source_project_id: cpState.sourceProjectId,
+                target_project_id: cpState.targetProjectId,
+                source_branch: cpState.sourceBranch || 'main',
+                source_id: cpState.sourceId || '',
+                target_branch: cpState.targetBranch || 'main',
+                target_source_id: cpState.targetSourceId || '__default__',
+                q: cpState.q.trim(),
+                doc_role: cpState.docRole || '',
+                folder_path: cpState.folderPath || '',
+                limit: '500'
+            });
+            const data = await PBWorkbench.apiJson(`/sources/cross-project/documents?${params.toString()}`);
+            if (seq !== cpState.docsRequestSeq) return;
+            cpState.documents = Array.isArray(data?.documents) ? data.documents : [];
+            cpState.total = Number(data?.total ?? cpState.documents.length);
+            cpState.docsError = '';
+        } catch (err) {
+            if (seq !== cpState.docsRequestSeq) return;
+            cpState.documents = [];
+            cpState.total = 0;
+            cpState.docsError = err?.message || (isVi ? 'Không thể tải danh sách tài liệu từ project nguồn.' : 'Failed to load documents from source project.');
+        } finally {
+            if (seq === cpState.docsRequestSeq) {
+                cpState.loadingDocs = false;
+                renderBulkBar();
+                renderDocsList();
+                renderFooter();
+            }
+        }
+    }
+
+    async function fetchReadableProjects() {
+        cpState.loadingProjects = true;
+        cpState.projectsError = '';
+        renderAllParts();
+
+        try {
+            const params = new URLSearchParams({
+                exclude_project_id: cpState.targetProjectId
+            });
+            const data = await PBWorkbench.apiJson(`/sources/cross-project/readable-projects?${params.toString()}`);
+            const projects = Array.isArray(data?.projects) ? data.projects : [];
+            cpState.projects = projects;
+            if (projects.length > 0) {
+                const preferred = projects.find((p) => Number(p.active_doc_count ?? 0) > 0) || projects[0];
+                cpState.sourceProjectId = String(preferred.project_id || '');
+                const branches = Array.isArray(preferred.branches) && preferred.branches.length > 0
+                    ? preferred.branches
+                    : ['main'];
+                cpState.sourceBranch = branches.includes('main') ? 'main' : String(branches[0] || 'main');
+            } else {
+                cpState.sourceProjectId = '';
+            }
+        } catch (err) {
+            cpState.projects = [];
+            cpState.sourceProjectId = '';
+            cpState.projectsError = err?.message || (isVi ? 'Không thể tải danh sách project nguồn.' : 'Failed to load readable projects.');
+        } finally {
+            cpState.loadingProjects = false;
+            renderAllParts();
+            if (cpState.sourceProjectId) {
+                await fetchSourceDocuments();
+            }
+        }
+    }
+
+    closeBtn?.addEventListener('click', () => {
+        if (!cpState.submitting) dialog.close('cancel');
+    });
+    cancelBtn?.addEventListener('click', () => {
+        if (!cpState.submitting) dialog.close('cancel');
+    });
+
+    sourceProjectEl?.addEventListener('change', () => {
+        cpState.sourceProjectId = sourceProjectEl.value;
+        const projObj = getSelectedProjectObj();
+        const branches = Array.isArray(projObj?.branches) && projObj.branches.length > 0
+            ? projObj.branches
+            : ['main'];
+        cpState.sourceBranch = branches.includes('main') ? 'main' : String(branches[0] || 'main');
+        renderSourceSelects();
+        fetchSourceDocuments();
+    });
+
+    sourceBranchEl?.addEventListener('change', () => {
+        cpState.sourceBranch = sourceBranchEl.value || 'main';
+        fetchSourceDocuments();
+    });
+
+    searchInputEl?.addEventListener('input', () => {
+        cpState.q = searchInputEl.value || '';
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => {
+            fetchSourceDocuments();
+        }, 260);
+    });
+
+    searchInputEl?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            clearTimeout(searchDebounceTimer);
+            cpState.q = searchInputEl.value || '';
+            fetchSourceDocuments();
+        }
+    });
+
+    roleFilterEl?.addEventListener('change', () => {
+        cpState.docRole = roleFilterEl.value || '';
+        fetchSourceDocuments();
+    });
+
+    refreshBtn?.addEventListener('click', () => {
+        fetchSourceDocuments();
+    });
+
+    selectNewBtn?.addEventListener('click', () => {
+        cpState.importAllFiltered = false;
+        cpState.selectedDocKeys.clear();
+        (cpState.documents || []).forEach((d) => {
+            if (String(d.target_status || 'new').toLowerCase() === 'new' && d.doc_key) {
+                cpState.selectedDocKeys.add(String(d.doc_key));
+            }
+        });
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+    });
+
+    selectAllBtn?.addEventListener('click', () => {
+        cpState.importAllFiltered = false;
+        cpState.selectedDocKeys.clear();
+        (cpState.documents || []).forEach((d) => {
+            if (d.doc_key) cpState.selectedDocKeys.add(String(d.doc_key));
+        });
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+    });
+
+    clearSelBtn?.addEventListener('click', () => {
+        cpState.importAllFiltered = false;
+        cpState.selectedDocKeys.clear();
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+    });
+
+    importAllCheckEl?.addEventListener('change', () => {
+        cpState.importAllFiltered = Boolean(importAllCheckEl.checked);
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+    });
+
+    docsListEl?.addEventListener('change', (e) => {
+        const cb = e.target.closest('.dh-cp-row-check');
+        if (!cb || cpState.importAllFiltered || cpState.submitting) return;
+        const dk = cb.getAttribute('data-doc-key');
+        if (!dk) return;
+        if (cb.checked) {
+            cpState.selectedDocKeys.add(dk);
+        } else {
+            cpState.selectedDocKeys.delete(dk);
+        }
+        const row = cb.closest('.dh-cp-row');
+        if (row) row.classList.toggle('is-selected', cb.checked);
+        renderBulkBar();
+        renderFooter();
+    });
+
+    conflictModeEl?.addEventListener('change', () => {
+        cpState.onConflict = conflictModeEl.value || 'skip';
+    });
+
+    targetScopeEl?.addEventListener('change', () => {
+        cpState.targetSourceId = targetScopeEl.value || '__default__';
+        fetchSourceDocuments();
+    });
+
+    preserveFoldersEl?.addEventListener('change', () => {
+        cpState.preserveFolders = Boolean(preserveFoldersEl.checked);
+    });
+
+    copyRawBlobsEl?.addEventListener('change', () => {
+        cpState.copyRawBlobs = Boolean(copyRawBlobsEl.checked);
+    });
+
+    submitBtn?.addEventListener('click', async () => {
+        if (cpState.submitting || !cpState.sourceProjectId) return;
+        if (!cpState.importAllFiltered && cpState.selectedDocKeys.size === 0) return;
+
+        cpState.submitting = true;
+        dialog.dataset.submitting = 'true';
+        cpState.statusText = isVi
+            ? 'Đang sao chép tài liệu đã parse và tái sử dụng vector...'
+            : 'Copying parsed documents and reusing vectors...';
+        cpState.statusTone = 'info';
+        renderSourceSelects();
+        renderBulkBar();
+        renderDocsList();
+        renderFooter();
+
+        try {
+            const payload = {
+                source_project_id: cpState.sourceProjectId,
+                source_branch: cpState.sourceBranch || 'main',
+                source_id: cpState.sourceId || '',
+                target_project_id: cpState.targetProjectId,
+                target_branch: cpState.targetBranch || 'main',
+                target_source_id: cpState.targetSourceId || '__default__',
+                doc_keys: cpState.importAllFiltered ? [] : Array.from(cpState.selectedDocKeys),
+                import_all_filtered: Boolean(cpState.importAllFiltered),
+                q: cpState.q.trim(),
+                doc_role: cpState.docRole || '',
+                folder_path: cpState.folderPath || '',
+                on_conflict: cpState.onConflict || 'skip',
+                preserve_folders: Boolean(cpState.preserveFolders),
+                target_folder_path: null,
+                copy_raw_blobs: Boolean(cpState.copyRawBlobs)
+            };
+
+            const res = await PBWorkbench.apiJson('/sources/cross-project/import', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const imported = Number(res?.imported_count ?? 0);
+            const reused = Number(res?.reused_vectors_count ?? 0);
+            const skipped = Number(res?.skipped_count ?? 0);
+            const failed = Number(res?.failed_count ?? 0);
+
+            const baseMsg = isVi
+                ? `Đã lấy ${imported} tài liệu (${reused} vector tái sử dụng), bỏ qua ${skipped} trùng lặp`
+                : `Imported ${imported} docs (${reused} vectors reused), skipped ${skipped} duplicates`;
+            const toastMsg = failed > 0
+                ? `${baseMsg}${isVi ? `, ${failed} lỗi` : `, ${failed} failed`}`
+                : baseMsg;
+            const toastTone = (imported === 0 && failed > 0) ? 'warning' : 'success';
+
+            dialog.dataset.submitting = 'false';
+            PBWorkbench.showToast(toastMsg, toastTone, 5200);
+            dialog.close('imported');
+
+            state.projectId = cpState.targetProjectId;
+            state.foldersLoaded = false;
+            await Promise.all([
+                loadWorkspaceMetadata(),
+                loadDocuments({ preserveSelection: false })
+            ]);
+        } catch (err) {
+            cpState.submitting = false;
+            dialog.dataset.submitting = 'false';
+            cpState.statusText = err?.message || (isVi ? 'Lỗi khi lấy tài liệu từ project nguồn.' : 'Failed to import documents.');
+            cpState.statusTone = 'error';
+            renderSourceSelects();
+            renderBulkBar();
+            renderDocsList();
+            renderFooter();
+            PBWorkbench.showToast(cpState.statusText, 'error');
+        }
+    });
+
+    if (!dialog.open) {
+        dialog.showModal();
+    }
+    await fetchReadableProjects();
 }
 
 function openUploadModal({ isNewVersion = false } = {}) {
@@ -5116,6 +5916,8 @@ function bindContainerEvents(container) {
             });
         } else if (action === 'open-knowledge-intake') {
             openKnowledgeIntakeModal();
+        } else if (action === 'open-import-from-project') {
+            openCrossProjectImportModal();
         } else if (action === 'switch-to-codebase') {
             navigateToKnowledgeLayer('codebase');
         } else if (action === 'open-upload-new') {
@@ -5467,10 +6269,14 @@ if (typeof window !== 'undefined') {
     window.addEventListener('pb:locale-changed', () => {
         if (hostContainer) renderMainView();
     });
+    window.addEventListener('pb:open-cross-project-import', (evt) => {
+        openCrossProjectImportModal(evt?.detail || {});
+    });
 }
 
 window.PBDocHub = Object.assign(window.PBDocHub || {}, {
     openRagIngestModal: (options) => openBatchUploadModal(options || {}),
+    openCrossProjectImportModal: (options) => openCrossProjectImportModal(options || {}),
     openDocBuildModal: launchDocBuildModal,
     triggerQuickDocSync: triggerDocHubQuickSync
 });
@@ -5478,5 +6284,6 @@ window.PBDocHub = Object.assign(window.PBDocHub || {}, {
 export default {
     init,
     onActivate,
-    openRagIngestModal: openBatchUploadModal
+    openRagIngestModal: openBatchUploadModal,
+    openCrossProjectImportModal
 };

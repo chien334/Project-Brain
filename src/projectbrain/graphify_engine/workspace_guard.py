@@ -239,13 +239,16 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
-def _has_forbidden_unicode_or_control(value: str) -> bool:
+def _has_forbidden_unicode_or_control(value: str, *, allow_zwsp: bool = False) -> bool:
     """Return True if `value` contains control, NUL, BiDi, or Unicode format (`Cf`) chars."""
     return any(
-        ord(ch) < 32
-        or ord(ch) == 127
-        or ch in _FORBIDDEN_UNICODE_CHARS
-        or unicodedata.category(ch) == "Cf"
+        (
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _FORBIDDEN_UNICODE_CHARS
+            or unicodedata.category(ch) == "Cf"
+        )
+        and not (allow_zwsp and ch == "\u200b")
         for ch in value
     )
 
@@ -379,7 +382,12 @@ def get_allowed_workspace_roots() -> List[WorkspaceRoot]:
 # ---------------------------------------------------------------------------
 
 
-def resolve_safe_dir(root_id: str, rel_path: str = "") -> Tuple[WorkspaceRoot, Path]:
+def resolve_safe_dir(
+    root_id: str,
+    rel_path: str = "",
+    *,
+    allow_zwsp: bool = False,
+) -> Tuple[WorkspaceRoot, Path]:
     """Resolve `(root_id, rel_path)` strictly inside the configured workspace root.
 
     Raises:
@@ -404,10 +412,10 @@ def resolve_safe_dir(root_id: str, rel_path: str = "") -> Tuple[WorkspaceRoot, P
     else:
         raise WorkspacePathError("rel_path must be a string", code="invalid_path")
 
-    # Reject control characters BEFORE stripping so trailing \r / \n / \x00 cannot slip through.
-    if _has_control_chars(raw_rel):
+    # Reject control / BiDi / format characters BEFORE stripping so trailing \r / \n / \x00 cannot slip through.
+    if _has_forbidden_unicode_or_control(raw_rel, allow_zwsp=allow_zwsp):
         raise WorkspacePathError(
-            "Path contains disallowed control or NUL characters",
+            "Path contains disallowed control, NUL, or BiDi characters",
             code="invalid_path",
         )
 
@@ -1127,6 +1135,7 @@ def _validate_and_split_rel_segments(
     allow_empty: bool = True,
     escape_code: str = "path_outside_root",
     allow_leading_slash: bool = False,
+    allow_zwsp: bool = False,
 ) -> Tuple[List[str], str]:
     """Validate relative path segments (NFKC, BiDi, traversal, hidden/sensitive dirs)."""
     if raw_rel is None:
@@ -1136,7 +1145,7 @@ def _validate_and_split_rel_segments(
     else:
         raise WorkspacePathError("rel_path must be a string", code="invalid_path")
 
-    if _has_forbidden_unicode_or_control(raw_str):
+    if _has_forbidden_unicode_or_control(raw_str, allow_zwsp=allow_zwsp):
         raise WorkspacePathError(
             "Path contains disallowed control, NUL, or BiDi characters",
             code="invalid_path",
@@ -1221,6 +1230,7 @@ def _resolve_within_dir(
     *,
     allow_empty: bool = True,
     escape_code: str = "path_outside_root",
+    allow_zwsp: bool = False,
 ) -> Tuple[Path, str]:
     """Resolve `raw_rel` strictly inside `base_dir`, blocking symlinks at every segment."""
     try:
@@ -1237,6 +1247,7 @@ def _resolve_within_dir(
         raw_rel,
         allow_empty=allow_empty,
         escape_code=escape_code,
+        allow_zwsp=allow_zwsp,
     )
     if not segments:
         return base_resolved, ""
@@ -1349,6 +1360,7 @@ def _resolve_bound_jail(
             scoped_rel,
             allow_empty=False,
             escape_code="path_outside_root",
+            allow_zwsp=(scope == "docs"),
         )
         proj_segs = [s for s in _to_rel_posix(project_dir, underlying_root.path).split("/") if s]
         if scoped_segs[: len(proj_segs)] != proj_segs:
@@ -1362,6 +1374,7 @@ def _resolve_bound_jail(
             sub_rel,
             allow_empty=True,
             escape_code="path_outside_root",
+            allow_zwsp=(scope == "docs"),
         )
         if not scoped_dir.is_relative_to(project_dir):
             raise WorkspacePathError(
@@ -1458,10 +1471,11 @@ def resolve_project_safe_dir(
                 rel_path,
                 allow_empty=True,
                 escape_code="path_outside_root",
+                allow_zwsp=(scope == "docs"),
             )
             canon_root_rel = _to_rel_posix(resolved_dir, underlying_root.path)
             return jailed_root, resolved_dir, canon_root_rel
-        root, resolved_dir = resolve_safe_dir(rid, rel_path)
+        root, resolved_dir = resolve_safe_dir(rid, rel_path, allow_zwsp=(scope == "docs"))
         canon_root_rel = _to_rel_posix(resolved_dir, root.path)
         return root, resolved_dir, canon_root_rel
 
@@ -1480,6 +1494,7 @@ def resolve_project_safe_dir(
         rel_path,
         allow_empty=True,
         escape_code="path_outside_root",
+        allow_zwsp=(scope == "docs"),
     )
     canon_root_rel = _to_rel_posix(resolved_dir, underlying_root.path)
     return jailed_root, resolved_dir, canon_root_rel
@@ -1844,6 +1859,7 @@ def _ensure_docs_jail_dir(project_id: str) -> Path:
             docs_rel,
             allow_empty=False,
             escape_code="path_outside_root",
+            allow_zwsp=True,
         )
         proj_segs = [s for s in canon_proj_rel.split("/") if s]
         if docs_segs[: len(proj_segs)] != proj_segs:

@@ -856,6 +856,163 @@ def test_sec07_mask_str_fails_closed_on_mask_text_exception_and_sec08_env_clamps
         doc_build_runner_mod._get_import_limits()
     )
     assert max_file_bytes <= int(500.0 * 1024 * 1024)
-    assert max_total_bytes <= int(2048.0 * 1024 * 1024)
-    assert max_total_mb <= 2048.0
+    assert max_total_bytes <= int(10000.0 * 1024 * 1024)
+    assert max_total_mb <= 10000.0
+
+    # Explicit 10000 MiB setting is preserved up to the new ceiling
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB", "10000")
+    _, _, max_total_bytes_10g, max_total_mb_10g = doc_build_runner_mod._get_import_limits()
+    assert max_total_mb_10g == 10000.0
+    assert max_total_bytes_10g == int(10000.0 * 1024 * 1024)
+
+    # Dynamic PB_MAX_IMPORT_TOTAL_MB_CAP override raises/lowers the ceiling cleanly
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB_CAP", "25000")
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB", "20000")
+    _, _, max_total_bytes_20g, max_total_mb_20g = doc_build_runner_mod._get_import_limits()
+    assert max_total_mb_20g == 20000.0
+    assert max_total_bytes_20g == int(20000.0 * 1024 * 1024)
+
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB_CAP", "500")
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB", "20000")
+    _, _, _, max_total_mb_clamped = doc_build_runner_mod._get_import_limits()
+    assert max_total_mb_clamped == 500.0
+
+
+def test_kb_scan_and_api_file_limits_raised_to_10000(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preview/build/scan caps and defaults support up to 10,000 files and obey runtime env vars."""
+    from pydantic import ValidationError
+    from projectbrain.server.routes.doc_build import DocBuildDryRunRequest
+    from projectbrain.server.routes import sources as sources_mod
+
+    monkeypatch.delenv("PB_MAX_SCAN_DOCS_CAP", raising=False)
+    monkeypatch.delenv("PB_DEFAULT_PREVIEW_MAX_FILES", raising=False)
+    monkeypatch.delenv("PB_MAX_PDF_PAGES", raising=False)
+
+    assert doc_build_runner_mod._MAX_SCAN_DOCS_CAP == 10000
+    assert sources_mod._MAX_SCAN_DOCS_CAP == 10000
+    assert doc_build_runner_mod.get_max_scan_docs_cap() == 10000
+    assert doc_build_runner_mod.get_default_preview_max_files() == 10000
+    assert sources_mod._get_max_scan_docs_cap() == 10000
+    assert sources_mod._get_default_preview_max_files() == 10000
+
+    req_default = DocBuildDryRunRequest(project_id="proj-a")
+    assert req_default.max_files is None  # resolved dynamically via PB_DEFAULT_PREVIEW_MAX_FILES
+
+    req_10k = DocBuildDryRunRequest(project_id="proj-a", max_files=10000)
+    assert req_10k.max_files == 10000
+
+    with pytest.raises(ValidationError):
+        DocBuildDryRunRequest(project_id="proj-a", max_files=100001)
+
+    assert sources_mod.WorkspaceScanDocsRequest().max_files is None
+    assert sources_mod.FolderScanRequest(folder_path=".").max_files is None
+    with pytest.raises(ValidationError):
+        sources_mod.WorkspaceScanDocsRequest(max_files=0)
+    with pytest.raises(ValidationError):
+        sources_mod.FolderScanRequest(folder_path=".", max_files=-1)
+    assert sources_mod._max_pdf_pages() == 1000
+
+    # sources._parse_import_limits clamps PB_MAX_IMPORT_TOTAL_MB consistently with PB_MAX_IMPORT_TOTAL_MB_CAP
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB_CAP", "750")
+    monkeypatch.setenv("PB_MAX_IMPORT_TOTAL_MB", "999999")
+    _, _, src_total_bytes, src_total_mb = sources_mod._parse_import_limits()
+    assert src_total_mb == 750.0
+    assert src_total_bytes == int(750.0 * 1024 * 1024)
+
+    # Dynamic env overrides via monkeypatch.setenv take effect immediately
+    monkeypatch.setenv("PB_MAX_SCAN_DOCS_CAP", "25000")
+    monkeypatch.setenv("PB_DEFAULT_PREVIEW_MAX_FILES", "15000")
+    monkeypatch.setenv("PB_MAX_PDF_PAGES", "2500")
+    assert doc_build_runner_mod.get_max_scan_docs_cap() == 25000
+    assert doc_build_runner_mod.get_default_preview_max_files() == 15000
+    assert sources_mod._get_max_scan_docs_cap() == 25000
+    assert sources_mod._get_default_preview_max_files() == 15000
+    assert sources_mod._max_pdf_pages() == 2500
+
+    # Clamping bounds: PB_MAX_SCAN_DOCS_CAP clamped 100..100000, default <= cap
+    monkeypatch.setenv("PB_MAX_SCAN_DOCS_CAP", "50")
+    assert doc_build_runner_mod.get_max_scan_docs_cap() == 100
+    assert doc_build_runner_mod.get_default_preview_max_files() == 100
+    monkeypatch.setenv("PB_MAX_SCAN_DOCS_CAP", "999999")
+    assert doc_build_runner_mod.get_max_scan_docs_cap() == 100000
+    assert sources_mod._get_max_scan_docs_cap() == 100000
+
+
+def test_doc_build_allows_zwsp_u200b_in_physical_paths_but_blocks_bidi(tmp_path: Path) -> None:
+    """U+200B is allowed in physical doc paths & stripped in preserve virtual folders; BiDi stays blocked."""
+    from projectbrain.graphify_engine.workspace_guard import WorkspacePathError
+
+    # Physical directory and filename containing U+200B (zero-width space)
+    zwsp_dir = tmp_path / "01-requirements" / "tài\u200bliệu"
+    zwsp_dir.mkdir(parents=True, exist_ok=True)
+    zwsp_file = zwsp_dir / "spec\u200bv1.md"
+    zwsp_file.write_text("# Spec\nHello\n", encoding="utf-8")
+
+    # 1. _validate_doc_rel_segments allows U+200B
+    doc_build_runner_mod._validate_doc_rel_segments("01-requirements/tài\u200bliệu")
+
+    # 2. _resolve_selected_doc_file resolves U+200B physical file inside jail
+    resolved = doc_build_runner_mod._resolve_selected_doc_file(
+        tmp_path,
+        "01-requirements/tài\u200bliệu/spec\u200bv1.md",
+        jail_root_path=tmp_path,
+    )
+    assert resolved == zwsp_file.resolve()
+
+    # 3. preserve mode strips U+200B before normalize_virtual_folder_path(strict=True)
+    eff_group, _role, eff_folder, _conf, _rule = doc_build_runner_mod._resolve_target_route(
+        rel_posix="01-requirements/tài\u200bliệu/spec\u200bv1.md",
+        filename="spec\u200bv1.md",
+        sub_folder="01-requirements/tài\u200bliệu",
+        folder_mode="preserve",
+        target_folder_path="/",
+        default_doc_role="general",
+        override=None,
+        strict_fixed_folders=True,
+    )
+    assert "\u200b" not in eff_folder
+    assert eff_folder == "/01-requirements/tàiliệu"
+    assert eff_group == "01-requirements"
+
+    # 3b. workspace_guard allows U+200B ONLY when allow_zwsp=True (scope_kind="docs")
+    from projectbrain.graphify_engine import workspace_guard as wg
+
+    resolved_dir, _ = wg._resolve_within_dir(
+        tmp_path,
+        "01-requirements/tài\u200bliệu",
+        allow_zwsp=True,
+    )
+    assert resolved_dir == zwsp_dir.resolve()
+    with pytest.raises(WorkspacePathError):
+        wg._resolve_within_dir(tmp_path, "01-requirements/tài\u200bliệu", allow_zwsp=False)
+    with pytest.raises(WorkspacePathError):
+        wg._resolve_within_dir(tmp_path, "01-requirements/evil\u202edir", allow_zwsp=True)
+
+    # 3c. Admin resolve_safe_dir mirrors allow_zwsp=(scope == "docs") symmetry
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PB_PROJECT_WORKSPACE_ROOT", str(tmp_path))
+        _, admin_doc_dir = wg.resolve_safe_dir("primary", "01-requirements/tài\u200bliệu", allow_zwsp=True)
+        assert admin_doc_dir == zwsp_dir.resolve()
+        with pytest.raises(WorkspacePathError):
+            wg.resolve_safe_dir("primary", "01-requirements/tài\u200bliệu", allow_zwsp=False)
+        with pytest.raises(WorkspacePathError):
+            wg.resolve_safe_dir("primary", "01-requirements/evil\u202edir", allow_zwsp=True)
+
+    # 4. BiDi overrides, ZWNJ/ZWJ, BOM, and control chars MUST remain strictly blocked
+    for forbidden in (
+        "01-requirements/evil\u202emd",
+        "01-requirements/evil\u200cname.md",
+        "01-requirements/evil\u200dname.md",
+        "01-requirements/\ufeffname.md",
+        "01-requirements/bad\x00name.md",
+    ):
+        with pytest.raises(WorkspacePathError):
+            doc_build_runner_mod._validate_doc_rel_segments(forbidden)
+        with pytest.raises(WorkspacePathError):
+            doc_build_runner_mod._resolve_selected_doc_file(
+                tmp_path,
+                forbidden,
+                jail_root_path=tmp_path,
+            )
+
 

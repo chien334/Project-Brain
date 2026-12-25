@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ValidationError as PydanticValidationError
 
 from ...ai.runtime_settings import (
     _call_explicit_provider,
@@ -26,8 +29,16 @@ from ...ai.runtime_settings import (
     sanitize_secret,
 )
 from ...core.db import db
-from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, qc_uat
+from ...graphify_engine import (
+    doc_governance,
+    doc_scope_engine,
+    doc_versioning,
+    qc_compare,
+    qc_uat,
+    template_hub,
+)
 from ..security_guards import (
+    SlidingWindowRateLimiter,
     sanitize_download_filename,
     sanitize_project_slug,
     sanitize_spreadsheet_cell,
@@ -38,6 +49,8 @@ from .pm import _filter_graph_nodes_by_doc_scope, _retrieve_applied_learned_rule
 logger = logging.getLogger("server.routes.qa_uat")
 
 router = APIRouter(prefix="/qa", tags=["qa"])
+
+_compare_llm_rate_limiter = SlidingWindowRateLimiter()
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +171,11 @@ class GenerateTestcasesRequest(BaseModel):
     max_cases: int = 25
     target_cycle_id: Optional[str] = None
     auto_add_to_cycle: bool = False
+    template_id: Optional[str] = None
+    template_key: Optional[str] = None
+    save_as_set: bool = False
+    set_title: Optional[str] = None
+    author_member: Optional[str] = None
 
 
 class ExportTestcasesXlsxRequest(BaseModel):
@@ -166,6 +184,80 @@ class ExportTestcasesXlsxRequest(BaseModel):
     project_id: str = Field(..., min_length=1)
     title: str = "QC Testcases"
     testcases: List[Dict[str, Any]] = Field(default_factory=list)
+    template_id: Optional[str] = None
+    template_key: Optional[str] = None
+    include_extra_fields: bool = True
+
+
+class CreateTestcaseSetRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    branch: str = "main"
+    source_id: str = "__default__"
+    title: str = Field(..., min_length=1)
+    author_member: str = Field(..., min_length=1)
+    testcases: List[Dict[str, Any]] = Field(default_factory=list)
+    source_type: str = "upload"
+    template_id: Optional[str] = None
+    source_ref: Optional[str] = None
+    header_mapping: Optional[Dict[str, str]] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class CompareTestcasesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    branch: str = "main"
+    source_id: str = "__default__"
+    title: Optional[str] = None
+    set_ids: Optional[List[str]] = None
+    cycle_ids: Optional[List[str]] = None
+    uat_cycle_ids: Optional[List[str]] = None
+    inline_sources: Optional[List[Dict[str, Any]]] = None
+    inline_testcases: Optional[List[Any]] = None
+    similarity_threshold: float = qc_compare.DEFAULT_SIMILARITY_THRESHOLD
+    use_llm_tiebreak: bool = False
+    match_strategy: str = "hybrid_deterministic"
+
+
+class ResolutionItemRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    cluster_id: str = Field(..., min_length=1)
+    action: str = Field(..., min_length=1)
+    chosen_member: Optional[str] = None
+    merged_case: Optional[Dict[str, Any]] = None
+    note: str = ""
+
+
+class PatchResolutionsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    resolutions: List[ResolutionItemRequest] = Field(default_factory=list)
+
+
+class MergeComparisonRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    merged_title: Optional[str] = None
+    include_unanimous: bool = True
+    include_unique: bool = True
+    default_conflict_strategy: str = "highest_priority"
+    push_to_cycle_id: Optional[str] = None
+
+
+class ExportComparisonRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    format: str = "xlsx"
+    template_id: Optional[str] = None
+    template_key: Optional[str] = None
+    include_merged_only: bool = False
 
 
 class UpdateRCAIncidentRequest(BaseModel):
@@ -255,6 +347,101 @@ def _authorize_qa(
     return proj, account
 
 
+def _authorize_qa_mutation(
+    request: Request,
+    *,
+    project_id: Optional[str],
+    capability: str = "qa:run",
+    source_id: Optional[str] = None,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Enforce read-only mode, capability, and INV-RBAC-02 restricted-role mutation blocks."""
+    _check_read_only()
+    proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        capability=capability,
+        project_id=project_id,
+        source_id=source_id,
+    )
+    if account is not None:
+        eff_role = str(
+            account.get("effective_project_role") or account.get("role") or ""
+        ).strip().lower()
+        persona = str(account.get("primary_persona") or "").strip().lower()
+        mem_role = str(account.get("project_membership_role") or "").strip().lower()
+        if eff_role != "admin" and (
+            persona in ("client", "auditor", "trainee")
+            or mem_role in ("kb_reader", "doc_reader")
+        ):
+            detail = (
+                "Permission denied: Restricted roles cannot mutate QC testcase sets "
+                "or comparisons."
+            )
+            auth._record_capability_denial(
+                account,
+                request,
+                project_id=proj,
+                source_id=source_id,
+                reason="restricted_role_mutation_blocked",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+    return proj, account
+
+
+def _parse_bool_flag(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    text = str(val).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def _parse_optional_int(val: Any, *, field_name: str = "value") -> Optional[int]:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise qc_compare.QcCompareValidationError(
+            f"Invalid integer for '{field_name}'.",
+            code="invalid_integer",
+        ) from exc
+
+
+async def _read_upload_bounded(upload: Any, max_bytes: int) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise qc_compare.QcCompareValidationError(
+                f"File exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+                code="file_too_large",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _safe_download_headers(filename: str) -> Dict[str, str]:
+    safe_name = sanitize_download_filename(filename)
+    return {
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+    }
+
+
 def _actor_meta(account: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not account:
         return {
@@ -292,6 +479,42 @@ def _sanitized_error_response(exc: Exception, context: str) -> JSONResponse:
 def _handle_domain_error(exc: Exception, context: str) -> JSONResponse:
     if isinstance(exc, HTTPException):
         raise exc
+    if isinstance(exc, qc_compare.QcCompareNotFoundError):
+        return JSONResponse(
+            status_code=404,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, qc_compare.QcCompareValidationError):
+        status = exc.status_code if exc.status_code in (400, 422, 409, 413) else 400
+        return JSONResponse(
+            status_code=status,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, qc_compare.QcCompareError):
+        return JSONResponse(
+            status_code=exc.status_code or 400,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, template_hub.TemplateNotFoundError):
+        return JSONResponse(
+            status_code=404,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, template_hub.TemplatePermissionError):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, template_hub.TemplateValidationError):
+        return JSONResponse(
+            status_code=exc.status_code or 400,
+            content={"detail": str(exc), "error": exc.code},
+        )
+    if isinstance(exc, template_hub.TemplateHubError):
+        return JSONResponse(
+            status_code=exc.status_code or 400,
+            content={"detail": str(exc), "error": exc.code},
+        )
     if isinstance(exc, (qc_uat.ConflictError, doc_governance.ConflictError)):
         raise HTTPException(status_code=409, detail=str(exc))
     if isinstance(
@@ -1090,8 +1313,30 @@ async def post_generate_testcases(
         project_id=req.project_id,
         source_id=req.source_id,
     )
-    if req.auto_add_to_cycle and req.target_cycle_id:
+    has_auto_add = bool(req.auto_add_to_cycle and str(req.target_cycle_id or "").strip())
+    if has_auto_add or req.save_as_set:
         _check_read_only()
+    if has_auto_add:
+        _authorize_qa_mutation(
+            request,
+            project_id=req.project_id,
+            capability="uat:write",
+            source_id=req.source_id,
+        )
+    if req.save_as_set and account is not None:
+        eff_role = str(
+            account.get("effective_project_role") or account.get("role") or ""
+        ).strip().lower()
+        persona = str(account.get("primary_persona") or "").strip().lower()
+        mem_role = str(account.get("project_membership_role") or "").strip().lower()
+        if eff_role != "admin" and (
+            persona in ("client", "auditor", "trainee")
+            or mem_role in ("kb_reader", "doc_reader")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: Restricted roles cannot save QC testcase sets.",
+            )
 
     auth_account = account if account is not None else auth.get_authenticated_account(request)
     username = str((auth_account or {}).get("username") or "anonymous").strip() or "anonymous"
@@ -1102,6 +1347,55 @@ async def post_generate_testcases(
     clean_prompt = str(req.prompt or "").strip()
 
     try:
+        effective_template: Optional[Dict[str, Any]] = None
+        template_schema_prompt: Optional[str] = None
+        template_applied: Optional[Dict[str, Any]] = None
+        req_tpl_id = str(req.template_id or "").strip() or None
+        if req_tpl_id:
+            template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        try:
+            resolved_tpl = template_hub.resolve_effective_template(
+                proj,
+                template_id=req_tpl_id,
+                template_key=req.template_key,
+                target_persona="qc",
+                doc_role="test_plan",
+            )
+            if req_tpl_id and resolved_tpl is None:
+                raise template_hub.TemplateNotFoundError(
+                    f"Template '{req_tpl_id}' not found or inactive in project '{proj}'."
+                )
+            if resolved_tpl:
+                effective_template = resolved_tpl
+                tpl_schema = resolved_tpl.get("schema_json")
+                tpl_prompt = template_hub.format_template_prompt_block(
+                    resolved_tpl.get("markdown_template"),
+                    tpl_schema if isinstance(tpl_schema, dict) else {},
+                    nonce=uuid.uuid4().hex[:12],
+                )
+                template_schema_prompt = tpl_prompt or None
+                template_applied = {
+                    "id": resolved_tpl.get("id"),
+                    "template_key": resolved_tpl.get("template_key"),
+                    "format_type": resolved_tpl.get("format_type"),
+                    "title": resolved_tpl.get("title"),
+                }
+        except template_hub.TemplateHubError:
+            if req_tpl_id or req.template_key:
+                raise
+        except Exception as tpl_exc:
+            if req_tpl_id or req.template_key:
+                logger.warning(
+                    "Failed to resolve requested template in generate-testcases: %s",
+                    tpl_exc,
+                )
+                raise
+            else:
+                logger.debug(
+                    "No default QC template resolved in generate-testcases: %s",
+                    tpl_exc,
+                )
+
         requested_doc_keys = _merge_qa_doc_keys(req.doc_key, req.doc_keys, req.doc_versions)
         scope = doc_scope_engine.resolve_effective_doc_scope(
             proj,
@@ -1184,6 +1478,7 @@ async def post_generate_testcases(
                 max_cases=safe_max_cases,
                 llm_caller=llm_caller,
                 llm_provider_label=llm_label,
+                template_schema_prompt=template_schema_prompt,
             )
         else:
             selected_doc_keys: List[str] = []
@@ -1324,6 +1619,7 @@ async def post_generate_testcases(
                     llm_caller=llm_caller,
                     llm_provider_label=llm_label,
                     learned_rules=applied_rules,
+                    template_schema_prompt=template_schema_prompt,
                 )
             else:
                 raw_result = {
@@ -1407,6 +1703,30 @@ async def post_generate_testcases(
                 )
                 added_executions.append(created_exec)
 
+        saved_set_id: Optional[str] = None
+        if req.save_as_set:
+            eff_author = str(req.author_member or "").strip() or username
+            eff_set_title = str(req.set_title or "").strip() or (
+                f"AI Testcases ({default_doc_key})" if default_doc_key else f"AI Testcases ({proj})"
+            )
+            saved_set = qc_compare.save_testcase_set(
+                proj,
+                title=eff_set_title,
+                author_member=eff_author,
+                testcases=normalized_testcases,
+                branch=eff_branch,
+                source_id=str(req.source_id or "__default__"),
+                source_type="ai_generated",
+                source_ref=(
+                    f"{default_doc_key}@{default_doc_version}"
+                    if (default_doc_key and default_doc_version)
+                    else (default_doc_key or "")
+                ),
+                template_id=effective_template.get("id") if effective_template else None,
+                created_by=username,
+            )
+            saved_set_id = saved_set.get("id") or None
+
         return {
             "project_id": proj,
             "branch": eff_branch,
@@ -1424,6 +1744,8 @@ async def post_generate_testcases(
             "target_cycle_id": req.target_cycle_id if req.auto_add_to_cycle else None,
             "added_executions": added_executions,
             "added_count": len(added_executions),
+            "template_applied": template_applied,
+            "saved_set_id": saved_set_id,
         }
     except Exception as exc:
         return _handle_domain_error(exc, "post_generate_testcases")
@@ -1452,19 +1774,67 @@ async def post_export_testcases_xlsx(
         safe_filename = f"{safe_filename}.xlsx"
 
     try:
-        xlsx_bytes = await asyncio.to_thread(
-            _build_testcases_xlsx,
-            raw_title,
-            list(req.testcases or []),
-        )
+        req_tpl_id = str(req.template_id or "").strip() or None
+        if req_tpl_id:
+            template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        resolved_tpl: Optional[Dict[str, Any]] = None
+        try:
+            resolved_tpl = template_hub.resolve_effective_template(
+                proj,
+                template_id=req_tpl_id,
+                template_key=req.template_key,
+                target_persona="qc",
+                doc_role="test_plan",
+            )
+            if req_tpl_id and resolved_tpl is None:
+                raise template_hub.TemplateNotFoundError(
+                    f"Template '{req_tpl_id}' not found or inactive in project '{proj}'."
+                )
+        except Exception as tpl_exc:
+            if req_tpl_id or req.template_key:
+                raise
+            logger.debug("No default QC xlsx template resolved: %s", tpl_exc)
+
+        if (
+            resolved_tpl is not None
+            and str(resolved_tpl.get("format_type") or "").strip().lower() == "xlsx"
+        ):
+            tpl_bytes, _media, _fname = await asyncio.to_thread(
+                template_hub.read_template_bytes,
+                resolved_tpl,
+            )
+            export_rows: List[Dict[str, Any]] = []
+            for idx, tc in enumerate(req.testcases or [], start=1):
+                if not isinstance(tc, dict):
+                    continue
+                row_copy = dict(tc)
+                if not req.include_extra_fields:
+                    row_copy.pop("extra_fields", None)
+                if not str(row_copy.get("case_id") or "").strip():
+                    row_copy["case_id"] = str(row_copy.get("intent_id") or f"TC-{idx:03d}")
+                if not str(row_copy.get("doc_ref") or "").strip():
+                    dk = str(row_copy.get("doc_key") or "").strip()
+                    ver = str(row_copy.get("doc_version") or "").strip()
+                    row_copy["doc_ref"] = f"{dk}@{ver}" if (dk and ver) else dk
+                export_rows.append(row_copy)
+            tpl_schema = resolved_tpl.get("schema_json")
+            xlsx_bytes = await asyncio.to_thread(
+                template_hub.render_xlsx_template,
+                tpl_bytes,
+                variables={"title": raw_title, "project_name": proj},
+                rows=export_rows,
+                schema=tpl_schema if isinstance(tpl_schema, dict) else {},
+            )
+        else:
+            xlsx_bytes = await asyncio.to_thread(
+                _build_testcases_xlsx,
+                raw_title,
+                list(req.testcases or []),
+            )
         return StreamingResponse(
             io.BytesIO(xlsx_bytes),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={
-                "Content-Disposition": f'attachment; filename="{safe_filename}"',
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox",
-            },
+            headers=_safe_download_headers(safe_filename),
         )
     except Exception as exc:
         return _handle_domain_error(exc, "post_export_testcases_xlsx")
@@ -1634,3 +2004,752 @@ async def post_push_rca_incident_ticket(
         }
     except Exception as exc:
         return _handle_domain_error(exc, "post_push_rca_incident_ticket")
+
+
+# ---------------------------------------------------------------------------
+# Multi-Member Test Case Sets & Comparison Endpoints (Pillar 1)
+# ---------------------------------------------------------------------------
+
+
+def _get_compare_llm_rate_limit() -> int:
+    raw = os.getenv("PB_COMPARE_LLM_RATE_LIMIT", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 20
+    except ValueError:
+        return 20
+
+
+def _uat_cycle_to_compare_source(project_id: str, cycle_id: str) -> Dict[str, Any]:
+    cid = str(cycle_id or "").strip()
+    cycle = qc_uat.get_uat_cycle(project_id, cid)
+    if cycle is None:
+        raise qc_compare.QcCompareNotFoundError(
+            f"UAT cycle '{cid}' not found in project '{project_id}'."
+        )
+    executions = qc_uat.list_uat_executions(project_id, cid)
+    items: List[Dict[str, Any]] = []
+    for ex in executions:
+        if not isinstance(ex, dict):
+            continue
+        items.append(
+            {
+                "case_id": str(ex.get("test_intent_id") or ex.get("id") or ""),
+                "title": str(ex.get("title") or ""),
+                "priority": str(ex.get("priority") or "P2"),
+                "severity": str(ex.get("severity") or "medium"),
+                "steps": ex.get("steps") or [],
+                "expected_result": str(ex.get("expected_result") or ""),
+                "requirement_id": str(ex.get("requirement_id") or ""),
+                "notes": str(ex.get("notes") or ""),
+            }
+        )
+    label = str(cycle.get("name") or cycle.get("cycle_code") or cid).strip() or cid
+    author = f"UAT:{str(cycle.get('cycle_code') or label).strip()}"
+    return {
+        "set_id": cid,
+        "label": label,
+        "author_member": author,
+        "source_type": "uat_cycle",
+        "testcases": items,
+    }
+
+
+def _extract_inline_sources(
+    inline_sources: Optional[List[Dict[str, Any]]],
+    inline_testcases: Optional[List[Any]],
+) -> List[Dict[str, Any]]:
+    collected: List[Dict[str, Any]] = []
+    if inline_sources:
+        if not isinstance(inline_sources, list):
+            raise qc_compare.QcCompareValidationError(
+                "inline_sources must be a list.",
+                code="invalid_inline_sources",
+            )
+        for idx, src in enumerate(inline_sources, start=1):
+            if not isinstance(src, dict):
+                raise qc_compare.QcCompareValidationError(
+                    "Each entry in inline_sources must be an object.",
+                    code="invalid_inline_sources",
+                )
+            author = str(src.get("author_member") or src.get("label") or f"member_{idx}").strip()
+            label = str(src.get("label") or author).strip()
+            raw_tcs = src.get("testcases")
+            if not isinstance(raw_tcs, list):
+                raise qc_compare.QcCompareValidationError(
+                    f"inline_sources[{idx - 1}].testcases must be a list.",
+                    code="invalid_testcases",
+                )
+            collected.append(
+                {
+                    "set_id": str(src.get("set_id") or ""),
+                    "label": label,
+                    "author_member": author,
+                    "source_type": str(src.get("source_type") or "upload"),
+                    "testcases": raw_tcs,
+                }
+            )
+    if inline_testcases:
+        if not isinstance(inline_testcases, list):
+            raise qc_compare.QcCompareValidationError(
+                "inline_testcases must be a list.",
+                code="invalid_inline_testcases",
+            )
+        if all(isinstance(entry, dict) and "testcases" in entry for entry in inline_testcases):
+            for idx, src in enumerate(inline_testcases, start=1):
+                author = str(
+                    src.get("author_member") or src.get("label") or f"inline_{idx}"
+                ).strip()
+                label = str(src.get("label") or author).strip()
+                raw_tcs = src.get("testcases")
+                if not isinstance(raw_tcs, list):
+                    raise qc_compare.QcCompareValidationError(
+                        f"inline_testcases[{idx - 1}].testcases must be a list.",
+                        code="invalid_testcases",
+                    )
+                collected.append(
+                    {
+                        "set_id": str(src.get("set_id") or ""),
+                        "label": label,
+                        "author_member": author,
+                        "source_type": str(src.get("source_type") or "upload"),
+                        "testcases": raw_tcs,
+                    }
+                )
+        else:
+            collected.append(
+                {
+                    "set_id": "",
+                    "label": "inline",
+                    "author_member": "inline",
+                    "source_type": "upload",
+                    "testcases": inline_testcases,
+                }
+            )
+    return collected
+
+
+@router.get("/testcase-sets")
+async def get_testcase_sets(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    branch: Optional[str] = Query(default=None),
+    author_member: Optional[str] = Query(default=None),
+    source_type: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    """List saved QC testcase sets for a project (metadata only)."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        sets = qc_compare.list_testcase_sets(
+            proj,
+            branch=branch,
+            author_member=author_member,
+            source_type=source_type,
+            limit=limit,
+        )
+        return {"project_id": proj, "total": len(sets), "sets": sets}
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_testcase_sets")
+
+
+@router.post("/testcase-sets", status_code=201)
+async def post_testcase_set(req: CreateTestcaseSetRequest, request: Request):
+    """Create and persist a normalized QC testcase set."""
+    proj, account = _authorize_qa_mutation(
+        request,
+        project_id=req.project_id,
+        capability="qa:run",
+        source_id=req.source_id,
+    )
+    actor = _actor_meta(account)
+    try:
+        req_tpl_id = str(req.template_id or "").strip() or None
+        if req_tpl_id:
+            template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        saved = qc_compare.save_testcase_set(
+            proj,
+            title=req.title,
+            author_member=req.author_member,
+            testcases=req.testcases,
+            branch=req.branch,
+            source_id=req.source_id,
+            source_type=req.source_type,
+            source_ref=req.source_ref or "",
+            template_id=req_tpl_id,
+            header_mapping=req.header_mapping,
+            metadata=req.metadata,
+            created_by=actor["actor_username"],
+        )
+        return JSONResponse(status_code=201, content={**saved, "set": saved})
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_testcase_set")
+
+
+@router.post("/testcase-sets/upload", status_code=201)
+async def post_upload_testcase_set(
+    request: Request,
+    file: UploadFile = File(...),
+    project_id: str = Form(..., min_length=1),
+    branch: str = Form(default="main"),
+    source_id: str = Form(default="__default__"),
+    title: Optional[str] = Form(default=None),
+    author_member: str = Form(..., min_length=1),
+    sheet_name: Optional[str] = Form(default=None),
+    header_row: Optional[str] = Form(default=None),
+    template_id: Optional[str] = Form(default=None),
+    source_ref: Optional[str] = Form(default=None),
+):
+    """Upload and parse a `.xlsx`/`.csv`/`.json`/`.md`/`.docx` testcase file into a saved set."""
+    proj, account = _authorize_qa_mutation(
+        request,
+        project_id=project_id,
+        capability="qa:run",
+        source_id=source_id,
+    )
+    actor = _actor_meta(account)
+    try:
+        req_tpl_id = str(template_id or "").strip() or None
+        if req_tpl_id:
+            template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        clean_author = str(author_member or "").strip()
+        if not clean_author:
+            raise qc_compare.QcCompareValidationError(
+                "author_member is required.",
+                code="missing_author_member",
+            )
+        fname = str(file.filename or "").strip()
+        if not fname:
+            raise qc_compare.QcCompareValidationError(
+                "Filename is required.",
+                code="missing_filename",
+            )
+        eff_header_row = _parse_optional_int(header_row, field_name="header_row")
+        raw_bytes = await _read_upload_bounded(file, qc_compare._get_max_compare_bytes())
+        items, header_map, warnings = await asyncio.to_thread(
+            qc_compare.parse_testcase_file,
+            fname,
+            raw_bytes,
+            author_member=clean_author,
+            sheet_name=(sheet_name.strip() if isinstance(sheet_name, str) and sheet_name.strip() else None),
+            header_row=eff_header_row,
+        )
+        if not items:
+            raise qc_compare.QcCompareValidationError(
+                "No valid test cases could be parsed from the uploaded file.",
+                code="empty_testcases",
+            )
+        eff_title = str(title or "").strip() or Path(fname).stem or "Uploaded Test Cases"
+        saved = qc_compare.save_testcase_set(
+            proj,
+            title=eff_title,
+            author_member=clean_author,
+            testcases=items,
+            branch=branch,
+            source_id=source_id,
+            source_type="upload",
+            source_filename=fname,
+            source_ref=source_ref or "",
+            template_id=req_tpl_id,
+            header_mapping=header_map,
+            created_by=actor["actor_username"],
+        )
+        return JSONResponse(
+            status_code=201,
+            content={
+                "set": saved,
+                "detected_headers": header_map,
+                "warnings": warnings,
+            },
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_upload_testcase_set")
+
+
+@router.get("/testcase-sets/{set_id}")
+async def get_testcase_set_detail(
+    set_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch full details and normalized testcases of a saved set."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        tc_set = qc_compare.get_testcase_set(proj, set_id)
+        return {**tc_set, "set": tc_set}
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_testcase_set_detail")
+
+
+@router.delete("/testcase-sets/{set_id}")
+async def delete_testcase_set_endpoint(
+    set_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Delete a saved QC testcase set scoped to `project_id`."""
+    proj, _ = _authorize_qa_mutation(
+        request,
+        project_id=project_id,
+        capability="qa:run",
+    )
+    try:
+        deleted = qc_compare.delete_testcase_set(proj, set_id)
+        if not deleted:
+            raise qc_compare.QcCompareNotFoundError(
+                f"Test case set '{set_id}' not found in project '{proj}'."
+            )
+        return {"status": "deleted", "id": set_id}
+    except Exception as exc:
+        return _handle_domain_error(exc, "delete_testcase_set_endpoint")
+
+
+@router.post("/compare", status_code=201)
+async def post_compare_testcases(request: Request):
+    """Compare 2..20 testcase sources (sets, UAT cycles, uploaded files, inline testcases)."""
+    content_type = str(request.headers.get("content-type") or "").lower()
+    parse_warnings: List[str] = []
+    uploaded_sources: List[Dict[str, Any]] = []
+
+    try:
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            raw_meta = form.get("meta_json")
+            meta: Dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    loaded_meta = json.loads(raw_meta)
+                except json.JSONDecodeError as exc:
+                    raise qc_compare.QcCompareValidationError(
+                        f"Invalid meta_json: {exc}",
+                        code="invalid_meta_json",
+                    ) from exc
+                if not isinstance(loaded_meta, dict):
+                    raise qc_compare.QcCompareValidationError(
+                        "meta_json must be a JSON object.",
+                        code="invalid_meta_json",
+                    )
+                meta = loaded_meta
+
+            project_id = str(meta.get("project_id") or form.get("project_id") or "").strip()
+            branch = str(meta.get("branch") or form.get("branch") or "main").strip() or "main"
+            source_id = str(
+                meta.get("source_id") or form.get("source_id") or "__default__"
+            ).strip() or "__default__"
+            title = str(meta.get("title") or form.get("title") or "").strip()
+            raw_threshold = meta.get("similarity_threshold")
+            if raw_threshold is None or raw_threshold == "":
+                raw_threshold = form.get("similarity_threshold")
+            similarity_threshold = (
+                float(raw_threshold)
+                if raw_threshold not in (None, "")
+                else qc_compare.DEFAULT_SIMILARITY_THRESHOLD
+            )
+            raw_tiebreak = meta.get("use_llm_tiebreak")
+            if raw_tiebreak is None:
+                raw_tiebreak = form.get("use_llm_tiebreak")
+            use_llm_tiebreak = _parse_bool_flag(raw_tiebreak, default=False)
+            match_strategy = str(
+                meta.get("match_strategy")
+                or form.get("match_strategy")
+                or "hybrid_deterministic"
+            ).strip().lower()
+            set_ids = list(meta.get("set_ids") or [])
+            cycle_ids = list(meta.get("cycle_ids") or []) + list(meta.get("uat_cycle_ids") or [])
+            inline_sources = meta.get("inline_sources")
+            inline_testcases = meta.get("inline_testcases")
+            raw_sheet_name = meta.get("sheet_name") or form.get("sheet_name")
+            sheet_name = (
+                str(raw_sheet_name).strip()
+                if isinstance(raw_sheet_name, str) and raw_sheet_name.strip()
+                else None
+            )
+            raw_header_row = meta.get("header_row")
+            if raw_header_row in (None, ""):
+                raw_header_row = form.get("header_row")
+            header_row = _parse_optional_int(raw_header_row, field_name="header_row")
+
+            proj, account = _authorize_qa_mutation(
+                request,
+                project_id=project_id,
+                capability="qa:run",
+                source_id=source_id,
+            )
+
+            authors: List[str] = []
+            raw_authors = form.get("authors_json")
+            if isinstance(raw_authors, str) and raw_authors.strip():
+                try:
+                    loaded_authors = json.loads(raw_authors)
+                except json.JSONDecodeError as exc:
+                    raise qc_compare.QcCompareValidationError(
+                        f"Invalid authors_json: {exc}",
+                        code="invalid_authors_json",
+                    ) from exc
+                if not isinstance(loaded_authors, list):
+                    raise qc_compare.QcCompareValidationError(
+                        "authors_json must be a JSON list.",
+                        code="invalid_authors_json",
+                    )
+                authors = [str(a or "").strip() for a in loaded_authors]
+
+            raw_files = form.getlist("files") or form.getlist("file")
+            file_items = [
+                f for f in raw_files if hasattr(f, "filename") and hasattr(f, "read")
+            ]
+            if len(file_items) > qc_compare.MAX_COMPARE_SOURCES:
+                raise qc_compare.QcCompareValidationError(
+                    f"Too many uploaded files (max {qc_compare.MAX_COMPARE_SOURCES}).",
+                    code="invalid_source_count",
+                )
+            max_file_bytes = qc_compare._get_max_compare_bytes()
+            for idx, uf in enumerate(file_items):
+                fname = str(uf.filename or "").strip()
+                if not fname:
+                    raise qc_compare.QcCompareValidationError(
+                        f"Uploaded file #{idx + 1} is missing a filename.",
+                        code="missing_filename",
+                    )
+                author = (
+                    authors[idx]
+                    if idx < len(authors) and authors[idx]
+                    else (Path(fname).stem or f"member_{idx + 1}")
+                )
+                raw_bytes = await _read_upload_bounded(uf, max_file_bytes)
+                items, _hmap, f_warnings = await asyncio.to_thread(
+                    qc_compare.parse_testcase_file,
+                    fname,
+                    raw_bytes,
+                    author_member=author,
+                    sheet_name=sheet_name,
+                    header_row=header_row,
+                )
+                parse_warnings.extend(f"{author}:{w}" for w in f_warnings)
+                uploaded_sources.append(
+                    {
+                        "set_id": "",
+                        "label": fname,
+                        "author_member": author,
+                        "source_type": "upload",
+                        "testcases": items,
+                    }
+                )
+        else:
+            try:
+                raw_body = await request.json()
+            except Exception as exc:
+                raise qc_compare.QcCompareValidationError(
+                    f"Invalid JSON request body: {exc}",
+                    code="invalid_json",
+                ) from exc
+            try:
+                req = CompareTestcasesRequest.model_validate(raw_body)
+            except PydanticValidationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": exc.errors(), "error": "validation_error"},
+                )
+            proj, account = _authorize_qa_mutation(
+                request,
+                project_id=req.project_id,
+                capability="qa:run",
+                source_id=req.source_id,
+            )
+            branch = req.branch
+            source_id = req.source_id
+            title = str(req.title or "").strip()
+            similarity_threshold = float(req.similarity_threshold)
+            use_llm_tiebreak = bool(req.use_llm_tiebreak)
+            match_strategy = str(req.match_strategy or "hybrid_deterministic").strip().lower()
+            set_ids = list(req.set_ids or [])
+            cycle_ids = list(req.cycle_ids or []) + list(req.uat_cycle_ids or [])
+            inline_sources = req.inline_sources
+            inline_testcases = req.inline_testcases
+
+        sources: List[Dict[str, Any]] = []
+        for sid in set_ids:
+            clean_sid = str(sid or "").strip()
+            if not clean_sid:
+                continue
+            tc_set = qc_compare.get_testcase_set(proj, clean_sid)
+            sources.append(
+                {
+                    "set_id": clean_sid,
+                    "label": str(tc_set.get("title") or clean_sid),
+                    "author_member": str(tc_set.get("author_member") or clean_sid),
+                    "source_type": str(tc_set.get("source_type") or "upload"),
+                    "testcases": tc_set.get("testcases") or [],
+                }
+            )
+        for cid in cycle_ids:
+            clean_cid = str(cid or "").strip()
+            if not clean_cid:
+                continue
+            sources.append(_uat_cycle_to_compare_source(proj, clean_cid))
+        sources.extend(uploaded_sources)
+        sources.extend(_extract_inline_sources(inline_sources, inline_testcases))
+
+        if (
+            len(sources) < qc_compare.MIN_COMPARE_SOURCES
+            or len(sources) > qc_compare.MAX_COMPARE_SOURCES
+        ):
+            raise qc_compare.QcCompareValidationError(
+                f"Comparison requires between {qc_compare.MIN_COMPARE_SOURCES} and "
+                f"{qc_compare.MAX_COMPARE_SOURCES} sources (got {len(sources)}).",
+                code="invalid_source_count",
+            )
+
+        sync_llm_caller = None
+        if use_llm_tiebreak or match_strategy == "hybrid_llm":
+            actor_key = str(
+                (account or {}).get("username")
+                or (request.client.host if request.client else "anonymous")
+            )
+            _compare_llm_rate_limiter.check_or_raise(
+                actor_key,
+                "qa_compare_llm",
+                limit=_get_compare_llm_rate_limit(),
+                window_seconds=60.0,
+            )
+            loop = asyncio.get_running_loop()
+            async_llm_caller, _llm_label = await _resolve_qa_llm_caller()
+            if async_llm_caller is not None:
+
+                def _sync_llm_bridge(prompt: str) -> str:
+                    fut = asyncio.run_coroutine_threadsafe(async_llm_caller(prompt), loop)
+                    try:
+                        return fut.result(timeout=30.0)
+                    except TimeoutError:
+                        fut.cancel()
+                        raise
+                    except Exception:
+                        if not fut.done():
+                            fut.cancel()
+                        raise
+
+                sync_llm_caller = _sync_llm_bridge
+
+        cmp_result = await asyncio.to_thread(
+            qc_compare.compare_testcase_sources,
+            sources,
+            similarity_threshold=similarity_threshold,
+            match_strategy=match_strategy,
+            use_llm_tiebreak=use_llm_tiebreak,
+            llm_caller=sync_llm_caller,
+        )
+        all_warnings = list(parse_warnings) + list(cmp_result.get("warnings") or [])
+        if all_warnings:
+            cmp_result["warnings"] = all_warnings
+
+        actor = _actor_meta(account)
+        saved = qc_compare.save_comparison(
+            proj,
+            cmp_result,
+            title=title,
+            branch=branch,
+            source_id=source_id,
+            created_by=actor["actor_username"],
+        )
+        if all_warnings:
+            saved["warnings"] = all_warnings
+        return JSONResponse(status_code=201, content=saved)
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_compare_testcases")
+
+
+@router.get("/comparisons")
+async def get_comparisons(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    branch: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    """List saved multi-member testcase comparisons (omitting heavy clusters payload)."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        comparisons = qc_compare.list_comparisons(
+            proj,
+            branch=branch,
+            status=status,
+            limit=limit,
+        )
+        return {
+            "project_id": proj,
+            "total": len(comparisons),
+            "comparisons": comparisons,
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_comparisons")
+
+
+@router.get("/comparisons/{comparison_id}")
+async def get_comparison_detail(
+    comparison_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch a full testcase comparison including clusters and conflict resolutions."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    try:
+        comp = qc_compare.get_comparison(proj, comparison_id)
+        return {**comp, "comparison": comp}
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_comparison_detail")
+
+
+@router.patch("/comparisons/{comparison_id}/resolutions")
+async def patch_comparison_resolutions(
+    comparison_id: str,
+    req: PatchResolutionsRequest,
+    request: Request,
+):
+    """Apply conflict resolutions onto comparison clusters."""
+    proj, account = _authorize_qa_mutation(
+        request,
+        project_id=req.project_id,
+        capability="qa:run",
+    )
+    actor = _actor_meta(account)
+    try:
+        result = qc_compare.apply_comparison_resolutions(
+            proj,
+            comparison_id,
+            [item.model_dump() for item in req.resolutions],
+            actor_username=actor["actor_username"],
+        )
+        return result
+    except Exception as exc:
+        return _handle_domain_error(exc, "patch_comparison_resolutions")
+
+
+@router.post("/comparisons/{comparison_id}/merge")
+async def post_merge_comparison(
+    comparison_id: str,
+    req: MergeComparisonRequest,
+    request: Request,
+):
+    """Merge a comparison into a Golden Suite testcase set and optionally push to a UAT cycle."""
+    proj, account = _authorize_qa_mutation(
+        request,
+        project_id=req.project_id,
+        capability="qa:run",
+    )
+    if req.push_to_cycle_id and str(req.push_to_cycle_id).strip():
+        _authorize_qa_mutation(
+            request,
+            project_id=req.project_id,
+            capability="uat:write",
+        )
+    actor = _actor_meta(account)
+    try:
+        result = qc_compare.merge_comparison_golden_suite(
+            proj,
+            comparison_id,
+            merged_title=req.merged_title,
+            include_unanimous=req.include_unanimous,
+            include_unique=req.include_unique,
+            default_conflict_strategy=req.default_conflict_strategy,
+            push_to_cycle_id=req.push_to_cycle_id,
+            actor_username=actor["actor_username"],
+        )
+        return result
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_merge_comparison")
+
+
+@router.post("/comparisons/{comparison_id}/export")
+async def post_export_comparison(
+    comparison_id: str,
+    req: ExportComparisonRequest,
+    request: Request,
+):
+    """Export a comparison report or merged Golden Suite as `.xlsx` (or template-filled) or `.md`."""
+    proj, _ = _authorize_qa(
+        request,
+        min_role="reader",
+        capability="export:download",
+        project_id=req.project_id,
+    )
+    try:
+        fmt = str(req.format or "xlsx").strip().lower().lstrip(".")
+        if fmt == "markdown":
+            fmt = "md"
+        if fmt not in ("xlsx", "md"):
+            raise qc_compare.QcCompareValidationError(
+                f"Unsupported export format '{req.format}'. Must be 'xlsx' or 'md'.",
+                code="invalid_export_format",
+            )
+        comp = qc_compare.get_comparison(proj, comparison_id)
+        safe_proj = sanitize_project_slug(proj)
+        raw_title = str(comp.get("title") or comparison_id).strip() or comparison_id
+        try:
+            safe_title_slug = sanitize_project_slug(raw_title)
+        except HTTPException:
+            safe_title_slug = "comparison"
+        ext = ".xlsx" if fmt == "xlsx" else ".md"
+        safe_filename = sanitize_download_filename(f"{safe_title_slug}_{safe_proj}{ext}")
+        if not safe_filename.lower().endswith(ext):
+            safe_filename = f"{safe_filename}{ext}"
+
+        if fmt == "md":
+            md_text = await asyncio.to_thread(
+                qc_compare.export_comparison_markdown,
+                comp,
+                include_merged_only=req.include_merged_only,
+            )
+            return StreamingResponse(
+                io.BytesIO(md_text.encode("utf-8")),
+                media_type="text/markdown; charset=utf-8",
+                headers=_safe_download_headers(safe_filename),
+            )
+
+        tpl: Optional[Dict[str, Any]] = None
+        if req.template_id or req.template_key:
+            tpl = template_hub.resolve_effective_template(
+                proj,
+                template_id=req.template_id,
+                template_key=req.template_key,
+                target_persona="qc",
+                doc_role="test_plan",
+            )
+            if tpl is None:
+                raise template_hub.TemplateNotFoundError(
+                    "Requested QC export template was not found in this project."
+                )
+
+        xlsx_bytes = await asyncio.to_thread(
+            qc_compare.export_comparison_xlsx,
+            comp,
+            template=tpl,
+            include_merged_only=req.include_merged_only,
+        )
+        return StreamingResponse(
+            io.BytesIO(xlsx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers=_safe_download_headers(safe_filename),
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_export_comparison")
+
+
+@router.delete("/comparisons/{comparison_id}")
+async def delete_comparison_endpoint(
+    comparison_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Delete a saved QC comparison scoped to `project_id`."""
+    proj, _ = _authorize_qa_mutation(
+        request,
+        project_id=project_id,
+        capability="qa:run",
+    )
+    try:
+        deleted = qc_compare.delete_comparison(proj, comparison_id)
+        if not deleted:
+            raise qc_compare.QcCompareNotFoundError(
+                f"Comparison '{comparison_id}' not found in project '{proj}'."
+            )
+        return {"status": "deleted", "id": comparison_id}
+    except Exception as exc:
+        return _handle_domain_error(exc, "delete_comparison_endpoint")

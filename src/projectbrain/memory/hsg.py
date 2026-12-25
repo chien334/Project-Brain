@@ -28,7 +28,7 @@ from ..core.tenant_manager import (
 from ..core.vector_store import vector_store as store
 from ..utils.text import canonical_token_set, canonical_tokens_from_text, stable_text_fallback_hash
 from ..utils.chunking import chunk_text
-from ..utils.keyword import keyword_filter_memories, compute_keyword_overlap
+from ..utils.keyword import keyword_filter_memories, compute_keyword_overlap, extract_keywords
 from ..utils.vectors import buf_to_vec, vec_to_buf, cos_sim
 from .embed import embed_multi_sector, embed_for_sector, calc_mean_vec
 from .decay import inc_q, dec_q, on_query_hit, calc_recency_score as calc_recency_score_decay, pick_tier
@@ -122,21 +122,241 @@ def has_temporal_markers(text: str) -> bool:
     ]
     return any(re.search(p, text, re.I) for p in pats)
 
-async def compute_tag_match_score(mid: str, q_toks: Set[str]) -> float:
-    mem = q.get_mem(mid)
-    if not mem or not mem["tags"]: return 0.0
+_GENERIC_TAGS = frozenset({
+    "document", "doc", "docs", "file", "files", "general", "text", "note", "notes",
+    "upload", "uploaded", "chunk", "data", "info", "page", "section", "sheet",
+    "pdf", "docx", "xlsx", "xls", "pptx", "md", "txt", "csv",
+})
+
+_EXT_STRIP_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|csv|md|markdown|txt|rst|json|ya?ml)$", re.IGNORECASE)
+_QUERY_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{3,}")
+_META_TEXT_FIELDS = ("filename", "doc_key", "title", "unit_title", "section_title", "unit_heading")
+
+
+def _get_rag_max_limit() -> int:
+    raw = os.getenv("PB_RAG_MAX_LIMIT", "300")
     try:
-        tags = json.loads(mem["tags"])
-        if not isinstance(tags, list): return 0.0
+        val = int(str(raw).strip()) if str(raw).strip() else 300
+    except (TypeError, ValueError):
+        val = 300
+    return max(10, min(val, 2000))
+
+
+def _get_rag_default_min_score() -> float:
+    raw = os.getenv("PB_RAG_DEFAULT_MIN_SCORE", "0.0")
+    try:
+        val = float(str(raw).strip()) if str(raw).strip() else 0.0
+    except (TypeError, ValueError):
+        val = 0.0
+    return max(0.0, min(val, 1.0))
+
+
+def _extract_keyword_set(text: str) -> Set[str]:
+    min_len = getattr(env, "keyword_min_length", 3)
+    kws = extract_keywords(text, min_len)
+    if not kws:
+        kws = extract_keywords(text, 2)
+    return kws
+
+
+def _build_memory_searchable_text(mem: Dict[str, Any]) -> str:
+    parts = [str(mem.get("content") or "")]
+    meta = _parse_meta_dict(mem.get("meta"))
+    for key in _META_TEXT_FIELDS:
+        val = meta.get(key)
+        if val:
+            parts.append(str(val))
+    return "\n".join(parts)
+
+
+def _strip_doc_ext(val: str) -> str:
+    return _EXT_STRIP_RE.sub("", str(val or "").strip()).strip()
+
+
+def _compute_metadata_match_boost(qt: str, meta: Dict[str, Any]) -> float:
+    """Return additive pre-sigmoid lexical boost when query names a specific doc/filename/identifier."""
+    if not qt or not meta:
+        return 0.0
+    qt_low = qt.strip().lower()
+    if not qt_low:
+        return 0.0
+
+    filename = str(meta.get("filename") or "").strip()
+    doc_key = str(meta.get("doc_key") or "").strip()
+    title = str(meta.get("title") or "").strip()
+    unit_title = str(meta.get("unit_title") or meta.get("unit_heading") or meta.get("section_title") or "").strip()
+
+    fn_low = filename.lower()
+    fn_stem = _strip_doc_ext(fn_low)
+    dk_low = doc_key.lower()
+    title_low = title.lower()
+    title_stem = _strip_doc_ext(title_low)
+    ut_low = unit_title.lower()
+
+    if not any((fn_low, dk_low, title_low, ut_low)):
+        return 0.0
+
+    # 1. Exact/substring match of full filename, stem, or doc_key inside query
+    def _candidate_in_query(cand: str, q_text: str) -> bool:
+        if len(cand) < 10 or not any(ch in cand for ch in ("_", "-", ".", " ")):
+            return bool(re.search(rf"(?<!\w){re.escape(cand)}(?!\w)", q_text))
+        return cand in q_text
+
+    norm_qt = re.sub(r"[_\-\s]+", " ", qt_low).strip()
+    for exact_cand in (fn_low, fn_stem, dk_low, title_stem):
+        if len(exact_cand) >= 5 and exact_cand not in _GENERIC_TAGS:
+            if _candidate_in_query(exact_cand, qt_low):
+                return 2.2
+            norm_cand = re.sub(r"[_\-\s]+", " ", exact_cand).strip()
+            if len(norm_cand) >= 5 and _candidate_in_query(norm_cand, norm_qt):
+                return 2.0
+
+    # 2. Extract distinctive filename/code identifiers from query (e.g. CC1.5-2005AB_0.08_HLD_Carriage_standard)
+    meta_blob = f"{fn_low} {fn_stem} {dk_low} {title_low} {ut_low}"
+    meta_norm_toks = canonical_token_set(meta_blob) - _GENERIC_TAGS
+    for m_tok in _QUERY_IDENT_RE.findall(qt):
+        tok_low = m_tok.lower()
+        tok_stem = _strip_doc_ext(tok_low)
+        if len(tok_stem) < 4 or tok_stem in _GENERIC_TAGS:
+            continue
+        is_code_like = any(ch in tok_stem for ch in ("_", "-", ".")) or any(ch.isdigit() for ch in tok_stem)
+        if is_code_like and (tok_low in meta_blob or tok_stem in meta_blob):
+            return 2.2
+        # Check strong sub-token coverage for composite identifiers like HLD_Carriage_standard
+        if is_code_like:
+            sub_toks = {t for t in canonical_token_set(tok_stem) if len(t) >= 3 and t not in _GENERIC_TAGS}
+            if len(sub_toks) >= 2:
+                hit_ratio = len(sub_toks & meta_norm_toks) / len(sub_toks)
+                if hit_ratio >= 0.75:
+                    return 1.8
+                if hit_ratio >= 0.5:
+                    return 1.1
+
+    # 3. Direct unit_title match or strong distinctive stem overlap
+    if len(ut_low) >= 5 and ut_low not in _GENERIC_TAGS and ut_low in qt_low:
+        return 1.0
+
+    fn_toks = {t for t in canonical_token_set(f"{fn_stem} {dk_low} {title_stem}") if len(t) >= 4 and t not in _GENERIC_TAGS}
+    q_specific = {t for t in canonical_token_set(qt) if len(t) >= 4 and t not in _GENERIC_TAGS}
+    if fn_toks and q_specific:
+        overlap = fn_toks & q_specific
+        if overlap:
+            # High fraction of filename tokens mentioned in query (e.g. "Carriage standard")
+            if len(overlap) >= 2 or (len(overlap) / len(fn_toks)) >= 0.6:
+                return 0.9
+            if len(overlap) == 1:
+                return 0.35
+
+    return 0.0
+
+
+_MEM_LITE_COLS = (
+    "id, user_id, content, primary_sector, tags, meta, last_seen_at, "
+    "salience, source_id, scope, created_at, updated_at, decay_lambda, "
+    "version, feedback_score, sectors"
+)
+_SQLITE_IN_CHUNK = 500
+
+
+def _is_hsg_batch_reinforce_enabled() -> bool:
+    raw = os.getenv("PB_HSG_BATCH_REINFORCE", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _batch_get_memories(mids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Fetch memories in chunks of 500 omitting heavy vector blob columns."""
+    unique_ids = [mid for mid in dict.fromkeys(mids) if mid]
+    if not unique_ids:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
+        chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.fetchall(
+            f"SELECT {_MEM_LITE_COLS} FROM memories WHERE id IN ({placeholders})",
+            tuple(chunk),
+        )
+        for row in rows:
+            rid = row.get("id")
+            if rid:
+                out[rid] = row
+    return out
+
+
+def _batch_get_waypoints_by_src(src_ids: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch outgoing waypoints for multiple source IDs in chunks of 500."""
+    unique_ids = [sid for sid in dict.fromkeys(src_ids) if sid]
+    if not unique_ids:
+        return {}
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
+        chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.fetchall(
+            f"SELECT src_id, dst_id, weight FROM waypoints WHERE src_id IN ({placeholders}) ORDER BY weight DESC",
+            tuple(chunk),
+        )
+        for row in rows:
+            sid = row.get("src_id")
+            if sid:
+                grouped.setdefault(sid, []).append(row)
+    return grouped
+
+
+def _build_sector_sims_by_id(
+    sr: Dict[str, List[Dict[str, Any]]]
+) -> Dict[str, Dict[str, float]]:
+    """Index per-sector vector similarities collected by `vector_store.search()`."""
+    out: Dict[str, Dict[str, float]] = {}
+    for sec, rlist in sr.items():
+        for r in rlist:
+            rid = r["id"]
+            sim = float(r.get("similarity") or 0.0)
+            sec_map = out.setdefault(rid, {})
+            prev = sec_map.get(sec)
+            if prev is None or sim > prev:
+                sec_map[sec] = sim
+    return out
+
+
+async def compute_tag_match_score(
+    mid: str,
+    q_toks: Set[str],
+    mem_tags: Optional[Any] = None,
+) -> float:
+    if mem_tags is None:
+        mem = q.get_mem(mid)
+        if not mem or not mem["tags"]:
+            return 0.0
+        raw_tags = mem["tags"]
+    else:
+        raw_tags = mem_tags
+        if not raw_tags:
+            return 0.0
+    try:
+        tags = raw_tags if isinstance(raw_tags, list) else json.loads(raw_tags)
+        if not isinstance(tags, list):
+            return 0.0
+        specific_q = {t for t in q_toks if t not in _GENERIC_TAGS and len(t) >= 3}
+        effective_tags = [
+            str(tag).strip().lower()
+            for tag in tags
+            if str(tag).strip()
+            and not (specific_q and str(tag).strip().lower() in _GENERIC_TAGS)
+        ]
+        if not effective_tags:
+            return 0.0
         matches = 0
-        for tag in tags:
-            tl = str(tag).lower()
-            if tl in q_toks: matches += 2
-            else:
-                for tok in q_toks:
-                    if tl in tok or tok in tl: matches += 1
-        return min(1.0, matches / max(1, len(tags) * 2))
-    except:
+        for tl in effective_tags:
+            if tl in q_toks:
+                matches += 2
+            elif len(tl) >= 3:
+                for tok in (specific_q or q_toks):
+                    if len(tok) >= 3 and (tl in tok or tok in tl):
+                        matches += 1
+                        break
+        return min(1.0, matches / max(1, len(effective_tags) * 2))
+    except Exception:
         return 0.0
 
 def compress_vec_for_storage(vec: List[float], target_dim: int) -> List[float]:
@@ -399,11 +619,12 @@ async def prune_weak_waypoints() -> int:
     db.commit()
     return 0
 
-async def calc_multi_vec_fusion_score(mid: str, qe: Dict[str, List[float]], w: Dict[str, float]) -> float:
-    vecs = await store.getVectorsById(mid)
-    s = 0.0
-    tot = 0.0
-
+async def calc_multi_vec_fusion_score(
+    mid: str,
+    qe: Dict[str, List[float]],
+    w: Dict[str, float],
+    sector_sims: Optional[Dict[str, float]] = None,
+) -> float:
     wm = {
          "semantic": w.get("semantic_dimension_weight", 0),
          "emotional": w.get("emotional_dimension_weight", 0),
@@ -412,9 +633,22 @@ async def calc_multi_vec_fusion_score(mid: str, qe: Dict[str, List[float]], w: D
          "reflective": w.get("reflective_dimension_weight", 0),
     }
 
+    s = 0.0
+    tot = 0.0
+    if sector_sims is not None:
+        for sec, sim in sector_sims.items():
+            if sec not in qe:
+                continue
+            wgt = wm.get(sec, 0.5)
+            s += float(sim) * wgt
+            tot += wgt
+        return s / tot if tot > 0 else 0.0
+
+    vecs = await store.getVectorsById(mid)
     for v in vecs:
         qv = qe.get(v.sector)
-        if not qv: continue
+        if not qv:
+            continue
         sim = cos_sim(v.vector, qv)
         wgt = wm.get(v.sector, 0.5)
         s += sim * wgt
@@ -1035,26 +1269,36 @@ def resolve_cross_source_relations_summary(
     return bfs_res["relations"]
 
 async def expand_via_waypoints(ids: List[str], max_exp: int = 10):
-    exp = []
+    exp: List[Dict[str, Any]] = []
     vis = set(ids)
-    q_arr = [{"id": i, "weight": 1.0, "path": [i]} for i in ids]
+    q_arr: deque[Dict[str, Any]] = deque(
+        {"id": i, "weight": 1.0, "path": [i]} for i in ids
+    )
     cnt = 0
 
     while q_arr and cnt < max_exp:
-        cur = q_arr.pop(0)
-        neighs = db.fetchall("SELECT dst_id, weight FROM waypoints WHERE src_id=? ORDER BY weight DESC", (cur["id"],))
-        for n in neighs:
-            dst = n["dst_id"]
-            if dst in vis: continue
-            wt = min(1.0, max(0.0, float(n["weight"])))
-            exp_wt = cur["weight"] * wt * 0.8
-            if exp_wt < 0.1: continue
+        level_items: List[Dict[str, Any]] = []
+        while q_arr:
+            level_items.append(q_arr.popleft())
+        neigh_by_src = _batch_get_waypoints_by_src([cur["id"] for cur in level_items])
 
-            item = {"id": dst, "weight": exp_wt, "path": cur["path"] + [dst]}
-            exp.append(item)
-            vis.add(dst)
-            q_arr.append(item)
-            cnt += 1
+        for cur in level_items:
+            if cnt >= max_exp:
+                break
+            for n in neigh_by_src.get(cur["id"], ()):
+                dst = n["dst_id"]
+                if dst in vis:
+                    continue
+                wt = min(1.0, max(0.0, float(n["weight"])))
+                exp_wt = cur["weight"] * wt * 0.8
+                if exp_wt < 0.1:
+                    continue
+
+                item = {"id": dst, "weight": exp_wt, "path": cur["path"] + [dst]}
+                exp.append(item)
+                vis.add(dst)
+                q_arr.append(item)
+                cnt += 1
     return exp
 
 def _memory_passes_learned_rule_quarantine(
@@ -1573,17 +1817,34 @@ async def _score_memory_candidate(
     weight_multiplier: float = 1.0,
     additive_boost: float = 0.0,
     debug: bool = False,
+    qt: str = "",
+    sector_sims_by_id: Optional[Dict[str, Dict[str, float]]] = None,
+    exp_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute hybrid score and build hit dict with multi-source provenance."""
-    mvf = await calc_multi_vec_fusion_score(mid, qe, w)
-    tag_match = await compute_tag_match_score(mid, qtk)
+    sec_sims = (
+        sector_sims_by_id.get(mid, {})
+        if sector_sims_by_id is not None
+        else None
+    )
+    mvf = await calc_multi_vec_fusion_score(mid, qe, w, sector_sims=sec_sims)
+    raw_mem_tags = m.get("tags")
+    tag_match = await compute_tag_match_score(
+        mid, qtk, mem_tags=(raw_mem_tags if raw_mem_tags is not None else "")
+    )
     csr = await calculateCrossSectorResonanceScore(m["primary_sector"], qc["primary"], mvf)
 
     best_sim = csr
-    for _s, rlist in sr.items():
-        for r in rlist:
-            if r["id"] == mid and r["similarity"] > best_sim:
-                best_sim = r["similarity"]
+    if sec_sims is not None:
+        if sec_sims:
+            max_sec_sim = max(sec_sims.values())
+            if max_sec_sim > best_sim:
+                best_sim = max_sec_sim
+    else:
+        for _s, rlist in sr.items():
+            for r in rlist:
+                if r["id"] == mid and r["similarity"] > best_sim:
+                    best_sim = r["similarity"]
     mem_sec = m["primary_sector"]
     q_sec = qc["primary"]
     penalty = 1.0
@@ -1592,16 +1853,26 @@ async def _score_memory_candidate(
 
     adj = best_sim * penalty
 
-    em = next((e for e in exp if e["id"] == mid), None)
+    em = exp_by_id.get(mid) if exp_by_id is not None else next((e for e in exp if e["id"] == mid), None)
     ww = min(1.0, max(0.0, em["weight"] if em else 0.0))
 
     days = (time.time() * 1000 - m["last_seen_at"]) / 86400000.0
     sal = calc_decay(m["primary_sector"], m["salience"], days)
-    mtk = canonical_token_set(m["content"])
+    m_meta = _parse_meta_dict(m.get("meta"))
+    searchable_text = _build_memory_searchable_text(m)
+    mtk = canonical_token_set(searchable_text)
     tok_ov = compute_token_overlap(qtk, mtk)
     rec_sc = calc_recency_score_decay(m["last_seen_at"])
+    meta_boost = _compute_metadata_match_boost(qt, m_meta) if qt else 0.0
 
-    base_fs = compute_hybrid_score(adj, tok_ov, ww, rec_sc, kw_scores.get(mid, 0), tag_match)
+    base_fs = compute_hybrid_score(
+        adj,
+        tok_ov,
+        ww,
+        rec_sc,
+        kw_scores.get(mid, 0) + meta_boost,
+        tag_match,
+    )
     final_score = base_fs * weight_multiplier + additive_boost
 
     item: Dict[str, Any] = {
@@ -1614,7 +1885,7 @@ async def _score_memory_candidate(
         "salience": sal,
         "last_seen_at": m["last_seen_at"],
         "tags": _parse_tags_list(m.get("tags")),
-        "metadata": _parse_meta_dict(m.get("meta")),
+        "metadata": m_meta,
         "source_id": source_id_val,
         "branch": branch_val,
         "scope": scope_val,
@@ -1625,11 +1896,13 @@ async def _score_memory_candidate(
             "base_score": base_fs,
             "weight_multiplier": weight_multiplier,
             "additive_boost": additive_boost,
+            "meta_boost": meta_boost,
             "sim_adj": adj,
             "tok_ov": tok_ov,
             "recency": rec_sc,
             "waypoint": ww,
             "tag": tag_match,
+            "kw_score": kw_scores.get(mid, 0),
             "penalty": penalty,
         }
     return item
@@ -1659,6 +1932,7 @@ async def _query_tenant_memory_bucket(
     doc_key: Optional[str] = None,
     doc_keys: Optional[Sequence[str]] = None,
     denied_doc_keys: Optional[Sequence[str]] = None,
+    loaded_mems_out: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Tuple[Dict[str, Any], Tuple[str, str, Optional[str]]]]:
     """Query a single `(project_id, target_src, target_branch)` memory bucket safely."""
     raw_doc_keys = doc_keys if doc_keys is not None else f_dict.get("doc_keys")
@@ -1684,18 +1958,23 @@ async def _query_tenant_memory_bucket(
     ):
         return []
 
+    max_limit = _get_rag_max_limit()
+    safe_k = max(1, min(int(k or 10), max_limit))
+    vec_ceil = min(6000, max(1500, max_limit * 5))
+    doc_vec_ceil = min(6000, max(2000, max_limit * 6))
     has_doc_scope_filter = allowed_doc_keys is not None or bool(denied_doc_keys_set)
     if is_multi_db_enabled():
         vec_filter: Dict[str, Any] = {}
-        vec_k = max(k * 5, 30) if target_src == "__shared__" else k * 3
+        vec_k = min(max(safe_k * 5, 30) if target_src == "__shared__" else max(safe_k * 3, 30), vec_ceil)
     else:
         vec_filter = {"user_id": f"{query_proj}%"}
-        vec_k = max(k * 6, 40)
+        vec_k = min(max(safe_k * 6, 40), vec_ceil)
     if has_doc_scope_filter:
-        vec_k = max(vec_k, k * 20, 200)
+        vec_k = min(max(vec_k, safe_k * 20, 200), doc_vec_ceil)
 
     debug_flag = bool(f_dict.get("debug"))
     min_sal = f_dict.get("minSalience")
+    q_kw = _extract_keyword_set(qt)
     items_out: List[Tuple[Dict[str, Any], Tuple[str, str, Optional[str]]]] = []
 
     with tenant_context(query_proj, target_branch, source_id=ctx_src):
@@ -1717,15 +1996,16 @@ async def _query_tenant_memory_bucket(
 
         exp: List[Dict[str, Any]] = []
         if not high_conf and ids:
-            b_exp = await expand_via_waypoints(list(ids), k * 2)
+            b_exp = await expand_via_waypoints(list(ids), min(safe_k * 2, 200))
             for e in b_exp:
                 exp.append(e)
                 ids.add(e["id"])
 
         kw_scores: Dict[str, float] = {}
         mem_map: Dict[str, Any] = {}
+        fetched_mems = _batch_get_memories(list(ids))
         for mid in ids:
-            mem = q.get_mem(mid)
+            mem = fetched_mems.get(mid)
             if not mem:
                 continue
             if min_sal and mem["salience"] < min_sal:
@@ -1753,8 +2033,13 @@ async def _query_tenant_memory_bucket(
                 ):
                     continue
             mem_map[mid] = mem
-            kw_scores[mid] = compute_keyword_overlap(qt, mem["content"]) * 0.15
+            if loaded_mems_out is not None:
+                loaded_mems_out[mid] = mem
+            mem_kw = _extract_keyword_set(_build_memory_searchable_text(mem))
+            kw_scores[mid] = compute_keyword_overlap(q_kw, mem_kw) * 0.15
 
+        sector_sims_by_id = _build_sector_sims_by_id(sr_bucket)
+        exp_by_id = {e["id"]: e for e in exp}
         for mid, m in mem_map.items():
             item = await _score_memory_candidate(
                 mid=mid,
@@ -1773,6 +2058,9 @@ async def _query_tenant_memory_bucket(
                 weight_multiplier=weight_multiplier,
                 additive_boost=additive_boost,
                 debug=debug_flag,
+                qt=qt,
+                sector_sims_by_id=sector_sims_by_id,
+                exp_by_id=exp_by_id,
             )
             items_out.append((item, (query_proj, target_branch, ctx_src)))
 
@@ -1788,6 +2076,7 @@ async def hsg_query(
     persona: Optional[str] = None,
     doc_keys: Optional[Sequence[str]] = None,
     denied_doc_keys: Optional[Sequence[str]] = None,
+    min_score: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     from contextlib import nullcontext
 
@@ -1795,6 +2084,19 @@ async def hsg_query(
     inc_q()
     try:
         f_dict = f or {}
+        max_limit = _get_rag_max_limit()
+        k = max(1, min(int(k or 10), max_limit))
+        raw_min_score = min_score if min_score is not None else f_dict.get("min_score")
+        if raw_min_score is None:
+            raw_min_score = _get_rag_default_min_score()
+        eff_min_score: Optional[float] = None
+        if raw_min_score is not None:
+            try:
+                parsed_ms = float(raw_min_score)
+                if parsed_ms > 0:
+                    eff_min_score = parsed_ms
+            except (TypeError, ValueError):
+                eff_min_score = None
         raw_doc_keys = doc_keys if doc_keys is not None else f_dict.get("doc_keys")
         raw_denied_doc_keys = (
             denied_doc_keys
@@ -1997,7 +2299,7 @@ async def hsg_query(
             f"{json.dumps(lineage_branches)}:{json.dumps(tomb_sig)}:"
             f"{active_tenant if raw_uid is None else ''}:{active_source or ''}:"
             f"{eff_visibility_filter or ''}:{eff_persona or ''}:{eff_doc_key or ''}:"
-            f"{doc_scope_digest}"
+            f"{doc_scope_digest}:{eff_min_score if eff_min_score is not None else ''}"
         )
         if cache_key in cache:
             entry = cache[cache_key]
@@ -2008,6 +2310,7 @@ async def hsg_query(
 
         qc = classify_content(qt)
         qtk = canonical_token_set(qt)
+        q_kw = _extract_keyword_set(qt)
 
         ss = f_dict.get("sectors") or list(SECTOR_CONFIGS.keys())
         if not ss:
@@ -2037,6 +2340,7 @@ async def hsg_query(
                 cum_tomb_docs[d] = d_set
 
         candidate_items: List[Tuple[Dict[str, Any], Optional[Tuple[str, str, Optional[str]]]]] = []
+        loaded_mems_all: Dict[str, Dict[str, Any]] = {}
         debug_flag = bool(f_dict.get("debug"))
 
         # -----------------------------------------------------------------
@@ -2067,6 +2371,7 @@ async def hsg_query(
                 doc_key=eff_doc_key,
                 doc_keys=eff_doc_keys_seq,
                 denied_doc_keys=eff_denied_doc_keys_seq,
+                loaded_mems_out=loaded_mems_all,
             )
             candidate_items.extend(prim_hits)
         elif eff_src is None and query_proj and include_sources and not wildcard_branches and len(lineage_branches) <= 1:
@@ -2100,6 +2405,7 @@ async def hsg_query(
                         doc_key=eff_doc_key,
                         doc_keys=eff_doc_keys_seq,
                         denied_doc_keys=eff_denied_doc_keys_seq,
+                        loaded_mems_out=loaded_mems_all,
                     )
                     candidate_items.extend(sh_hits)
                 else:
@@ -2125,15 +2431,18 @@ async def hsg_query(
                         doc_key=eff_doc_key,
                         doc_keys=eff_doc_keys_seq,
                         denied_doc_keys=eff_denied_doc_keys_seq,
+                        loaded_mems_out=loaded_mems_all,
                     )
                     candidate_items.extend(inc_hits)
         else:
             # Legacy single-source / multi-level lineage / wildcard path
             eff_ctx_src = _ctx_source_arg(eff_src)
+            legacy_vec_ceil = min(6000, max(1500, max_limit * 5))
+            legacy_doc_ceil = min(6000, max(2000, max_limit * 6))
             legacy_vec_k = (
-                max(k * 20, 200)
+                min(max(k * 20, 200), legacy_doc_ceil)
                 if (allowed_doc_keys is not None or bool(denied_doc_keys_set))
-                else k * 3
+                else min(max(k * 3, 40), legacy_vec_ceil)
             )
             sr = {}
             hit_branch: Dict[str, str] = {}
@@ -2253,7 +2562,7 @@ async def hsg_query(
                         else tenant_context(None)
                     )
                     with ctx:
-                        b_exp = await expand_via_waypoints(b_ids, k * 2)
+                        b_exp = await expand_via_waypoints(b_ids, min(k * 2, 200))
                     for e in b_exp:
                         exp.append(e)
                         ids.add(e["id"])
@@ -2281,6 +2590,8 @@ async def hsg_query(
             if len(lineage_branches) > 1:
                 from ..core.db import _normalize_overlay_key
 
+            # Group IDs by tenant context so memories are fetched in batched IN (...) queries
+            fetch_groups: Dict[Optional[Tuple[str, str, Optional[str]]], List[str]] = {}
             for mid in ids:
                 m_proj = hit_proj.get(mid)
                 m_br = hit_branch.get(mid)
@@ -2292,18 +2603,25 @@ async def hsg_query(
                         m_src_ctx = tenant_manager.lookup_memory_source_hint(mid)
                     elif query_proj and single_branch and len(lineage_branches) <= 1 and not wildcard_branches:
                         m_proj, m_br = query_proj, single_branch
+                grp_key: Optional[Tuple[str, str, Optional[str]]] = (
+                    (m_proj, m_br, m_src_ctx) if (m_proj and m_br) else None
+                )
+                fetch_groups.setdefault(grp_key, []).append(mid)
 
-                if m_proj and m_br:
-                    with tenant_context(m_proj, m_br, source_id=m_src_ctx):
-                        mem = q.get_mem(mid)
-                    if mem:
-                        hit_proj[mid] = m_proj
-                        hit_branch[mid] = m_br
-                        hit_ctx_src[mid] = m_src_ctx
+            fetched_all: Dict[str, Dict[str, Any]] = {}
+            for grp_key, grp_ids in fetch_groups.items():
+                if grp_key is not None:
+                    with tenant_context(grp_key[0], grp_key[1], source_id=grp_key[2]):
+                        grp_rows = _batch_get_memories(grp_ids)
+                    for mid, mem in grp_rows.items():
+                        hit_proj[mid] = grp_key[0]
+                        hit_branch[mid] = grp_key[1]
+                        hit_ctx_src[mid] = grp_key[2]
+                        fetched_all[mid] = mem
                 else:
                     with tenant_context(None):
-                        mem = q.get_mem(mid)
-                    if mem:
+                        grp_rows = _batch_get_memories(grp_ids)
+                    for mid, mem in grp_rows.items():
                         hint = tenant_manager.lookup_memory_hint(mid)
                         if hint:
                             hit_proj[mid], hit_branch[mid] = hint
@@ -2314,10 +2632,15 @@ async def hsg_query(
                             )
                             hit_proj[mid], hit_branch[mid] = p_inferred, b_inferred
                             hit_ctx_src[mid] = _ctx_source_arg(s_inferred)
+                        fetched_all[mid] = mem
 
+            for mid in ids:
+                mem = fetched_all.get(mid)
                 if mem:
                     mem_map[mid] = mem
-                    overlap = compute_keyword_overlap(qt, mem["content"])
+                    loaded_mems_all[mid] = mem
+                    mem_kw = _extract_keyword_set(_build_memory_searchable_text(mem))
+                    overlap = compute_keyword_overlap(q_kw, mem_kw)
                     kw_scores[mid] = overlap * 0.15
                     if len(lineage_branches) > 1:
                         d_mem: Optional[int] = None
@@ -2343,6 +2666,9 @@ async def hsg_query(
                                 overridden_docs_by_depth.setdefault(d_mem, set()).add(
                                     _normalize_overlay_key("doc", str(m_meta["filename"]))
                                 )
+
+            legacy_sector_sims_by_id = _build_sector_sims_by_id(sr)
+            legacy_exp_by_id = {e["id"]: e for e in exp}
 
             for mid in ids:
                 m = mem_map.get(mid)
@@ -2481,6 +2807,9 @@ async def hsg_query(
                         weight_multiplier=1.0,
                         additive_boost=0.0,
                         debug=debug_flag,
+                        qt=qt,
+                        sector_sims_by_id=legacy_sector_sims_by_id,
+                        exp_by_id=legacy_exp_by_id,
                     )
                 ctx_triple = (
                     (hit_proj[mid], hit_branch[mid], hit_ctx_src.get(mid))
@@ -2519,6 +2848,7 @@ async def hsg_query(
                 doc_key=eff_doc_key,
                 doc_keys=eff_doc_keys_seq,
                 denied_doc_keys=eff_denied_doc_keys_seq,
+                loaded_mems_out=loaded_mems_all,
             )
             candidate_items.extend(shared_hits)
 
@@ -2591,6 +2921,7 @@ async def hsg_query(
                     doc_key=eff_doc_key,
                     doc_keys=eff_doc_keys_seq,
                     denied_doc_keys=eff_denied_doc_keys_seq,
+                    loaded_mems_out=loaded_mems_all,
                 )
                 candidate_items.extend(sib_hits)
 
@@ -2604,51 +2935,168 @@ async def hsg_query(
 
         sorted_pairs = sorted(
             dedup_map.values(), key=lambda pair: pair[0]["score"], reverse=True
-        )[:k]
+        )
+        if eff_min_score is not None:
+            sorted_pairs = [
+                pair for pair in sorted_pairs if float(pair[0].get("score") or 0.0) >= eff_min_score
+            ]
+        sorted_pairs = sorted_pairs[:k]
         top: List[Dict[str, Any]] = [pair[0] for pair in sorted_pairs]
 
-        for r, ctx_triple in sorted_pairs:
-            rmid = r["id"]
-            if ctx_triple is not None:
-                r_proj, r_br, r_ctx_src = ctx_triple
-            else:
-                hint = tenant_manager.lookup_memory_hint(rmid)
-                if hint:
-                    r_proj, r_br = hint
-                    r_ctx_src = tenant_manager.lookup_memory_source_hint(rmid)
-                elif r.get("user_id"):
-                    r_proj, p_src, r_br = parse_tenant_spec(
-                        r["user_id"], default_branch=eff_root
-                    )
-                    r_ctx_src = _ctx_source_arg(p_src)
+        if _is_hsg_batch_reinforce_enabled():
+            reinf_groups: Dict[Tuple[Optional[str], Optional[str], Optional[str]], List[Dict[str, Any]]] = {}
+            for r, ctx_triple in sorted_pairs:
+                rmid = r["id"]
+                if ctx_triple is not None:
+                    r_proj, r_br, r_ctx_src = ctx_triple
                 else:
-                    r_proj, r_br, r_ctx_src = None, None, None
+                    hint = tenant_manager.lookup_memory_hint(rmid)
+                    if hint:
+                        r_proj, r_br = hint
+                        r_ctx_src = tenant_manager.lookup_memory_source_hint(rmid)
+                    elif r.get("user_id"):
+                        r_proj, p_src, r_br = parse_tenant_spec(
+                            r["user_id"], default_branch=eff_root
+                        )
+                        r_ctx_src = _ctx_source_arg(p_src)
+                    else:
+                        r_proj, r_br, r_ctx_src = None, None, None
+                reinf_groups.setdefault((r_proj, r_br, r_ctx_src), []).append(r)
 
-            reinf_ctx = (
-                tenant_context(r_proj, r_br, source_id=r_ctx_src)
-                if (r_proj and r_br)
-                else nullcontext()
-            )
-            with reinf_ctx:
-                rsal = await applyRetrievalTraceReinforcementToMemory(rmid, r["salience"])
-                now = int(time.time() * 1000)
-                db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (rsal, now, rmid))
-                if len(r["path"]) > 1:
-                    wps_rows = db.fetchall("SELECT dst_id, weight FROM waypoints WHERE src_id=?", (rmid,))
-                    wps = [{"target_id": row["dst_id"], "weight": row["weight"]} for row in wps_rows]
+            for (r_proj, r_br, r_ctx_src), group_hits in reinf_groups.items():
+                reinf_ctx = (
+                    tenant_context(r_proj, r_br, source_id=r_ctx_src)
+                    if (r_proj and r_br)
+                    else nullcontext()
+                )
+                with reinf_ctx:
+                    path_mids = [r["id"] for r in group_hits if len(r["path"]) > 1]
+                    wps_by_src = _batch_get_waypoints_by_src(path_mids) if path_mids else {}
+                    all_linked_ids = [
+                        row["dst_id"]
+                        for rows in wps_by_src.values()
+                        for row in rows
+                        if row.get("dst_id")
+                    ]
+                    linked_mems_map = _batch_get_memories(all_linked_ids) if all_linked_ids else {}
 
-                    pru = await propagateAssociativeReinforcementToLinkedNodes(rmid, rsal, wps)
-                    for u in pru:
-                        linked_mem = q.get_mem(u["node_id"])
-                        if linked_mem:
-                            time_diff = (now - linked_mem["last_seen_at"]) / 86400000.0
-                            decay_fact = math.exp(-0.02 * time_diff)
-                            ctx_boost = HYBRID_PARAMS["gamma"] * (rsal - (linked_mem["salience"] or 0)) * decay_fact
-                            new_sal = max(0.0, min(1.0, (linked_mem["salience"] or 0) + ctx_boost))
-                            db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (new_sal, now, u["node_id"]))
+                    t_conn = db.conn
+                    t_is_pg = db.is_postgres
+                    if is_multi_db_enabled() and r_proj and r_br:
+                        if tenant_manager.has_branch(r_proj, r_br, source_id=r_ctx_src):
+                            t_conn, t_is_pg, _, _ = tenant_manager.get_tenant_connection(
+                                r_proj, r_br, source_id=r_ctx_src
+                            )
 
-                await on_query_hit(rmid, r["primary_sector"], lambda t: embed_for_sector(t, r["primary_sector"]))
-                db.commit()
+                    now = int(time.time() * 1000)
+                    # Phase 1 (async, NO write transaction open): compute updates and
+                    # run any optional cold-vector re-embedding / storeVector() outside BEGIN.
+                    pending_mem_updates: List[Tuple[float, int, str]] = []
+                    for r in group_hits:
+                        rmid = r["id"]
+                        rsal = await applyRetrievalTraceReinforcementToMemory(rmid, r["salience"])
+                        pending_mem_updates.append((rsal, now, rmid))
+                        if len(r["path"]) > 1:
+                            for row in wps_by_src.get(rmid, ()):
+                                lid = row.get("dst_id")
+                                linked_mem = linked_mems_map.get(lid) if lid else None
+                                if linked_mem:
+                                    time_diff = (now - linked_mem["last_seen_at"]) / 86400000.0
+                                    decay_fact = math.exp(-0.02 * time_diff)
+                                    ctx_boost = (
+                                        HYBRID_PARAMS["gamma"]
+                                        * (rsal - (linked_mem["salience"] or 0))
+                                        * decay_fact
+                                    )
+                                    new_sal = max(
+                                        0.0,
+                                        min(1.0, (linked_mem["salience"] or 0) + ctx_boost),
+                                    )
+                                    pending_mem_updates.append((new_sal, now, lid))
+                        orig_mem = loaded_mems_all.get(rmid)
+                        hit_mem = (
+                            {**orig_mem, "salience": rsal}
+                            if orig_mem is not None
+                            else {"id": rmid, "content": r["content"], "salience": rsal}
+                        )
+                        sec = r["primary_sector"]
+                        await on_query_hit(
+                            rmid,
+                            sec,
+                            lambda t, _sec=sec: embed_for_sector(t, _sec),
+                            defer_commit=True,
+                            mem=hit_mem,
+                            pending_updates=pending_mem_updates,
+                        )
+
+                    # Phase 2 (strictly synchronous, zero await / storeVector calls)
+                    if pending_mem_updates:
+                        started_tx = False
+                        if (
+                            not t_is_pg
+                            and t_conn is not None
+                            and not getattr(t_conn, "in_transaction", False)
+                        ):
+                            t_conn.execute("BEGIN")
+                            started_tx = True
+                        try:
+                            for u_sal, u_ts, u_mid in pending_mem_updates:
+                                db.execute(
+                                    "UPDATE memories SET salience=?, last_seen_at=? WHERE id=?",
+                                    (u_sal, u_ts, u_mid),
+                                )
+                            if started_tx and t_conn is not None and getattr(t_conn, "in_transaction", False):
+                                t_conn.execute("COMMIT")
+                            elif not started_tx:
+                                db.commit()
+                        except Exception:
+                            if started_tx and t_conn is not None and getattr(t_conn, "in_transaction", False):
+                                t_conn.execute("ROLLBACK")
+                            raise
+        else:
+            for r, ctx_triple in sorted_pairs:
+                rmid = r["id"]
+                if ctx_triple is not None:
+                    r_proj, r_br, r_ctx_src = ctx_triple
+                else:
+                    hint = tenant_manager.lookup_memory_hint(rmid)
+                    if hint:
+                        r_proj, r_br = hint
+                        r_ctx_src = tenant_manager.lookup_memory_source_hint(rmid)
+                    elif r.get("user_id"):
+                        r_proj, p_src, r_br = parse_tenant_spec(
+                            r["user_id"], default_branch=eff_root
+                        )
+                        r_ctx_src = _ctx_source_arg(p_src)
+                    else:
+                        r_proj, r_br, r_ctx_src = None, None, None
+
+                reinf_ctx = (
+                    tenant_context(r_proj, r_br, source_id=r_ctx_src)
+                    if (r_proj and r_br)
+                    else nullcontext()
+                )
+                with reinf_ctx:
+                    rsal = await applyRetrievalTraceReinforcementToMemory(rmid, r["salience"])
+                    now = int(time.time() * 1000)
+                    db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (rsal, now, rmid))
+                    if len(r["path"]) > 1:
+                        wps_rows = db.fetchall("SELECT dst_id, weight FROM waypoints WHERE src_id=?", (rmid,))
+                        wps = [{"target_id": row["dst_id"], "weight": row["weight"]} for row in wps_rows]
+
+                        pru = await propagateAssociativeReinforcementToLinkedNodes(rmid, rsal, wps)
+                        for u in pru:
+                            linked_mem = q.get_mem(u["node_id"])
+                            if linked_mem:
+                                time_diff = (now - linked_mem["last_seen_at"]) / 86400000.0
+                                decay_fact = math.exp(-0.02 * time_diff)
+                                ctx_boost = HYBRID_PARAMS["gamma"] * (rsal - (linked_mem["salience"] or 0)) * decay_fact
+                                new_sal = max(0.0, min(1.0, (linked_mem["salience"] or 0) + ctx_boost))
+                                db.execute("UPDATE memories SET salience=?, last_seen_at=? WHERE id=?", (new_sal, now, u["node_id"]))
+
+                    sec = r["primary_sector"]
+                    await on_query_hit(rmid, sec, lambda t, _sec=sec: embed_for_sector(t, _sec))
+                    db.commit()
 
         cache[cache_key] = {"r": top, "t": time.time() * 1000}
         cache.move_to_end(cache_key)

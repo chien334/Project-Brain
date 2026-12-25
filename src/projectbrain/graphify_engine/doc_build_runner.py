@@ -103,7 +103,7 @@ _RING_BUFFER_MAX = 500
 _LOGS_TAIL_MAX = 200
 _SSE_KEEPALIVE_SEC = 15.0
 _SUBSCRIBER_QUEUE_MAX = 256
-_MAX_SCAN_DOCS_CAP = 5000
+_MAX_SCAN_DOCS_CAP = 10000
 _MAX_GROUP_SAMPLE_FILES = 10
 _MAX_PREVIEW_SAMPLE_FILES = 50
 _DEFAULT_SOURCE_ID = "__default__"
@@ -295,12 +295,37 @@ def _get_max_concurrent_doc_builds() -> int:
     return _parse_int_env("PB_MAX_CONCURRENT_DOC_BUILDS", 2, low=1, high=8)
 
 
+def get_max_scan_docs_cap() -> int:
+    """Return dynamic upper cap for workspace doc scanning (``PB_MAX_SCAN_DOCS_CAP``)."""
+    return _parse_int_env("PB_MAX_SCAN_DOCS_CAP", _MAX_SCAN_DOCS_CAP, low=100, high=100000)
+
+
+def get_default_preview_max_files() -> int:
+    """Return dynamic default preview/dry-run file cap (``PB_DEFAULT_PREVIEW_MAX_FILES``)."""
+    cap = get_max_scan_docs_cap()
+    return _parse_int_env("PB_DEFAULT_PREVIEW_MAX_FILES", cap, low=1, high=cap)
+
+
+def _get_max_import_total_mb_cap() -> float:
+    return _parse_float_env("PB_MAX_IMPORT_TOTAL_MB_CAP", 10000.0, low=1.0, high=100000.0)
+
+
 def _get_import_limits() -> Tuple[int, int, int, float]:
     """Return ``(max_file_bytes, max_import_files, max_total_bytes, max_total_mb)``."""
     max_file_mb = _parse_float_env("PB_MAX_UPLOAD_MB", 50.0, low=0.1, high=500.0)
     max_file_bytes = max(1, int(max_file_mb * 1024 * 1024))
-    max_import_files = _parse_int_env("PB_MAX_IMPORT_FILES", 200, low=1, high=10000)
-    max_total_mb = _parse_float_env("PB_MAX_IMPORT_TOTAL_MB", 100.0, low=0.1, high=2048.0)
+    max_import_files = _parse_int_env(
+        "PB_MAX_IMPORT_FILES",
+        200,
+        low=1,
+        high=max(10000, get_max_scan_docs_cap()),
+    )
+    max_total_mb = _parse_float_env(
+        "PB_MAX_IMPORT_TOTAL_MB",
+        100.0,
+        low=0.1,
+        high=_get_max_import_total_mb_cap(),
+    )
     max_total_bytes = max(1, int(max_total_mb * 1024 * 1024))
     return max_file_bytes, max_import_files, max_total_bytes, max_total_mb
 
@@ -310,12 +335,15 @@ def _get_import_limits() -> Tuple[int, int, int, float]:
 # ---------------------------------------------------------------------------
 
 
-def _has_forbidden_unicode_or_control(value: str) -> bool:
+def _has_forbidden_unicode_or_control(value: str, *, allow_zwsp: bool = False) -> bool:
     return any(
-        ord(ch) < 32
-        or ord(ch) == 127
-        or ch in _FORBIDDEN_UNICODE_CHARS
-        or unicodedata.category(ch) == "Cf"
+        (
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _FORBIDDEN_UNICODE_CHARS
+            or unicodedata.category(ch) == "Cf"
+        )
+        and not (allow_zwsp and ch == "\u200b")
         for ch in value
     )
 
@@ -587,7 +615,7 @@ def _is_blocked_dir_name(name: str) -> bool:
 def _validate_doc_rel_segments(rel_path: str) -> None:
     if not rel_path or rel_path == ".":
         return
-    if _has_forbidden_unicode_or_control(rel_path):
+    if _has_forbidden_unicode_or_control(rel_path, allow_zwsp=True):
         raise WorkspacePathError(
             "Path contains disallowed control, NUL, or BiDi characters",
             code="invalid_path",
@@ -617,7 +645,7 @@ def _resolve_selected_doc_file(
     """Resolve an explicitly selected relative file path strictly inside ``base_dir``."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise WorkspacePathError("Selected file relative_path is required", code="invalid_path")
-    if _has_forbidden_unicode_or_control(rel_path):
+    if _has_forbidden_unicode_or_control(rel_path, allow_zwsp=True):
         raise WorkspacePathError(
             "Selected file path contains disallowed control, NUL, or BiDi characters",
             code="invalid_path",
@@ -1258,7 +1286,7 @@ def _resolve_target_route(
         if ov_folder:
             eff_folder = str(ov_folder)
         else:
-            clean_sub = (sub_folder or "").replace("\\", "/").strip("/")
+            clean_sub = (sub_folder or "").replace("\\", "/").replace("\u200b", "").strip("/")
             if clean_sub and clean_sub != ".":
                 joined = f"/{clean_sub}" if target_folder_path == "/" else f"{target_folder_path}/{clean_sub}"
                 eff_folder = normalize_virtual_folder_path(joined, strict=True)
@@ -1307,12 +1335,18 @@ def _scan_dir_candidates(
     base_dir: Path,
     selected_items: Optional[Sequence[Any]],
     recursive: bool,
-    max_scan_files: int,
+    max_scan_files: Optional[int],
     max_file_bytes: int,
     strict_fixed_folders: bool,
 ) -> Dict[str, Any]:
     """Collect deduplicated candidate files strictly inside ``base_dir``."""
-    cap = max(1, min(_MAX_SCAN_DOCS_CAP, int(max_scan_files or _MAX_SCAN_DOCS_CAP)))
+    scan_cap = get_max_scan_docs_cap()
+    eff_req = (
+        int(max_scan_files)
+        if max_scan_files is not None and int(max_scan_files) > 0
+        else get_default_preview_max_files()
+    )
+    cap = max(1, min(scan_cap, eff_req))
     candidates: List[_CandidateFile] = []
     seen_rel: Set[str] = set()
     seen_resolved: Set[Path] = set()
@@ -1865,7 +1899,7 @@ class DocBuildRunner:
         selected_groups: Optional[Sequence[str]] = None,
         selected_files: Optional[Sequence[Any]] = None,
         recursive: bool = True,
-        max_files: int = 500,
+        max_files: Optional[int] = None,
         is_admin: bool = False,
     ) -> Dict[str, Any]:
         """Fail-closed read-only scan grouped strictly by the 11 canonical taxonomy folders."""
@@ -1913,12 +1947,17 @@ class DocBuildRunner:
         max_file_bytes, max_import_files, _max_total_bytes, max_total_mb = _get_import_limits()
         strict_fixed = _is_strict_fixed_doc_folders(eff_project)
 
+        eff_max_files = (
+            get_default_preview_max_files()
+            if max_files is None
+            else max(1, min(get_max_scan_docs_cap(), int(max_files)))
+        )
         scan = _scan_dir_candidates(
             jail_root=eff_root,
             base_dir=base_dir,
             selected_items=selected_files,
             recursive=recursive,
-            max_scan_files=max_files,
+            max_scan_files=eff_max_files,
             max_file_bytes=max_file_bytes,
             strict_fixed_folders=strict_fixed,
         )
@@ -2811,7 +2850,7 @@ class DocBuildRunner:
                     base_dir=base_dir,
                     selected_items=selected_items,
                     recursive=recursive,
-                    max_scan_files=max(max_import_files, _MAX_SCAN_DOCS_CAP),
+                    max_scan_files=max(max_import_files, get_max_scan_docs_cap()),
                     max_file_bytes=max_file_bytes,
                     strict_fixed_folders=strict_fixed_folders,
                 )

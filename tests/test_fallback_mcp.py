@@ -377,3 +377,51 @@ async def test_pptx_image_ocr_exception_fallback(mock_presentation, mock_extract
     assert "![Image]" in res
 
 
+@pytest.mark.asyncio
+@patch("pptx.Presentation")
+async def test_pptx_shapes_with_none_top_and_emu_sort_cleanly(mock_presentation):
+    """PPTX shapes with top=None mixed with Emu top values must not raise TypeError."""
+    from pptx.util import Emu
+    from projectbrain.utils.doc_parser import inspect_pptx_slides_pre_ocr
+
+    def _make_text_shape(text: str, top, left, *, is_title: bool = False):
+        shape = MagicMock()
+        shape.has_text_frame = True
+        shape.is_placeholder = is_title
+        shape.placeholder_format.type = 1 if is_title else 2
+        shape.text = text
+        shape.top = top
+        shape.left = left
+        para = MagicMock()
+        para.level = 0
+        run = MagicMock()
+        run.text = text
+        para.runs = [run]
+        shape.text_frame.paragraphs = [para]
+        return shape
+
+    s_none = _make_text_shape("Unpositioned Footer", None, None)
+    s_lower = _make_text_shape("Lower Body", Emu(500000), Emu(100000))
+    s_title = _make_text_shape("Top Title", Emu(100000), Emu(50000), is_title=True)
+    s_same_top_right = _make_text_shape("Same Top Right", Emu(500000), Emu(300000))
+    s_same_top_none_left = _make_text_shape("Same Top None Left", Emu(500000), None)
+
+    mock_slide = MagicMock()
+    mock_slide.shapes = [s_none, s_same_top_none_left, s_same_top_right, s_lower, s_title]
+    mock_prs = MagicMock()
+    mock_prs.slides = [mock_slide]
+    mock_presentation.return_value = mock_prs
+
+    md = await parse_document("mixed_positions.pptx", b"pptxbytes")
+    assert md.index("Top Title") < md.index("Lower Body") < md.index("Same Top Right")
+    assert md.index("Same Top Right") < md.index("Same Top None Left") < md.index("Unpositioned Footer")
+
+    slides_info = inspect_pptx_slides_pre_ocr(b"pptxbytes")
+    assert len(slides_info) == 1
+    assert slides_info[0]["unit_title"] == "Top Title"
+    text_lines = [payload for kind, payload in slides_info[0]["items"] if kind == "text"]
+    joined = "\n".join(text_lines)
+    assert joined.index("Top Title") < joined.index("Lower Body") < joined.index("Unpositioned Footer")
+
+
+
