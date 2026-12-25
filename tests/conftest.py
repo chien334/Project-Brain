@@ -18,6 +18,30 @@ from projectbrain.graphify_engine.extractor import GraphifyExtractor
 
 
 @pytest.fixture(autouse=True)
+def isolate_external_llm_env(monkeypatch):
+    """Strip host external LLM credentials/provider overrides unless live tests are explicitly opted in."""
+    if os.environ.get("PB_RUN_LIVE_LLM_TESTS") != "1":
+        for var in (
+            "MINIMAX_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "PB_AI_PROVIDER",
+            "PB_MINIMAX_API_KEY",
+            "PB_GEMINI_API_KEY",
+            "PB_OPENAI_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        # Prevent auto-fallback in offline unit tests from calling a live host Ollama daemon.
+        monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:9")
+        monkeypatch.setenv("PB_OLLAMA_URL", "http://127.0.0.1:9")
+    if not os.environ.get("LLM_API_KEY"):
+        monkeypatch.setenv("LLM_API_KEY", "test")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_graphify_cache(tmp_path, monkeypatch):
     """Ensure any GraphifyExtractor instantiated during tests defaults its cache to tmp_path."""
     temp_cache = tmp_path / "pb_test_cache"
