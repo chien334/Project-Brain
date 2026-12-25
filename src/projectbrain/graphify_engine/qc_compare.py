@@ -34,9 +34,8 @@ import threading
 import time
 import unicodedata
 import uuid
-import zipfile
 from contextlib import contextmanager
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from fastapi import HTTPException
@@ -51,7 +50,9 @@ from ..core.tenant_manager import (
 )
 from ..gateway.db_tx import atomic_txn
 from ..server import security_guards
+from ..server.security_guards import MACRO_OFFICE_EXTENSIONS, validate_no_office_macros
 from .legacy_encoding import decode_legacy_bytes
+from .template_hub import MULTILINGUAL_HEADER_ALIASES
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +110,6 @@ CONSENSUS_TEXT_SIM_THRESHOLD: float = 0.82
 DEFAULT_SIMILARITY_THRESHOLD: float = 0.65
 
 ALLOWED_COMPARE_EXTENSIONS: frozenset[str] = frozenset({".xlsx", ".csv", ".json", ".md", ".docx"})
-MACRO_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
-    {".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm"}
-)
-_OFFICE_ZIP_CHECK_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pptx"})
 
 VALID_SOURCE_TYPES: frozenset[str] = frozenset(
     {"upload", "ai_generated", "uat_cycle", "merged_golden"}
@@ -129,7 +126,6 @@ VALID_CONFLICT_STRATEGIES: frozenset[str] = frozenset(
 
 _MAX_HEADER_SCAN_ROWS: int = 15
 _MAX_SCAN_COLS: int = 100
-_VBA_PATH_RE = re.compile(r"^(?:word|xl|ppt)/.*(?:vba|macros).*\.bin$", re.IGNORECASE)
 _NON_ALNUM_SEP_RE = re.compile(r"[\s_\-./\\:;,()\[\]{}]+")
 _SEQUENTIAL_ID_RE = re.compile(r"^(?:#?\d+|row\s*\d+|no\.?\s*\d+)$", re.IGNORECASE)
 _MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -138,168 +134,6 @@ _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _MD_NUMBERED_ITEM_RE = re.compile(r"^\s*(\d+)[.)]\s+(.+?)\s*$")
 _MD_FIELD_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?\*{0,2}([^:*]+?)\*{0,2}\s*[:：]\s*(.*)$")
 _PRIORITY_TOKEN_RE = re.compile(r"\b(p[0-3])\b", re.IGNORECASE)
-
-# Canonical EN / VI / JA header alias dictionary (spec §5.1)
-MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "case_id": (
-        "id",
-        "tc id",
-        "tc_id",
-        "test id",
-        "testcase id",
-        "case id",
-        "mã tc",
-        "ma tc",
-        "mã test",
-        "mã kịch bản",
-        "stt",
-        "#",
-        "no",
-        "テストid",
-        "ケースid",
-        "番号",
-        "項番",
-    ),
-    "title": (
-        "title",
-        "test case",
-        "testcase",
-        "test name",
-        "scenario",
-        "summary",
-        "description",
-        "tiêu đề",
-        "tên test case",
-        "tên kịch bản",
-        "kịch bản",
-        "mô tả",
-        "nội dung kiểm thử",
-        "テストケース名",
-        "テスト項目",
-        "件名",
-        "シナリオ",
-        "確認項目",
-    ),
-    "module": (
-        "module",
-        "feature",
-        "screen",
-        "component",
-        "function",
-        "chức năng",
-        "màn hình",
-        "phân hệ",
-        "機能",
-        "画面",
-        "モジュール",
-    ),
-    "priority": (
-        "priority",
-        "prio",
-        "mức ưu tiên",
-        "độ ưu tiên",
-        "ưu tiên",
-        "優先度",
-    ),
-    "severity": (
-        "severity",
-        "sev",
-        "impact",
-        "mức độ nghiêm trọng",
-        "độ nghiêm trọng",
-        "nghiêm trọng",
-        "重要度",
-        "深刻度",
-    ),
-    "category": (
-        "category",
-        "type",
-        "test type",
-        "loại",
-        "nhóm",
-        "phân loại",
-        "種別",
-        "分類",
-        "観点",
-    ),
-    "preconditions": (
-        "precondition",
-        "preconditions",
-        "pre-condition",
-        "prerequisite",
-        "setup",
-        "điều kiện tiên quyết",
-        "tiền điều kiện",
-        "giả định",
-        "前提条件",
-        "事前条件",
-    ),
-    "steps": (
-        "step",
-        "steps",
-        "test steps",
-        "procedure",
-        "action",
-        "các bước",
-        "bước thực hiện",
-        "thao tác",
-        "手順",
-        "テスト手順",
-        "操作手順",
-    ),
-    "expected_result": (
-        "expected",
-        "expected result",
-        "expected results",
-        "expected outcome",
-        "assertion",
-        "kết quả mong đợi",
-        "kỳ vọng",
-        "kết quả kỳ vọng",
-        "期待結果",
-        "期待値",
-        "想定結果",
-    ),
-    "test_data": (
-        "test data",
-        "data",
-        "input",
-        "dữ liệu test",
-        "dữ liệu đầu vào",
-        "テストデータ",
-        "入力値",
-    ),
-    "requirement_id": (
-        "req",
-        "req id",
-        "requirement",
-        "requirement id",
-        "story",
-        "mã yêu cầu",
-        "yc",
-        "要件id",
-        "要求id",
-    ),
-    "doc_ref": (
-        "doc ref",
-        "reference",
-        "spec",
-        "source",
-        "tài liệu tham chiếu",
-        "参照",
-        "根拠資料",
-    ),
-    "notes": (
-        "note",
-        "notes",
-        "comment",
-        "remarks",
-        "ghi chú",
-        "nhận xét",
-        "備考",
-        "コメント",
-    ),
-}
 
 PRIORITY_NORMALIZATION: Dict[str, str] = {
     "p0": "P0",
@@ -455,7 +289,10 @@ def normalize_header_token(raw: str) -> str:
 def _build_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
     exact_map: Dict[str, str] = {}
     partial_pairs: List[Tuple[str, str]] = []
+    seen_partial: Set[Tuple[str, str]] = set()
     for canonical, aliases in MULTILINGUAL_HEADER_ALIASES.items():
+        if canonical not in _CANONICAL_ITEM_FIELDS:
+            continue
         canon_norm = normalize_header_token(canonical)
         exact_map.setdefault(canon_norm, canonical)
         for alias in aliases:
@@ -464,7 +301,10 @@ def _build_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
                 continue
             exact_map.setdefault(alias_norm, canonical)
             if len(alias_norm) >= 4 and alias_norm not in _SHORT_EXACT_ONLY_TOKENS:
-                partial_pairs.append((alias_norm, canonical))
+                pair = (alias_norm, canonical)
+                if pair not in seen_partial:
+                    seen_partial.add(pair)
+                    partial_pairs.append(pair)
     partial_pairs.sort(key=lambda pair: (len(pair[0]), pair[1]), reverse=True)
     return exact_map, partial_pairs
 
@@ -536,52 +376,18 @@ def _get_max_compare_bytes() -> int:
 
 
 def _assert_no_office_macros(filename: str, data: bytes) -> None:
-    """Reject macro-enabled Office files and VBA macro payloads inside OOXML archives."""
-    ext = Path(str(filename or "").strip()).suffix.lower()
-    delegated = getattr(security_guards, "validate_no_office_macros", None)
-    if callable(delegated):
-        try:
-            delegated(filename, data)
-            return
-        except HTTPException as exc:
-            detail = exc.detail
-            if isinstance(detail, dict):
-                msg = str(detail.get("message") or detail.get("error") or detail)
-                code = str(detail.get("error") or "macros_forbidden")
-            else:
-                msg = str(detail)
-                code = "macros_forbidden"
-            raise QcCompareValidationError(msg, code=code, status_code=400) from exc
-
-    if ext in MACRO_OFFICE_EXTENSIONS:
-        raise QcCompareValidationError(
-            f"Macro-enabled Office extension '{ext}' is forbidden.",
-            code="macros_forbidden",
-        )
-
-    if (
-        ext in _OFFICE_ZIP_CHECK_EXTENSIONS
-        and isinstance(data, (bytes, bytearray))
-        and data.startswith(b"PK\x03\x04")
-    ):
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                for info in zf.infolist():
-                    low = info.filename.replace("\\", "/").lower()
-                    base = PurePosixPath(low).name
-                    if (
-                        base in ("vbaproject.bin", "vbaprojectsignature.bin", "vbadata.xml")
-                        or _VBA_PATH_RE.match(low)
-                    ):
-                        raise QcCompareValidationError(
-                            f"Macro payload '{base}' detected inside Office archive and forbidden.",
-                            code="macros_forbidden",
-                        )
-        except zipfile.BadZipFile as exc:
-            raise QcCompareValidationError(
-                f"Invalid Office ZIP archive: {exc}",
-                code="invalid_archive",
-            ) from exc
+    """Reject macro-enabled Office files and VBA/macro payloads inside OOXML archives."""
+    try:
+        validate_no_office_macros(filename, data)
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or detail.get("error") or detail)
+            code = str(detail.get("error") or "macros_forbidden")
+        else:
+            msg = str(detail)
+            code = "macros_forbidden"
+        raise QcCompareValidationError(msg, code=code, status_code=400) from exc
 
 
 def _validate_file_upload(filename: str, data: bytes) -> str:

@@ -2,7 +2,7 @@
  * ProjectBrain v3.1 — Expanded BA Spec Studio Copilot (`spec_studio.js`)
  *
  * Implements `/app/ba/spec-studio` (alias `/app/ba/specs`):
- * - Dynamic template catalog loaded from `GET /dms/templates` supporting 8+ spec types
+ * - Dynamic template catalog loaded from `GET /templates?project_id=...&active_only=true` supporting 8+ spec types
  *   (`brd`, `srs`, `prd`, `user_story`, `gherkin_ac`, `gap_analysis`, `api_contract`,
  *   `change_request`, `adr`, `test_plan`, plus `release_notes`, `status_report`, `roadmap`)
  * - AI Specification & Document generation via `POST /pm/generate-doc` with `save_as_doc=true`,
@@ -145,30 +145,29 @@ function canPublishDoc() {
     return account.role === 'collaborator' || account.role === 'admin';
 }
 
-function mergeTemplates(apiTemplates) {
+function normalizeApiTemplates(apiTemplates) {
+    const fallbackByKey = new Map(FALLBACK_TEMPLATES.map(t => [t.template_key, t]));
     const byKey = new Map();
-    FALLBACK_TEMPLATES.forEach(t => byKey.set(t.template_key, {
-        ...t,
-        format_type: 'markdown',
-        is_default: false,
-        version: 1,
-        is_fallback_seed: true
-    }));
     (Array.isArray(apiTemplates) ? apiTemplates : []).forEach((t) => {
         const key = String(t?.template_key || '').trim().toLowerCase();
         if (!key) return;
-        const prev = byKey.get(key) || {};
-        const rawFmt = String(t.format_type || prev.format_type || 'markdown').trim().toLowerCase();
+        const existing = byKey.get(key);
+        const isProjectScoped = Boolean(t.project_id && t.project_id !== '__global__');
+        const existingIsProjectScoped = Boolean(existing?.project_id && existing.project_id !== '__global__');
+        // Prefer project-scoped override over __global__ builtin for the same template_key
+        if (existing && existingIsProjectScoped && !isProjectScoped) return;
+        const fallback = fallbackByKey.get(key) || {};
+        const rawFmt = String(t.format_type || fallback.format_type || 'markdown').trim().toLowerCase();
         const normFmt = (rawFmt === '' || rawFmt === 'md') ? 'markdown' : rawFmt;
-        const parsedVer = Number(t.version ?? prev.version ?? 1);
+        const parsedVer = Number(t.version ?? 1);
         byKey.set(key, {
-            ...prev,
+            ...fallback,
             ...t,
             template_key: key,
-            title: t.title || prev.title || key.toUpperCase(),
-            doc_role: t.doc_role || prev.doc_role || 'spec',
-            target_persona: t.target_persona || prev.target_persona || 'ba',
-            description: t.description || prev.description || '',
+            title: t.title || fallback.title || key.toUpperCase(),
+            doc_role: t.doc_role || fallback.doc_role || 'spec',
+            target_persona: t.target_persona || fallback.target_persona || 'ba',
+            description: t.description || fallback.description || '',
             format_type: normFmt,
             is_default: Boolean(t.is_default),
             version: Number.isFinite(parsedVer) && parsedVer >= 1 ? parsedVer : 1,
@@ -421,7 +420,7 @@ function renderMainView() {
             <div class="card-title-row" style="margin-bottom:0.6rem;">
                 <div>
                     <h4><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Specification Templates (${esc(state.templates.length)})</h4>
-                    <p class="field-hint">Loaded dynamically from <code class="code-font">/dms/templates</code>. Pick a template to configure document role and structure.</p>
+                    <p class="field-hint">Loaded dynamically from <code class="code-font">/templates</code>. Pick a template to configure document role and structure.</p>
                 </div>
                 ${activeTpl?.markdown_template ? `
                     <button type="button" class="btn btn-secondary btn-sm" data-ss-action="scaffold-prompt">
@@ -577,15 +576,19 @@ async function loadTemplatesAndSources() {
     const br = encodeURIComponent(effectiveBranch());
 
     const [tplRes, srcRes] = await Promise.allSettled([
-        PBWorkbench.apiJson(`/dms/templates?project_id=${proj}`),
+        PBWorkbench.apiJson(`/templates?project_id=${proj}&active_only=true`),
         PBWorkbench.apiJson(`/master/sources?project_id=${proj}&branch=${br}`)
     ]);
 
     if (seq !== activeFetchSeq) return;
 
     if (tplRes.status === 'fulfilled') {
-        const rawTpls = Array.isArray(tplRes.value?.templates) ? tplRes.value.templates : [];
-        state.templates = mergeTemplates(rawTpls);
+        const payload = tplRes.value;
+        const rawTpls = Array.isArray(payload?.templates)
+            ? payload.templates
+            : (Array.isArray(payload?.items) ? payload.items : (Array.isArray(payload) ? payload : []));
+        const normalized = normalizeApiTemplates(rawTpls);
+        state.templates = normalized.length > 0 ? normalized : [...FALLBACK_TEMPLATES];
     } else {
         state.templates = [...FALLBACK_TEMPLATES];
     }

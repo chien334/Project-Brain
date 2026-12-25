@@ -37,9 +37,8 @@ import re
 import threading
 import time
 import uuid
-import zipfile
 from contextlib import contextmanager
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import (
     Any,
     AsyncIterator,
@@ -65,12 +64,14 @@ from ..core.tenant_manager import (
 from ..gateway.db_tx import atomic_txn
 from ..server import security_guards as _security_guards
 from ..server.security_guards import (
+    MACRO_OFFICE_EXTENSIONS,
     resolve_project_jailed_path,
     sanitize_download_filename,
     sanitize_project_slug,
     sanitize_spreadsheet_cell,
     strip_external_markdown_images,
     strip_prompt_injection_delimiters,
+    validate_no_office_macros,
 )
 from .legacy_encoding import decode_legacy_bytes
 
@@ -160,9 +161,6 @@ VALID_OUTPUT_MODES: Tuple[str, ...] = (
 )
 ALLOWED_TRANSLATE_EXTENSIONS: frozenset[str] = frozenset(
     {".docx", ".xlsx", ".md", ".txt", ".csv", ".pdf", ".pptx"}
-)
-MACRO_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
-    {".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm"}
 )
 MAX_TEXT_CHARS: int = 200_000
 MAX_GLOSSARY_IMPORT_ROWS: int = 5000
@@ -271,50 +269,18 @@ def _get_chunk_char_limit(max_chars: Optional[int] = None) -> int:
 
 
 def _assert_no_office_macros(filename: str, data: bytes) -> None:
-    """Reject macro-enabled Office extensions and ZIP archives containing VBA macros.
-
-    Delegates to ``security_guards.validate_no_office_macros`` when present
-    (Wave 2) and falls back to the identical extension + ZIP ``vbaProject.bin`` check.
-    """
-    validator = getattr(_security_guards, "validate_no_office_macros", None)
-    if callable(validator):
-        validator(filename, data)
-        return
-
-    ext = Path(str(filename or "").strip()).suffix.lower()
-    if ext in MACRO_OFFICE_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "macros_forbidden",
-                "message": "Macro-enabled Office files are forbidden.",
-            },
-        )
-    if ext in (".docx", ".xlsx", ".pptx") and isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
-        if not raw.startswith(b"PK\x03\x04"):
-            return
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                for info in zf.infolist():
-                    norm = info.filename.replace("\\", "/").lower()
-                    base = PurePosixPath(norm).name
-                    if base == "vbaproject.bin" or (
-                        base.endswith(".bin")
-                        and any(prefix in norm for prefix in ("word/", "xl/", "ppt/"))
-                        and ("vba" in norm or "macro" in norm)
-                    ):
-                        raise HTTPException(
-                            status_code=400,
-                            detail={
-                                "error": "macros_forbidden",
-                                "message": "Macro-enabled Office files are forbidden.",
-                            },
-                        )
-        except HTTPException:
-            raise
-        except zipfile.BadZipFile:
-            pass
+    """Reject macro-enabled Office files and VBA/macro payloads inside OOXML archives."""
+    try:
+        validate_no_office_macros(filename, data)
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or detail.get("error") or detail)
+            code = str(detail.get("error") or "macros_forbidden")
+        else:
+            msg = str(detail)
+            code = "macros_forbidden"
+        raise TranslatorValidationError(msg, error_code=code, status_code=400) from exc
 
 
 def _now_ms() -> int:

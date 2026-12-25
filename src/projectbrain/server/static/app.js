@@ -449,7 +449,6 @@ function bootWorkbenchApp() {
     const searchRelationDepth = document.getElementById('searchRelationDepth');
     const searchResults = document.getElementById('searchResults');
     const searchActiveAiBadge = document.getElementById('searchActiveAiBadge');
-    const btnOpenAiSettingsSearch = document.getElementById('btnOpenAiSettingsSearch');
 
     // PM Copilot
     const docType = document.getElementById('docType');
@@ -460,23 +459,8 @@ function bootWorkbenchApp() {
     const docSourcesFeed = document.getElementById('docSourcesFeed');
     const btnCopyDoc = document.getElementById('btnCopyDoc');
     const copilotActiveAiBadge = document.getElementById('copilotActiveAiBadge');
-    const btnOpenAiSettingsCopilot = document.getElementById('btnOpenAiSettingsCopilot');
-    const btnOpenAiSettingsOverview = document.getElementById('btnOpenAiSettingsOverview');
 
-    // MCP Integration
-    const mcpTransportRadios = document.getElementsByName('mcpTransport');
-    const mcpStdioConfig = document.getElementById('mcpStdioConfig');
-    const mcpSseConfig = document.getElementById('mcpSseConfig');
-    const mcpUserId = document.getElementById('mcpUserId');
-    const mcpTags = document.getElementById('mcpTags');
-    const mcpSseUrl = document.getElementById('mcpSseUrl');
-    const btnRegisterMcp = document.getElementById('btnRegisterMcp');
-    const btnUnregisterMcp = document.getElementById('btnUnregisterMcp');
-    const mcpFileStatus = document.getElementById('mcpFileStatus');
-    const mcpRegisteredStatus = document.getElementById('mcpRegisteredStatus');
-    const mcpConfigPath = document.getElementById('mcpConfigPath');
-    const mcpActiveConfig = document.getElementById('mcpActiveConfig');
-    const btnSaveExtMcp = document.getElementById('btnSaveExtMcp');
+    // Dead legacy #mcpTab DOM refs removed (MCP setup unified under /app/onboarding)
 
     // Code Graph
     const cgProjectSelect = document.getElementById('cgProjectSelect');
@@ -533,31 +517,10 @@ function bootWorkbenchApp() {
     const btnRunKbTrace = document.getElementById('btnRunKbTrace');
     const kbTraceResults = document.getElementById('kbTraceResults');
 
-    // Plugins & Hardware
-    const btnRefreshHardware = document.getElementById('btnRefreshHardware');
+    // Hardware Telemetry (shared by loadHardwareStatus)
     const hardwareDetailGrid = document.getElementById('hardwareDetailGrid');
-    const btnReloadPlugins = document.getElementById('btnReloadPlugins');
-    const pluginSearchInput = document.getElementById('pluginSearchInput');
-    const pluginsGrid = document.getElementById('pluginsGrid');
 
-    // v3.0 Testing Layer 1
-    const v3PlanFiles = document.getElementById('v3PlanFiles');
-    const v3PlanVersionTag = document.getElementById('v3PlanVersionTag');
-    const btnRunV3Plan = document.getElementById('btnRunV3Plan');
-    const v3PlanOutput = document.getElementById('v3PlanOutput');
-    const v3CacheIntent = document.getElementById('v3CacheIntent');
-    const v3CachePlatform = document.getElementById('v3CachePlatform');
-    const v3CacheVersion = document.getElementById('v3CacheVersion');
-    const btnLookupV3Cache = document.getElementById('btnLookupV3Cache');
-    const v3CacheOutput = document.getElementById('v3CacheOutput');
-    const v3EvidenceRunId = document.getElementById('v3EvidenceRunId');
-    const v3EvidenceCenterTs = document.getElementById('v3EvidenceCenterTs');
-    const v3EvidenceWindowMs = document.getElementById('v3EvidenceWindowMs');
-    const btnQueryV3Evidence = document.getElementById('btnQueryV3Evidence');
-    const v3EvidenceOutput = document.getElementById('v3EvidenceOutput');
-    const v3RcaLogInput = document.getElementById('v3RcaLogInput');
-    const btnRunV3Rca = document.getElementById('btnRunV3Rca');
-    const v3RcaOutput = document.getElementById('v3RcaOutput');
+    // Dead legacy #pluginsTab and #v3TestingTab DOM refs removed
 
     // Profile & API Keys
     const profileForm = document.getElementById('profileForm');
@@ -619,24 +582,16 @@ function bootWorkbenchApp() {
     const commandPaletteInput = document.getElementById('commandPaletteInput');
     const commandPaletteResults = document.getElementById('commandPaletteResults');
 
-    // AI & LLM Settings Dialog & Dedicated Page (/app/settings/ai)
+    // AI & LLM Settings Dialog (legacy #aiSettingsTab removed; redirected to /app/admin/gateway)
     const aiSettingsDialog = document.getElementById('aiSettingsDialog');
     const aiSettingsStatusBanner = document.getElementById('aiSettingsStatusBanner');
     const btnRefreshAiProbe = document.getElementById('btnRefreshAiProbe');
-    const aiSettingsForm = document.getElementById('aiSettingsForm');
     const aiProviderSelect = document.getElementById('aiProviderSelect');
     const ollamaModelSuggestions = document.getElementById('ollamaModelSuggestions');
     const aiSettingsTestOutput = document.getElementById('aiSettingsTestOutput');
     const btnCancelAiSettings = document.getElementById('btnCancelAiSettings');
     const btnTestAiSettings = document.getElementById('btnTestAiSettings');
     const btnSaveAiSettings = document.getElementById('btnSaveAiSettings');
-
-    const aiPageStatusBanner = document.getElementById('aiPageStatusBanner');
-    const btnPageProbeAi = document.getElementById('btnPageProbeAi');
-    const aiPageForm = document.getElementById('aiPageForm');
-    const aiPageTestOutput = document.getElementById('aiPageTestOutput');
-    const btnPageTestAi = document.getElementById('btnPageTestAi');
-    const btnPageSaveAi = document.getElementById('btnPageSaveAi');
 
     // Multi-Source Hub & Cross-Source Relations (/app/workspace/sources)
     const sourcesHubProjectBadge = document.getElementById('sourcesHubProjectBadge');
@@ -699,8 +654,6 @@ function bootWorkbenchApp() {
     let pendingNextUrl = '';
 
     let loadedMemories = [];
-    let allPlugins = [];
-    let activePluginCategory = 'all';
     let lastHardwareStatus = null;
     let currentAiSettings = null;
     let cgNetwork = null;
@@ -2888,8 +2841,6 @@ function bootWorkbenchApp() {
         if (loginScreen) loginScreen.style.display = 'none';
         if (dashboardContainer) dashboardContainer.style.display = 'grid';
 
-        updateLocalProjectConfig();
-
         if (!isInitialized) {
             isInitialized = true;
             await initWorkbench();
@@ -2989,8 +2940,6 @@ function bootWorkbenchApp() {
         const dangerZone = document.querySelector('.danger-zone');
         const projectRegCard = projectProvisionCard || document.querySelector('#projectRegistryTab .auth-layout > .card:first-child');
         const projectRegForm = document.getElementById('projectRegistryForm');
-        const mcpConfigCard = document.querySelector('#mcpTab .mcp-config-container');
-        const extMcpCard = document.getElementById('externalMcpCard');
 
         if (addMemoryBox) addMemoryBox.style.display = isReader ? 'none' : 'flex';
         if (uploadDocBox) uploadDocBox.style.display = isReader ? 'none' : 'flex';
@@ -3003,9 +2952,6 @@ function bootWorkbenchApp() {
         document.querySelectorAll('.btn-new-branch-schema, .btn-drop-branch-schema, .btn-drop-project-db').forEach(btn => {
             btn.classList.toggle('is-hidden', isReader);
         });
-        if (mcpConfigCard) mcpConfigCard.style.display = isAdmin ? 'flex' : 'none';
-        if (extMcpCard) extMcpCard.style.display = isAdmin ? 'block' : 'none';
-        if (btnReloadPlugins) btnReloadPlugins.style.display = isAdmin ? 'inline-flex' : 'none';
 
         const activeContentEl = document.querySelector('.tab-content.active');
         const activeRouteObj = activeContentEl ? getRouteByTabId(activeContentEl.id) : null;
@@ -3549,7 +3495,6 @@ function bootWorkbenchApp() {
                 activeUser = projWithSource;
             }
         }
-        updateLocalProjectConfig();
         updateActiveTenantStorageHint();
         const { branch } = getProjectContext();
         if (kbBranchInput && branch) {
@@ -3763,22 +3708,6 @@ function bootWorkbenchApp() {
             loadProjectsList();
         } else if (targetTabId === 'sourcesHubTab') {
             loadSourcesHub();
-        } else if (targetTabId === 'memoriesTab') {
-            loadMemories();
-            loadIngestedDocuments();
-        } else if (targetTabId === 'searchTab') {
-            if (queryContext) {
-                if (queryContext.mode === 'raw' || queryContext.mode === 'rag') {
-                    const radio = document.querySelector(`input[name="searchMode"][value="${queryContext.mode}"]`);
-                    if (radio) radio.checked = true;
-                }
-                if (queryContext.q !== null && searchQuery) {
-                    searchQuery.value = queryContext.q;
-                }
-                if (autoRunQuery && queryContext.q && queryContext.q.trim()) {
-                    performSearch({ skipUrlSync: true });
-                }
-            }
         } else if (targetTabId === 'codeGraphTab') {
             if (cgProjectSelect) {
                 const desiredCg = activeUser === 'default' ? '' : activeUser;
@@ -3837,16 +3766,6 @@ function bootWorkbenchApp() {
             }
         } else if (targetTabId === 'kbTab') {
             loadKbCoverage();
-        } else if (targetTabId === 'pluginsTab') {
-            loadHardwareStatus();
-            loadPlugins();
-        } else if (targetTabId === 'mcpTab') {
-            if (userRole === 'admin') {
-                loadMcpStatus();
-            }
-            updateLocalProjectConfig();
-        } else if (targetTabId === 'aiSettingsTab') {
-            loadAiSettings({ probeOllama: true });
         } else if (targetTabId === 'profileTab') {
             loadProfileView();
         }
@@ -4204,7 +4123,6 @@ function bootWorkbenchApp() {
             listenersBound = true;
             setupTabsAndSidebar();
             bindWorkbenchListeners();
-            setupV3SubTabs();
         }
 
         await loadProjects();
@@ -4223,11 +4141,9 @@ function bootWorkbenchApp() {
             if (userRole === 'admin') {
                 loadPluginSummary();
                 loadAiSettings({ probeOllama: false });
-                loadMcpStatus();
             }
 
             syncActiveProjectOnServer();
-            updateLocalProjectConfig();
         }
     }
 
@@ -4263,10 +4179,6 @@ function bootWorkbenchApp() {
         if (cgTab && cgTab.classList.contains('active')) {
             loadCodeGraph({ skipUrlSync: true });
             ensureGraphBuilderLoaded({ refreshHistory: true });
-        }
-        const pluginsTab = document.getElementById('pluginsTab');
-        if (pluginsTab && pluginsTab.classList.contains('active')) {
-            loadPlugins();
         }
         const kbTab = document.getElementById('kbTab');
         if (kbTab && kbTab.classList.contains('active')) {
@@ -4359,13 +4271,9 @@ function bootWorkbenchApp() {
         if (btnCopyDoc) btnCopyDoc.addEventListener('click', copyDocToClipboard);
         if (btnDeleteAll) btnDeleteAll.addEventListener('click', deleteAllMemories);
 
-        // AI Settings Modal & Dedicated Page (/app/settings/ai)
+        // AI Settings Dialog Listeners (legacy #aiSettingsTab removed)
         if (btnRefreshAiProbe) btnRefreshAiProbe.addEventListener('click', () => loadAiSettings({ probeOllama: true }));
-        if (btnPageProbeAi) btnPageProbeAi.addEventListener('click', () => loadAiSettings({ probeOllama: true }));
         if (btnTestAiSettings) btnTestAiSettings.addEventListener('click', () => testAiSettingsConnection('ai'));
-        if (btnPageTestAi) btnPageTestAi.addEventListener('click', () => testAiSettingsConnection('aiPage'));
-        if (aiSettingsForm) aiSettingsForm.addEventListener('submit', (e) => saveAiSettings(e, 'ai'));
-        if (aiPageForm) aiPageForm.addEventListener('submit', (e) => saveAiSettings(e, 'aiPage'));
         if (aiSettingsDialog) {
             const closeBtns = aiSettingsDialog.querySelectorAll('[command="close"][commandfor="aiSettingsDialog"]');
             closeBtns.forEach(btn => {
@@ -4408,40 +4316,7 @@ function bootWorkbenchApp() {
             });
         }
 
-        // MCP Listeners
-        mcpTransportRadios.forEach(radio => {
-            radio.addEventListener('change', (e) => {
-                if (e.target.value === 'stdio') {
-                    if (mcpStdioConfig) mcpStdioConfig.style.display = 'flex';
-                    if (mcpSseConfig) mcpSseConfig.style.display = 'none';
-                } else {
-                    if (mcpStdioConfig) mcpStdioConfig.style.display = 'none';
-                    if (mcpSseConfig) mcpSseConfig.style.display = 'flex';
-                }
-            });
-        });
-
-        if (btnRegisterMcp) btnRegisterMcp.addEventListener('click', registerMcp);
-        if (btnUnregisterMcp) btnUnregisterMcp.addEventListener('click', unregisterMcp);
-        if (btnSaveExtMcp) btnSaveExtMcp.addEventListener('click', saveExternalMcp);
-
-        [
-            { id: 'mcpCopilotConfig', label: 'Copilot Configuration' },
-            { id: 'mcpClaudeConfig', label: 'Claude / Cursor SSE Configuration' },
-            { id: 'mcpStdioLocalConfig', label: 'Stdio Local Configuration' },
-            { id: 'mcpStdioRemoteConfig', label: 'Stdio Remote DB Configuration' }
-        ].forEach(({ id, label }) => {
-            const pre = document.getElementById(id);
-            if (!pre) return;
-            pre.addEventListener('click', async () => {
-                const ok = await copyTextToClipboard(pre.textContent, pre.closest('dialog'));
-                if (ok) {
-                    showToast(`${label} copied to clipboard!`, 'success', 2500);
-                } else {
-                    showToast('Failed to copy: clipboard unavailable or blocked.', 'error');
-                }
-            });
-        });
+        // Dead legacy #mcpTab listeners removed (MCP setup unified under /app/onboarding)
 
         // CodeGraph Listeners
         if (btnLoadCodeGraph) btnLoadCodeGraph.addEventListener('click', () => loadCodeGraph());
@@ -4555,27 +4430,7 @@ function bootWorkbenchApp() {
             });
         }
 
-        // Plugins & Hardware Listeners
-        if (btnRefreshHardware) btnRefreshHardware.addEventListener('click', async () => {
-            await loadHardwareStatus();
-            showToast('Hardware diagnostics updated.', 'success', 2500);
-        });
-        if (btnReloadPlugins) btnReloadPlugins.addEventListener('click', reloadPlugins);
-        if (pluginSearchInput) pluginSearchInput.addEventListener('input', renderPluginsGrid);
-        document.querySelectorAll('.plugin-filter-pill').forEach(pill => {
-            pill.addEventListener('click', () => {
-                document.querySelectorAll('.plugin-filter-pill').forEach(p => p.classList.remove('active'));
-                pill.classList.add('active');
-                activePluginCategory = pill.getAttribute('data-category') || 'all';
-                renderPluginsGrid();
-            });
-        });
-
-        // v3.0 Testing Layer 1 Listeners
-        if (btnRunV3Plan) btnRunV3Plan.addEventListener('click', runV3TestPlan);
-        if (btnLookupV3Cache) btnLookupV3Cache.addEventListener('click', lookupV3ScriptCache);
-        if (btnQueryV3Evidence) btnQueryV3Evidence.addEventListener('click', queryV3EvidenceWindow);
-        if (btnRunV3Rca) btnRunV3Rca.addEventListener('click', runV3RcaTriage);
+        // Dead legacy #pluginsTab and #v3TestingTab listeners removed
 
         // Profile & Security Listeners
         if (profileForm) profileForm.addEventListener('submit', saveMyProfile);
@@ -5332,11 +5187,10 @@ function bootWorkbenchApp() {
     function renderAiSettingsStatusBanner(data) {
         if (!data) return;
         const summaryHtml = renderAiStatusSummaryHtml(data);
-        [aiSettingsStatusBanner, aiPageStatusBanner].forEach(bannerEl => {
-            if (!bannerEl) return;
-            const summaryEl = bannerEl.querySelector('.ai-status-summary');
+        if (aiSettingsStatusBanner) {
+            const summaryEl = aiSettingsStatusBanner.querySelector('.ai-status-summary');
             if (summaryEl) summaryEl.innerHTML = summaryHtml;
-        });
+        }
     }
 
     function populateAiFormByPrefix(prefix, data) {
@@ -5412,7 +5266,6 @@ function bootWorkbenchApp() {
                 .join('');
         }
         populateAiFormByPrefix('ai', data);
-        populateAiFormByPrefix('aiPage', data);
     }
 
     function collectAiSettingsPayload(prefix = 'ai') {
@@ -5474,27 +5327,9 @@ function bootWorkbenchApp() {
         }
     }
 
-    async function openAiSettingsModal() {
-        if (!aiSettingsDialog) return;
-        if (aiSettingsTestOutput) {
-            aiSettingsTestOutput.hidden = true;
-            aiSettingsTestOutput.className = 'ai-test-banner';
-            aiSettingsTestOutput.innerHTML = '';
-        }
-        if (!aiSettingsDialog.open) {
-            aiSettingsDialog.returnValue = '';
-            aiSettingsDialog.showModal();
-        }
-        if (aiProviderSelect) {
-            requestAnimationFrame(() => aiProviderSelect.focus());
-        }
-        await loadAiSettings({ probeOllama: true });
-    }
-
     async function testAiSettingsConnection(prefix = 'ai') {
-        const isPage = prefix === 'aiPage';
-        const outputEl = isPage ? aiPageTestOutput : aiSettingsTestOutput;
-        const btnEl = isPage ? btnPageTestAi : btnTestAiSettings;
+        const outputEl = aiSettingsTestOutput;
+        const btnEl = btnTestAiSettings;
         if (!outputEl) return;
 
         const origHtml = btnEl ? btnEl.innerHTML : '';
@@ -5503,7 +5338,7 @@ function bootWorkbenchApp() {
             btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Testing...';
         }
         outputEl.hidden = false;
-        outputEl.className = isPage ? 'ai-test-banner section-spacer-sm' : 'ai-test-banner';
+        outputEl.className = 'ai-test-banner';
         outputEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Probing AI provider connection...';
 
         try {
@@ -5515,7 +5350,7 @@ function bootWorkbenchApp() {
             const data = await res.json().catch(() => ({}));
             if (!res.ok || !data.ok) {
                 const errText = toDisplayText(data?.error || data?.detail, `Test failed (HTTP ${res.status})`);
-                outputEl.className = isPage ? 'ai-test-banner section-spacer-sm is-error' : 'ai-test-banner is-error';
+                outputEl.className = 'ai-test-banner is-error';
                 outputEl.innerHTML = `
                     <div class="ai-test-meta">
                         <i class="fa-solid fa-circle-xmark" aria-hidden="true"></i>
@@ -5531,7 +5366,7 @@ function bootWorkbenchApp() {
             const modelUsed = toDisplayText(data.model_used, '');
             const latency = data.latency_ms !== undefined && data.latency_ms !== null ? `${round(data.latency_ms, 1)} ms` : '';
             const replyPreview = toDisplayText(data.reply, 'OK');
-            outputEl.className = isPage ? 'ai-test-banner section-spacer-sm is-success' : 'ai-test-banner is-success';
+            outputEl.className = 'ai-test-banner is-success';
             outputEl.innerHTML = `
                 <div class="ai-test-meta">
                     <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
@@ -5543,7 +5378,7 @@ function bootWorkbenchApp() {
                 <div class="ai-test-reply">${escapeHTML(replyPreview)}</div>
             `;
         } catch (err) {
-            outputEl.className = isPage ? 'ai-test-banner section-spacer-sm is-error' : 'ai-test-banner is-error';
+            outputEl.className = 'ai-test-banner is-error';
             outputEl.innerHTML = `
                 <div class="ai-test-meta">
                     <i class="fa-solid fa-circle-xmark" aria-hidden="true"></i>
@@ -5561,8 +5396,7 @@ function bootWorkbenchApp() {
 
     async function saveAiSettings(e, prefix = 'ai') {
         e.preventDefault();
-        const isPage = prefix === 'aiPage';
-        const btnEl = isPage ? btnPageSaveAi : btnSaveAiSettings;
+        const btnEl = btnSaveAiSettings;
         const origHtml = btnEl ? btnEl.innerHTML : '';
         if (btnEl) {
             btnEl.disabled = true;
@@ -5583,7 +5417,7 @@ function bootWorkbenchApp() {
             updateAiEngineBadges(updated);
             renderAiSettingsStatusBanner(updated);
             populateAiSettingsForm(updated);
-            if (!isPage && aiSettingsDialog?.open) {
+            if (aiSettingsDialog?.open) {
                 aiSettingsDialog.close('saved');
             }
             const label = toDisplayText(updated.resolved_label || updated.provider, 'updated');
@@ -5593,9 +5427,7 @@ function bootWorkbenchApp() {
         } finally {
             if (btnEl) {
                 btnEl.disabled = false;
-                btnEl.innerHTML = origHtml || (isPage
-                    ? '<i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save AI Settings'
-                    : '<i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save Settings');
+                btnEl.innerHTML = origHtml || '<i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save Settings';
             }
         }
     }
@@ -5964,336 +5796,7 @@ function bootWorkbenchApp() {
         }
     }
 
-    // =========================================================================
-    // 14. MCP Integration & Local Config Generator
-    // =========================================================================
-    function updateLocalProjectConfig() {
-        const copilotConfigPre = document.getElementById('mcpCopilotConfig');
-        const claudeConfigPre = document.getElementById('mcpClaudeConfig');
-        const stdioLocalConfigPre = document.getElementById('mcpStdioLocalConfig');
-        const stdioRemoteConfigPre = document.getElementById('mcpStdioRemoteConfig');
-        const projectDisplay = document.getElementById('activeProjectDisplay');
-        if (!copilotConfigPre && !claudeConfigPre && !stdioLocalConfigPre && !stdioRemoteConfigPre) return;
-
-        const project = activeUser || 'default';
-        if (projectDisplay) projectDisplay.textContent = project;
-
-        const serverOrigin = window.location.origin;
-        const sseUrl = `${serverOrigin}/mcp/sse?project_id=${encodeURIComponent(project)}`;
-        const token = getStoredToken() || 'YOUR_PAT_OR_API_KEY';
-
-        if (copilotConfigPre) {
-            copilotConfigPre.textContent = JSON.stringify({
-                servers: {
-                    projectbrain: {
-                        type: 'http',
-                        url: sseUrl,
-                        headers: {
-                            Authorization: 'Bearer YOUR_PAT_OR_API_KEY'
-                        }
-                    }
-                }
-            }, null, 2);
-        }
-
-        if (claudeConfigPre) {
-            claudeConfigPre.textContent = JSON.stringify({
-                mcpServers: {
-                    projectbrain: {
-                        command: 'npx',
-                        args: [
-                            '-y',
-                            'mcp-remote',
-                            sseUrl,
-                            '--header',
-                            'Authorization: Bearer YOUR_PAT_OR_API_KEY'
-                        ]
-                    }
-                }
-            }, null, 2);
-        }
-
-        if (stdioLocalConfigPre) {
-            stdioLocalConfigPre.textContent = JSON.stringify({
-                mcpServers: {
-                    projectbrain: {
-                        command: 'python3',
-                        args: ['-m', 'projectbrain.main', 'mcp'],
-                        env: {
-                            PB_DEFAULT_USER_ID: project,
-                            PB_AUTH_TOKEN: token
-                        }
-                    }
-                }
-            }, null, 2);
-        }
-
-        if (stdioRemoteConfigPre) {
-            stdioRemoteConfigPre.textContent = JSON.stringify({
-                mcpServers: {
-                    projectbrain: {
-                        command: 'python3',
-                        args: ['-m', 'projectbrain.main', 'mcp'],
-                        env: {
-                            PB_DEFAULT_USER_ID: project,
-                            PB_AUTH_TOKEN: token,
-                            PB_DB_PATH: 'postgresql://username:password@remote_ip:5432/projectbrain'
-                        }
-                    }
-                }
-            }, null, 2);
-        }
-    }
-
-    async function loadMcpStatus() {
-        try {
-            const res = await fetch('/memory/mcp/status');
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to load MCP status'));
-            const data = await res.json();
-
-            if (mcpConfigPath) mcpConfigPath.value = data.config_file_path || '';
-
-            if (mcpFileStatus) {
-                mcpFileStatus.textContent = data.config_file_exists ? 'Found' : 'Not Found';
-                mcpFileStatus.className = `status-tag ${data.config_file_exists ? 'success' : 'danger'}`;
-            }
-
-            if (data.registered) {
-                if (mcpRegisteredStatus) {
-                    mcpRegisteredStatus.textContent = 'Registered';
-                    mcpRegisteredStatus.className = 'status-tag success';
-                }
-                const config = data.server_config || {};
-                if (mcpActiveConfig) mcpActiveConfig.textContent = JSON.stringify(config, null, 2);
-
-                if (config.command === 'npx' || (config.args && config.args.includes('mcp-remote'))) {
-                    const sseRadio = document.querySelector('input[name="mcpTransport"][value="sse"]');
-                    if (sseRadio) sseRadio.checked = true;
-                    if (mcpStdioConfig) mcpStdioConfig.style.display = 'none';
-                    if (mcpSseConfig) mcpSseConfig.style.display = 'flex';
-                    if (mcpSseUrl && config.args && config.args.length >= 3) {
-                        mcpSseUrl.value = config.args[2];
-                    }
-                } else {
-                    const stdioRadio = document.querySelector('input[name="mcpTransport"][value="stdio"]');
-                    if (stdioRadio) stdioRadio.checked = true;
-                    if (mcpStdioConfig) mcpStdioConfig.style.display = 'flex';
-                    if (mcpSseConfig) mcpSseConfig.style.display = 'none';
-                    if (config.env) {
-                        if (mcpUserId) mcpUserId.value = config.env.PB_DEFAULT_USER_ID || config.env.OM_DEFAULT_USER_ID || 'default';
-                        if (mcpTags) mcpTags.value = config.env.PB_DEFAULT_TAGS || config.env.OM_DEFAULT_TAGS || 'source:mcp';
-                    }
-                }
-            } else {
-                if (mcpRegisteredStatus) {
-                    mcpRegisteredStatus.textContent = 'Not Registered';
-                    mcpRegisteredStatus.className = 'status-tag danger';
-                }
-                if (mcpActiveConfig) mcpActiveConfig.textContent = '{}';
-            }
-        } catch (err) {
-            console.warn('MCP status error:', err);
-            if (mcpFileStatus) {
-                mcpFileStatus.textContent = 'Unavailable';
-                mcpFileStatus.className = 'status-tag warning';
-            }
-            if (mcpRegisteredStatus) {
-                mcpRegisteredStatus.textContent = 'Unavailable';
-                mcpRegisteredStatus.className = 'status-tag warning';
-            }
-        }
-        await loadExternalMcpServers();
-    }
-
-    async function registerMcp() {
-        const checkedTransport = document.querySelector('input[name="mcpTransport"]:checked');
-        const transport = checkedTransport ? checkedTransport.value : 'stdio';
-        const payload = {
-            transport_type: transport,
-            user_id: (mcpUserId?.value || '').trim() || 'default',
-            tags: (mcpTags?.value || '').trim() || 'source:mcp',
-            sse_url: (mcpSseUrl?.value || '').trim() || 'http://localhost:8080/mcp/sse'
-        };
-
-        if (btnRegisterMcp) {
-            btnRegisterMcp.disabled = true;
-            btnRegisterMcp.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Registering...';
-        }
-
-        try {
-            const res = await fetch('/memory/mcp/register', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to register MCP server.'));
-            showToast('Applied Claude Desktop MCP configuration. Restart Claude Desktop to take effect.', 'success');
-            await loadMcpStatus();
-        } catch (err) {
-            showToast('Registration failed: ' + err.message, 'error');
-        } finally {
-            if (btnRegisterMcp) {
-                btnRegisterMcp.disabled = false;
-                btnRegisterMcp.innerHTML = '<i class="fa-solid fa-circle-check" aria-hidden="true"></i> Install &amp; Apply Configuration';
-            }
-        }
-    }
-
-    async function unregisterMcp() {
-        const ok = await confirmAction({
-            title: 'Remove MCP Integration',
-            message: 'Remove ProjectBrain integration from your local Claude Desktop configuration?',
-            confirmLabel: 'Remove Integration',
-            danger: true
-        });
-        if (!ok) return;
-
-        if (btnUnregisterMcp) {
-            btnUnregisterMcp.disabled = true;
-            btnUnregisterMcp.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Removing...';
-        }
-
-        try {
-            const res = await fetch('/memory/mcp/unregister', { method: 'POST' });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to remove integration.'));
-            showToast('Removed ProjectBrain integration from Claude Desktop config.', 'success');
-            await loadMcpStatus();
-        } catch (err) {
-            showToast('Removal failed: ' + err.message, 'error');
-        } finally {
-            if (btnUnregisterMcp) {
-                btnUnregisterMcp.disabled = false;
-                btnUnregisterMcp.innerHTML = '<i class="fa-solid fa-circle-xmark" aria-hidden="true"></i> Remove Integration';
-            }
-        }
-    }
-
-    async function loadExternalMcpServers() {
-        const externalMcpList = document.getElementById('externalMcpList');
-        if (!externalMcpList) return;
-        try {
-            const res = await fetch('/memory/mcp/external');
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to load external MCP servers'));
-            const data = await res.json();
-            const servers = data.servers || {};
-
-            externalMcpList.innerHTML = '';
-            const serverNames = Object.keys(servers);
-            if (serverNames.length === 0) {
-                externalMcpList.innerHTML = '<div class="placeholder-item">No external MCP servers registered yet.</div>';
-                return;
-            }
-
-            serverNames.forEach(name => {
-                const s = servers[name];
-                const item = document.createElement('div');
-                item.className = 'ext-mcp-item';
-                const argsStr = JSON.stringify(s.args || []);
-                const envStr = JSON.stringify(s.env || {});
-
-                item.innerHTML = `
-                    <div class="ext-mcp-details">
-                        <div class="ext-mcp-title">${escapeHTML(name)}</div>
-                        <div class="ext-mcp-sub">Command: ${escapeHTML(s.command)}</div>
-                        <div class="ext-mcp-sub">Args: ${escapeHTML(argsStr)}</div>
-                        ${Object.keys(s.env || {}).length > 0 ? `<div class="ext-mcp-sub">Env: ${escapeHTML(envStr)}</div>` : ''}
-                    </div>
-                    <button type="button" class="btn btn-danger btn-sm btn-delete-ext" data-name="${escapeHTML(name)}">
-                        <i class="fa-solid fa-trash" aria-hidden="true"></i> Delete
-                    </button>
-                `;
-
-                const delBtn = item.querySelector('.btn-delete-ext');
-                if (delBtn) delBtn.addEventListener('click', () => deleteExternalMcp(name));
-                externalMcpList.appendChild(item);
-            });
-        } catch (err) {
-            console.warn('External MCP load skipped:', err);
-        }
-    }
-
-    async function saveExternalMcp() {
-        const nameEl = document.getElementById('extMcpName');
-        const cmdEl = document.getElementById('extMcpCommand');
-        const argsEl = document.getElementById('extMcpArgs');
-        const envEl = document.getElementById('extMcpEnv');
-
-        const name = (nameEl?.value || '').trim();
-        const command = (cmdEl?.value || '').trim();
-        const argsRaw = (argsEl?.value || '[]').trim();
-        const envRaw = (envEl?.value || '{}').trim();
-
-        if (!name || !command) {
-            showToast('Server name and command are required.', 'warning');
-            return;
-        }
-
-        let args = [];
-        try {
-            args = JSON.parse(argsRaw);
-            if (!Array.isArray(args)) throw new Error('Must be a JSON array');
-        } catch (_) {
-            showToast('Arguments must be a valid JSON array, e.g. ["--arg1"].', 'warning');
-            return;
-        }
-
-        let env = {};
-        try {
-            env = JSON.parse(envRaw);
-            if (!env || typeof env !== 'object' || Array.isArray(env)) throw new Error('Must be a JSON object');
-        } catch (_) {
-            showToast('Environment variables must be a valid JSON object.', 'warning');
-            return;
-        }
-
-        if (btnSaveExtMcp) {
-            btnSaveExtMcp.disabled = true;
-            btnSaveExtMcp.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Saving...';
-        }
-
-        try {
-            const res = await fetch('/memory/mcp/external', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, command, args, env })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to save external MCP server.'));
-
-            if (nameEl) nameEl.value = '';
-            if (cmdEl) cmdEl.value = '';
-            if (argsEl) argsEl.value = '[]';
-            if (envEl) envEl.value = '{}';
-
-            showToast(`Saved external MCP server '${name}'.`, 'success');
-            await loadExternalMcpServers();
-        } catch (err) {
-            showToast(err.message, 'error');
-        } finally {
-            if (btnSaveExtMcp) {
-                btnSaveExtMcp.disabled = false;
-                btnSaveExtMcp.innerHTML = '<i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Save MCP Server';
-            }
-        }
-    }
-
-    async function deleteExternalMcp(name) {
-        const ok = await confirmAction({
-            title: 'Delete External MCP Server',
-            message: `Remove external MCP server '${name}' from configuration?`,
-            confirmLabel: 'Delete Server',
-            danger: true
-        });
-        if (!ok) return;
-
-        try {
-            const res = await fetch(`/memory/mcp/external/${encodeURIComponent(name)}`, { method: 'DELETE' });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to delete external MCP server.'));
-            showToast(`Deleted external MCP server '${name}'.`, 'success');
-            await loadExternalMcpServers();
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
-    }
+    // Dead legacy #mcpTab (Section 14) handlers removed
 
     // =========================================================================
     // 15. Graph Explorer (Vis.js)
@@ -9409,468 +8912,6 @@ function bootWorkbenchApp() {
     }
 
     // =========================================================================
-    // 18. Microkernel Plugins Directory (/plugins*)
-    // =========================================================================
-    async function loadPlugins() {
-        if (!pluginsGrid) return;
-        pluginsGrid.innerHTML = '<div class="loader"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Loading microkernel plugins...</div>';
-
-        try {
-            const { baseProject } = getProjectContext();
-            const res = await fetch(`/plugins?project_id=${encodeURIComponent(baseProject)}&include_disabled=true`);
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to fetch plugins'));
-            const data = await res.json();
-
-            allPlugins = data.plugins || [];
-            if (statActivePlugins) {
-                statActivePlugins.textContent = `${data.enabled_plugins ?? allPlugins.filter(p => p.enabled).length}/${data.total_plugins ?? allPlugins.length}`;
-            }
-            const navBadge = document.querySelector('#btnTabPlugins .nav-badge');
-            if (navBadge) navBadge.textContent = String(data.total_plugins ?? allPlugins.length);
-
-            renderPluginsGrid();
-        } catch (err) {
-            pluginsGrid.innerHTML = `<div class="error-msg" style="display:block;">Error loading plugins: ${escapeHTML(err.message)}</div>`;
-        }
-    }
-
-    function renderPluginsGrid() {
-        if (!pluginsGrid) return;
-        const q = (pluginSearchInput?.value || '').trim().toLowerCase();
-
-        const filtered = allPlugins.filter(p => {
-            if (activePluginCategory !== 'all' && p.category !== activePluginCategory) return false;
-            if (!q) return true;
-            const hay = [
-                p.plugin_id,
-                p.name,
-                p.description,
-                p.category,
-                ...(p.capabilities || []).map(c => toDisplayText(c))
-            ].join(' ').toLowerCase();
-            return hay.includes(q);
-        });
-
-        pluginsGrid.innerHTML = '';
-        if (filtered.length === 0) {
-            pluginsGrid.innerHTML = '<div class="placeholder-item">No plugins match the selected category or search filter.</div>';
-            return;
-        }
-
-        const isAdmin = userRole === 'admin';
-
-        filtered.forEach(p => {
-            const card = document.createElement('div');
-            card.className = 'card stack-form';
-            card.style.marginTop = '0';
-
-            const caps = (Array.isArray(p.capabilities) ? p.capabilities : []).slice(0, 6);
-            const capsHtml = caps.length > 0
-                ? `<div class="memory-tags-row">${caps.map(c => `<span class="tag">${escapeHTML(toDisplayText(c))}</span>`).join('')}</div>`
-                : '';
-
-            const configSummary = (p.config && typeof p.config === 'object' && Object.keys(p.config).length > 0)
-                ? `<div class="hint mono-num">Config: ${escapeHTML(formatDetailsSummary(p.config))}</div>`
-                : '';
-            const metaSummary = (p.metadata && typeof p.metadata === 'object' && Object.keys(p.metadata).length > 0)
-                ? `<div class="hint mono-num">Meta: ${escapeHTML(formatDetailsSummary(p.metadata))}</div>`
-                : '';
-
-            const toggleHtml = isAdmin
-                ? `<button type="button" class="btn ${p.enabled ? 'btn-secondary' : 'btn-primary'} btn-sm btn-toggle-plugin">
-                        ${p.enabled ? '<i class="fa-solid fa-toggle-on" aria-hidden="true"></i> Disable' : '<i class="fa-solid fa-toggle-off" aria-hidden="true"></i> Enable'}
-                   </button>`
-                : '';
-
-            card.innerHTML = `
-                <div class="card-header-action" style="margin-bottom:0.25rem;">
-                    <div>
-                        <strong style="font-size:0.95rem;">${escapeHTML(p.name || p.plugin_id)}</strong>
-                        <div class="hint mono-num">${escapeHTML(p.plugin_id)} · v${escapeHTML(p.version || '1.0.0')}</div>
-                    </div>
-                    <span class="status-tag ${p.enabled ? 'success' : 'danger'}">${p.enabled ? 'Enabled' : 'Disabled'}</span>
-                </div>
-                <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
-                    <span class="status-tag info">${escapeHTML(p.category || 'plugin')}</span>
-                    <span class="nav-badge mono-num">Priority ${escapeHTML(p.priority ?? 0)}</span>
-                </div>
-                <p class="info-text">${escapeHTML(p.description || 'Built-in ProjectBrain microkernel extension.')}</p>
-                ${capsHtml}
-                ${configSummary}
-                ${metaSummary}
-                ${toggleHtml ? `<div class="form-actions-end">${toggleHtml}</div>` : ''}
-            `;
-
-            const toggleBtn = card.querySelector('.btn-toggle-plugin');
-            if (toggleBtn) {
-                toggleBtn.addEventListener('click', () => togglePluginState(p));
-            }
-            pluginsGrid.appendChild(card);
-        });
-    }
-
-    async function togglePluginState(plugin) {
-        const { baseProject } = getProjectContext();
-        const action = plugin.enabled ? 'disable' : 'enable';
-        try {
-            const res = await fetch(`/plugins/${encodeURIComponent(plugin.plugin_id)}/${action}?project_id=${encodeURIComponent(baseProject)}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ project_id: baseProject })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, `Failed to ${action} plugin.`));
-            showToast(`Plugin '${plugin.plugin_id}' ${action}d.`, 'success', 2500);
-            await loadPlugins();
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
-    }
-
-    async function reloadPlugins() {
-        if (btnReloadPlugins) {
-            btnReloadPlugins.disabled = true;
-            btnReloadPlugins.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Reloading...';
-        }
-        try {
-            const res = await fetch('/plugins/reload', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({})
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to reload plugins.'));
-            const data = await res.json();
-            const reloadedCount = (data.reloaded_plugins || []).length;
-            showToast(`Reloaded plugins (${reloadedCount} updated).`, 'success');
-            await loadPlugins();
-        } catch (err) {
-            showToast(err.message, 'error');
-        } finally {
-            if (btnReloadPlugins) {
-                btnReloadPlugins.disabled = false;
-                btnReloadPlugins.innerHTML = '<i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Reload Plugins';
-            }
-        }
-    }
-
-    // =========================================================================
-    // 19. v3.0 Testing Layer 1 Accessible Sub-Tabs & Endpoints (/v3/*)
-    // =========================================================================
-    function setupV3SubTabs() {
-        const tabList = document.querySelector('#v3TestingTab [role="tablist"]');
-        if (!tabList) return;
-        const tabs = Array.from(tabList.querySelectorAll('[role="tab"]'));
-        const panels = Array.from(document.querySelectorAll('#v3TestingTab [role="tabpanel"]'));
-
-        function activateSubTab(tabEl) {
-            const targetPanel = panels.find(p => p.getAttribute('aria-labelledby') === tabEl.id);
-            tabs.forEach(t => {
-                const active = t === tabEl;
-                t.setAttribute('aria-selected', active ? 'true' : 'false');
-                t.setAttribute('tabindex', active ? '0' : '-1');
-            });
-            panels.forEach(p => {
-                if (p === targetPanel) {
-                    p.removeAttribute('hidden');
-                } else {
-                    p.setAttribute('hidden', 'until-found');
-                }
-            });
-        }
-
-        tabs.forEach((tab, index) => {
-            tab.setAttribute('tabindex', tab.getAttribute('aria-selected') === 'true' ? '0' : '-1');
-            tab.addEventListener('click', () => activateSubTab(tab));
-            tab.addEventListener('keydown', (e) => {
-                let next = index;
-                if (e.key === 'ArrowRight') next = (index + 1) % tabs.length;
-                else if (e.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
-                else if (e.key === 'Home') next = 0;
-                else if (e.key === 'End') next = tabs.length - 1;
-                else return;
-                e.preventDefault();
-                tabs[next].focus();
-                activateSubTab(tabs[next]);
-            });
-        });
-
-        panels.forEach(panel => {
-            panel.addEventListener('beforematch', () => {
-                const ownerId = panel.getAttribute('aria-labelledby');
-                const ownerTab = tabs.find(t => t.id === ownerId);
-                if (ownerTab) activateSubTab(ownerTab);
-            });
-        });
-    }
-
-    function renderV3StructuredSummary(preEl, summaryHtml) {
-        if (!preEl || !preEl.parentElement) return;
-        let box = preEl.parentElement.querySelector(`.v3-summary-for-${preEl.id}`);
-        if (!box) {
-            box = document.createElement('div');
-            box.className = `telemetry-panel v3-summary-for-${preEl.id}`;
-            preEl.parentElement.insertBefore(box, preEl);
-        }
-        box.innerHTML = summaryHtml;
-    }
-
-    async function runV3TestPlan() {
-        const rawFiles = (v3PlanFiles?.value || '').trim();
-        const code_diff_files = rawFiles
-            ? rawFiles.split(/[\n,]+/).map(s => s.trim()).filter(Boolean)
-            : [];
-        const version_tag = (v3PlanVersionTag?.value || '').trim() || undefined;
-        const { baseProject, branch } = getProjectContext();
-
-        if (btnRunV3Plan) {
-            btnRunV3Plan.disabled = true;
-            btnRunV3Plan.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Planning...';
-        }
-
-        try {
-            const res = await fetch('/v3/planner/test-dag', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    project_id: baseProject,
-                    branch,
-                    version_tag,
-                    code_diff_files
-                })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Failed to generate test plan.'));
-            const data = await res.json();
-
-            const blast = data.blast_radius || {};
-            const stats = data.stats || {};
-            const waves = data.dag?.execution_waves || [];
-            const impactedList = Array.isArray(blast.impacted_nodes) ? blast.impacted_nodes : [];
-            const dagSteps = Array.isArray(data.dag_steps) ? data.dag_steps : (Array.isArray(data.dag?.nodes) ? data.dag.nodes : []);
-            renderV3StructuredSummary(v3PlanOutput, `
-                <div class="hardware-summary-grid">
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">DAG Topology</span>
-                        <span class="telemetry-v mono-num">${data.acyclic ? 'Acyclic' : 'Cycle Detected'} · ${stats.total_nodes ?? dagSteps.length ?? 0} nodes · ${stats.total_edges ?? 0} edges</span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Blast Radius</span>
-                        <span class="telemetry-v mono-num">${impactedList.length} impacted · Depth ${blast.max_depth ?? 4} · Hub Touched: ${blast.core_hub_touched ? 'Yes' : 'No'}</span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Execution Waves</span>
-                        <span class="telemetry-v mono-num">${waves.length} wave(s) · Cache Hit Ratio: ${round((stats.cache_hit_ratio || 0) * 100, 1)}%</span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Intents &amp; Preconditions</span>
-                        <span class="telemetry-v mono-num">${stats.total_intents ?? 0} intents · ${stats.precondition_nodes ?? 0} preconditions</span>
-                    </div>
-                    ${impactedList.length > 0 ? `
-                        <div class="telemetry-kv" style="grid-column: span 2;">
-                            <span class="telemetry-k">Impacted Nodes</span>
-                            <span class="telemetry-v">${escapeHTML(toDisplayText(impactedList.slice(0, 10)))}</span>
-                        </div>
-                    ` : ''}
-                </div>
-            `);
-            if (v3PlanOutput) v3PlanOutput.textContent = JSON.stringify(data, null, 2);
-        } catch (err) {
-            if (v3PlanOutput) v3PlanOutput.textContent = `Error: ${err.message}`;
-            showToast(err.message, 'error');
-        } finally {
-            if (btnRunV3Plan) {
-                btnRunV3Plan.disabled = false;
-                btnRunV3Plan.innerHTML = '<i class="fa-solid fa-play" aria-hidden="true"></i> Generate Test Plan';
-            }
-        }
-    }
-
-    async function lookupV3ScriptCache() {
-        const intent_id = (v3CacheIntent?.value || '').trim();
-        const platform = v3CachePlatform ? v3CachePlatform.value : 'web';
-        const build_version = (v3CacheVersion?.value || '').trim() || '3.0.0';
-        const { baseProject } = getProjectContext();
-
-        if (!intent_id) {
-            showToast('Enter a Test Intent / Action Signature.', 'warning');
-            return;
-        }
-
-        if (btnLookupV3Cache) {
-            btnLookupV3Cache.disabled = true;
-            btnLookupV3Cache.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Looking up...';
-        }
-
-        try {
-            const res = await fetch('/v3/script-cache/lookup', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    project_id: baseProject,
-                    intent_id,
-                    platform,
-                    build_version
-                })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Script cache lookup failed.'));
-            const data = await res.json();
-            const entry = data.entry;
-
-            const udcpCmds = Array.isArray(entry?.udcp_commands) ? entry.udcp_commands : [];
-            renderV3StructuredSummary(v3CacheOutput, `
-                <div class="hardware-summary-grid">
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Cache Status</span>
-                        <span class="telemetry-v"><span class="status-tag ${data.cache_hit ? 'success' : 'warning'}">${data.cache_hit ? 'CACHE HIT' : 'CACHE MISS'}</span></span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Platform &amp; Build</span>
-                        <span class="telemetry-v mono-num">${escapeHTML(platform)} · ${escapeHTML(build_version)}</span>
-                    </div>
-                    ${entry ? `
-                        <div class="telemetry-kv">
-                            <span class="telemetry-k">Hits &amp; Fallbacks</span>
-                            <span class="telemetry-v mono-num">Hits: ${entry.hit_count ?? 0} · Fallbacks: ${entry.fallback_count ?? 0} (${round((entry.fallback_rate || 0) * 100, 1)}%)${udcpCmds.length ? ` · ${udcpCmds.length} UDCP step(s)` : ''}</span>
-                        </div>
-                        <div class="telemetry-kv">
-                            <span class="telemetry-k">Cache ID</span>
-                            <span class="telemetry-v mono-num">${escapeHTML(entry.cache_id || '')}</span>
-                        </div>
-                    ` : ''}
-                </div>
-            `);
-            if (v3CacheOutput) v3CacheOutput.textContent = JSON.stringify(data, null, 2);
-        } catch (err) {
-            if (v3CacheOutput) v3CacheOutput.textContent = `Error: ${err.message}`;
-            showToast(err.message, 'error');
-        } finally {
-            if (btnLookupV3Cache) {
-                btnLookupV3Cache.disabled = false;
-                btnLookupV3Cache.innerHTML = '<i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Lookup Cached Script';
-            }
-        }
-    }
-
-    async function queryV3EvidenceWindow() {
-        const run_id = (v3EvidenceRunId?.value || '').trim();
-        const rawTs = (v3EvidenceCenterTs?.value || '').trim();
-        const window_ms = Math.max(0, parseInt(v3EvidenceWindowMs?.value || '5000', 10) || 5000);
-        const { baseProject } = getProjectContext();
-
-        if (!run_id || !rawTs) {
-            showToast('Execution Run ID and Center Timestamp are required.', 'warning');
-            return;
-        }
-
-        let center_ts_ms = /^\d+$/.test(rawTs) ? parseInt(rawTs, 10) : Date.parse(rawTs);
-        if (Number.isNaN(center_ts_ms)) {
-            showToast('Center Timestamp must be epoch milliseconds or a valid ISO timestamp.', 'warning');
-            return;
-        }
-
-        if (btnQueryV3Evidence) {
-            btnQueryV3Evidence.disabled = true;
-            btnQueryV3Evidence.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Slicing...';
-        }
-
-        try {
-            const params = new URLSearchParams({
-                run_id,
-                center_ts_ms: String(center_ts_ms),
-                window_ms: String(window_ms),
-                project_id: baseProject
-            });
-            const res = await fetch(`/v3/artifacts/window?${params.toString()}`);
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Telemetry window query failed.'));
-            const data = await res.json();
-            const sum = data.summary || {};
-            const artifactsList = Array.isArray(data.timeline) ? data.timeline : (Array.isArray(data.artifacts) ? data.artifacts : []);
-
-            renderV3StructuredSummary(v3EvidenceOutput, `
-                <div class="hardware-summary-grid">
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Bounded Window</span>
-                        <span class="telemetry-v mono-num">${data.window_start_ms ?? ''} .. ${data.window_end_ms ?? ''} (${data.window_ms ?? window_ms} ms)</span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Total Artifacts</span>
-                        <span class="telemetry-v mono-num">${sum.total_artifacts ?? artifactsList.length} · Video: ${sum.has_video ? 'Yes' : 'No'}</span>
-                    </div>
-                </div>
-            `);
-            if (v3EvidenceOutput) v3EvidenceOutput.textContent = JSON.stringify(data, null, 2);
-        } catch (err) {
-            if (v3EvidenceOutput) v3EvidenceOutput.textContent = `Error: ${err.message}`;
-            showToast(err.message, 'error');
-        } finally {
-            if (btnQueryV3Evidence) {
-                btnQueryV3Evidence.disabled = false;
-                btnQueryV3Evidence.innerHTML = '<i class="fa-solid fa-wave-square" aria-hidden="true"></i> Slice Evidence Window';
-            }
-        }
-    }
-
-    async function runV3RcaTriage() {
-        const stacktrace_or_log = (v3RcaLogInput?.value || '').trim();
-        if (!stacktrace_or_log) {
-            showToast('Paste a failure log, stacktrace, or assertion diff first.', 'warning');
-            return;
-        }
-        const { baseProject } = getProjectContext();
-
-        if (btnRunV3Rca) {
-            btnRunV3Rca.disabled = true;
-            btnRunV3Rca.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Triaging...';
-        }
-
-        try {
-            const res = await fetch('/v3/rca/triage', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    project_id: baseProject,
-                    stacktrace_or_log
-                })
-            });
-            if (!res.ok) throw new Error(await extractErrorMessage(res, 'RCA triage failed.'));
-            const data = await res.json();
-
-            const suspectedCommits = Array.isArray(data.suspected_commits) ? data.suspected_commits : [];
-            renderV3StructuredSummary(v3RcaOutput, `
-                <div class="hardware-summary-grid">
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Fault Domain &amp; Incident</span>
-                        <span class="telemetry-v"><span class="status-tag warning">${escapeHTML(data.fault_domain || 'Unknown')}</span> <code class="code-font">${escapeHTML(data.incident_id || '')}</code></span>
-                    </div>
-                    <div class="telemetry-kv">
-                        <span class="telemetry-k">Deduplication</span>
-                        <span class="telemetry-v mono-num">${data.is_duplicate ? 'Duplicate' : 'New Signature'} · Occurrences: ${data.occurrence_count ?? 1}</span>
-                    </div>
-                    ${data.self_heal_hint ? `
-                        <div class="telemetry-kv" style="grid-column: span 2;">
-                            <span class="telemetry-k">Self-Heal Hint</span>
-                            <span class="telemetry-v">${escapeHTML(data.self_heal_hint)}</span>
-                        </div>
-                    ` : ''}
-                    ${suspectedCommits.length > 0 ? `
-                        <div class="telemetry-kv" style="grid-column: span 2;">
-                            <span class="telemetry-k">Suspected Commits</span>
-                            <span class="telemetry-v">${escapeHTML(toDisplayText(suspectedCommits.slice(0, 6)))}</span>
-                        </div>
-                    ` : ''}
-                </div>
-            `);
-            if (v3RcaOutput) v3RcaOutput.textContent = JSON.stringify(data, null, 2);
-        } catch (err) {
-            if (v3RcaOutput) v3RcaOutput.textContent = `Error: ${err.message}`;
-            showToast(err.message, 'error');
-        } finally {
-            if (btnRunV3Rca) {
-                btnRunV3Rca.disabled = false;
-                btnRunV3Rca.innerHTML = '<i class="fa-solid fa-magnifying-glass-chart" aria-hidden="true"></i> Run Root-Cause Triage';
-            }
-        }
-    }
-
-    // =========================================================================
     // 20. My Profile, Personal API Keys & Active Sessions (All Roles)
     // =========================================================================
     async function loadProfileView() {
@@ -10201,6 +9242,8 @@ function bootWorkbenchApp() {
             '>': '&gt;',
             "'": '&#39;',
             '"': '&quot;'
+    // Dead legacy #pluginsTab (Section 18) and #v3TestingTab (Section 19) handlers removed
+
         }[tag] || tag));
     }
 

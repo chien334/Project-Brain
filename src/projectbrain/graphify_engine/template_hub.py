@@ -27,8 +27,7 @@ import re
 import time
 import unicodedata
 import uuid
-import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import HTTPException
@@ -37,6 +36,7 @@ from ..core.db import db
 from ..core.tenant_manager import _effective_root_branch, parse_tenant_spec
 from ..gateway.db_tx import atomic_txn
 from ..server import security_guards
+from ..server.security_guards import MACRO_OFFICE_EXTENSIONS, validate_no_office_macros
 from .legacy_encoding import decode_legacy_bytes
 
 logger = logging.getLogger(__name__)
@@ -116,10 +116,6 @@ MEDIA_TYPE_BY_FORMAT: Dict[str, str] = {
     "txt": "text/plain; charset=utf-8",
     "csv": "text/csv; charset=utf-8",
 }
-MACRO_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
-    {".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm"}
-)
-_OFFICE_ZIP_CHECK_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pptx"})
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -127,7 +123,6 @@ _MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _MD_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$")
 _TEMPLATE_KEY_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 _NON_ALNUM_SEP_RE = re.compile(r"[\s_\-./\\:;,()\[\]{}]+")
-_VBA_PATH_RE = re.compile(r"^(?:word|xl|ppt)/.*(?:vba|macros).*\.bin$", re.IGNORECASE)
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _W_R_TAG = f"{{{_W_NS}}}r"
 _W_HYPERLINK_TAG = f"{{{_W_NS}}}hyperlink"
@@ -148,8 +143,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "test id",
         "testcase id",
         "case id",
+        "mã tc",
         "ma tc",
+        "mã test",
         "ma test",
+        "mã kịch bản",
         "ma kich ban",
         "stt",
         "#",
@@ -167,11 +165,17 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "scenario",
         "summary",
         "description",
+        "tiêu đề",
         "tieu de",
+        "tên test case",
         "ten test case",
+        "tên kịch bản",
         "ten kich ban",
+        "kịch bản",
         "kich ban",
+        "mô tả",
         "mo ta",
+        "nội dung kiểm thử",
         "noi dung kiem thu",
         "テストケース名",
         "テスト項目",
@@ -185,8 +189,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "screen",
         "component",
         "function",
+        "chức năng",
         "chuc nang",
+        "màn hình",
         "man hinh",
+        "phân hệ",
         "phan he",
         "機能",
         "画面",
@@ -195,8 +202,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
     "priority": (
         "priority",
         "prio",
+        "mức ưu tiên",
         "muc uu tien",
+        "độ ưu tiên",
         "do uu tien",
+        "ưu tiên",
         "uu tien",
         "優先度",
     ),
@@ -204,8 +214,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "severity",
         "sev",
         "impact",
+        "mức độ nghiêm trọng",
         "muc do nghiem trong",
+        "độ nghiêm trọng",
         "do nghiem trong",
+        "nghiêm trọng",
         "nghiem trong",
         "重要度",
         "深刻度",
@@ -214,8 +227,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "category",
         "type",
         "test type",
+        "loại",
         "loai",
+        "nhóm",
         "nhom",
+        "phân loại",
         "phan loai",
         "種別",
         "分類",
@@ -227,8 +243,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "pre-condition",
         "prerequisite",
         "setup",
+        "điều kiện tiên quyết",
         "dieu kien tien quyet",
+        "tiền điều kiện",
         "tien dieu kien",
+        "giả định",
         "gia dinh",
         "前提条件",
         "事前条件",
@@ -239,8 +258,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "test steps",
         "procedure",
         "action",
+        "các bước",
         "cac buoc",
+        "bước thực hiện",
         "buoc thuc hien",
+        "thao tác",
         "thao tac",
         "手順",
         "テスト手順",
@@ -252,8 +274,11 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "expected results",
         "expected outcome",
         "assertion",
+        "kết quả mong đợi",
         "ket qua mong doi",
+        "kỳ vọng",
         "ky vong",
+        "kết quả kỳ vọng",
         "ket qua ky vong",
         "期待結果",
         "期待値",
@@ -263,7 +288,9 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "test data",
         "data",
         "input",
+        "dữ liệu test",
         "du lieu test",
+        "dữ liệu đầu vào",
         "du lieu dau vao",
         "テストデータ",
         "入力値",
@@ -274,6 +301,7 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "requirement",
         "requirement id",
         "story",
+        "mã yêu cầu",
         "ma yeu cau",
         "yc",
         "要件id",
@@ -284,6 +312,7 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "reference",
         "spec",
         "source",
+        "tài liệu tham chiếu",
         "tai lieu tham chieu",
         "参照",
         "根拠資料",
@@ -293,7 +322,9 @@ MULTILINGUAL_HEADER_ALIASES: Dict[str, Tuple[str, ...]] = {
         "notes",
         "comment",
         "remarks",
+        "ghi chú",
         "ghi chu",
+        "nhận xét",
         "nhan xet",
         "備考",
         "コメント",
@@ -432,6 +463,7 @@ def _normalize_header_token(raw: Any) -> str:
 def _build_normalized_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
     exact_map: Dict[str, str] = {}
     partial_pairs: List[Tuple[str, str]] = []
+    seen_partial: set[Tuple[str, str]] = set()
     for canonical, aliases in MULTILINGUAL_HEADER_ALIASES.items():
         canon_norm = _normalize_header_token(canonical)
         exact_map[canon_norm] = canonical
@@ -441,7 +473,10 @@ def _build_normalized_alias_lookup() -> Tuple[Dict[str, str], List[Tuple[str, st
                 continue
             exact_map.setdefault(alias_norm, canonical)
             if len(alias_norm) >= 4 and alias_norm not in _SHORT_EXACT_ONLY_TOKENS:
-                partial_pairs.append((alias_norm, canonical))
+                pair = (alias_norm, canonical)
+                if pair not in seen_partial:
+                    seen_partial.add(pair)
+                    partial_pairs.append(pair)
     partial_pairs.sort(key=lambda item: len(item[0]), reverse=True)
     return exact_map, partial_pairs
 
@@ -463,48 +498,18 @@ def _match_canonical_field(header: Any) -> Tuple[Optional[str], int]:
 
 
 def _assert_no_office_macros(filename: str, data: bytes) -> None:
-    """Reject macro-enabled Office files and VBA macro payloads inside OOXML archives."""
-    ext = Path(str(filename or "").strip()).suffix.lower()
-    delegated = getattr(security_guards, "validate_no_office_macros", None)
-    if callable(delegated):
-        try:
-            delegated(filename, data)
-            return
-        except HTTPException as exc:
-            detail = exc.detail
-            if isinstance(detail, dict):
-                msg = str(detail.get("message") or detail.get("error") or detail)
-                code = str(detail.get("error") or "macros_forbidden")
-            else:
-                msg = str(detail)
-                code = "macros_forbidden"
-            raise TemplateValidationError(msg, code=code, status_code=400) from exc
-
-    if ext in MACRO_OFFICE_EXTENSIONS:
-        raise TemplateValidationError(
-            f"Macro-enabled Office extension '{ext}' is forbidden.",
-            code="macros_forbidden",
-        )
-
-    if ext in _OFFICE_ZIP_CHECK_EXTENSIONS and isinstance(data, (bytes, bytearray)) and data.startswith(b"PK\x03\x04"):
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                for info in zf.infolist():
-                    low = info.filename.replace("\\", "/").lower()
-                    base = PurePosixPath(low).name
-                    if (
-                        base in ("vbaproject.bin", "vbaprojectsignature.bin", "vbadata.xml")
-                        or _VBA_PATH_RE.match(low)
-                    ):
-                        raise TemplateValidationError(
-                            f"Macro payload '{base}' detected inside Office archive and forbidden.",
-                            code="macros_forbidden",
-                        )
-        except zipfile.BadZipFile as exc:
-            raise TemplateValidationError(
-                f"Invalid Office ZIP archive: {exc}",
-                code="invalid_archive",
-            ) from exc
+    """Reject macro-enabled Office files and VBA/macro payloads inside OOXML archives."""
+    try:
+        validate_no_office_macros(filename, data)
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or detail.get("error") or detail)
+            code = str(detail.get("error") or "macros_forbidden")
+        else:
+            msg = str(detail)
+            code = "macros_forbidden"
+        raise TemplateValidationError(msg, code=code, status_code=400) from exc
 
 
 def _validate_template_upload(filename: str, data: bytes) -> str:

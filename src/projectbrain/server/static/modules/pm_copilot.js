@@ -4872,6 +4872,15 @@ function renderDocTemplateOptionsHtml(selectedTemplateId, selectedTemplateKey) {
         ).join('');
     }
 
+    const apiTemplateKeys = new Set(
+        state.projectTemplates
+            .map(t => String(t?.template_key || '').trim().toLowerCase())
+            .filter(Boolean)
+    );
+    const dedupedFallback = PM_DOC_TEMPLATES.filter(
+        t => !apiTemplateKeys.has(String(t.value || '').trim().toLowerCase())
+    );
+
     const parts = [];
     if (projectUploaded.length > 0) {
         parts.push(`<optgroup label="Template dự án (Đã tải lên)">${projectUploaded.map(t => {
@@ -4885,9 +4894,11 @@ function renderDocTemplateOptionsHtml(selectedTemplateId, selectedTemplateKey) {
             return `<option value="${esc(val)}"${activeVal === val ? ' selected' : ''}>${esc(formatTemplateOptionLabel(t))}</option>`;
         }).join('')}</optgroup>`);
     }
-    parts.push(`<optgroup label="Mẫu Copilot tiêu chuẩn">${PM_DOC_TEMPLATES.map(
-        t => `<option value="${esc(t.value)}"${activeVal === t.value ? ' selected' : ''}>${esc(t.label)}</option>`
-    ).join('')}</optgroup>`);
+    if (dedupedFallback.length > 0) {
+        parts.push(`<optgroup label="Mẫu Copilot tiêu chuẩn">${dedupedFallback.map(
+            t => `<option value="${esc(t.value)}"${activeVal === t.value ? ' selected' : ''}>${esc(t.label)}</option>`
+        ).join('')}</optgroup>`);
+    }
     return parts.join('');
 }
 
