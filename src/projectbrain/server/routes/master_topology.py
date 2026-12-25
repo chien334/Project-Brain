@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +15,7 @@ from ...core.tenant_manager import (
     tenant_manager,
 )
 from ...graphify_engine import doc_folders, doc_governance
+from ...graphify_engine.doc_taxonomy import normalize_custom_folder_mapping
 from ...graphify_engine.store import get_graph_store
 from ...graphify_engine.workspace_guard import (
     ProjectWorkspaceNotBoundError,
@@ -70,6 +72,7 @@ class UpdateMasterProjectRequest(BaseModel):
     docs_rel_path: Optional[str] = None
     strict_fixed_doc_folders: Optional[bool] = None
     sync_uploads_to_disk: Optional[bool] = None
+    folder_mapping: Optional[Dict[str, str]] = None
 
 
 class ScaffoldWorkspaceRequest(BaseModel):
@@ -229,6 +232,18 @@ def _format_binding_payload(
     sync_val = 1 if binding.get("sync_uploads_to_disk") is None else (
         1 if int(binding.get("sync_uploads_to_disk")) else 0
     )
+    fm_raw = binding.get("folder_mapping")
+    fm_dict: Dict[str, str] = {}
+    if isinstance(fm_raw, dict):
+        try:
+            fm_dict = normalize_custom_folder_mapping(fm_raw)
+        except ValueError:
+            fm_dict = {}
+    elif binding.get("folder_mapping_json"):
+        try:
+            fm_dict = normalize_custom_folder_mapping(binding.get("folder_mapping_json"))
+        except ValueError:
+            fm_dict = {}
     ws_bound = bool(ws_rel_clean and ws_rel_clean not in (".", "..", "/"))
     has_src = bool(src_rel_clean)
     has_docs = bool(docs_rel_clean)
@@ -239,6 +254,7 @@ def _format_binding_payload(
             "workspace_root_id": "project" if ws_bound else None,
             "strict_fixed_doc_folders": strict_val,
             "sync_uploads_to_disk": sync_val,
+            "folder_mapping": fm_dict,
             "has_source_subdir": has_src,
             "has_docs_subdir": has_docs,
             "has_source_dir": has_src,
@@ -259,6 +275,7 @@ def _format_binding_payload(
         "docs_rel_path": docs_rel_clean,
         "strict_fixed_doc_folders": strict_val,
         "sync_uploads_to_disk": sync_val,
+        "folder_mapping": fm_dict,
         "workspace_bound": ws_bound,
         "has_source_subdir": has_src,
         "has_docs_subdir": has_docs,
@@ -822,6 +839,21 @@ async def update_master_project(
 
     if "sync_uploads_to_disk" in fields_set and req.sync_uploads_to_disk is not None:
         binding_updates["sync_uploads_to_disk"] = 1 if req.sync_uploads_to_disk else 0
+
+    if "folder_mapping" in fields_set:
+        if req.folder_mapping is None:
+            binding_updates["folder_mapping_json"] = "{}"
+        else:
+            try:
+                clean_fm = normalize_custom_folder_mapping(req.folder_mapping)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "invalid_folder_mapping", "message": str(exc)},
+                ) from exc
+            binding_updates["folder_mapping_json"] = json.dumps(
+                clean_fm, ensure_ascii=False, separators=(",", ":")
+            )
 
     if "workspace_root_id" in fields_set:
         if req.workspace_root_id is None or not str(req.workspace_root_id).strip():

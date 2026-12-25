@@ -45,6 +45,7 @@ __all__ = [
     "validate_fixed_folder_for_upload",
     "classify_document_path",
     "auto_classify_document",
+    "normalize_custom_folder_mapping",
     "export_taxonomy_payload",
     "get_taxonomy_payload",
 ]
@@ -576,6 +577,15 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "brd": "01-requirements",
     "prd": "01-requirements",
     "srs": "01-requirements",
+    "要件定義": "01-requirements",
+    "要件": "01-requirements",
+    "要求仕様": "01-requirements",
+    "要求定義": "01-requirements",
+    "仕様書": "01-requirements",
+    "yeu-cau": "01-requirements",
+    "yêu-cầu": "01-requirements",
+    "nghiep-vu": "01-requirements",
+    "nghiệp-vụ": "01-requirements",
     "02-design": "02-design",
     "design": "02-design",
     "ui-ux": "02-design",
@@ -583,6 +593,20 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "figma": "02-design",
     "database": "02-design",
     "db": "02-design",
+    "基本設計": "02-design",
+    "詳細設計": "02-design",
+    "外部設計": "02-design",
+    "内部設計": "02-design",
+    "画面設計": "02-design",
+    "db設計": "02-design",
+    "設計": "02-design",
+    "設計書": "02-design",
+    "テーブル定義": "02-design",
+    "thiet-ke": "02-design",
+    "thiết-kế": "02-design",
+    "man-hinh": "02-design",
+    "màn-hình": "02-design",
+    "csdl": "02-design",
     "03-architecture": "03-architecture",
     "arch": "03-architecture",
     "architecture": "03-architecture",
@@ -592,11 +616,26 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "swagger": "03-architecture",
     "spec": "03-architecture",
     "specs": "03-architecture",
+    "アーキテクチャ": "03-architecture",
+    "方式設計": "03-architecture",
+    "技術仕様": "03-architecture",
+    "api設計": "03-architecture",
+    "if仕様": "03-architecture",
+    "kien-truc": "03-architecture",
+    "kiến-trúc": "03-architecture",
     "04-development": "04-development",
     "dev": "04-development",
     "development": "04-development",
     "engineering": "04-development",
     "coding": "04-development",
+    "開発": "04-development",
+    "実装": "04-development",
+    "開発規約": "04-development",
+    "環境構築": "04-development",
+    "phat-trien": "04-development",
+    "phát-triển": "04-development",
+    "lap-trinh": "04-development",
+    "lập-trình": "04-development",
     "05-testing-qa": "05-testing-qa",
     "qa": "05-testing-qa",
     "qc": "05-testing-qa",
@@ -604,6 +643,20 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "test": "05-testing-qa",
     "tests": "05-testing-qa",
     "uat": "05-testing-qa",
+    "単体テスト": "05-testing-qa",
+    "結合テスト": "05-testing-qa",
+    "総合テスト": "05-testing-qa",
+    "システムテスト": "05-testing-qa",
+    "受入テスト": "05-testing-qa",
+    "テスト": "05-testing-qa",
+    "試験": "05-testing-qa",
+    "品質": "05-testing-qa",
+    "ut": "05-testing-qa",
+    "it": "05-testing-qa",
+    "st": "05-testing-qa",
+    "kiem-thu": "05-testing-qa",
+    "kiểm-thử": "05-testing-qa",
+    "test-case": "05-testing-qa",
     "06-user-guide": "06-user-guide",
     "user-guide": "06-user-guide",
     "manual": "06-user-guide",
@@ -611,6 +664,14 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "guides": "06-user-guide",
     "onboarding": "06-user-guide",
     "faq": "06-user-guide",
+    "マニュアル": "06-user-guide",
+    "操作手順": "06-user-guide",
+    "利用ガイド": "06-user-guide",
+    "導入ガイド": "06-user-guide",
+    "huong-dan": "06-user-guide",
+    "hướng-dẫn": "06-user-guide",
+    "tai-lieu-su-dung": "06-user-guide",
+    "tài-liệu-sử-dụng": "06-user-guide",
     "07-operations": "07-operations",
     "ops": "07-operations",
     "operations": "07-operations",
@@ -620,10 +681,26 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "deployment": "07-operations",
     "release": "07-operations",
     "releases": "07-operations",
+    "運用": "07-operations",
+    "運用手順": "07-operations",
+    "リリース": "07-operations",
+    "移行": "07-operations",
+    "構築手順": "07-operations",
+    "van-hanh": "07-operations",
+    "vận-hành": "07-operations",
+    "trien-khai": "07-operations",
+    "triển-khai": "07-operations",
     "08-security-compliance": "08-security-compliance",
     "security": "08-security-compliance",
     "compliance": "08-security-compliance",
     "audit": "08-security-compliance",
+    "セキュリティ": "08-security-compliance",
+    "監査": "08-security-compliance",
+    "脆弱性": "08-security-compliance",
+    "bao-mat": "08-security-compliance",
+    "bảo-mật": "08-security-compliance",
+    "kiem-toan": "08-security-compliance",
+    "kiểm-toán": "08-security-compliance",
     "09-project-management": "09-project-management",
     "pm": "09-project-management",
     "management": "09-project-management",
@@ -631,12 +708,34 @@ _FOLDER_SEGMENT_GROUP: Dict[str, str] = {
     "meeting": "09-project-management",
     "meetings": "09-project-management",
     "handover": "09-project-management",
+    "プロジェクト管理": "09-project-management",
+    "進捗": "09-project-management",
+    "議事録": "09-project-management",
+    "引継ぎ": "09-project-management",
+    "引き継ぎ": "09-project-management",
+    "課題管理": "09-project-management",
+    "スケジュール": "09-project-management",
+    "quan-ly": "09-project-management",
+    "quản-lý": "09-project-management",
+    "bien-ban": "09-project-management",
+    "biên-bản": "09-project-management",
+    "ban-giao": "09-project-management",
+    "bàn-giao": "09-project-management",
     "10-client-qa": "10-client-qa",
     "client-qa": "10-client-qa",
     "clarification": "10-client-qa",
     "clarifications": "10-client-qa",
     "qna": "10-client-qa",
     "qa-log": "10-client-qa",
+    "質疑": "10-client-qa",
+    "質疑応答": "10-client-qa",
+    "質問": "10-client-qa",
+    "確認事項": "10-client-qa",
+    "お客様確認": "10-client-qa",
+    "hoi-dap": "10-client-qa",
+    "hỏi-đáp": "10-client-qa",
+    "khach-hang": "10-client-qa",
+    "khách-hàng": "10-client-qa",
     "11-general": "11-general",
     "general": "11-general",
 }
@@ -654,12 +753,12 @@ _FILENAME_ROLE_RULES: Tuple[Tuple[str, str, float], ...] = (
     (r"change[\s._-]*request|(?<![A-Za-z0-9])cr[-_]\d+(?![A-Za-z0-9])", "change_request", 0.90),
     (r"(?<![A-Za-z0-9])brd(?![A-Za-z0-9])", "brd", 0.90),
     (r"(?<![A-Za-z0-9])prd(?![A-Za-z0-9])", "prd", 0.90),
-    (r"(?<![A-Za-z0-9])srs(?![A-Za-z0-9])", "srs", 0.90),
+    (r"(?<![A-Za-z0-9])srs(?![A-Za-z0-9])|要件定義|要求仕様|yeu[\s._-]*cau|yêu[\s._-]*cầu", "srs", 0.90),
     # 02-design (specific patterns before generic `spec`)
     (r"ui[\s._-]*ux|wireframe|mockup|figma", "ui_ux_design", 0.88),
-    (r"screen[\s._-]*spec|screen[-_]", "screen_spec", 0.88),
-    (r"db[\s._-]*design|(?<![A-Za-z0-9])erd(?![A-Za-z0-9])|schema|data[\s._-]*dict", "db_design", 0.90),
-    (r"system[\s._-]*design|(?<![A-Za-z0-9])hld(?![A-Za-z0-9])|(?<![A-Za-z0-9])lld(?![A-Za-z0-9])|(?<![A-Za-z0-9])sdd(?![A-Za-z0-9])", "system_design", 0.88),
+    (r"screen[\s._-]*spec|screen[-_]|画面設計|画面遷移|thiet[\s._-]*ke[\s._-]*man[\s._-]*hinh|thiết[\s._-]*kế[\s._-]*màn[\s._-]*hình", "screen_spec", 0.90),
+    (r"db[\s._-]*design|db設計|テーブル定義|(?<![A-Za-z0-9])erd(?![A-Za-z0-9])|schema|data[\s._-]*dict|thiet[\s._-]*ke[\s._-]*csdl|thiết[\s._-]*kế[\s._-]*csdl", "db_design", 0.90),
+    (r"system[\s._-]*design|基本設計|外部設計|詳細設計|内部設計|(?<![A-Za-z0-9])hld(?![A-Za-z0-9])|(?<![A-Za-z0-9])lld(?![A-Za-z0-9])|(?<![A-Za-z0-9])sdd(?![A-Za-z0-9])|thiet[\s._-]*ke|thiết[\s._-]*kế", "system_design", 0.88),
     # 03-architecture
     (r"(?<![A-Za-z0-9])adr[-_ ]?\d*|decision[\s._-]*record", "adr", 0.90),
     (r"openapi|swagger|api[\s._-]*contract|api[\s._-]*spec|graphql", "api_contract", 0.90),
@@ -669,31 +768,31 @@ _FILENAME_ROLE_RULES: Tuple[Tuple[str, str, float], ...] = (
     (r"coding[\s._-]*guide|style[\s._-]*guide|convention", "coding_guideline", 0.88),
     (r"(?<![A-Za-z0-9])setup(?![A-Za-z0-9])|install|getting[\s._-]*started|local[\s._-]*dev", "setup_guide", 0.85),
     (r"(?<![A-Za-z0-9])module(?![A-Za-z0-9])|component|readme", "module_doc", 0.85),
-    # 05-testing-qa
-    (r"(?<![A-Za-z0-9])uat(?![A-Za-z0-9])", "uat_report", 0.90),
+    # 05-testing-qa (specific JP/EN plan & UAT rules before generic test case rules)
+    (r"(?<![A-Za-z0-9])uat(?![A-Za-z0-9])|受入テスト", "uat_report", 0.90),
     (r"check[\s._-]*list|checklist", "checklist", 0.90),
-    (r"test[\s._-]*case|(?<![A-Za-z0-9])tc[-_]\d+(?![A-Za-z0-9])", "test_case", 0.90),
-    (r"test[\s._-]*plan|test[\s._-]*strategy", "test_plan", 0.90),
+    (r"test[\s._-]*plan|test[\s._-]*strategy|テスト計画|ke[\s._-]*hoach[\s._-]*kiem[\s._-]*thu|kế[\s._-]*hoạch[\s._-]*kiểm[\s._-]*thử", "test_plan", 0.90),
+    (r"test[\s._-]*case|(?<![A-Za-z0-9])tc[-_]\d+(?![A-Za-z0-9])|単体テスト|結合テスト|テスト仕様|テストケース|kiem[\s._-]*thu|kiểm[\s._-]*thử", "test_case", 0.90),
     # 06-user-guide
     (r"admin[\s._-]*guide|operator[\s._-]*guide", "admin_guide", 0.90),
     (r"onboarding", "onboarding_guide", 0.90),
     (r"(?<![A-Za-z0-9])faq(?![A-Za-z0-9])", "faq", 0.90),
-    (r"user[\s._-]*guide|user[\s._-]*manual|handbook", "user_guide", 0.90),
+    (r"user[\s._-]*guide|user[\s._-]*manual|handbook|huong[\s._-]*dan[\s._-]*su[\s._-]*dung|hướng[\s._-]*dẫn[\s._-]*sử[\s._-]*dụng", "user_guide", 0.90),
     # 07-operations
     (r"release[\s._-]*note|(?<![A-Za-z0-9])changelog(?![A-Za-z0-9])", "release_notes", 0.90),
     (r"deploy|cicd|helm|docker", "deployment_guide", 0.85),
-    (r"runbook|playbook|(?<![A-Za-z0-9])sop(?![A-Za-z0-9])|incident", "runbook", 0.90),
+    (r"runbook|playbook|(?<![A-Za-z0-9])sop(?![A-Za-z0-9])|incident|運用手順|van[\s._-]*hanh|vận[\s._-]*hành", "runbook", 0.90),
     # 08-security-compliance
     (r"audit[\s._-]*report|pentest|soc\s?2|iso\s?27001|vuln", "audit_report", 0.90),
     (r"security[\s._-]*policy|infosec|(?<![A-Za-z0-9])dlp(?![A-Za-z0-9])|rbac[\s._-]*policy", "security_policy", 0.90),
     # 09-project-management
-    (r"meeting|minutes|(?<![A-Za-z0-9])mom(?![A-Za-z0-9])|standup|retro", "meeting_notes", 0.85),
-    (r"handover|transition|(?<![A-Za-z0-9])kt[-_ ]", "handover", 0.88),
+    (r"meeting|minutes|(?<![A-Za-z0-9])mom(?![A-Za-z0-9])|standup|retro|議事録|bien[\s._-]*ban|biên[\s._-]*bản", "meeting_notes", 0.88),
+    (r"handover|transition|(?<![A-Za-z0-9])kt[-_ ]|引き継ぎ|引継|ban[\s._-]*giao|bàn[\s._-]*giao", "handover", 0.88),
     (r"project[\s._-]*plan|roadmap|schedule|milestone|(?<![A-Za-z0-9])wbs(?![A-Za-z0-9])", "project_plan", 0.88),
     # 10-client-qa
     (r"client[\s._-]*decision|decision[\s._-]*log", "client_decision", 0.90),
     (r"clarification|(?<![A-Za-z0-9])confirm", "clarification", 0.88),
-    (r"q[\s._-]*&[\s._-]*a|qa[\s._-]*log|(?<![A-Za-z0-9])qna(?![A-Za-z0-9])|question", "qa_log", 0.88),
+    (r"q[\s._-]*&[\s._-]*a|qa[\s._-]*log|(?<![A-Za-z0-9])qna(?![A-Za-z0-9])|question|質疑|質問表|hoi[\s._-]*dap|hỏi[\s._-]*đáp", "qa_log", 0.90),
 )
 
 _FILENAME_COMPILED: Tuple[Tuple["re.Pattern[str]", str, float], ...] = tuple(
@@ -701,15 +800,154 @@ _FILENAME_COMPILED: Tuple[Tuple["re.Pattern[str]", str, float], ...] = tuple(
     for (pattern, role, conf) in _FILENAME_ROLE_RULES
 )
 
+_CUSTOM_FOLDER_CONFIDENCE = 0.98
+_MAX_CUSTOM_FOLDER_MAPPINGS = 100
+_MAX_CUSTOM_FOLDER_PATTERN_LEN = 256
+_NUMERIC_SEGMENT_PREFIX_RE = re.compile(r"^\d+[-_.\s]+")
 _FALLBACK_CONFIDENCE = 0.25
+
+
+def normalize_custom_folder_mapping(raw: Any) -> Dict[str, str]:
+    """Validate and normalize a custom per-project ``{folder_pattern: doc_group_id}`` map.
+
+    * Accepts ``None`` (returns ``{}``), a JSON object string, or a ``dict``.
+    * Enforces max 100 entries.
+    * Converts backslashes to ``/``, strips surrounding whitespace and leading/trailing ``/``.
+    * Rejects empty patterns, ``..`` segments, control/NUL/BiDi/format chars,
+      NFKC lookalike dots/separators, Windows drive prefixes, UNC paths, and
+      target group IDs outside :data:`ALL_DOC_GROUP_IDS`.
+    """
+    if raw is None:
+        return {}
+    data: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        import json
+
+        try:
+            data = json.loads(stripped)
+        except Exception as exc:
+            raise ValueError(f"Invalid folder_mapping JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            "folder_mapping must be a JSON object mapping folder patterns to doc group IDs"
+        )
+    if len(data) > _MAX_CUSTOM_FOLDER_MAPPINGS:
+        raise ValueError(
+            f"folder_mapping exceeds maximum of {_MAX_CUSTOM_FOLDER_MAPPINGS} entries"
+        )
+
+    cleaned: Dict[str, str] = {}
+    for raw_key, raw_val in data.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            raise ValueError("folder_mapping keys and values must be strings")
+        key_text = raw_key.replace("\\", "/").strip()
+        if any(
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _FORBIDDEN_UNICODE_CHARS
+            or unicodedata.category(ch) == "Cf"
+            for ch in key_text
+        ):
+            raise ValueError(f"Invalid folder_mapping pattern: {raw_key!r}")
+        key_nfkc = unicodedata.normalize("NFKC", key_text)
+        if "\\" in key_nfkc:
+            raise ValueError(f"Invalid folder_mapping pattern: {raw_key!r}")
+        if (
+            re.match(r"^[A-Za-z]:", key_text)
+            or re.match(r"^[A-Za-z]:", key_nfkc)
+            or key_text.startswith("//")
+            or key_nfkc.startswith("//")
+        ):
+            raise ValueError(f"Invalid folder_mapping pattern: {raw_key!r}")
+
+        parts = []
+        for raw_seg in key_text.strip("/").split("/"):
+            seg = raw_seg.strip()
+            if not seg:
+                continue
+            seg_nfkc = unicodedata.normalize("NFKC", seg)
+            if seg in (".", "..") or seg_nfkc in (".", "..") or "/" in seg_nfkc or "\\" in seg_nfkc:
+                raise ValueError(f"Invalid folder_mapping pattern: {raw_key!r}")
+            parts.append(unicodedata.normalize("NFC", seg))
+        pattern = "/".join(parts)
+        if not pattern or len(pattern) > _MAX_CUSTOM_FOLDER_PATTERN_LEN:
+            raise ValueError(f"Invalid folder_mapping pattern: {raw_key!r}")
+
+        target_group = unicodedata.normalize("NFC", raw_val.strip()).lower()
+        if target_group not in ALL_DOC_GROUP_IDS:
+            raise ValueError(
+                f"Unknown doc group ID in folder_mapping for {pattern!r}: {raw_val!r}"
+            )
+        cleaned[pattern] = target_group
+    return cleaned
+
+
+def _match_custom_folder_mapping(
+    rel_path: str,
+    custom_folder_mappings: Optional[Dict[str, str]],
+) -> Optional[Tuple[str, str]]:
+    """Match parent directory against custom mappings (longest prefix/segment wins)."""
+    if not custom_folder_mappings or not isinstance(custom_folder_mappings, dict):
+        return None
+    parent_dir = rel_path.rsplit("/", 1)[0].strip("/") if "/" in rel_path else ""
+    if not parent_dir:
+        return None
+    parent_norm = unicodedata.normalize("NFC", parent_dir).lower()
+    parent_segs = [s for s in parent_norm.split("/") if s]
+    if not parent_segs:
+        return None
+
+    best_score: Optional[Tuple[int, int]] = None
+    best_match: Optional[Tuple[str, str]] = None
+
+    for raw_pattern, raw_group in custom_folder_mappings.items():
+        if not isinstance(raw_pattern, str) or not isinstance(raw_group, str):
+            continue
+        group_id = raw_group.strip().lower()
+        if group_id not in ALL_DOC_GROUP_IDS:
+            continue
+        clean_pattern = unicodedata.normalize("NFC", raw_pattern.replace("\\", "/").strip().strip("/"))
+        if not clean_pattern:
+            continue
+        pat_norm = clean_pattern.lower()
+        pat_segs = [s for s in pat_norm.split("/") if s]
+        if not pat_segs:
+            continue
+
+        is_prefix = parent_norm == pat_norm or parent_norm.startswith(pat_norm + "/")
+        matched = is_prefix
+        if not matched:
+            seg_len = len(pat_segs)
+            if seg_len <= len(parent_segs):
+                for idx in range(len(parent_segs) - seg_len + 1):
+                    if parent_segs[idx : idx + seg_len] == pat_segs:
+                        matched = True
+                        break
+        if not matched:
+            continue
+
+        score = (len(pat_norm), 1 if is_prefix else 0)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_match = (group_id, clean_pattern)
+
+    return best_match
 
 
 def _match_folder_group(rel_path: str) -> Optional[Tuple[str, str]]:
     """Deepest parent folder segment match -> (group_id, segment)."""
     segments = [s for s in rel_path.replace("\\", "/").split("/") if s not in ("", ".", "..")]
     for segment in reversed(segments[:-1] if segments else []):
-        key = segment.strip().lower().replace("_", "-").replace(" ", "-")
+        raw = unicodedata.normalize("NFC", segment.strip()).lower()
+        key = raw.replace("_", "-").replace(" ", "-")
         group = _FOLDER_SEGMENT_GROUP.get(key)
+        if not group:
+            stripped = _NUMERIC_SEGMENT_PREFIX_RE.sub("", raw).replace("_", "-").replace(" ", "-").strip("-")
+            if stripped:
+                group = _FOLDER_SEGMENT_GROUP.get(stripped)
         if group:
             return group, segment
     return None
@@ -717,18 +955,24 @@ def _match_folder_group(rel_path: str) -> Optional[Tuple[str, str]]:
 
 def _match_filename_role(filename: str) -> Optional[Tuple[str, float, str]]:
     """Filename keyword match -> (doc_role, confidence, matched token)."""
+    norm_name = unicodedata.normalize("NFC", filename)
     for pattern, role, conf in _FILENAME_COMPILED:
-        m = pattern.search(filename)
+        m = pattern.search(norm_name)
         if m:
             return role, conf, m.group(0).strip()
     return None
 
 
-def classify_document_path(relative_path: str) -> Dict[str, Any]:
+def classify_document_path(
+    relative_path: str,
+    *,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Deterministic heuristic classifier (spec §2.2/§2.3).
 
-    Inspects parent folder segments first (confidence 0.92), then filename
-    tokens (confidence 0.85–0.90, refining ``doc_role``), falling back to
+    Checks ``custom_folder_mappings`` first (longest prefix/segment match,
+    confidence 0.98), then filename tokens (confidence 0.85–0.90), then
+    built-in parent folder segments (confidence 0.92), falling back to
     ``11-general`` / ``general`` (confidence 0.25). Returns::
 
         {
@@ -744,12 +988,45 @@ def classify_document_path(relative_path: str) -> Dict[str, Any]:
     # Strip common document extensions for keyword matching.
     stem = re.sub(r"\.[A-Za-z0-9]{1,8}$", "", filename)
 
-    folder_hit = _match_folder_group(rel_path)
     file_hit = _match_filename_role(stem or filename)
+    custom_hit = _match_custom_folder_mapping(rel_path, custom_folder_mappings)
+    if custom_hit:
+        custom_group, matched_pattern = custom_hit
+        role = (
+            file_hit[0]
+            if (file_hit and _ROLE_TO_GROUP[file_hit[0]] == custom_group)
+            else GENERAL_ROLE_ID
+        )
+        return {
+            "suggested_doc_group": custom_group,
+            "suggested_doc_role": role,
+            "suggested_folder_path": _GROUP_FOLDER[custom_group],
+            "confidence": _CUSTOM_FOLDER_CONFIDENCE,
+            "matched_rule": f"custom_folder:{matched_pattern}",
+        }
+
+    folder_hit = _match_folder_group(rel_path)
 
     if file_hit:
         role, file_conf, token = file_hit
         role_group = _ROLE_TO_GROUP[role]
+        # Generic low-confidence filenames (e.g. bare spec.md, arch.md,
+        # module.md, setup.md, deploy.md) must not override a stronger
+        # non-general folder match from a different group.
+        if (
+            folder_hit
+            and role_group != folder_hit[0]
+            and file_conf <= 0.85
+            and folder_hit[0] != GENERAL_GROUP_ID
+        ):
+            group, segment = folder_hit
+            return {
+                "suggested_doc_group": group,
+                "suggested_doc_role": GENERAL_ROLE_ID,
+                "suggested_folder_path": _GROUP_FOLDER[group],
+                "confidence": _FOLDER_MATCH_CONFIDENCE,
+                "matched_rule": f"folder:{segment}",
+            }
         # A filename match is more specific than a broad folder category and
         # therefore supplies the role, group, and confidence.  This is also
         # what lets a filename refine a folder-derived suggestion.
@@ -780,7 +1057,12 @@ def classify_document_path(relative_path: str) -> Dict[str, Any]:
     }
 
 
-def auto_classify_document(relative_path: str, filename: Optional[str] = None) -> Dict[str, Any]:
+def auto_classify_document(
+    relative_path: str,
+    filename: Optional[str] = None,
+    *,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Convenience wrapper around :func:`classify_document_path`.
 
     ``filename`` may be supplied separately (e.g. from a server scan row);
@@ -796,8 +1078,8 @@ def auto_classify_document(relative_path: str, filename: Optional[str] = None) -
             combined = rel_path
         else:
             combined = f"{rel_path.rstrip('/')}/{name}" if rel_path != "/" else name
-        return classify_document_path(combined)
-    return classify_document_path(relative_path)
+        return classify_document_path(combined, custom_folder_mappings=custom_folder_mappings)
+    return classify_document_path(relative_path, custom_folder_mappings=custom_folder_mappings)
 
 
 # ---------------------------------------------------------------------------

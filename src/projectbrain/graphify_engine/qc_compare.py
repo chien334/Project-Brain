@@ -96,6 +96,13 @@ class QcCompareNotFoundError(QcCompareError):
     code: str = "qc_compare_not_found"
 
 
+class QcCompareCancelledError(QcCompareError):
+    """Raised when a running comparison job is cancelled by the user."""
+
+    status_code: int = 409
+    code: str = "qc_compare_cancelled"
+
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -1435,6 +1442,505 @@ def _source_content_signature(norm_items: Sequence[Dict[str, Any]]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+MAX_EXTRACTED_REQUIREMENTS: int = 200
+_SPEC_REQ_ID_RE = re.compile(r"\b((?:REQ|FR|NFR|UC|US)-\d+)\b", re.IGNORECASE)
+_MD_SPEC_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+_MD_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+_SPEC_EXPLICIT_PRIO_RE = re.compile(
+    r"(?:\bpriority\s*[:=]\s*|\[\s*|\(\s*)(critical|urgent|blocker|high|major|medium|med|normal|moderate|low|minor|trivial|p[0-3])(?:\s*\]|\s*\)|\b)",
+    re.IGNORECASE,
+)
+_SPEC_TABLE_HEADER_TOKENS: frozenset[str] = frozenset(
+    {
+        "id",
+        "code",
+        "req id",
+        "req code",
+        "requirement id",
+        "requirement",
+        "requirements",
+        "title",
+        "name",
+        "summary",
+        "description",
+        "detail",
+        "details",
+        "priority",
+        "status",
+        "acceptance criteria",
+        "criteria",
+        "notes",
+        "module",
+        "ma",
+        "ma yc",
+        "yeu cau",
+        "tieu de",
+        "mo ta",
+        "do uu tien",
+        "trang thai",
+        "要件",
+        "項目",
+        "説明",
+        "優先度",
+    }
+)
+_NON_NUMERIC_PRIO_MAP: Dict[str, str] = {
+    k: v for k, v in _PRIORITY_NORM_MAP.items() if k not in ("0", "1", "2", "3")
+}
+
+
+def _strip_md_wrappers(text: str) -> str:
+    cleaned = str(text or "").strip()
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _extract_spec_priority(text: str, cells: Sequence[str] = ()) -> str:
+    for cell in cells:
+        c_norm = normalize_header_token(cell)
+        if c_norm in _NON_NUMERIC_PRIO_MAP:
+            return _NON_NUMERIC_PRIO_MAP[c_norm]
+    m_p = _PRIORITY_TOKEN_RE.search(text or "")
+    if m_p:
+        return m_p.group(1).upper()
+    m_ex = _SPEC_EXPLICIT_PRIO_RE.search(text or "")
+    if m_ex:
+        tok = normalize_header_token(m_ex.group(1))
+        if tok in _NON_NUMERIC_PRIO_MAP:
+            return _NON_NUMERIC_PRIO_MAP[tok]
+    return "P2"
+
+
+def _strip_leading_req_id(text: str, req_code: str) -> str:
+    cleaned = _strip_md_wrappers(text)
+    pat = re.compile(
+        r"^\s*" + re.escape(req_code) + r"\s*(?:[:：\-–—|.]\s*|\s+)",
+        re.IGNORECASE,
+    )
+    stripped = pat.sub("", cleaned).strip()
+    return stripped or cleaned
+
+
+def extract_requirements_from_markdown(
+    md_text: str,
+    *,
+    doc_key: str = "",
+) -> List[Dict[str, Any]]:
+    """Deterministically extract requirement clauses from Markdown specification text.
+
+    Extracts explicit requirement IDs (`REQ-\\d+`, `FR-\\d+`, `NFR-\\d+`, `UC-\\d+`,
+    `US-\\d+`), Markdown headings (`##` / `###`), and bullet/table requirement rows.
+    Results are deduplicated and capped at 200 items, prioritizing explicit IDs if capped.
+    """
+    if not isinstance(md_text, str) or not md_text.strip():
+        return []
+
+    clean_doc_key = str(doc_key or "").strip()
+    lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    candidates: List[Tuple[int, bool, Dict[str, Any]]] = []
+    by_code: Dict[str, Dict[str, Any]] = {}
+    seen_codes: Set[str] = set()
+    seen_titles: Set[str] = set()
+    synth_counter = 1
+    order_idx = 0
+
+    def _next_synth_code() -> str:
+        nonlocal synth_counter
+        while True:
+            code = f"SPEC-{synth_counter:03d}"
+            synth_counter += 1
+            if code not in seen_codes:
+                return code
+
+    def _record(
+        *,
+        req_code: str,
+        is_explicit: bool,
+        title: str,
+        description: str,
+        priority: str,
+    ) -> None:
+        nonlocal order_idx
+        clean_title = _strip_md_wrappers(title)[:160]
+        clean_desc = _strip_md_wrappers(description)[:600]
+        if not clean_title and not clean_desc:
+            return
+        if not clean_title:
+            clean_title = clean_desc[:120]
+
+        eff_code = req_code.upper().strip() if req_code else _next_synth_code()
+        if is_explicit and eff_code in by_code:
+            existing = by_code[eff_code]
+            if len(clean_desc) > len(existing.get("description") or ""):
+                existing["description"] = clean_desc
+            if existing.get("priority") == "P2" and priority != "P2":
+                existing["priority"] = priority
+            return
+
+        title_norm = _fold_for_similarity(clean_title)
+        if not is_explicit and title_norm and title_norm in seen_titles:
+            return
+
+        entry: Dict[str, Any] = {
+            "req_code": eff_code,
+            "title": clean_title,
+            "description": clean_desc,
+            "priority": _normalize_priority(priority),
+            "doc_key": clean_doc_key,
+        }
+        seen_codes.add(eff_code)
+        if title_norm:
+            seen_titles.add(title_norm)
+        if is_explicit:
+            by_code[eff_code] = entry
+        candidates.append((order_idx, is_explicit, entry))
+        order_idx += 1
+
+    in_fence = False
+    in_table = False
+    total_lines = len(lines)
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if _MD_FENCE_RE.match(stripped):
+            in_fence = not in_fence
+            in_table = False
+            continue
+        if in_fence or not stripped:
+            if not stripped:
+                in_table = False
+            continue
+
+        # 1. Markdown table rows
+        if stripped.startswith("|") or (stripped.count("|") >= 2 and not stripped.startswith("#")):
+            if _MD_TABLE_SEP_RE.match(stripped):
+                in_table = True
+                continue
+            cells = [_strip_md_wrappers(c) for c in _split_md_table_row(stripped)]
+            non_empty_cells = [c for c in cells if c]
+            if not non_empty_cells:
+                continue
+
+            next_is_sep = False
+            for peek in range(idx + 1, min(idx + 2, total_lines)):
+                p_strip = lines[peek].strip()
+                if p_strip and _MD_TABLE_SEP_RE.match(p_strip):
+                    next_is_sep = True
+                    break
+
+            joined_row = " | ".join(non_empty_cells)
+            id_match = _SPEC_REQ_ID_RE.search(joined_row)
+            if not in_table:
+                hdr_hits = sum(
+                    1
+                    for c in non_empty_cells
+                    if normalize_header_token(c) in _SPEC_TABLE_HEADER_TOKENS
+                )
+                if next_is_sep or (id_match is None and hdr_hits >= 2):
+                    in_table = True
+                    continue
+                in_table = True
+
+            if id_match:
+                code = id_match.group(1).upper()
+                desc_cells = [
+                    c
+                    for c in non_empty_cells
+                    if normalize_header_token(c) != normalize_header_token(code)
+                    and normalize_header_token(c) not in _NON_NUMERIC_PRIO_MAP
+                ]
+                raw_title = desc_cells[0] if desc_cells else _strip_leading_req_id(joined_row, code)
+                raw_title = _strip_leading_req_id(raw_title, code)
+                raw_desc = " — ".join(desc_cells) if desc_cells else joined_row
+                _record(
+                    req_code=code,
+                    is_explicit=True,
+                    title=raw_title,
+                    description=raw_desc,
+                    priority=_extract_spec_priority(joined_row, non_empty_cells),
+                )
+            elif len(non_empty_cells) >= 2 and len(joined_row) >= 4:
+                desc_cells = [
+                    c
+                    for c in non_empty_cells
+                    if normalize_header_token(c) not in _NON_NUMERIC_PRIO_MAP
+                ]
+                if not desc_cells:
+                    continue
+                _record(
+                    req_code="",
+                    is_explicit=False,
+                    title=desc_cells[0],
+                    description=" — ".join(desc_cells),
+                    priority=_extract_spec_priority(joined_row, non_empty_cells),
+                )
+            continue
+
+        in_table = False
+
+        # 2. Markdown headings (## / ###)
+        h_match = _MD_SPEC_HEADING_RE.match(stripped)
+        if h_match:
+            h_text = _strip_md_wrappers(h_match.group(2))
+            if not h_text:
+                continue
+            id_match = _SPEC_REQ_ID_RE.search(h_text)
+            if id_match:
+                code = id_match.group(1).upper()
+                _record(
+                    req_code=code,
+                    is_explicit=True,
+                    title=_strip_leading_req_id(h_text, code),
+                    description=h_text,
+                    priority=_extract_spec_priority(h_text),
+                )
+            else:
+                _record(
+                    req_code="",
+                    is_explicit=False,
+                    title=h_text,
+                    description=h_text,
+                    priority=_extract_spec_priority(h_text),
+                )
+            continue
+
+        # 3. Bullet / numbered requirement items
+        b_match = _MD_BULLET_RE.match(stripped)
+        if b_match:
+            b_raw = b_match.group(1).strip()
+            b_text = _strip_md_wrappers(b_raw)
+            if len(b_text) < 4:
+                continue
+            id_match = _SPEC_REQ_ID_RE.search(b_text)
+            if id_match:
+                code = id_match.group(1).upper()
+                _record(
+                    req_code=code,
+                    is_explicit=True,
+                    title=_strip_leading_req_id(b_text, code),
+                    description=b_text,
+                    priority=_extract_spec_priority(b_text),
+                )
+            else:
+                _record(
+                    req_code="",
+                    is_explicit=False,
+                    title=b_text[:120],
+                    description=b_text,
+                    priority=_extract_spec_priority(b_text),
+                )
+            continue
+
+        # 4. Standalone prose lines carrying explicit requirement IDs
+        id_match = _SPEC_REQ_ID_RE.search(stripped)
+        if id_match:
+            p_text = _strip_md_wrappers(stripped)
+            code = id_match.group(1).upper()
+            _record(
+                req_code=code,
+                is_explicit=True,
+                title=_strip_leading_req_id(p_text, code),
+                description=p_text,
+                priority=_extract_spec_priority(p_text),
+            )
+
+    if len(candidates) > MAX_EXTRACTED_REQUIREMENTS:
+        explicit_items = [c for c in candidates if c[1]]
+        non_explicit_items = [c for c in candidates if not c[1]]
+        selected = explicit_items[:MAX_EXTRACTED_REQUIREMENTS]
+        rem = MAX_EXTRACTED_REQUIREMENTS - len(selected)
+        if rem > 0:
+            selected.extend(non_explicit_items[:rem])
+        selected.sort(key=lambda c: c[0])
+        return [c[2] for c in selected]
+
+    return [c[2] for c in candidates]
+
+
+def _item_linked_req_text(item: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    for key in ("linked_requirements", "requirement_id"):
+        val = item.get(key)
+        if isinstance(val, (list, tuple, set)):
+            parts.extend(str(x or "").strip() for x in val if str(x or "").strip())
+        elif val is not None and str(val).strip():
+            parts.append(str(val).strip())
+    return " ".join(parts)
+
+
+def compute_spec_coverage(
+    clusters: Sequence[Dict[str, Any]],
+    reference_requirements: Sequence[Dict[str, Any]],
+    *,
+    match_threshold: float = 0.35,
+) -> Dict[str, Any]:
+    """Compute requirement/spec coverage across all QC comparison clusters and members.
+
+    Checks exact `req_code` mentions (score `1.0`) and EN/VI/JA normalized hybrid
+    similarity (`SequenceMatcher` + token Jaccard) against `match_threshold`.
+    """
+    try:
+        eff_threshold = float(match_threshold)
+    except (TypeError, ValueError) as exc:
+        raise QcCompareValidationError(
+            "match_threshold must be a finite number in (0.0, 1.0].",
+            code="invalid_match_threshold",
+        ) from exc
+    if not math.isfinite(eff_threshold) or eff_threshold <= 0.0 or eff_threshold > 1.0:
+        raise QcCompareValidationError(
+            "match_threshold must be in (0.0, 1.0].",
+            code="invalid_match_threshold",
+        )
+
+    prepped_items: List[Dict[str, Any]] = []
+    for cluster in clusters or ():
+        if not isinstance(cluster, dict):
+            continue
+        cid = str(cluster.get("cluster_id") or "").strip()
+        raw_entries = cluster.get("entries")
+        if isinstance(raw_entries, list) and raw_entries:
+            iter_entries = raw_entries
+            fallback_members: List[str] = []
+        elif cluster.get("title") or cluster.get("expected_result"):
+            iter_entries = [cluster]
+            fallback_members = [
+                str(m).strip() for m in (cluster.get("members") or []) if str(m).strip()
+            ]
+        else:
+            continue
+
+        for entry in iter_entries:
+            if not isinstance(entry, dict):
+                continue
+            member = str(
+                entry.get("source_member") or entry.get("author_member") or ""
+            ).strip()
+            members_for_entry = [member] if member else fallback_members
+            tc_title = str(entry.get("title") or "").strip()
+            tc_steps_list = _to_str_list(entry.get("steps"))
+            tc_steps = " ".join(tc_steps_list)
+            tc_expected = str(entry.get("expected_result") or "").strip()
+            tc_module = str(entry.get("module") or "").strip()
+            tc_linked = _item_linked_req_text(entry)
+
+            code_haystack = " ".join(
+                p for p in (tc_linked, tc_title, tc_steps, tc_expected, tc_module) if p
+            )
+            full_text = " ".join(p for p in (tc_title, tc_steps, tc_expected) if p)
+            t_fold = _fold_for_similarity(tc_title)
+            f_fold = _fold_for_similarity(full_text)
+            prepped_items.append(
+                {
+                    "cluster_id": cid,
+                    "members": members_for_entry,
+                    "code_haystack": code_haystack,
+                    "t_fold": t_fold,
+                    "t_toks": _tokenize_for_similarity(t_fold),
+                    "f_fold": f_fold,
+                    "f_toks": _tokenize_for_similarity(f_fold),
+                }
+            )
+
+    req_results: List[Dict[str, Any]] = []
+    uncovered_requirements: List[Dict[str, Any]] = []
+    covered_count = 0
+
+    for raw_req in reference_requirements or ():
+        if not isinstance(raw_req, dict):
+            continue
+        req_code = str(
+            raw_req.get("req_code") or raw_req.get("code") or raw_req.get("id") or ""
+        ).strip()
+        title = str(raw_req.get("title") or "").strip()
+        description = str(raw_req.get("description") or "").strip()
+        if not req_code and not title and not description:
+            continue
+        priority = _normalize_priority(raw_req.get("priority"))
+
+        code_re = (
+            re.compile(
+                r"(?<![A-Za-z0-9_])" + re.escape(req_code) + r"(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            if req_code
+            else None
+        )
+        req_full = " ".join(p for p in (title, description) if p)
+        r_t_fold = _fold_for_similarity(title)
+        r_t_toks = _tokenize_for_similarity(r_t_fold)
+        r_f_fold = _fold_for_similarity(req_full)
+        r_f_toks = _tokenize_for_similarity(r_f_fold)
+
+        matched_members: Set[str] = set()
+        matched_clusters: Set[str] = set()
+        best_score = 0.0
+
+        for pit in prepped_items:
+            score = 0.0
+            if code_re is not None and pit["code_haystack"] and code_re.search(pit["code_haystack"]):
+                score = 1.0
+            elif r_f_fold and pit["f_fold"]:
+                full_sim = _text_similarity(r_f_fold, pit["f_fold"], r_f_toks, pit["f_toks"])
+                if r_t_fold and pit["t_fold"]:
+                    title_sim = _text_similarity(r_t_fold, pit["t_fold"], r_t_toks, pit["t_toks"])
+                    score = max(full_sim, 0.45 * full_sim + 0.55 * title_sim)
+                else:
+                    score = full_sim
+
+            if score > best_score:
+                best_score = score
+            if score >= eff_threshold:
+                if pit["cluster_id"]:
+                    matched_clusters.add(pit["cluster_id"])
+                for mk in pit["members"]:
+                    if mk:
+                        matched_members.add(mk)
+
+        covered = bool(best_score >= eff_threshold and (matched_clusters or matched_members or prepped_items))
+        if covered:
+            covered_count += 1
+
+        rec: Dict[str, Any] = {
+            "req_code": req_code,
+            "title": title,
+            "priority": priority,
+            "covered": covered,
+            "covered_by_members": sorted(matched_members),
+            "matched_cluster_ids": sorted(matched_clusters),
+            "best_score": round(min(1.0, max(0.0, best_score)), 4),
+        }
+        req_results.append(rec)
+        if not covered:
+            uncovered_requirements.append(rec)
+
+    total_reqs = len(req_results)
+    uncovered_count = total_reqs - covered_count
+    spec_coverage_pct = round(100.0 * covered_count / total_reqs, 1) if total_reqs > 0 else 0.0
+
+    return {
+        "total_requirements": total_reqs,
+        "covered_count": covered_count,
+        "uncovered_count": uncovered_count,
+        "spec_coverage_pct": spec_coverage_pct,
+        "match_threshold": eff_threshold,
+        "requirements": req_results,
+        "uncovered_requirements": uncovered_requirements,
+    }
+
+
+_BLOCKING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "of", "to", "in", "on", "at", "for", "with",
+        "and", "or", "is", "are", "be", "was", "were", "by", "as", "that",
+        "this", "it", "from", "not", "no", "if", "when", "then", "into",
+        "cua", "va", "la", "cho", "voi", "khi", "trong", "tren", "duoi",
+        "mot", "cac", "nhung", "nay", "do", "khong", "duoc",
+    }
+)
+
+
 def compare_testcase_sources(
     sources: List[Dict[str, Any]],
     *,
@@ -1442,8 +1948,23 @@ def compare_testcase_sources(
     match_strategy: str = "hybrid_deterministic",
     use_llm_tiebreak: bool = False,
     llm_caller: Optional[Callable[..., Any]] = None,
+    reference_requirements: Optional[Sequence[Dict[str, Any]]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
+    max_llm_seconds: float = 25.0,
 ) -> Dict[str, Any]:
     """Compare 2..20 testcase sources with order-invariant union-find clustering."""
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise QcCompareCancelledError("Comparison cancelled by user.")
+
+    def _emit_progress(pct: int, phase: str, message: str) -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(max(0, min(100, int(pct))), phase, message)
+            except Exception:
+                pass
+
     if not isinstance(sources, (list, tuple)):
         raise QcCompareValidationError("sources must be a list.", code="invalid_sources")
     if len(sources) < MIN_COMPARE_SOURCES or len(sources) > MAX_COMPARE_SOURCES:
@@ -1473,7 +1994,14 @@ def compare_testcase_sources(
             code="invalid_match_strategy",
         )
 
+    try:
+        raw_max_llm_sec = float(max_llm_seconds)
+        eff_max_llm_seconds = max(0.0, raw_max_llm_sec) if math.isfinite(raw_max_llm_sec) else 25.0
+    except (TypeError, ValueError):
+        eff_max_llm_seconds = 25.0
+
     warnings: List[str] = []
+    _check_cancel()
 
     # 1. Normalize each source & sort canonically so member labels and cluster IDs are order-invariant.
     prepped_sources: List[Dict[str, Any]] = []
@@ -1589,6 +2117,8 @@ def compare_testcase_sources(
     # Sort ALL entries deterministically before union-find (guarantees order invariance).
     entries.sort(key=lambda e: e["sort_key"])
     n = len(entries)
+    _check_cancel()
+    _emit_progress(10, "indexing", f"Indexed {n} test cases across {len(members)} sources.")
 
     parent = list(range(n))
 
@@ -1612,84 +2142,199 @@ def compare_testcase_sources(
         warnings.append("llm_tiebreak_unavailable")
     tiebreak_floor = max(0.45, eff_threshold - 0.15)
     llm_calls_used = 0
-    max_llm_calls = 40
+    max_llm_calls = 15
+    llm_first_call_at: Optional[float] = None
+    llm_budget_exhausted = False
+
+    # Build deterministic inverted token index / candidate blocker for large inputs (n > 40).
+    use_blocking = n > 40
+    cid_index: Dict[str, List[int]] = {}
+    tok_index: Dict[str, List[int]] = {}
+    short_len_index: Dict[int, List[int]] = {}
+
+    if use_blocking:
+        for idx, entry in enumerate(entries):
+            if (not entry["cid_seq"]) and entry["cid_fold"]:
+                cid_index.setdefault(entry["cid_fold"], []).append(idx)
+            t_len = len(entry["t_fold"])
+            if 0 < t_len <= 12:
+                short_len_index.setdefault(t_len, []).append(idx)
+
+        if eff_strategy == "fuzzy_title":
+            entry_toks_list = [e["t_toks"] | e["e_toks"] for e in entries]
+        elif eff_strategy == "exact_id":
+            entry_toks_list = [e["t_toks"] | e["e_toks"] for e in entries]
+        else:
+            entry_toks_list = [e["t_toks"] | e["e_toks"] | e["s_toks"] for e in entries]
+
+        doc_freq: Dict[str, int] = {}
+        for toks in entry_toks_list:
+            for tok in toks:
+                doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+        max_df = max(2, int(0.60 * n))
+        selected_toks_list: List[List[str]] = []
+        for idx, toks in enumerate(entry_toks_list):
+            non_stop = [t for t in toks if t not in _BLOCKING_STOPWORDS and len(t) > 1]
+            pool = non_stop if non_stop else list(toks)
+            informative = [t for t in pool if doc_freq.get(t, 0) <= max_df]
+            selected_toks = informative if informative else pool
+            selected_toks_list.append(selected_toks)
+            for tok in selected_toks:
+                tok_index.setdefault(tok, []).append(idx)
 
     # 2. Pairwise similarity + union-find clustering + within-member duplicate tagging.
-    for i in range(n):
+    pairs_checked = 0
+    last_reported_pct = 10
+
+    def _compare_pair(i: int, j: int) -> None:
+        nonlocal llm_calls_used, llm_first_call_at, llm_budget_exhausted
+        # Already in the same cluster (same_member duplicates are guaranteed flagged by cluster size).
+        if _find(i) == _find(j):
+            return
         ei = entries[i]
-        for j in range(i + 1, n):
-            ej = entries[j]
-            same_member = ei["member_key"] == ej["member_key"]
-            same_nonseq_id = (
-                (not ei["cid_seq"])
-                and (not ej["cid_seq"])
-                and bool(ei["cid_fold"])
-                and ei["cid_fold"] == ej["cid_fold"]
-            )
+        ej = entries[j]
+        same_member = ei["member_key"] == ej["member_key"]
+        same_nonseq_id = (
+            (not ei["cid_seq"])
+            and (not ej["cid_seq"])
+            and bool(ei["cid_fold"])
+            and ei["cid_fold"] == ej["cid_fold"]
+        )
 
-            if same_member:
-                t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                if same_nonseq_id and t_ub >= CASE_ID_MIN_TITLE_SIM:
-                    t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                    if t_sim >= CASE_ID_MIN_TITLE_SIM:
-                        ei["is_within_duplicate"] = True
-                        ej["is_within_duplicate"] = True
-                        _union(i, j)
-                        continue
-                has_expected = bool(ei["e_fold"] or ej["e_fold"])
-                e_ub = (
-                    _text_similarity_upper_bound(ei["e_fold"], ej["e_fold"], ei["e_toks"], ej["e_toks"])
-                    if has_expected
-                    else 1.0
-                )
-                dup_ub = (0.60 * t_ub + 0.40 * e_ub) if has_expected else t_ub
-                if dup_ub >= WITHIN_MEMBER_DUPLICATE_THRESHOLD:
-                    t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                    if has_expected:
-                        e_sim = _text_similarity(ei["e_fold"], ej["e_fold"], ei["e_toks"], ej["e_toks"])
-                        dup_score = 0.60 * t_sim + 0.40 * e_sim
-                    else:
-                        dup_score = t_sim
-                    if dup_score >= WITHIN_MEMBER_DUPLICATE_THRESHOLD:
-                        ei["is_within_duplicate"] = True
-                        ej["is_within_duplicate"] = True
-                        _union(i, j)
-                continue
-
-            # Cross-member matching
-            if same_nonseq_id:
-                t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                if t_ub >= CASE_ID_MIN_TITLE_SIM:
-                    t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                    if t_sim >= CASE_ID_MIN_TITLE_SIM:
-                        _union(i, j)
-                        continue
-
-            if eff_strategy == "exact_id":
-                continue
-
-            if eff_strategy == "fuzzy_title":
-                t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                if t_ub >= eff_threshold:
-                    t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
-                    if t_sim >= eff_threshold:
-                        _union(i, j)
-                continue
-
-            # hybrid_deterministic / hybrid_llm
-            check_floor = tiebreak_floor if (llm_active and llm_calls_used < max_llm_calls) else eff_threshold
-            score, _t_sim = _hybrid_score_and_upper_bound(ei, ej, threshold=check_floor)
-            if score >= eff_threshold:
-                _union(i, j)
-            elif llm_active and llm_calls_used < max_llm_calls and score >= tiebreak_floor:
-                llm_calls_used += 1
-                verdict = _llm_tiebreak_same_case(ei, ej, llm_caller)  # type: ignore[arg-type]
-                if verdict is True:
+        if same_member:
+            t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+            if same_nonseq_id and t_ub >= CASE_ID_MIN_TITLE_SIM:
+                t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+                if t_sim >= CASE_ID_MIN_TITLE_SIM:
+                    ei["is_within_duplicate"] = True
+                    ej["is_within_duplicate"] = True
                     _union(i, j)
-                elif verdict is None and "llm_tiebreak_partial_fallback" not in warnings:
-                    warnings.append("llm_tiebreak_partial_fallback")
+                    return
+            has_expected = bool(ei["e_fold"] or ej["e_fold"])
+            e_ub = (
+                _text_similarity_upper_bound(ei["e_fold"], ej["e_fold"], ei["e_toks"], ej["e_toks"])
+                if has_expected
+                else 1.0
+            )
+            dup_ub = (0.60 * t_ub + 0.40 * e_ub) if has_expected else t_ub
+            if dup_ub >= WITHIN_MEMBER_DUPLICATE_THRESHOLD:
+                t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+                if has_expected:
+                    e_sim = _text_similarity(ei["e_fold"], ej["e_fold"], ei["e_toks"], ej["e_toks"])
+                    dup_score = 0.60 * t_sim + 0.40 * e_sim
+                else:
+                    dup_score = t_sim
+                if dup_score >= WITHIN_MEMBER_DUPLICATE_THRESHOLD:
+                    ei["is_within_duplicate"] = True
+                    ej["is_within_duplicate"] = True
+                    _union(i, j)
+            return
+
+        # Cross-member matching
+        if same_nonseq_id:
+            t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+            if t_ub >= CASE_ID_MIN_TITLE_SIM:
+                t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+                if t_sim >= CASE_ID_MIN_TITLE_SIM:
+                    _union(i, j)
+                    return
+
+        if eff_strategy == "exact_id":
+            return
+
+        if eff_strategy == "fuzzy_title":
+            t_ub = _text_similarity_upper_bound(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+            if t_ub >= eff_threshold:
+                t_sim = _text_similarity(ei["t_fold"], ej["t_fold"], ei["t_toks"], ej["t_toks"])
+                if t_sim >= eff_threshold:
+                    _union(i, j)
+            return
+
+        # hybrid_deterministic / hybrid_llm
+        llm_can_run = llm_active and (not llm_budget_exhausted) and (llm_calls_used < max_llm_calls)
+        check_floor = tiebreak_floor if llm_can_run else eff_threshold
+        score, _t_sim = _hybrid_score_and_upper_bound(ei, ej, threshold=check_floor)
+        if score >= eff_threshold:
+            _union(i, j)
+        elif llm_can_run and score >= tiebreak_floor:
+            _check_cancel()
+            if llm_first_call_at is None:
+                llm_first_call_at = time.monotonic()
+            elapsed_llm = time.monotonic() - llm_first_call_at
+            if elapsed_llm >= eff_max_llm_seconds:
+                llm_budget_exhausted = True
+                if "llm_tiebreak_budget_exhausted" not in warnings:
+                    warnings.append("llm_tiebreak_budget_exhausted")
+                return
+            llm_calls_used += 1
+            verdict = _llm_tiebreak_same_case(ei, ej, llm_caller)  # type: ignore[arg-type]
+            if verdict is True:
+                _union(i, j)
+            elif verdict is None and "llm_tiebreak_partial_fallback" not in warnings:
+                warnings.append("llm_tiebreak_partial_fallback")
+            if (time.monotonic() - llm_first_call_at) >= eff_max_llm_seconds and not llm_budget_exhausted:
+                llm_budget_exhausted = True
+                if "llm_tiebreak_budget_exhausted" not in warnings:
+                    warnings.append("llm_tiebreak_budget_exhausted")
+
+    if use_blocking:
+        for i in range(n):
+            _check_cancel()
+            ei = entries[i]
+            cand_set: Set[int] = set()
+            if (not ei["cid_seq"]) and ei["cid_fold"]:
+                for j in cid_index.get(ei["cid_fold"], ()):
+                    if j > i:
+                        cand_set.add(j)
+
+            t_len = len(ei["t_fold"])
+            if 0 < t_len <= 12:
+                for l_cand in range(max(1, t_len - 2), min(12, t_len + 2) + 1):
+                    for j in short_len_index.get(l_cand, ()):
+                        if j > i and (eff_strategy != "exact_id" or entries[j]["member_key"] == ei["member_key"]):
+                            cand_set.add(j)
+
+            selected_toks = selected_toks_list[i]
+            if eff_strategy == "exact_id":
+                mk_i = ei["member_key"]
+                for tok in selected_toks:
+                    for j in tok_index.get(tok, ()):
+                        if j > i and entries[j]["member_key"] == mk_i:
+                            cand_set.add(j)
+            else:
+                for tok in selected_toks:
+                    for j in tok_index.get(tok, ()):
+                        if j > i:
+                            cand_set.add(j)
+
+            for j in sorted(cand_set):
+                pairs_checked += 1
+                if pairs_checked % 200 == 0:
+                    _check_cancel()
+                _compare_pair(i, j)
+
+            pct = 20 + int(60 * (i + 1) / max(1, n))
+            if pct >= last_reported_pct + 5 or i == n - 1:
+                last_reported_pct = pct
+                _emit_progress(pct, "matching", f"Matched {i + 1}/{n} test cases ({pairs_checked} candidate pairs).")
+    else:
+        total_pairs = (n * (n - 1)) // 2
+        for i in range(n):
+            _check_cancel()
+            for j in range(i + 1, n):
+                pairs_checked += 1
+                if pairs_checked % 200 == 0:
+                    _check_cancel()
+                _compare_pair(i, j)
+            pct = 20 + int(60 * pairs_checked / max(1, total_pairs))
+            if pct >= last_reported_pct + 5 or i == n - 1:
+                last_reported_pct = pct
+                _emit_progress(pct, "matching", f"Matched {i + 1}/{n} test cases.")
 
     # 3. Group entries into deterministic clusters.
+    _check_cancel()
+    _emit_progress(85, "clustering", f"Clustering {n} test cases...")
     groups: Dict[int, List[Dict[str, Any]]] = {}
     for idx, entry in enumerate(entries):
         root = _find(idx)
@@ -1868,8 +2513,18 @@ def compare_testcase_sources(
         "pairwise_overlap": pairwise_overlap,
         "member_coverage": member_cov,
         "priority_distribution": priority_dist,
+        "uses_llm": bool(llm_active),
+        "llm_calls_used": int(llm_calls_used),
     }
 
+    _check_cancel()
+    _emit_progress(92, "spec_coverage", "Computing spec/RTM coverage..." if reference_requirements else "Finalizing comparison metrics...")
+    if reference_requirements:
+        spec_cov = compute_spec_coverage(clusters, reference_requirements)
+        if spec_cov.get("total_requirements", 0) > 0:
+            summary_metrics["spec_coverage"] = spec_cov
+
+    _emit_progress(100, "done", "Comparison completed.")
     return {
         "similarity_threshold": eff_threshold,
         "match_strategy": eff_strategy,
@@ -2084,6 +2739,166 @@ def get_testcase_set(project_id: str, set_id: str) -> Dict[str, Any]:
     if row is None:
         raise QcCompareNotFoundError(f"Test case set '{sid}' not found in project '{proj}'.")
     return _format_set_row(row, include_testcases=True)
+
+
+def update_testcase_set(
+    project_id: str,
+    set_id: str,
+    *,
+    title: Optional[str] = None,
+    author_member: Optional[str] = None,
+    add_testcases: Optional[Sequence[Dict[str, Any]]] = None,
+    remove_indices: Optional[Sequence[int]] = None,
+    remove_case_ids: Optional[Sequence[str]] = None,
+    replace_testcases: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Atomically update metadata and/or testcases of a saved testcase set."""
+    proj = _normalize_project_id(project_id)
+    sid = str(set_id or "").strip()
+    if not sid:
+        raise QcCompareNotFoundError("set_id is required.")
+
+    clean_title: Optional[str] = None
+    if title is not None:
+        clean_title = str(title).strip()
+        if not clean_title:
+            raise QcCompareValidationError("title cannot be empty.", code="missing_title")
+
+    clean_author: Optional[str] = None
+    if author_member is not None:
+        clean_author = str(author_member).strip()
+        if not clean_author:
+            raise QcCompareValidationError(
+                "author_member cannot be empty.", code="missing_author_member"
+            )
+
+    if replace_testcases is not None:
+        if not isinstance(replace_testcases, (list, tuple)):
+            raise QcCompareValidationError(
+                "replace_testcases must be a list.", code="invalid_testcases"
+            )
+        if len(replace_testcases) > MAX_SET_TESTCASES:
+            raise QcCompareValidationError(
+                f"Test case set exceeds maximum of {MAX_SET_TESTCASES} items.",
+                code="too_many_testcases",
+            )
+
+    if add_testcases is not None:
+        if not isinstance(add_testcases, (list, tuple)):
+            raise QcCompareValidationError(
+                "add_testcases must be a list.", code="invalid_testcases"
+            )
+        if len(add_testcases) > MAX_SET_TESTCASES * 2:
+            raise QcCompareValidationError(
+                f"add_testcases exceeds maximum allowed batch size ({MAX_SET_TESTCASES}).",
+                code="too_many_testcases",
+            )
+
+    rm_idx_set: Set[int] = set()
+    if remove_indices is not None:
+        if not isinstance(remove_indices, (list, tuple)):
+            raise QcCompareValidationError(
+                "remove_indices must be a list of non-negative integers.",
+                code="invalid_remove_indices",
+            )
+        for raw_idx in remove_indices:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                raise QcCompareValidationError(
+                    "remove_indices entries must be non-negative integers.",
+                    code="invalid_remove_indices",
+                )
+            rm_idx_set.add(raw_idx)
+
+    rm_cid_set: Set[str] = set()
+    if remove_case_ids is not None:
+        if not isinstance(remove_case_ids, (list, tuple)):
+            raise QcCompareValidationError(
+                "remove_case_ids must be a list of strings.",
+                code="invalid_remove_case_ids",
+            )
+        rm_cid_set = {
+            str(cid).strip().lower()
+            for cid in remove_case_ids
+            if str(cid or "").strip()
+        }
+
+    now_ms = int(time.time() * 1000)
+    with _project_root_txn(proj):
+        row_sql = "SELECT * FROM qc_testcase_sets WHERE id = ? AND project_id = ?"
+        if getattr(db, "is_postgres", False):
+            row_sql += " FOR UPDATE"
+        row = db.fetchone(row_sql, (sid, proj))
+        if row is None:
+            raise QcCompareNotFoundError(
+                f"Test case set '{sid}' not found in project '{proj}'."
+            )
+
+        eff_title = clean_title if clean_title is not None else str(row.get("title") or "")
+        eff_author = (
+            clean_author if clean_author is not None else str(row.get("author_member") or "")
+        )
+
+        if replace_testcases is not None:
+            updated_tcs: List[Dict[str, Any]] = []
+            for idx, raw_tc in enumerate(replace_testcases, start=1):
+                item = normalize_testcase_item(
+                    raw_tc, author_member=eff_author, source_row_index=idx
+                )
+                if item is not None:
+                    updated_tcs.append(item)
+        else:
+            existing_tcs = _safe_json_loads(row.get("testcases_json"), [])
+            updated_tcs = list(existing_tcs)
+
+        if rm_idx_set or rm_cid_set:
+            updated_tcs = [
+                tc
+                for idx, tc in enumerate(updated_tcs)
+                if idx not in rm_idx_set
+                and str(
+                    (tc.get("case_id") if isinstance(tc, dict) else "") or ""
+                ).strip().lower()
+                not in rm_cid_set
+            ]
+
+        if add_testcases is not None:
+            for raw_tc in add_testcases:
+                item = normalize_testcase_item(
+                    raw_tc,
+                    author_member=eff_author,
+                    source_row_index=len(updated_tcs) + 1,
+                )
+                if item is not None:
+                    updated_tcs.append(item)
+
+        if len(updated_tcs) > MAX_SET_TESTCASES:
+            raise QcCompareValidationError(
+                f"Test case set exceeds maximum of {MAX_SET_TESTCASES} items.",
+                code="too_many_testcases",
+            )
+
+        db.execute(
+            """
+            UPDATE qc_testcase_sets
+            SET title = ?, author_member = ?, testcases_json = ?,
+                testcase_count = ?, updated_at = ?
+            WHERE id = ? AND project_id = ?
+            """,
+            (
+                eff_title,
+                eff_author,
+                json.dumps(updated_tcs, ensure_ascii=False),
+                len(updated_tcs),
+                now_ms,
+                sid,
+                proj,
+            ),
+        )
+        updated_row = db.fetchone(
+            "SELECT * FROM qc_testcase_sets WHERE id = ? AND project_id = ?",
+            (sid, proj),
+        )
+    return _format_set_row(updated_row, include_testcases=True) if updated_row else {}
 
 
 def delete_testcase_set(project_id: str, set_id: str) -> bool:
@@ -2836,6 +3651,20 @@ def export_comparison_xlsx(
             ("Within-Member Duplicates", int(metrics.get("duplicate_within_member_count") or 0)),
             ("Members", ", ".join(member_keys)),
         ]
+        spec_cov = metrics.get("spec_coverage")
+        has_spec_cov = isinstance(spec_cov, dict) and bool(
+            spec_cov.get("requirements") or int(spec_cov.get("total_requirements") or 0) > 0
+        )
+        if has_spec_cov:
+            summary_pairs.append(
+                ("Spec Coverage (%)", float(spec_cov.get("spec_coverage_pct") or 0.0))
+            )
+            summary_pairs.append(
+                (
+                    "Spec Requirements Covered",
+                    f"{int(spec_cov.get('covered_count') or 0)}/{int(spec_cov.get('total_requirements') or 0)}",
+                )
+            )
         for label, val in summary_pairs:
             _append_body_row(ws_sum, (label, val))
 
@@ -2912,6 +3741,35 @@ def export_comparison_xlsx(
                     ", ".join(missing),
                 ),
             )
+
+        if has_spec_cov:
+            ws_spec = wb.create_sheet("Spec Coverage Gaps")
+            _style_sheet(
+                ws_spec,
+                (
+                    "Req Code",
+                    "Title",
+                    "Priority",
+                    "Status",
+                    "Covered By Members",
+                    "Matched Clusters",
+                    "Best Score",
+                ),
+                (16, 40, 10, 14, 28, 26, 12),
+            )
+            for req_item in spec_cov.get("requirements") or []:
+                _append_body_row(
+                    ws_spec,
+                    (
+                        str(req_item.get("req_code") or ""),
+                        str(req_item.get("title") or ""),
+                        str(req_item.get("priority") or ""),
+                        "Covered" if req_item.get("covered") else "Uncovered",
+                        ", ".join(str(m) for m in (req_item.get("covered_by_members") or [])),
+                        ", ".join(str(cid) for cid in (req_item.get("matched_cluster_ids") or [])),
+                        round(float(req_item.get("best_score") or 0.0), 4),
+                    ),
+                )
 
         ws_merged = wb.create_sheet("Merged Suite")
     else:
@@ -3053,6 +3911,34 @@ def export_comparison_markdown(
                     f"| {_md_esc(c.get('cluster_id'))} | {_md_esc(', '.join(present))} | "
                     f"{_md_esc(c.get('title'))} | {_md_esc(c.get('priority'))} | "
                     f"{_md_esc(', '.join(missing))} |"
+                )
+            lines.append("")
+
+        spec_cov = metrics.get("spec_coverage")
+        if isinstance(spec_cov, dict) and (
+            spec_cov.get("requirements") or int(spec_cov.get("total_requirements") or 0) > 0
+        ):
+            lines.extend(
+                [
+                    "## Spec / RTM Coverage Gaps",
+                    "",
+                    f"Coverage: {int(spec_cov.get('covered_count') or 0)}/"
+                    f"{int(spec_cov.get('total_requirements') or 0)} "
+                    f"({spec_cov.get('spec_coverage_pct', 0.0)}%)",
+                    "",
+                    "| Req Code | Title | Priority | Status | Covered By Members | Matched Clusters | Best Score |",
+                    "| --- | --- | --- | --- | --- | --- | --- |",
+                ]
+            )
+            for req_item in spec_cov.get("requirements") or []:
+                status_label = "Covered" if req_item.get("covered") else "Uncovered"
+                covered_by = ", ".join(str(m) for m in (req_item.get("covered_by_members") or []))
+                matched_cls = ", ".join(str(cid) for cid in (req_item.get("matched_cluster_ids") or []))
+                best_score = f"{float(req_item.get('best_score') or 0.0):.4f}"
+                lines.append(
+                    f"| {_md_esc(req_item.get('req_code'))} | {_md_esc(req_item.get('title'))} | "
+                    f"{_md_esc(req_item.get('priority'))} | {_md_esc(status_label)} | "
+                    f"{_md_esc(covered_by)} | {_md_esc(matched_cls)} | {best_score} |"
                 )
             lines.append("")
 
@@ -3435,17 +4321,20 @@ __all__ = [
     "MIN_COMPARE_SOURCES",
     "MULTILINGUAL_HEADER_ALIASES",
     "PRIORITY_NORMALIZATION",
+    "QcCompareCancelledError",
     "QcCompareError",
     "QcCompareNotFoundError",
     "QcCompareValidationError",
     "_assert_no_office_macros",
     "apply_comparison_resolutions",
     "compare_testcase_sources",
+    "compute_spec_coverage",
     "delete_comparison",
     "delete_testcase_set",
     "detect_canonical_header_map",
     "export_comparison_markdown",
     "export_comparison_xlsx",
+    "extract_requirements_from_markdown",
     "generate_testcase_sample_bytes",
     "get_comparison",
     "get_testcase_set",
@@ -3457,4 +4346,5 @@ __all__ = [
     "parse_testcase_file",
     "save_comparison",
     "save_testcase_set",
+    "update_testcase_set",
 ]

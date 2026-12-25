@@ -47,6 +47,7 @@ from ..core.tenant_manager import (
     tenant_manager,
 )
 from ..server.security_guards import sanitize_spreadsheet_cell, strip_prompt_injection_delimiters
+from . import template_hub
 from .doc_versioning import diff_document_versions, get_document_content
 from .kb_linker import UnifiedKBBuilder
 from .v31_contracts import get_audit_hook, get_uat_status_provider
@@ -2416,8 +2417,28 @@ def export_rtm_xlsx(
     filter_mode: str = "all",
     priority: Optional[str] = None,
     doc_key: Optional[str] = None,
+    template_id: Optional[str] = None,
+    template_key: Optional[str] = None,
 ) -> bytes:
     """Export the RTM to a multi-sheet `.xlsx` workbook with CWE-1236 formula-injection sanitization."""
+    proj, _, _ = _normalize_project_branch(project_id, branch)
+    req_tpl_id = str(template_id or "").strip() or None
+    req_tpl_key = str(template_key or "").strip().lower() or None
+    tpl: Optional[Dict[str, Any]] = None
+    if req_tpl_id:
+        tpl = template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        if not tpl.get("is_active", True):
+            raise template_hub.TemplateNotFoundError(
+                f"Template '{req_tpl_id}' is inactive."
+            )
+    elif req_tpl_key:
+        tpl = template_hub.resolve_effective_template(
+            proj,
+            template_key=req_tpl_key,
+            target_persona="ba",
+            doc_role="rtm",
+        )
+
     rtm = build_rtm(
         project_id=project_id,
         branch=branch,
@@ -2429,6 +2450,48 @@ def export_rtm_xlsx(
     )
     summary = rtm["summary"]
     rows = rtm["rows"]
+
+    if tpl is not None and str(tpl.get("format_type") or "").strip().lower() == "xlsx":
+        mapped_rows: List[Dict[str, Any]] = []
+        for r in rows:
+            req_code = r.get("req_code") or r.get("id") or ""
+            title = r.get("title") or ""
+            code_refs = ", ".join(str(lk.get("target_ref") or "") for lk in r.get("code_links", []))
+            test_refs = ", ".join(str(lk.get("target_ref") or "") for lk in r.get("test_links", []))
+            mapped_rows.append(
+                {
+                    "req_code": r.get("req_code") or "",
+                    "title": title,
+                    "priority": r.get("priority") or "",
+                    "status": r.get("status") or "",
+                    "classification": r.get("classification") or "",
+                    "module": r.get("doc_key") or r.get("req_type") or "",
+                    "doc_key": r.get("doc_key") or "",
+                    "doc_version": r.get("doc_version") or "",
+                    "code_links": code_refs,
+                    "test_links": test_refs,
+                    "uat_status": r.get("uat_status") or "",
+                    "gherkin_ac": r.get("gherkin_ac") or "",
+                    "owner": r.get("owner") or "",
+                    "Req ID": req_code,
+                    "req id": req_code,
+                    "req_id": req_code,
+                    "Requirement": title,
+                    "requirement": title,
+                    "requirement_title": title,
+                }
+            )
+        template_bytes, _, _ = template_hub.read_template_bytes(tpl)
+        return template_hub.render_xlsx_template(
+            template_bytes,
+            variables={
+                "title": f"RTM - {summary['project_id']}",
+                "project_name": summary["project_id"],
+                "branch": summary["branch"],
+            },
+            rows=mapped_rows,
+            schema=tpl.get("schema_json") if isinstance(tpl.get("schema_json"), dict) else None,
+        )
 
     wb = openpyxl.Workbook()
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")

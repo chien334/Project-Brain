@@ -504,12 +504,20 @@ def _strip_project_docs_prefix(canon_rel: str, scope_prefix: str) -> Tuple[str, 
     return "", False
 
 
-def _is_strict_fixed_doc_folders(project_id: str) -> bool:
-    """Return True when ``project_id`` is registered with ``strict_fixed_doc_folders == 1``."""
+def _get_project_doc_folder_settings(project_id: str) -> Tuple[bool, Dict[str, str]]:
+    """Return ``(strict_fixed_doc_folders, folder_mapping)`` for ``project_id``."""
     binding = get_project_workspace_binding(project_id)
     if binding is None:
-        return False
-    return int(binding.get("strict_fixed_doc_folders", 1) or 0) == 1
+        return False, {}
+    strict = int(binding.get("strict_fixed_doc_folders", 1) or 0) == 1
+    raw_fm = binding.get("folder_mapping")
+    fm = {str(k): str(v) for k, v in raw_fm.items()} if isinstance(raw_fm, dict) else {}
+    return strict, fm
+
+
+def _is_strict_fixed_doc_folders(project_id: str) -> bool:
+    """Return True when ``project_id`` is registered with ``strict_fixed_doc_folders == 1``."""
+    return _get_project_doc_folder_settings(project_id)[0]
 
 
 def redact_doc_job_for_caller(
@@ -1242,9 +1250,14 @@ def _resolve_target_route(
     default_doc_role: str,
     override: Optional[Dict[str, Any]],
     strict_fixed_folders: bool,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str, str, float, str]:
     """Return ``(doc_group, doc_role, folder_path, confidence, matched_rule)``."""
-    cls = auto_classify_document(rel_posix, filename)
+    cls = auto_classify_document(
+        rel_posix,
+        filename,
+        custom_folder_mappings=custom_folder_mappings,
+    )
     confidence = float(cls.get("confidence") or 0.25)
     matched_rule = str(cls.get("matched_rule") or "fallback:general")
     ov_role = (override or {}).get("doc_role")
@@ -1307,6 +1320,8 @@ def _resolve_target_route(
             )
         else:
             eff_group = grp_from_path or resolve_doc_group(eff_role)
+            if eff_group == "11-general" and cls.get("suggested_doc_group") in ALL_DOC_GROUP_IDS:
+                eff_group = str(cls["suggested_doc_group"])
     else:  # flat
         eff_role = str(ov_role) if ov_role else default_doc_role
         if ov_folder:
@@ -1522,6 +1537,7 @@ def _classify_and_hash_candidates(
     default_doc_role: str,
     selected_groups: Sequence[str],
     strict_fixed_folders: bool,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[_CandidateFile], Dict[str, Dict[str, Any]], int, int, int]:
     """Classify candidates, apply group filter, disambiguate doc_keys, and compare SHA-256."""
     group_filter = set(selected_groups or ())
@@ -1543,6 +1559,7 @@ def _classify_and_hash_candidates(
             default_doc_role=default_doc_role,
             override=cand.override,
             strict_fixed_folders=strict_fixed_folders,
+            custom_folder_mappings=custom_folder_mappings,
         )
         cand.doc_group = grp
         cand.doc_role = role
@@ -1945,7 +1962,7 @@ class DocBuildRunner:
             is_admin=is_admin,
         )
         max_file_bytes, max_import_files, _max_total_bytes, max_total_mb = _get_import_limits()
-        strict_fixed = _is_strict_fixed_doc_folders(eff_project)
+        strict_fixed, folder_mapping = _get_project_doc_folder_settings(eff_project)
 
         eff_max_files = (
             get_default_preview_max_files()
@@ -1971,6 +1988,7 @@ class DocBuildRunner:
             default_doc_role=eff_role,
             selected_groups=eff_groups,
             strict_fixed_folders=strict_fixed,
+            custom_folder_mappings=folder_mapping,
         )
 
         groups_out = [buckets[gid] for gid in FIXED_ROOT_FOLDER_IDS]
@@ -2093,7 +2111,9 @@ class DocBuildRunner:
 
         # Validate per-file selection items early before acquiring DB row/lock.
         raw_selection = selected_files if selected_files is not None else items
-        strict_fixed = await asyncio.to_thread(_is_strict_fixed_doc_folders, eff_project)
+        strict_fixed, folder_mapping = await asyncio.to_thread(
+            _get_project_doc_folder_settings, eff_project
+        )
         if raw_selection is not None:
             for entry in raw_selection:
                 raw_item_rel, _ = _parse_item_override(
@@ -2244,6 +2264,7 @@ class DocBuildRunner:
                     is_admin=is_admin,
                     actor_username=str(actor_username or "system"),
                     strict_fixed_folders=strict_fixed,
+                    custom_folder_mappings=folder_mapping,
                 ),
                 name=f"doc-build-{job_id}",
             )
@@ -2773,6 +2794,7 @@ class DocBuildRunner:
         is_admin: bool,
         actor_username: str,
         strict_fixed_folders: bool,
+        custom_folder_mappings: Optional[Dict[str, str]] = None,
     ) -> None:
         start_mono = time.monotonic()
         total_files = 0
@@ -2907,6 +2929,7 @@ class DocBuildRunner:
                     default_doc_role=default_doc_role,
                     selected_groups=selected_groups,
                     strict_fixed_folders=strict_fixed_folders,
+                    custom_folder_mappings=custom_folder_mappings,
                 )
 
                 if len(selected) > max_import_files:

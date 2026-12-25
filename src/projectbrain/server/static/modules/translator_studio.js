@@ -55,6 +55,7 @@ const OUTPUT_MODE_OPTIONS = [
 ];
 
 const ALLOWED_FILE_EXTENSIONS = ['.docx', '.xlsx', '.md', '.txt', '.csv', '.pdf', '.pptx'];
+const ALLOWED_FILE_INPUT_EXTENSIONS = [...ALLOWED_FILE_EXTENSIONS, '.zip'];
 const VALID_SUB_TABS = new Set(['text', 'file', 'dms', 'glossary']);
 
 function fallbackEscapeHTML(val) {
@@ -563,6 +564,14 @@ function injectStyles() {
         .trs-mode-pill { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.22rem 0.55rem; border-radius: var(--radius-sm, 6px); border: 1px solid transparent; background: transparent; color: var(--text-muted); font-size: 0.78rem; font-weight: 600; cursor: pointer; }
         .trs-mode-pill.is-active { background: var(--brand-tint); color: var(--brand); border-color: var(--brand); }
         .trs-field-span-2 { grid-column: span 2; }
+        .trs-file-list { display: flex; flex-direction: column; gap: 0.4rem; }
+        .trs-file-item { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; padding: 0.42rem 0.65rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm, 6px); background: var(--bg-elevated); font-size: 0.82rem; }
+        .trs-file-item-meta { display: flex; align-items: center; gap: 0.5rem; min-width: 0; flex: 1; }
+        .trs-file-item-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .trs-extract-card { padding: 0.9rem; border: 1px solid var(--brand); border-radius: var(--radius-md, 8px); background: var(--bg-elevated); display: flex; flex-direction: column; gap: 0.75rem; }
+        .trs-extract-ctx { max-width: 260px; font-size: 0.77rem; color: var(--text-muted); word-break: break-word; }
+        .trs-inline-input { width: 100%; min-width: 145px; padding: 0.3rem 0.45rem; font-size: 0.8rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-canvas); color: var(--text-primary); }
+        .trs-row-err { font-size: 0.74rem; color: var(--danger); margin-top: 0.25rem; }
         @media (max-width: 960px) {
             .trs-split-grid, .trs-form-grid { grid-template-columns: 1fr; }
             .trs-field-span-2 { grid-column: auto; }
@@ -610,6 +619,7 @@ const state = {
     // Sub-tab 2: File Translation
     file: {
         selectedFile: null,
+        selectedFiles: [],
         sourceLang: 'auto',
         targetLang: 'vi',
         tonePreset: 'technical_spec',
@@ -665,6 +675,22 @@ const state = {
         importBidirectional: false,
         importSummary: null,
         quickMultiMode: false,
+        autoExtract: {
+            open: false,
+            loading: false,
+            approving: false,
+            approvingIdx: null,
+            useLlm: false,
+            error: '',
+            docsScanned: 0,
+            docKeysScanned: [],
+            skippedUnauthorized: 0,
+            existingSkipped: 0,
+            providerUsed: '',
+            modelUsed: '',
+            warnings: [],
+            candidates: []
+        },
         form: {
             source_term: '',
             target_term: '',
@@ -921,29 +947,109 @@ async function copyTextToClipboard(content) {
 }
 
 // =========================================================================
-// Sub-Tab 2 Actions: File Translation
+// Sub-Tab 2 Actions: File Translation (Single File & Batch Multi-File / ZIP)
 // =========================================================================
 
-function setSelectedUploadFile(file) {
-    const fState = state.file;
-    if (!file) {
-        fState.selectedFile = null;
-        render();
-        return;
-    }
-    const name = String(file.name || '').toLowerCase();
+function getFileExtLower(filename) {
+    const name = String(filename || '').toLowerCase();
     const dotIdx = name.lastIndexOf('.');
-    const ext = dotIdx >= 0 ? name.slice(dotIdx) : '';
-    if (!ALLOWED_FILE_EXTENSIONS.includes(ext)) {
-        fState.error = t(
-            `Định dạng tệp "${ext || '?'}" không được hỗ trợ. Hỗ trợ: ${ALLOWED_FILE_EXTENSIONS.join(', ')}.`,
-            `Unsupported file type "${ext || '?'}". Allowed: ${ALLOWED_FILE_EXTENSIONS.join(', ')}.`
-        );
-        fState.selectedFile = null;
+    return dotIdx >= 0 ? name.slice(dotIdx) : '';
+}
+
+function isBatchFileSelection(files) {
+    const list = Array.isArray(files) ? files : [];
+    if (list.length > 1) return true;
+    if (list.length === 1) {
+        return getFileExtLower(list[0]?.name) === '.zip';
+    }
+    return false;
+}
+
+function setSelectedUploadFiles(fileList, { append = false } = {}) {
+    const fState = state.file;
+    const incoming = Array.from(fileList || []).filter(Boolean);
+    if (!incoming.length) {
+        if (!append) {
+            fState.selectedFiles = [];
+            fState.selectedFile = null;
+        }
         render();
         return;
     }
-    fState.selectedFile = file;
+
+    const unsupported = [];
+    const valid = [];
+    for (const file of incoming) {
+        const ext = getFileExtLower(file.name);
+        if (!ALLOWED_FILE_INPUT_EXTENSIONS.includes(ext)) {
+            unsupported.push(`${file.name || '?'} (${ext || '?'})`);
+        } else {
+            valid.push(file);
+        }
+    }
+
+    if (unsupported.length) {
+        fState.error = t(
+            `Định dạng tệp không được hỗ trợ: ${unsupported.join(', ')}. Hỗ trợ: ${ALLOWED_FILE_INPUT_EXTENSIONS.join(', ')}.`,
+            `Unsupported file type(s): ${unsupported.join(', ')}. Allowed: ${ALLOWED_FILE_INPUT_EXTENSIONS.join(', ')}.`
+        );
+        if (!valid.length) {
+            render();
+            return;
+        }
+    }
+
+    const incomingZips = valid.filter((f) => getFileExtLower(f.name) === '.zip');
+    if (incomingZips.length > 0) {
+        if (valid.length > 1) {
+            fState.error = t(
+                'Vui lòng chọn 1 tệp .zip duy nhất HOẶC nhiều tệp tài liệu lẻ (không trộn .zip với tệp lẻ).',
+                'Please upload either a single .zip archive OR individual document files (do not mix .zip with other files).'
+            );
+            render();
+            return;
+        }
+        fState.selectedFiles = [incomingZips[0]];
+        fState.selectedFile = incomingZips[0];
+        if (!unsupported.length) fState.error = '';
+        render();
+        return;
+    }
+
+    const existingHasZip = fState.selectedFiles.some((f) => getFileExtLower(f.name) === '.zip');
+    const baseList = (append && !existingHasZip) ? [...fState.selectedFiles] : [];
+    const seen = new Set(baseList.map((f) => `${f.name}::${f.size}::${f.lastModified || 0}`));
+    for (const file of valid) {
+        const key = `${file.name}::${file.size}::${file.lastModified || 0}`;
+        if (!seen.has(key)) {
+            seen.add(key);
+            baseList.push(file);
+        }
+    }
+
+    fState.selectedFiles = baseList;
+    fState.selectedFile = baseList[0] || null;
+    if (!unsupported.length) fState.error = '';
+    render();
+}
+
+function setSelectedUploadFile(file) {
+    setSelectedUploadFiles(file ? [file] : [], { append: false });
+}
+
+function removeSelectedUploadFile(idx) {
+    const fState = state.file;
+    if (idx < 0 || idx >= fState.selectedFiles.length) return;
+    fState.selectedFiles = fState.selectedFiles.filter((_, i) => i !== idx);
+    fState.selectedFile = fState.selectedFiles[0] || null;
+    fState.error = '';
+    render();
+}
+
+function clearSelectedUploadFiles() {
+    const fState = state.file;
+    fState.selectedFiles = [];
+    fState.selectedFile = null;
     fState.error = '';
     render();
 }
@@ -951,12 +1057,16 @@ function setSelectedUploadFile(file) {
 async function runFileTranslation() {
     const fState = state.file;
     if (fState.loading) return;
-    if (!fState.selectedFile) {
-        fState.error = t('Vui lòng chọn hoặc kéo thả tệp cần dịch.', 'Please select or drop a file to translate.');
+    const files = fState.selectedFiles.length
+        ? fState.selectedFiles
+        : (fState.selectedFile ? [fState.selectedFile] : []);
+    if (!files.length) {
+        fState.error = t('Vui lòng chọn hoặc kéo thả tệp cần dịch.', 'Please select or drop file(s) to translate.');
         render();
         return;
     }
 
+    const batchMode = isBatchFileSelection(files);
     fState.loading = true;
     fState.error = '';
     fState.result = null;
@@ -973,20 +1083,46 @@ async function runFileTranslation() {
         fd.append('output_mode', fState.outputMode || 'replace');
         fd.append('use_glossary', String(Boolean(fState.useGlossary)));
         fd.append('translate_headers', String(Boolean(fState.translateHeaders)));
-        fd.append('save_job', String(Boolean(fState.saveJob) && !isJobSaveRestricted()));
-        fd.append('file', fState.selectedFile);
 
-        const data = await apiJson('/translate/file', {
-            method: 'POST',
-            body: fd
-        });
-        fState.result = data || {};
-        showToast(t('Dịch tệp hoàn tất.', 'File translation completed.'), 'success', 3000);
+        if (batchMode) {
+            for (const file of files) {
+                fd.append('files', file);
+            }
+            const data = await apiJson('/translate/batch', {
+                method: 'POST',
+                body: fd
+            });
+            fState.result = { ...(data || {}), _isBatch: true };
+            const okCount = Number(fState.result.succeeded_files ?? 0);
+            const totalCount = Number(fState.result.total_files ?? files.length);
+            showToast(
+                t(
+                    `Dịch hàng loạt hoàn tất: ${okCount}/${totalCount} tệp thành công.`,
+                    `Batch translation completed: ${okCount}/${totalCount} files succeeded.`
+                ),
+                fState.result.failed_files > 0 ? 'warning' : 'success',
+                3500
+            );
+        } else {
+            fd.append('save_job', String(Boolean(fState.saveJob) && !isJobSaveRestricted()));
+            fd.append('file', files[0]);
+
+            const data = await apiJson('/translate/file', {
+                method: 'POST',
+                body: fd
+            });
+            fState.result = data || {};
+            showToast(t('Dịch tệp hoàn tất.', 'File translation completed.'), 'success', 3000);
+        }
+
         if (fState.result.job_id) {
             refreshHistory().catch(() => {});
         }
     } catch (err) {
-        fState.error = err?.message || t('Dịch tệp thất bại.', 'File translation failed.');
+        fState.error = err?.message || t(
+            batchMode ? 'Dịch hàng loạt thất bại.' : 'Dịch tệp thất bại.',
+            batchMode ? 'Batch translation failed.' : 'File translation failed.'
+        );
     } finally {
         fState.loading = false;
         render();
@@ -1567,6 +1703,248 @@ async function exportGlossary(fmt) {
     }
 }
 
+function resetAutoExtractState() {
+    const ae = state.glossary.autoExtract;
+    ae.open = false;
+    ae.loading = false;
+    ae.approving = false;
+    ae.approvingIdx = null;
+    ae.error = '';
+    ae.docsScanned = 0;
+    ae.docKeysScanned = [];
+    ae.skippedUnauthorized = 0;
+    ae.existingSkipped = 0;
+    ae.providerUsed = '';
+    ae.modelUsed = '';
+    ae.warnings = [];
+    ae.candidates = [];
+}
+
+async function runGlossaryAutoExtract() {
+    const gl = state.glossary;
+    const ae = gl.autoExtract;
+    if (ae.loading) return;
+
+    ae.open = true;
+    ae.loading = true;
+    ae.error = '';
+    ae.warnings = [];
+    ae.candidates = [];
+    render();
+
+    const targetLang = gl.filterTargetLang || 'vi';
+    try {
+        const data = await apiJson('/translate/glossary/auto-extract', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId,
+                branch: state.branch || 'main',
+                source_id: state.sourceId || '__default__',
+                source_lang: 'auto',
+                target_lang: targetLang,
+                max_candidates: 40,
+                use_llm: Boolean(ae.useLlm)
+            })
+        });
+
+        const rawList = Array.isArray(data?.candidates) ? data.candidates : [];
+        const effTargetLang = String(data?.target_lang || targetLang || 'vi');
+        ae.docsScanned = Number(data?.docs_scanned ?? 0);
+        ae.docKeysScanned = Array.isArray(data?.doc_keys_scanned) ? data.doc_keys_scanned : [];
+        ae.skippedUnauthorized = Number(data?.skipped_unauthorized ?? 0);
+        ae.existingSkipped = Number(data?.existing_glossary_skipped ?? 0);
+        ae.providerUsed = String(data?.provider_used || 'local_offline_extractor');
+        ae.modelUsed = String(data?.model_used || '');
+        ae.warnings = Array.isArray(data?.warnings) ? data.warnings : [];
+        ae.candidates = rawList.map((c, idx) => {
+            const term = String(c?.term || c?.source_term || '').trim();
+            const isDnt = Boolean(c?.do_not_translate);
+            const sugVi = String(c?.suggested_vi || '').trim();
+            const sugEn = String(c?.suggested_en || '').trim();
+            const prefTarget = effTargetLang.toLowerCase().startsWith('en')
+                ? (sugEn || sugVi)
+                : (sugVi || sugEn);
+            const candTargetLang = String(c?.suggested_target_lang || effTargetLang || 'vi');
+            return {
+                id: `cand_${idx}`,
+                term,
+                frequency: Number(c?.frequency ?? 1),
+                doc_count: Number(c?.doc_count ?? 0),
+                sample_context: String(c?.sample_context || ''),
+                category: String(c?.category || ''),
+                source_lang: String(c?.suggested_source_lang || 'auto'),
+                target_lang: candTargetLang === 'auto' ? effTargetLang : candTargetLang,
+                do_not_translate: isDnt,
+                target_term: isDnt ? '' : prefTarget,
+                context_note: String(c?.context_note || ''),
+                selected: Boolean(isDnt || prefTarget),
+                added: false,
+                error: ''
+            };
+        }).filter((item) => Boolean(item.term));
+
+        showToast(
+            t(
+                `Đã quét ${ae.docsScanned} tài liệu DMS: tìm thấy ${ae.candidates.length} đề xuất thuật ngữ.`,
+                `Scanned ${ae.docsScanned} DMS doc(s): found ${ae.candidates.length} proposed glossary candidates.`
+            ),
+            ae.candidates.length ? 'success' : 'info',
+            3500
+        );
+    } catch (err) {
+        ae.error = err?.message || t('Quét đề xuất thuật ngữ từ DMS thất bại.', 'Auto-extract glossary from DMS failed.');
+    } finally {
+        ae.loading = false;
+        render();
+    }
+}
+
+function buildExtractedCandidatePayload(item) {
+    const isDnt = Boolean(item?.do_not_translate);
+    const tgt = String(item?.target_term || '').trim();
+    if (!isDnt && !tgt) {
+        return {
+            error: t(
+                'Nhập thuật ngữ đích hoặc bật DNT trước khi duyệt.',
+                'Enter a target term or enable DNT before approving.'
+            )
+        };
+    }
+    const tgtLang = isDnt
+        ? 'auto'
+        : (item?.target_lang && item.target_lang !== 'auto' ? item.target_lang : 'vi');
+    return {
+        body: {
+            project_id: state.projectId,
+            source_term: String(item.term || '').trim(),
+            target_term: isDnt ? '' : tgt,
+            source_lang: isDnt ? 'auto' : (item?.source_lang || 'auto'),
+            target_lang: tgtLang,
+            do_not_translate: isDnt,
+            context_note: String(item?.context_note || '').trim(),
+            domain_role: 'general',
+            case_sensitive: false
+        }
+    };
+}
+
+async function approveSingleExtractedCandidate(idx) {
+    const ae = state.glossary.autoExtract;
+    if (ae.approving || ae.approvingIdx !== null) return;
+    const item = ae.candidates[idx];
+    if (!item || item.added) return;
+
+    const built = buildExtractedCandidatePayload(item);
+    if (built.error) {
+        item.error = built.error;
+        render();
+        return;
+    }
+
+    ae.approvingIdx = idx;
+    item.error = '';
+    render();
+
+    try {
+        await apiJson('/translate/glossary', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(built.body)
+        });
+        item.added = true;
+        item.selected = false;
+        item.error = '';
+        showToast(
+            t(`Đã duyệt thêm "${item.term}" vào Project Glossary.`, `Approved and added "${item.term}" to Project Glossary.`),
+            'success',
+            2500
+        );
+        await loadGlossary();
+    } catch (err) {
+        item.error = err?.message || t('Duyệt thêm thất bại.', 'Failed to add candidate.');
+        render();
+    } finally {
+        ae.approvingIdx = null;
+        render();
+    }
+}
+
+async function approveSelectedExtractedCandidates() {
+    const ae = state.glossary.autoExtract;
+    if (ae.approving || ae.approvingIdx !== null) return;
+
+    const targets = ae.candidates
+        .map((item, idx) => ({ item, idx }))
+        .filter(({ item }) => item.selected && !item.added);
+
+    if (!targets.length) {
+        showToast(
+            t('Chưa chọn thuật ngữ đề xuất nào để duyệt thêm.', 'No proposed glossary candidates selected.'),
+            'warning',
+            2500
+        );
+        return;
+    }
+
+    ae.approving = true;
+    ae.error = '';
+    render();
+
+    let addedCount = 0;
+    let failedCount = 0;
+
+    try {
+        for (const { item } of targets) {
+            const built = buildExtractedCandidatePayload(item);
+            if (built.error) {
+                item.error = built.error;
+                failedCount += 1;
+                continue;
+            }
+            try {
+                await apiJson('/translate/glossary', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(built.body)
+                });
+                item.added = true;
+                item.selected = false;
+                item.error = '';
+                addedCount += 1;
+            } catch (err) {
+                item.error = err?.message || t('Lưu thất bại.', 'Save failed.');
+                failedCount += 1;
+            }
+        }
+
+        if (addedCount > 0) {
+            showToast(
+                failedCount > 0
+                    ? t(
+                        `Đã duyệt thêm ${addedCount} thuật ngữ (${failedCount} mục cần kiểm tra lại).`,
+                        `Added ${addedCount} glossary terms (${failedCount} need attention).`
+                    )
+                    : t(
+                        `Đã duyệt thêm tất cả ${addedCount} thuật ngữ đã chọn vào Glossary.`,
+                        `Approved and added all ${addedCount} selected terms to Glossary.`
+                    ),
+                failedCount > 0 ? 'warning' : 'success',
+                3500
+            );
+            await loadGlossary();
+        } else if (failedCount > 0) {
+            ae.error = t(
+                `Không thể duyệt thêm ${failedCount} mục đã chọn — vui lòng nhập thuật ngữ đích hoặc bật DNT cho từng dòng.`,
+                `Could not approve ${failedCount} selected item(s) — enter a target term or enable DNT for each row.`
+            );
+        }
+    } finally {
+        ae.approving = false;
+        render();
+    }
+}
+
 export async function refreshHistory() {
     const h = state.history;
     h.loading = true;
@@ -1744,21 +2122,76 @@ function renderFileSubTab() {
     const f = state.file;
     const res = f.result;
     const jobSaveLocked = isJobSaveRestricted();
+    const files = f.selectedFiles.length
+        ? f.selectedFiles
+        : (f.selectedFile ? [f.selectedFile] : []);
+    const batchMode = isBatchFileSelection(files);
+    const totalSelectedBytes = files.reduce((sum, item) => sum + Number(item?.size || 0), 0);
+    const isBatchResult = Boolean(
+        res && (res._isBatch || res.input_type === 'batch' || Array.isArray(res.file_results))
+    );
+
+    const statusBadgeClass = (st, offline) => {
+        const s = String(st || '').toLowerCase();
+        if (s === 'failed') return 'trs-badge-danger';
+        if (s === 'partial' || offline) return 'trs-badge-warn';
+        if (s === 'completed') return 'trs-badge-ok';
+        return 'trs-badge-info';
+    };
 
     return `
         <div class="trs-section-stack">
             <div class="card trs-section-stack">
-                <div class="trs-dropzone" id="trsFileDropzone" role="button" tabindex="0" aria-label="${esc(t('Chọn hoặc kéo thả tệp cần dịch', 'Select or drop a file to translate'))}">
-                    <div class="trs-dropzone-icon"><i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i></div>
-                    ${f.selectedFile ? `
-                        <div class="trs-dropzone-file">${esc(f.selectedFile.name)} (${esc(formatBytes(f.selectedFile.size))})</div>
-                        <div class="trs-dropzone-hint">${esc(t('Nhấn để chọn tệp khác hoặc kéo thả tệp mới vào đây', 'Click to replace or drop another file here'))}</div>
+                <div class="trs-dropzone" id="trsFileDropzone" role="button" tabindex="0" aria-label="${esc(t('Chọn hoặc kéo thả một hoặc nhiều tệp / gói ZIP cần dịch', 'Select or drop one or more files / a ZIP archive to translate'))}">
+                    <div class="trs-dropzone-icon"><i class="fa-solid ${batchMode ? 'fa-file-zipper' : 'fa-file-arrow-up'}" aria-hidden="true"></i></div>
+                    ${batchMode ? `
+                        <span class="trs-badge trs-badge-brand" id="trsBatchModePill">
+                            <i class="fa-solid fa-boxes-stacked" aria-hidden="true"></i>
+                            ${esc(t('Chế độ dịch hàng loạt (Batch ZIP)', 'Batch Translation Mode (Batch ZIP)'))}
+                        </span>
+                    ` : ''}
+                    ${files.length === 1 ? `
+                        <div class="trs-dropzone-file">${esc(files[0].name)} (${esc(formatBytes(files[0].size))})</div>
+                        <div class="trs-dropzone-hint">${esc(t('Nhấn để chọn thêm/thay thế tệp hoặc kéo thả nhiều tệp / tệp .zip vào đây', 'Click to browse or drop multiple files / a .zip archive here'))}</div>
+                    ` : files.length > 1 ? `
+                        <div class="trs-dropzone-file">${esc(t(`Đã chọn ${files.length} tệp`, `${files.length} files selected`))} (${esc(formatBytes(totalSelectedBytes))})</div>
+                        <div class="trs-dropzone-hint">${esc(t('Nhấn để chọn thêm tệp hoặc kéo thả thêm vào hàng đợi dịch hàng loạt', 'Click to add more files or drop additional files into the batch queue'))}</div>
                     ` : `
-                        <div class="trs-dropzone-file">${esc(t('Kéo thả tệp vào đây hoặc nhấn để chọn tệp', 'Drag & drop a file here or click to browse'))}</div>
-                        <div class="trs-dropzone-hint">${esc(t('Hỗ trợ giữ nguyên định dạng:', 'Format-preserving support:'))} ${esc(ALLOWED_FILE_EXTENSIONS.join(', '))}</div>
+                        <div class="trs-dropzone-file">${esc(t('Kéo thả một hoặc nhiều tệp / tệp .zip vào đây hoặc nhấn để chọn', 'Drag & drop one or more files / a .zip archive here or click to browse'))}</div>
+                        <div class="trs-dropzone-hint">${esc(t('Hỗ trợ giữ nguyên định dạng:', 'Format-preserving support:'))} ${esc(ALLOWED_FILE_INPUT_EXTENSIONS.join(', '))}</div>
                     `}
-                    <input type="file" id="trsFileInput" class="trs-hidden-input" accept="${esc(ALLOWED_FILE_EXTENSIONS.join(','))}">
+                    <input type="file" id="trsFileInput" class="trs-hidden-input" multiple accept="${esc(ALLOWED_FILE_INPUT_EXTENSIONS.join(','))}">
                 </div>
+
+                ${files.length > 0 ? `
+                    <div class="trs-section-stack" style="gap:0.45rem;">
+                        <div class="trs-pane-head">
+                            <div class="trs-meta-strip">
+                                <span class="trs-pane-title">${esc(t('Danh sách tệp đã chọn', 'Selected Files'))} (${esc(String(files.length))})</span>
+                                <span class="trs-badge">${esc(formatBytes(totalSelectedBytes))}</span>
+                                ${batchMode ? `<span class="trs-badge trs-badge-info">${esc(t('Đóng gói kết quả thành .zip kèm manifest.json', 'Packages translated outputs into .zip + manifest.json'))}</span>` : ''}
+                            </div>
+                            <button type="button" class="btn btn-secondary btn-sm" id="trsFileClearAllBtn" ${f.loading ? 'disabled' : ''}>
+                                <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
+                                ${esc(t('Xóa danh sách', 'Clear List'))}
+                            </button>
+                        </div>
+                        <div class="trs-file-list" id="trsFileSelectedList">
+                            ${files.map((item, idx) => `
+                                <div class="trs-file-item">
+                                    <div class="trs-file-item-meta">
+                                        <i class="fa-regular ${getFileExtLower(item.name) === '.zip' ? 'fa-file-zipper' : 'fa-file-lines'}" aria-hidden="true"></i>
+                                        <span class="trs-file-item-name" title="${esc(item.name)}">${esc(item.name)}</span>
+                                        <span class="trs-badge">${esc(formatBytes(item.size))}</span>
+                                    </div>
+                                    <button type="button" class="btn btn-secondary btn-sm" data-trs-file-remove="${esc(String(idx))}" aria-label="${esc(t('Bỏ tệp này', 'Remove this file'))}" ${f.loading ? 'disabled' : ''}>
+                                        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                                    </button>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                ` : ''}
 
                 <div class="trs-controls-bar">
                     <div class="trs-field">
@@ -1785,9 +2218,12 @@ function renderFileSubTab() {
                             ${renderSelectOptions(TONE_OPTIONS, f.tonePreset)}
                         </select>
                     </div>
-                    <button type="button" class="btn btn-primary" id="trsFileRunBtn" ${f.loading || !f.selectedFile ? 'disabled' : ''}>
-                        <i class="fa-solid fa-file-export" aria-hidden="true"></i>
-                        ${esc(f.loading ? t('Đang dịch tệp...', 'Translating File...') : t('Dịch tệp', 'Translate File'))}
+                    <button type="button" class="btn btn-primary" id="trsFileRunBtn" ${f.loading || !files.length ? 'disabled' : ''}>
+                        <i class="fa-solid ${batchMode ? 'fa-file-zipper' : 'fa-file-export'}" aria-hidden="true"></i>
+                        ${esc(f.loading
+                            ? (batchMode ? t('Đang dịch hàng loạt...', 'Translating Batch...') : t('Đang dịch tệp...', 'Translating File...'))
+                            : (batchMode ? t('Dịch hàng loạt (Batch ZIP)', 'Translate Batch (ZIP)') : t('Dịch tệp', 'Translate File'))
+                        )}
                     </button>
                 </div>
 
@@ -1800,10 +2236,20 @@ function renderFileSubTab() {
                         <input type="checkbox" id="trsFileTranslateHeaders" ${f.translateHeaders ? 'checked' : ''} ${f.loading ? 'disabled' : ''}>
                         ${esc(t('Dịch tiêu đề cột (.xlsx / .csv)', 'Translate Headers (.xlsx / .csv)'))}
                     </label>
-                    <label class="trs-toggle-label" title="${esc(jobSaveLocked ? t('Vai trò chỉ đọc không thể lưu tệp kết quả trên máy chủ', 'Read-only role cannot persist file artifacts') : '')}">
-                        <input type="checkbox" id="trsFileSaveJob" ${f.saveJob && !jobSaveLocked ? 'checked' : ''} ${f.loading || jobSaveLocked ? 'disabled' : ''}>
-                        ${esc(t('Lưu tệp kết quả để tải xuống', 'Persist Artifact for Download'))}
-                    </label>
+                    ${!batchMode ? `
+                        <label class="trs-toggle-label" title="${esc(jobSaveLocked ? t('Vai trò chỉ đọc không thể lưu tệp kết quả trên máy chủ', 'Read-only role cannot persist file artifacts') : '')}">
+                            <input type="checkbox" id="trsFileSaveJob" ${f.saveJob && !jobSaveLocked ? 'checked' : ''} ${f.loading || jobSaveLocked ? 'disabled' : ''}>
+                            ${esc(t('Lưu tệp kết quả để tải xuống', 'Persist Artifact for Download'))}
+                        </label>
+                    ` : `
+                        <span class="trs-badge ${jobSaveLocked ? 'trs-badge-warn' : 'trs-badge-info'}">
+                            <i class="fa-solid fa-box-archive" aria-hidden="true"></i>
+                            ${esc(jobSaveLocked
+                                ? t('Cần quyền Collaborator để chạy dịch hàng loạt', 'Requires Collaborator role for batch translation')
+                                : t('Gói ZIP kết quả được tự động lưu để tải xuống', 'Output ZIP package is automatically persisted for download')
+                            )}
+                        </span>
+                    `}
                 </div>
             </div>
 
@@ -1814,7 +2260,88 @@ function renderFileSubTab() {
                 </div>
             ` : ''}
 
-            ${res ? `
+            ${res && isBatchResult ? `
+                ${renderOfflineBannerHtml(res)}
+                ${renderWarningsHtml(res.warnings)}
+
+                <div class="card trs-section-stack">
+                    <div class="trs-pane-head">
+                        <div class="trs-meta-strip">
+                            <span class="trs-badge trs-badge-brand">
+                                <i class="fa-solid fa-file-zipper" aria-hidden="true"></i>
+                                ${esc(res.output_filename || 'translated_batch.zip')}
+                            </span>
+                            <span class="trs-badge ${statusBadgeClass(res.status, res.is_partial_offline)}">
+                                ${esc(t('Thành công', 'Succeeded'))}: ${esc(String(res.succeeded_files ?? 0))} / ${esc(String(res.total_files ?? (Array.isArray(res.file_results) ? res.file_results.length : 0)))}
+                            </span>
+                            ${Number(res.failed_files || 0) > 0 ? `<span class="trs-badge trs-badge-danger">${esc(t('Lỗi', 'Failed'))}: ${esc(String(res.failed_files))}</span>` : ''}
+                            <span class="trs-badge">${esc(t('Glossary', 'Glossary'))}: ${esc(String(res.glossary_terms_applied ?? 0))}</span>
+                            <span class="trs-badge">${esc(formatBytes(res.output_size_bytes || 0))}</span>
+                            <span class="trs-badge ${isOfflineResult(res) ? 'trs-badge-warn' : 'trs-badge-ok'}">${esc(res.provider_used || 'local')}</span>
+                        </div>
+                        ${res.job_id ? `
+                            <button type="button" class="btn btn-primary btn-sm" id="trsFileDownloadBtn" ${f.downloading ? 'disabled' : ''}>
+                                <i class="fa-solid fa-file-zipper" aria-hidden="true"></i>
+                                ${esc(f.downloading ? t('Đang tải gói ZIP...', 'Downloading ZIP...') : t('Tải xuống gói ZIP đã dịch', 'Download Translated ZIP Package'))}
+                            </button>
+                        ` : ''}
+                    </div>
+
+                    ${Array.isArray(res.skipped_entries) && res.skipped_entries.length ? `
+                        <div class="trs-banner trs-banner-info" role="status">
+                            <div class="trs-banner-icon"><i class="fa-solid fa-circle-info" aria-hidden="true"></i></div>
+                            <div class="trs-banner-body">
+                                <strong>${esc(t('Các tệp trong ZIP không được hỗ trợ nên đã bỏ qua', 'Unsupported ZIP entries skipped'))} (${esc(String(res.skipped_entries.length))}):</strong>
+                                <span>${esc(res.skipped_entries.join(', '))}</span>
+                            </div>
+                        </div>
+                    ` : ''}
+
+                    <div class="trs-table-wrap">
+                        <table class="trs-table" id="trsBatchResultsTable">
+                            <thead>
+                                <tr>
+                                    <th>${esc(t('Tên tệp', 'Filename'))}</th>
+                                    <th>${esc(t('Trạng thái', 'Status'))}</th>
+                                    <th>${esc(t('Thuật ngữ Glossary', 'Glossary Terms'))}</th>
+                                    <th>${esc(t('Cảnh báo / Lỗi', 'Warnings / Notes'))}</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${Array.isArray(res.file_results) && res.file_results.length ? res.file_results.map((row) => {
+                                    const fname = row.source_path || row.filename || row.output_path || '—';
+                                    const rowWarnings = Array.isArray(row.warnings) ? row.warnings.filter(Boolean) : [];
+                                    const notes = [
+                                        ...(row.error ? [String(row.error)] : []),
+                                        ...rowWarnings.map((w) => formatWarningLabel(w))
+                                    ];
+                                    return `
+                                        <tr>
+                                            <td>
+                                                <strong>${esc(fname)}</strong>
+                                                ${row.output_path ? `<div style="font-size:0.74rem;color:var(--text-muted);">&rarr; ${esc(row.output_path)}</div>` : ''}
+                                            </td>
+                                            <td>
+                                                <span class="trs-badge ${statusBadgeClass(row.status, row.is_partial_offline)}">
+                                                    ${esc(row.status || 'completed')}
+                                                </span>
+                                            </td>
+                                            <td>${esc(String(row.glossary_terms_applied ?? 0))}</td>
+                                            <td>
+                                                ${notes.length
+                                                    ? `<ul class="trs-warnings-list">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>`
+                                                    : `<span style="color:var(--text-muted);">—</span>`}
+                                            </td>
+                                        </tr>
+                                    `;
+                                }).join('') : `
+                                    <tr><td colspan="4">${esc(t('Không có chi tiết tệp nào.', 'No per-file results returned.'))}</td></tr>
+                                `}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            ` : res ? `
                 ${renderOfflineBannerHtml(res)}
                 ${renderWarningsHtml(res.warnings)}
 
@@ -2039,8 +2566,148 @@ function renderDmsSubTab() {
     `;
 }
 
+function renderAutoExtractPanel(writeLocked) {
+    const ae = state.glossary.autoExtract;
+    if (!ae.open) return '';
+
+    const pendingItems = ae.candidates.filter((c) => !c.added);
+    const selectedCount = pendingItems.filter((c) => c.selected).length;
+    const allSelected = pendingItems.length > 0 && selectedCount === pendingItems.length;
+
+    return `
+        <div class="trs-extract-card" id="trsGlAutoExtractPanel" role="region" aria-label="${esc(t('Đề xuất thuật ngữ từ DMS', 'Proposed Glossary Candidates'))}">
+            <div class="trs-pane-head">
+                <div>
+                    <strong>
+                        <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                        ${esc(t('Đề xuất thuật ngữ từ DMS (Proposed Glossary Candidates)', 'Proposed Glossary Candidates (Auto-Extracted from DMS)'))}
+                    </strong>
+                    <div class="trs-meta-strip" style="margin-top:0.35rem;">
+                        <span class="trs-badge trs-badge-brand">${esc(t('Tài liệu đã quét', 'Docs Scanned'))}: ${esc(String(ae.docsScanned))}</span>
+                        <span class="trs-badge">${esc(t('Đề xuất', 'Candidates'))}: ${esc(String(ae.candidates.length))}</span>
+                        ${ae.existingSkipped > 0 ? `<span class="trs-badge">${esc(t('Đã có trong Glossary', 'Already in Glossary'))}: ${esc(String(ae.existingSkipped))}</span>` : ''}
+                        ${ae.skippedUnauthorized > 0 ? `<span class="trs-badge trs-badge-warn">${esc(t('Bỏ qua do ACL', 'ACL Skipped'))}: ${esc(String(ae.skippedUnauthorized))}</span>` : ''}
+                        ${ae.providerUsed ? `<span class="trs-badge trs-badge-info">${esc(ae.providerUsed)}${ae.modelUsed ? ` · ${esc(ae.modelUsed)}` : ''}</span>` : ''}
+                    </div>
+                </div>
+                <div class="trs-actions-row">
+                    ${!writeLocked && pendingItems.length > 0 ? `
+                        <button type="button" class="btn btn-primary btn-sm" id="trsGlExtractApproveAllBtn" ${ae.approving || ae.loading || selectedCount === 0 ? 'disabled' : ''}>
+                            <i class="fa-solid fa-check-double" aria-hidden="true"></i>
+                            ${esc(ae.approving
+                                ? t('Đang duyệt thêm...', 'Approving...')
+                                : `${t('Duyệt thêm tất cả đã chọn', 'Approve All Selected')} (${selectedCount})`
+                            )}
+                        </button>
+                    ` : ''}
+                    <button type="button" class="btn btn-secondary btn-sm" id="trsGlExtractCloseBtn" ${ae.approving ? 'disabled' : ''}>
+                        ${esc(t('Đóng', 'Close'))}
+                    </button>
+                </div>
+            </div>
+
+            ${ae.error ? `
+                <div class="trs-banner trs-banner-danger" role="alert">
+                    <div class="trs-banner-icon"><i class="fa-solid fa-circle-xmark" aria-hidden="true"></i></div>
+                    <div class="trs-banner-body">${esc(ae.error)}</div>
+                </div>
+            ` : ''}
+
+            ${renderWarningsHtml(ae.warnings)}
+
+            ${ae.loading ? `
+                <div class="trs-gl-hint">
+                    <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>
+                    <span>${esc(t('Đang quét tài liệu DMS để đề xuất thuật ngữ dự án...', 'Scanning authorized DMS documents for glossary candidates...'))}</span>
+                </div>
+            ` : ae.candidates.length > 0 ? `
+                <div class="trs-table-wrap">
+                    <table class="trs-table" id="trsGlExtractTable">
+                        <thead>
+                            <tr>
+                                ${!writeLocked ? `
+                                    <th style="width:32px;">
+                                        <input type="checkbox" id="trsGlExtractSelectAll" ${allSelected ? 'checked' : ''} ${ae.approving ? 'disabled' : ''} aria-label="${esc(t('Chọn tất cả đề xuất', 'Select all candidates'))}">
+                                    </th>
+                                ` : ''}
+                                <th>${esc(t('Thuật ngữ', 'Term'))}</th>
+                                <th>${esc(t('Tần suất', 'Frequency'))}</th>
+                                <th>${esc(t('Ngữ cảnh mẫu', 'Sample Context'))}</th>
+                                <th>${esc(t('Thuật ngữ đích (có thể sửa)', 'Target Term (Editable)'))}</th>
+                                <th>${esc(t('DNT', 'DNT'))}</th>
+                                ${!writeLocked ? `<th>${esc(t('Thao tác', 'Action'))}</th>` : ''}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${ae.candidates.map((cand, idx) => {
+                                const rowBusy = ae.approving || ae.approvingIdx === idx;
+                                return `
+                                    <tr>
+                                        ${!writeLocked ? `
+                                            <td>
+                                                <input type="checkbox" data-trs-extract-select="${esc(String(idx))}" ${cand.selected && !cand.added ? 'checked' : ''} ${cand.added || rowBusy ? 'disabled' : ''} aria-label="${esc(cand.term)}">
+                                            </td>
+                                        ` : ''}
+                                        <td>
+                                            <strong>${esc(cand.term)}</strong>
+                                            ${cand.category ? `<div style="margin-top:0.2rem;"><span class="trs-badge">${esc(cand.category)}</span></div>` : ''}
+                                        </td>
+                                        <td>
+                                            <span class="trs-badge">${esc(String(cand.frequency))}</span>
+                                            ${cand.doc_count ? `<div style="font-size:0.72rem;color:var(--text-muted);margin-top:0.15rem;">${esc(String(cand.doc_count))} ${esc(t('tài liệu', 'docs'))}</div>` : ''}
+                                        </td>
+                                        <td>
+                                            <div class="trs-extract-ctx">${esc(cand.sample_context || '—')}</div>
+                                        </td>
+                                        <td>
+                                            <input type="text"
+                                                class="trs-inline-input"
+                                                data-trs-extract-target="${esc(String(idx))}"
+                                                value="${esc(cand.target_term)}"
+                                                placeholder="${esc(cand.do_not_translate ? t('Đã khóa không dịch (DNT)', 'Locked (DNT)') : t('Nhập bản dịch đích...', 'Enter target term...'))}"
+                                                ${cand.do_not_translate || cand.added || writeLocked || rowBusy ? 'disabled' : ''}>
+                                            ${cand.error ? `<div class="trs-row-err">${esc(cand.error)}</div>` : ''}
+                                        </td>
+                                        <td>
+                                            <label class="trs-toggle-label">
+                                                <input type="checkbox" data-trs-extract-dnt="${esc(String(idx))}" ${cand.do_not_translate ? 'checked' : ''} ${cand.added || writeLocked || rowBusy ? 'disabled' : ''}>
+                                                <span>DNT</span>
+                                            </label>
+                                        </td>
+                                        ${!writeLocked ? `
+                                            <td>
+                                                ${cand.added ? `
+                                                    <span class="trs-badge trs-badge-ok">
+                                                        <i class="fa-solid fa-check" aria-hidden="true"></i>
+                                                        ${esc(t('Đã thêm', 'Added'))}
+                                                    </span>
+                                                ` : `
+                                                    <button type="button" class="btn btn-primary btn-sm" data-trs-extract-approve="${esc(String(idx))}" ${rowBusy ? 'disabled' : ''}>
+                                                        <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                                                        ${esc(ae.approvingIdx === idx ? t('Đang thêm...', 'Adding...') : t('Duyệt thêm', 'Approve'))}
+                                                    </button>
+                                                `}
+                                            </td>
+                                        ` : ''}
+                                    </tr>
+                                `;
+                            }).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            ` : !ae.error ? `
+                <div class="trs-gl-hint">
+                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <span>${esc(t('Không tìm thấy thuật ngữ mới nào từ các tài liệu DMS hiện có.', 'No new glossary candidates were found in the scanned DMS documents.'))}</span>
+                </div>
+            ` : ''}
+        </div>
+    `;
+}
+
 function renderGlossaryAndHistorySubTab() {
     const gl = state.glossary;
+    const ae = gl.autoExtract;
     const h = state.history;
     const writeLocked = isWriteRestricted();
 
@@ -2079,6 +2746,14 @@ function renderGlossaryAndHistorySubTab() {
                                 <span>${esc(t('Sinh 2 chiều (JA⇄VI/EN)', 'Bidirectional (JA⇄VI/EN)'))}</span>
                             </label>
                         ` : ''}
+                        <button type="button" class="btn btn-secondary btn-sm" id="trsGlAutoExtractBtn" ${ae.loading ? 'disabled' : ''}>
+                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                            ${esc(ae.loading ? t('Đang quét DMS...', 'Scanning DMS...') : t('Quét đề xuất thuật ngữ từ DMS', 'Auto-Extract Terms from DMS'))}
+                        </button>
+                        <label class="trs-compact-toggle" title="${esc(t('Bật LLM để gợi ý bản dịch cho các thuật ngữ trích xuất (tự fallback ngoại tuyến nếu không có LLM)', 'Enable LLM to suggest translations for extracted terms (gracefully falls back offline if unavailable)'))}">
+                            <input type="checkbox" id="trsGlAutoExtractLlmCheck" ${ae.useLlm ? 'checked' : ''} ${ae.loading ? 'disabled' : ''}>
+                            <span>${esc(t('Dùng LLM gợi ý', 'Use LLM'))}</span>
+                        </label>
                         <button type="button" class="btn btn-secondary btn-sm" id="trsGlSampleXlsxBtn" title="${esc(t('Tải tệp Excel mẫu đa cột JA/VI/EN', 'Download multilingual JA/VI/EN Excel template'))}">
                             <i class="fa-solid fa-file-excel" aria-hidden="true"></i>
                             ${esc(t('Tải mẫu Excel (JA/VI/EN)', 'Sample Excel (JA/VI/EN)'))}
@@ -2103,6 +2778,8 @@ function renderGlossaryAndHistorySubTab() {
                         'Supports direct upload of multi-column Excel .xlsx (日本語 (JA) | Tiếng Việt (VI) | English (EN)), CSV, or JSON — or download a sample template above.'
                     ))}</span>
                 </div>
+
+                ${renderAutoExtractPanel(writeLocked)}
 
                 ${gl.showForm && !writeLocked ? `
                     <form id="trsGlTermForm" class="trs-section-stack" style="padding:0.85rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm, 6px);background:var(--bg-elevated);">
@@ -2332,6 +3009,7 @@ function renderGlossaryAndHistorySubTab() {
                             <option value=""${h.filterInputType === '' ? ' selected' : ''}>${esc(t('Tất cả loại', 'All types'))}</option>
                             <option value="text"${h.filterInputType === 'text' ? ' selected' : ''}>Text</option>
                             <option value="file"${h.filterInputType === 'file' ? ' selected' : ''}>File</option>
+                            <option value="batch"${h.filterInputType === 'batch' ? ' selected' : ''}>Batch ZIP</option>
                             <option value="dms_doc"${h.filterInputType === 'dms_doc' ? ' selected' : ''}>DMS Doc</option>
                         </select>
                         <select id="trsHistLangFilter" aria-label="${esc(t('Lọc ngôn ngữ đích', 'Filter by target language'))}">
@@ -2621,14 +3299,27 @@ function bindFileEvents(host) {
         dropzone.addEventListener('drop', (e) => {
             e.preventDefault();
             dropzone.classList.remove('is-dragover');
-            const dropped = e.dataTransfer?.files?.[0];
-            if (dropped) setSelectedUploadFile(dropped);
+            const dropped = e.dataTransfer?.files;
+            if (dropped && dropped.length) {
+                setSelectedUploadFiles(dropped, { append: f.selectedFiles.length > 0 });
+            }
         });
         fileInput.addEventListener('change', (e) => {
-            const picked = e.target.files?.[0];
-            if (picked) setSelectedUploadFile(picked);
+            const picked = e.target.files;
+            if (picked && picked.length) {
+                setSelectedUploadFiles(picked, { append: f.selectedFiles.length > 0 });
+            }
+            e.target.value = '';
         });
     }
+
+    host.querySelector('#trsFileClearAllBtn')?.addEventListener('click', () => clearSelectedUploadFiles());
+    host.querySelectorAll('[data-trs-file-remove]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-trs-file-remove'));
+            if (Number.isInteger(idx)) removeSelectedUploadFile(idx);
+        });
+    });
 
     host.querySelector('#trsFileSourceLang')?.addEventListener('change', (e) => {
         f.sourceLang = e.target.value;
@@ -2775,6 +3466,74 @@ function bindGlossaryAndHistoryEvents(host) {
 
     host.querySelector('#trsGlImportBidirectional')?.addEventListener('change', (e) => {
         gl.importBidirectional = Boolean(e.target.checked);
+    });
+    host.querySelector('#trsGlAutoExtractBtn')?.addEventListener('click', () => runGlossaryAutoExtract());
+    host.querySelector('#trsGlAutoExtractLlmCheck')?.addEventListener('change', (e) => {
+        gl.autoExtract.useLlm = Boolean(e.target.checked);
+    });
+    host.querySelector('#trsGlExtractCloseBtn')?.addEventListener('click', () => {
+        gl.autoExtract.open = false;
+        render();
+    });
+    host.querySelector('#trsGlExtractApproveAllBtn')?.addEventListener('click', () => approveSelectedExtractedCandidates());
+    host.querySelector('#trsGlExtractSelectAll')?.addEventListener('change', (e) => {
+        const checked = Boolean(e.target.checked);
+        gl.autoExtract.candidates.forEach((cand) => {
+            if (!cand.added) cand.selected = checked;
+        });
+        render();
+    });
+    const syncExtractApproveAllButton = () => {
+        const btn = host.querySelector('#trsGlExtractApproveAllBtn');
+        if (!btn) return;
+        const pending = gl.autoExtract.candidates.filter((c) => !c.added);
+        const selCount = pending.filter((c) => c.selected).length;
+        btn.disabled = gl.autoExtract.approving || gl.autoExtract.loading || selCount === 0;
+        btn.innerHTML = `<i class="fa-solid fa-check-double" aria-hidden="true"></i> ${esc(`${t('Duyệt thêm tất cả đã chọn', 'Approve All Selected')} (${selCount})`)}`;
+        const selAll = host.querySelector('#trsGlExtractSelectAll');
+        if (selAll) selAll.checked = pending.length > 0 && selCount === pending.length;
+    };
+    host.querySelectorAll('[data-trs-extract-select]').forEach((chk) => {
+        chk.addEventListener('change', (e) => {
+            const idx = Number(chk.getAttribute('data-trs-extract-select'));
+            const item = gl.autoExtract.candidates[idx];
+            if (item && !item.added) {
+                item.selected = Boolean(e.target.checked);
+                syncExtractApproveAllButton();
+            }
+        });
+    });
+    host.querySelectorAll('[data-trs-extract-target]').forEach((inp) => {
+        inp.addEventListener('input', (e) => {
+            const idx = Number(inp.getAttribute('data-trs-extract-target'));
+            const item = gl.autoExtract.candidates[idx];
+            if (!item) return;
+            item.target_term = e.target.value;
+            item.error = '';
+            if (item.target_term.trim() && !item.selected && !item.added) {
+                item.selected = true;
+                const rowChk = host.querySelector(`[data-trs-extract-select="${idx}"]`);
+                if (rowChk) rowChk.checked = true;
+                syncExtractApproveAllButton();
+            }
+        });
+    });
+    host.querySelectorAll('[data-trs-extract-dnt]').forEach((chk) => {
+        chk.addEventListener('change', (e) => {
+            const idx = Number(chk.getAttribute('data-trs-extract-dnt'));
+            const item = gl.autoExtract.candidates[idx];
+            if (!item || item.added) return;
+            item.do_not_translate = Boolean(e.target.checked);
+            item.error = '';
+            if (item.do_not_translate) item.selected = true;
+            render();
+        });
+    });
+    host.querySelectorAll('[data-trs-extract-approve]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-trs-extract-approve'));
+            if (Number.isInteger(idx)) approveSingleExtractedCandidate(idx);
+        });
     });
     host.querySelector('#trsGlSampleXlsxBtn')?.addEventListener('click', () => downloadGlossarySample('xlsx'));
     host.querySelector('#trsGlSampleCsvBtn')?.addEventListener('click', () => downloadGlossarySample('csv'));
@@ -2962,6 +3721,7 @@ export async function onActivate(payload = {}) {
         state.dms.result = null;
         state.glossary.terms = [];
         state.glossary.importSummary = null;
+        resetAutoExtractState();
         state.history.jobs = [];
     }
 
@@ -3013,6 +3773,8 @@ if (PBWorkbench && typeof PBWorkbench.subscribeContext === 'function') {
         state.dms.docKey = '';
         state.dms.result = null;
         state.glossary.terms = [];
+        state.glossary.importSummary = null;
+        resetAutoExtractState();
         state.history.jobs = [];
 
         if (isTabActive()) {

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import json
 import logging
 import os
 import re
@@ -1063,6 +1064,19 @@ def _normalize_binding_row(project_id: str, row: Dict[str, Any]) -> Dict[str, An
 
     raw_strict = row.get("strict_fixed_doc_folders")
     raw_sync = row.get("sync_uploads_to_disk")
+    fm_dict: Dict[str, str] = {}
+    fm_json_str = "{}"
+    raw_fm = row.get("folder_mapping_json")
+    fm_source: Any = raw_fm if raw_fm is not None else row.get("folder_mapping")
+    if fm_source is not None and not (isinstance(fm_source, str) and not fm_source.strip()):
+        try:
+            from .doc_taxonomy import normalize_custom_folder_mapping
+
+            fm_dict = normalize_custom_folder_mapping(fm_source)
+            fm_json_str = json.dumps(fm_dict, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            fm_dict = {}
+            fm_json_str = "{}"
     return {
         "project_id": project_id,
         "parent_program": row.get("parent_program"),
@@ -1072,6 +1086,8 @@ def _normalize_binding_row(project_id: str, row: Dict[str, Any]) -> Dict[str, An
         "docs_rel_path": _opt_rel("docs_rel_path"),
         "strict_fixed_doc_folders": int(raw_strict) if raw_strict is not None else 1,
         "sync_uploads_to_disk": int(raw_sync) if raw_sync is not None else 1,
+        "folder_mapping_json": fm_json_str,
+        "folder_mapping": fm_dict,
     }
 
 

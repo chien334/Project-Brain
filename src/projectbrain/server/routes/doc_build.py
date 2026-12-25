@@ -16,6 +16,7 @@ Mounted under ``/sources/doc-build``:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -37,7 +38,12 @@ from ...graphify_engine.doc_build_runner import (
     redact_doc_job_for_caller,
     redact_doc_target_for_caller,
 )
-from ...graphify_engine.doc_taxonomy import ALL_DOC_GROUP_IDS, FIXED_ROOT_FOLDER_IDS
+from ...graphify_engine.doc_taxonomy import (
+    ALL_DOC_GROUP_IDS,
+    FIXED_ROOT_FOLDER_IDS,
+    export_taxonomy_payload,
+    normalize_custom_folder_mapping,
+)
 from ...graphify_engine.workspace_guard import (
     ProjectWorkspaceNotBoundError,
     WorkspacePathError,
@@ -128,6 +134,12 @@ class DocBuildJobCreateRequest(BaseModel):
 
 class CancelDocBuildJobRequest(BaseModel):
     reason: str = ""
+
+
+class DocFolderSettingsUpdateRequest(BaseModel):
+    project_id: str
+    strict_fixed_doc_folders: Optional[bool] = None
+    folder_mapping: Optional[Dict[str, str]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +364,95 @@ def _require_doc_build_job_viewer(request: Request, project_id: str) -> Dict[str
         detail=detail,
     )
     raise HTTPException(status_code=403, detail=detail)
+
+
+_FOLDER_SETTINGS_BLOCKED_ROLES: frozenset[str] = frozenset(
+    {"client", "auditor", "trainee", "kb_reader", "doc_reader"}
+)
+
+
+def _require_folder_settings_reader(request: Request, project_id: str) -> Dict[str, Any]:
+    """Allow authenticated non-client project readers to view folder settings."""
+    account = _require_capability(
+        request,
+        min_role="reader",
+        project_id=project_id,
+        require_auth=True,
+    )
+    if account is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if _is_client_portal_account(account):
+        detail = "Permission denied: Client portal-only accounts cannot access folder settings."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason="client_portal_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+    return account
+
+
+def _require_folder_settings_manager(request: Request, project_id: str) -> Dict[str, Any]:
+    """Require collaborator + ``docs:manage_folders`` or admin; blocks client/auditor/trainee/kb_reader/doc_reader."""
+    account = _require_capability(
+        request,
+        min_role="collaborator",
+        project_id=project_id,
+        require_auth=True,
+    )
+    if account is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if _is_client_portal_account(account):
+        detail = "Permission denied: Client portal-only accounts cannot update folder settings."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason="client_portal_blocked",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    eff_role, eff_caps, membership_role = _effective_role_and_caps(account)
+    if eff_role == "admin" or is_admin_account(account):
+        return account
+
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    preset = str(account.get("role_preset") or "").strip().lower()
+    blocked_match = next(
+        (r for r in (membership_role, preset, persona) if r in _FOLDER_SETTINGS_BLOCKED_ROLES),
+        None,
+    )
+    if blocked_match is not None:
+        detail = (
+            f"Permission denied: Role '{blocked_match}' cannot update project folder settings."
+        )
+        _record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason=f"{blocked_match}_restricted",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+
+    if "docs:manage_folders" not in eff_caps:
+        detail = "Permission denied: Missing required capability (docs:manage_folders)."
+        _record_capability_denial(
+            account,
+            request,
+            project_id=project_id,
+            source_id=None,
+            reason="missing_capability",
+            detail=detail,
+        )
+        raise HTTPException(status_code=403, detail=detail)
+    return account
 
 
 def _map_doc_build_error(exc: Exception, *, is_admin: bool = False) -> HTTPException:
@@ -700,6 +801,94 @@ async def delete_doc_build_target(
             },
         )
     return {"status": "deleted", "project_id": base_proj, "target_id": target_id}
+
+
+# ---------------------------------------------------------------------------
+# Project Folder Mode & Custom Alias Mapping Settings
+# ---------------------------------------------------------------------------
+
+
+@router.get("/folder-settings")
+async def get_doc_folder_settings(
+    request: Request,
+    project_id: str = Query(...),
+):
+    """Return ``strict_fixed_doc_folders``, ``folder_mapping``, and taxonomy groups."""
+    base_proj = _parse_base_project(project_id)
+    _require_folder_settings_reader(request, base_proj)
+
+    binding = await asyncio.to_thread(tenant_manager.get_project_workspace_binding, base_proj)
+    if binding is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "project_not_found", "message": f"Project '{base_proj}' not found."},
+        )
+
+    taxonomy_payload = export_taxonomy_payload()
+    return {
+        "project_id": base_proj,
+        "strict_fixed_doc_folders": bool(int(binding.get("strict_fixed_doc_folders", 1))),
+        "folder_mapping": dict(binding.get("folder_mapping") or {}),
+        "taxonomy_groups": taxonomy_payload["groups"],
+    }
+
+
+@router.put("/folder-settings")
+async def update_doc_folder_settings(
+    req: DocFolderSettingsUpdateRequest,
+    request: Request,
+):
+    """Update ``strict_fixed_doc_folders`` and/or custom ``folder_mapping`` on ``master_projects``."""
+    _check_read_only()
+    base_proj = _parse_base_project(req.project_id)
+    _require_folder_settings_manager(request, base_proj)
+
+    existing = await asyncio.to_thread(tenant_manager.get_project_workspace_binding, base_proj)
+    if existing is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "project_not_found", "message": f"Project '{base_proj}' not found."},
+        )
+
+    fields_set = getattr(req, "model_fields_set", set())
+    updates: Dict[str, Any] = {}
+    if "strict_fixed_doc_folders" in fields_set and req.strict_fixed_doc_folders is not None:
+        updates["strict_fixed_doc_folders"] = 1 if req.strict_fixed_doc_folders else 0
+    if "folder_mapping" in fields_set:
+        if req.folder_mapping is None:
+            updates["folder_mapping_json"] = "{}"
+        else:
+            try:
+                clean_fm = normalize_custom_folder_mapping(req.folder_mapping)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "invalid_folder_mapping", "message": str(exc)},
+                ) from exc
+            updates["folder_mapping_json"] = json.dumps(
+                clean_fm, ensure_ascii=False, separators=(",", ":")
+            )
+
+    updated = (
+        await asyncio.to_thread(
+            tenant_manager.update_project_workspace_binding, base_proj, **updates
+        )
+        if updates
+        else existing
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "project_not_found", "message": f"Project '{base_proj}' not found."},
+        )
+
+    taxonomy_payload = export_taxonomy_payload()
+    return {
+        "project_id": base_proj,
+        "strict_fixed_doc_folders": bool(int(updated.get("strict_fixed_doc_folders", 1))),
+        "folder_mapping": dict(updated.get("folder_mapping") or {}),
+        "taxonomy_groups": taxonomy_payload["groups"],
+    }
 
 
 # ---------------------------------------------------------------------------

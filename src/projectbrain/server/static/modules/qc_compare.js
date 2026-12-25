@@ -7,11 +7,16 @@
  *
  * Backend contracts (`routes/qa_uat.py` + `graphify_engine/qc_compare.py`):
  * - `GET    /qa/testcase-sets?project_id=...`
+ * - `GET    /qa/testcase-sets/{set_id}?project_id=...`
+ * - `PATCH  /qa/testcase-sets/{set_id}`
  * - `GET    /qa/testcase-sets/sample?format=xlsx|csv&lang=vi|en|ja`
  * - `POST   /qa/testcase-sets/upload` (multipart)
  * - `DELETE /qa/testcase-sets/{set_id}?project_id=...`
  * - `GET    /qa/uat/cycles?project_id=...`
- * - `POST   /qa/compare` (multipart when files staged, JSON otherwise)
+ * - `POST   /qa/compare` (multipart when files staged, JSON otherwise; supports `background: true` -> 202)
+ * - `GET    /qa/compare/jobs?project_id=...`
+ * - `GET    /qa/compare/jobs/{job_id}?project_id=...`
+ * - `POST   /qa/compare/jobs/{job_id}/cancel?project_id=...`
  * - `GET    /qa/comparisons?project_id=...`
  * - `GET    /qa/comparisons/{comparison_id}?project_id=...`
  * - `PATCH  /qa/comparisons/{comparison_id}/resolutions`
@@ -19,6 +24,7 @@
  * - `POST   /qa/comparisons/{comparison_id}/export` (blob download)
  * - `DELETE /qa/comparisons/{comparison_id}?project_id=...`
  * - `GET    /templates?project_id=...&category=qc`
+ * - `GET    /sources/documents?project_id=...`
  *
  * Air-gap & security invariants:
  * - Zero inline `on*=` attributes (all listeners attached via `addEventListener`).
@@ -35,6 +41,9 @@ const STYLE_ID = 'pbQcCompareStyles';
 const DIALOG_ID = 'qcCompareConfirmDialog';
 const MIN_SOURCES = 2;
 const MAX_SOURCES = 20;
+const JOB_POLL_INTERVAL_MS = 800;
+const MAX_DISPLAY_JOBS = 5;
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const ALLOWED_EXTS = ['.xlsx', '.csv', '.json', '.md', '.docx'];
 const RESTRICTED_WRITE_PERSONAS = new Set(['client', 'auditor', 'trainee']);
 const RESTRICTED_WRITE_MEMBERSHIPS = new Set(['kb_reader', 'doc_reader']);
@@ -265,6 +274,13 @@ function injectStyles() {
         .qcc-file-top { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; min-width: 0; }
         .qcc-file-name { font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .qcc-controls-grid { display: grid; grid-template-columns: 1.5fr 1fr 1fr auto; gap: 0.75rem; align-items: end; }
+        .qcc-spec-baseline-bar { display: grid; grid-template-columns: 1fr 1.25fr; gap: 0.75rem; align-items: end; padding: 0.65rem 0.75rem; background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .qcc-spec-panel { background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 0.85rem; display: flex; flex-direction: column; gap: 0.65rem; }
+        .qcc-spec-panel.has-gaps { border-left: 4px solid var(--danger); }
+        .qcc-spec-row-uncovered td { background: var(--danger-tint); }
+        .qcc-spec-row-uncovered td:first-child { border-left: 3px solid var(--danger); }
+        .qcc-spec-gap-msg { color: var(--danger); font-weight: 600; font-size: 0.78rem; display: inline-flex; align-items: center; gap: 0.3rem; }
+        .qcc-badge-wrap { display: flex; align-items: center; gap: 0.25rem; flex-wrap: wrap; }
         .qcc-range-wrap { display: flex; flex-direction: column; gap: 0.25rem; }
         .qcc-range-row { display: flex; align-items: center; gap: 0.5rem; }
         .qcc-range-row input[type="range"] { flex: 1; }
@@ -332,12 +348,41 @@ function injectStyles() {
         .qcc-muted { color: var(--text-muted); font-size: 0.78rem; }
         .qcc-input-sm { padding: 0.28rem 0.48rem; font-size: 0.78rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-canvas); color: var(--text-primary); width: 100%; }
         .qcc-empty { text-align: center; padding: 1.25rem; color: var(--text-muted); font-size: 0.82rem; }
+        .qcc-run-meta-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; padding: 0.55rem 0.75rem; background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .qcc-jobs-bar { display: flex; flex-direction: column; gap: 0.55rem; padding: 0.7rem 0.85rem; background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .qcc-jobs-bar[hidden] { display: none; }
+        .qcc-job-card { display: flex; flex-direction: column; gap: 0.4rem; padding: 0.6rem 0.75rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .qcc-job-card.is-running { border-left: 3px solid var(--brand); }
+        .qcc-job-card.is-cancelling { border-left: 3px solid var(--amber); }
+        .qcc-job-card.is-completed { border-left: 3px solid var(--success); }
+        .qcc-job-card.is-failed { border-left: 3px solid var(--danger); }
+        .qcc-job-card.is-cancelled { border-left: 3px solid var(--text-muted); }
+        .qcc-job-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .qcc-progress-track { width: 100%; height: 8px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 999px; overflow: hidden; }
+        .qcc-progress-fill { height: 100%; background: var(--brand); border-radius: 999px; }
+        .qcc-progress-fill.is-cancelling { background: var(--amber); }
+        .qcc-progress-fill.is-completed { background: var(--success); }
+        .qcc-progress-fill.is-failed { background: var(--danger); }
+        .qcc-progress-fill.is-cancelled { background: var(--text-muted); }
+        .qcc-picker-grid.has-expanded-set { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .qcc-picker-col-sets.has-expanded-set { grid-column: 1 / -1; order: 3; }
+        .qcc-picker-col-sets.has-expanded-set .qcc-scroll-list { max-height: 560px; }
+        .qcc-set-group { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-surface); }
+        .qcc-set-group > .qcc-item-row { border: none; border-radius: var(--radius-sm); background: transparent; }
+        .qcc-set-group.is-selected { border-color: var(--brand); background: var(--brand-tint); }
+        .qcc-set-drawer { border-top: 1px solid var(--border-subtle); background: var(--bg-canvas); padding: 0.7rem; display: flex; flex-direction: column; gap: 0.6rem; border-bottom-left-radius: var(--radius-sm); border-bottom-right-radius: var(--radius-sm); }
+        .qcc-set-drawer-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .qcc-set-add-form { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 0.65rem; display: flex; flex-direction: column; gap: 0.5rem; }
+        .qcc-set-add-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(90px, 0.65fr); gap: 0.5rem; }
+        .qcc-set-tc-table-wrap { max-height: 300px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-surface); }
+        .qcc-tc-expected { max-width: 280px; white-space: pre-wrap; word-break: break-word; }
         @media (max-width: 1080px) {
-            .qcc-picker-grid, .qcc-action-bar { grid-template-columns: 1fr; }
+            .qcc-picker-grid, .qcc-picker-grid.has-expanded-set, .qcc-action-bar { grid-template-columns: 1fr; }
+            .qcc-picker-col-sets.has-expanded-set { grid-column: auto; order: 0; }
             .qcc-controls-grid { grid-template-columns: 1fr 1fr; }
         }
         @media (max-width: 720px) {
-            .qcc-split-2, .qcc-controls-grid, .qcc-custom-edit-grid, .qcc-form-inline { grid-template-columns: 1fr; }
+            .qcc-split-2, .qcc-controls-grid, .qcc-spec-baseline-bar, .qcc-custom-edit-grid, .qcc-form-inline, .qcc-set-add-grid { grid-template-columns: 1fr; }
         }
     `;
     document.head.appendChild(style);
@@ -352,6 +397,9 @@ let isEmbedded = false;
 let embeddedHideHeader = false;
 let initialized = false;
 let nextFileUid = 1;
+let jobPollTimer = null;
+let jobPollInFlight = false;
+let lifecycleCleanupBound = false;
 
 const state = {
     projectId: 'default',
@@ -362,8 +410,19 @@ const state = {
     sets: [],
     uatCycles: [],
     qcTemplates: [],
+    projectDocs: [],
     history: [],
     historyExpanded: true,
+    // Background comparison jobs state
+    activeJobs: [],
+    dismissedJobIds: new Set(),
+    // Expandable Saved Set Drawer state
+    expandedSetIds: new Set(),
+    setDetailsById: {}, // setId -> { loading, error, testcases: [...] }
+    setFilters: {}, // setId -> filter text
+    setAddOpenIds: new Set(), // setId with inline "+ Thêm Test Case" open
+    setAddDrafts: {}, // setId -> { title, priority, steps, expected_result }
+    setMutatingIds: new Set(), // setId currently PATCHing
     // Source Picker state
     stagedFiles: [], // [{ uid, file, authorMember, saving }]
     sampleLang: '',
@@ -375,6 +434,9 @@ const state = {
         threshold: 0.65,
         matchStrategy: 'hybrid_deterministic',
         useLlmTiebreak: false,
+        useProjectRequirements: false,
+        referenceDocKey: '',
+        runInBackground: true,
         running: false,
         error: '',
         warnings: []
@@ -383,6 +445,8 @@ const state = {
     activeComparison: null,
     activeLoading: false,
     activeError: '',
+    specCoverageExpanded: true,
+    specCoverageFilter: 'all', // all | uncovered | covered
     filterTab: 'all', // all | conflict | unique | consensus | duplicate
     searchQuery: '',
     // Draft conflict resolutions keyed by cluster_id
@@ -425,17 +489,308 @@ function buildQs(extra = {}) {
     return params.toString();
 }
 
+function pruneSetCacheByIds(validIds) {
+    for (const id of Array.from(state.selectedSetIds)) {
+        if (!validIds.has(id)) state.selectedSetIds.delete(id);
+    }
+    for (const id of Array.from(state.expandedSetIds)) {
+        if (!validIds.has(id)) state.expandedSetIds.delete(id);
+    }
+    for (const id of Array.from(state.setAddOpenIds)) {
+        if (!validIds.has(id)) state.setAddOpenIds.delete(id);
+    }
+    for (const id of Array.from(state.setMutatingIds)) {
+        if (!validIds.has(id)) state.setMutatingIds.delete(id);
+    }
+    Object.keys(state.setDetailsById).forEach((id) => {
+        if (!validIds.has(id)) delete state.setDetailsById[id];
+    });
+    Object.keys(state.setFilters).forEach((id) => {
+        if (!validIds.has(id)) delete state.setFilters[id];
+    });
+    Object.keys(state.setAddDrafts).forEach((id) => {
+        if (!validIds.has(id)) delete state.setAddDrafts[id];
+    });
+}
+
+function isLlmModeEnabled() {
+    return Boolean(state.picker.useLlmTiebreak) || state.picker.matchStrategy === 'hybrid_llm';
+}
+
+function getLlmModeBadgeMeta() {
+    if (isLlmModeEnabled()) {
+        return {
+            cls: 'qcc-pill-warn',
+            icon: 'fa-wand-magic-sparkles',
+            text: t(
+                'Có gọi LLM Tie-Break (Tối đa 15 cặp / 25s)',
+                'Uses LLM Tie-Break (Max 15 pairs / 25s)',
+                'LLMタイブレーク使用 (最大15ペア / 25秒)'
+            )
+        };
+    }
+    return {
+        cls: 'qcc-pill-ok',
+        icon: 'fa-bolt',
+        text: t(
+            'Không gọi LLM (Thuật toán nhanh)',
+            'No LLM (Fast Algorithm)',
+            'LLM不使用 (高速アルゴリズム)'
+        )
+    };
+}
+
+function updateLlmModeBadgeDom() {
+    const el = hostContainer?.querySelector('#qccLlmModeBadge');
+    if (!el) return;
+    const meta = getLlmModeBadgeMeta();
+    el.className = `qcc-pill ${meta.cls}`;
+    el.innerHTML = `<i class="fa-solid ${meta.icon}" aria-hidden="true"></i> ${esc(meta.text)}`;
+}
+
+function isHostVisible() {
+    if (!hostContainer || !hostContainer.isConnected) return false;
+    const tabEl = isEmbedded ? hostContainer.closest('.tab-content') : hostContainer;
+    if (tabEl && tabEl.classList.contains('tab-content')) {
+        return tabEl.classList.contains('active');
+    }
+    return !hostContainer.hidden;
+}
+
+function isUserTypingInHost() {
+    if (!hostContainer || typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!active || !hostContainer.contains(active)) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function hasInFlightJobs() {
+    return state.activeJobs.some((j) => j && !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+}
+
+function stopJobPolling() {
+    if (jobPollTimer !== null) {
+        clearTimeout(jobPollTimer);
+        jobPollTimer = null;
+    }
+}
+
+function ensureJobPolling() {
+    if (jobPollTimer !== null) return;
+    if (!hasInFlightJobs() || !isHostVisible() || PBWorkbench.isPortalOnly()) return;
+    jobPollTimer = setTimeout(pollActiveJobs, JOB_POLL_INTERVAL_MS);
+}
+
+function refreshHistorySilently() {
+    const targetProject = state.projectId;
+    PBWorkbench.apiJson(`/qa/comparisons?${buildQs({ limit: 100 })}`)
+        .then((res) => {
+            if (state.projectId !== targetProject) return;
+            state.history = Array.isArray(res?.comparisons) ? res.comparisons : [];
+            if (!isUserTypingInHost()) {
+                render();
+            }
+        })
+        .catch(() => {});
+}
+
+function applyCompletedComparison(data, { showToastMsg = true, toastText = '' } = {}) {
+    if (!data || typeof data !== 'object') return;
+    state.activeComparison = data;
+    state.picker.warnings = Array.isArray(data?.warnings) ? data.warnings : [];
+    state.merge.title = data?.title ? `${data.title} — Golden Suite` : 'Golden Suite';
+    state.merge.result = null;
+    state.merge.error = '';
+    state.exp.error = '';
+    state.specCoverageExpanded = true;
+    state.specCoverageFilter = 'all';
+    state.filterTab = Number(data?.summary_metrics?.conflict_count || 0) > 0 ? 'conflict' : 'all';
+    state.searchQuery = '';
+    hydrateDraftResolutions(data);
+    if (showToastMsg) {
+        PBWorkbench.showToast(
+            toastText || `${t('Đã hoàn tất so sánh', 'Comparison completed')}: ${data?.summary_metrics?.total_clusters || 0} ${t('cụm', 'clusters')}`,
+            'success'
+        );
+    }
+}
+
+async function loadActiveJobs() {
+    if (!state.projectId || PBWorkbench.isPortalOnly()) return [];
+    const targetProject = state.projectId;
+    try {
+        const res = await PBWorkbench.apiJson(`/qa/compare/jobs?project_id=${encodeURIComponent(targetProject)}`);
+        if (state.projectId !== targetProject) return [];
+        const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        state.activeJobs = jobs;
+        patchJobsBarDom();
+        if (hasInFlightJobs()) {
+            ensureJobPolling();
+        } else {
+            stopJobPolling();
+        }
+        return jobs;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function pollActiveJobs() {
+    jobPollTimer = null;
+    if (jobPollInFlight) return;
+    if (!isHostVisible() || PBWorkbench.isPortalOnly()) {
+        stopJobPolling();
+        return;
+    }
+    const inFlight = state.activeJobs.filter(
+        (j) => j && !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+    if (inFlight.length === 0) return;
+
+    jobPollInFlight = true;
+    const targetProject = state.projectId;
+    let shouldRenderFull = false;
+    let shouldRefreshHistory = false;
+    let autoOpenCompId = '';
+
+    try {
+        const results = await Promise.allSettled(
+            inFlight.map((job) => PBWorkbench.apiJson(
+                `/qa/compare/jobs/${encodeURIComponent(job.job_id)}?project_id=${encodeURIComponent(targetProject)}`
+            ))
+        );
+        if (state.projectId !== targetProject) return;
+
+        results.forEach((outcome, idx) => {
+            const existing = inFlight[idx];
+            if (!existing) return;
+            const prevStatus = String(existing.status || '').toLowerCase();
+            if (outcome.status === 'fulfilled' && outcome.value) {
+                const payload = outcome.value;
+                const nextStatus = String(payload.status || existing.status || 'running').toLowerCase();
+                existing.status = nextStatus;
+                existing.progress = Number.isFinite(Number(payload.progress)) ? Number(payload.progress) : existing.progress;
+                existing.phase = payload.phase || existing.phase;
+                existing.message = payload.message || existing.message;
+                existing.uses_llm = payload.uses_llm !== undefined ? Boolean(payload.uses_llm) : Boolean(existing.uses_llm);
+                existing.comparison_id = payload.comparison_id || existing.comparison_id;
+                existing.error = payload.error || null;
+                existing.warnings = Array.isArray(payload.warnings) ? payload.warnings : existing.warnings;
+                existing.updated_at = payload.updated_at || Date.now();
+
+                if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'completed') {
+                    shouldRefreshHistory = true;
+                    const busyEditing = state.dirtyResolutionIds.size > 0 || isUserTypingInHost();
+                    if (!busyEditing && payload.comparison) {
+                        applyCompletedComparison(payload.comparison, {
+                            toastText: t(
+                                'So sánh nền đã hoàn tất — đã mở kết quả.',
+                                'Background comparison completed — results opened.'
+                            )
+                        });
+                        shouldRenderFull = true;
+                    } else if (!busyEditing && payload.comparison_id) {
+                        autoOpenCompId = String(payload.comparison_id);
+                    } else {
+                        PBWorkbench.showToast(
+                            t(
+                                'So sánh nền đã hoàn tất! Bấm "Mở kết quả" trong thanh tác vụ để xem.',
+                                'Background comparison completed! Click "Open Result" in the jobs bar.'
+                            ),
+                            'success'
+                        );
+                    }
+                } else if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'cancelled') {
+                    PBWorkbench.showToast(
+                        t('Đã dừng tác vụ so sánh nền.', 'Background comparison cancelled.'),
+                        'info'
+                    );
+                } else if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'failed') {
+                    PBWorkbench.showToast(
+                        existing.error || existing.message || t('Tác vụ so sánh nền thất bại.', 'Background comparison failed.'),
+                        'error'
+                    );
+                }
+            } else if (outcome.status === 'rejected') {
+                const errStatus = Number(outcome.reason?.status || 0);
+                if (errStatus === 404) {
+                    existing.status = 'failed';
+                    existing.phase = 'failed';
+                    existing.error = t('Tác vụ không còn tồn tại trên máy chủ.', 'Job no longer exists on server.');
+                }
+            }
+        });
+    } finally {
+        jobPollInFlight = false;
+    }
+
+    if (autoOpenCompId) {
+        await openComparison(autoOpenCompId);
+    } else if (shouldRenderFull) {
+        render();
+    } else {
+        patchJobsBarDom();
+    }
+
+    if (shouldRefreshHistory) {
+        refreshHistorySilently();
+    }
+    if (hasInFlightJobs() && isHostVisible()) {
+        ensureJobPolling();
+    }
+}
+
+async function cancelBackgroundJob(jobId) {
+    const jid = String(jobId || '').trim();
+    if (!jid) return;
+    const job = state.activeJobs.find((j) => j.job_id === jid);
+    if (job) {
+        job.status = 'cancelling';
+        job.phase = 'cancelling';
+        job.message = t('Đang gửi yêu cầu dừng...', 'Cancellation requested...');
+        patchJobsBarDom();
+    }
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/qa/compare/jobs/${encodeURIComponent(jid)}/cancel?project_id=${encodeURIComponent(state.projectId)}`,
+            { method: 'POST' }
+        );
+        const nextStatus = String(res?.status || 'cancelling').toLowerCase();
+        if (job) {
+            job.status = nextStatus;
+            if (nextStatus === 'cancelled') {
+                job.phase = 'cancelled';
+                job.message = t('Đã dừng theo yêu cầu.', 'Cancelled by user');
+            }
+        }
+        PBWorkbench.showToast(
+            nextStatus === 'cancelled'
+                ? t('Đã dừng tác vụ so sánh.', 'Comparison job cancelled.')
+                : t('Đã gửi lệnh dừng — đang dừng tác vụ...', 'Stop requested — cancelling job...'),
+            'info'
+        );
+        patchJobsBarDom();
+        if (hasInFlightJobs()) ensureJobPolling();
+    } catch (err) {
+        if (job && job.status === 'cancelling') {
+            job.status = 'running';
+            job.phase = 'matching';
+        }
+        patchJobsBarDom();
+        PBWorkbench.showToast(err?.message || t('Không dừng được tác vụ.', 'Failed to cancel job.'), 'error');
+    }
+}
+
 export async function refreshSets() {
     if (!state.projectId || PBWorkbench.isPortalOnly()) return [];
     try {
         const res = await PBWorkbench.apiJson(`/qa/testcase-sets?${buildQs({ limit: 200 })}`);
         const sets = Array.isArray(res?.sets) ? res.sets : [];
         state.sets = sets;
-        // Prune deleted set selections
+        // Prune deleted set selections & cached drawer state
         const validIds = new Set(sets.map((s) => s.id));
-        for (const id of Array.from(state.selectedSetIds)) {
-            if (!validIds.has(id)) state.selectedSetIds.delete(id);
-        }
+        pruneSetCacheByIds(validIds);
         render();
         return sets;
     } catch (err) {
@@ -450,21 +805,31 @@ async function loadAllMetadata() {
     state.metaError = '';
     render();
     try {
-        const [setsRes, cyclesRes, cmpRes, tplRes] = await Promise.all([
+        const docsBranchQs = state.branch && state.branch !== '%' ? `&branch=${encodeURIComponent(state.branch)}` : '';
+        const [setsRes, cyclesRes, cmpRes, tplRes, docsRes, jobsRes] = await Promise.all([
             PBWorkbench.apiJson(`/qa/testcase-sets?${buildQs({ limit: 200 })}`).catch(() => ({ sets: [] })),
             PBWorkbench.apiJson(`/qa/uat/cycles?project_id=${encodeURIComponent(state.projectId)}`).catch(() => ({ cycles: [] })),
             PBWorkbench.apiJson(`/qa/comparisons?${buildQs({ limit: 100 })}`).catch(() => ({ comparisons: [] })),
-            PBWorkbench.apiJson(`/templates?project_id=${encodeURIComponent(state.projectId)}&category=qc`).catch(() => ({ templates: [] }))
+            PBWorkbench.apiJson(`/templates?project_id=${encodeURIComponent(state.projectId)}&category=qc`).catch(() => ({ templates: [] })),
+            PBWorkbench.apiJson(`/sources/documents?project_id=${encodeURIComponent(state.projectId)}${docsBranchQs}`).catch(() => ({ documents: [] })),
+            PBWorkbench.apiJson(`/qa/compare/jobs?project_id=${encodeURIComponent(state.projectId)}`).catch(() => ({ jobs: [] }))
         ]);
         state.sets = Array.isArray(setsRes?.sets) ? setsRes.sets : [];
         state.uatCycles = Array.isArray(cyclesRes) ? cyclesRes : (Array.isArray(cyclesRes?.cycles) ? cyclesRes.cycles : []);
         state.history = Array.isArray(cmpRes?.comparisons) ? cmpRes.comparisons : [];
         state.qcTemplates = Array.isArray(tplRes?.templates) ? tplRes.templates : [];
+        state.activeJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
+        const rawDocs = Array.isArray(docsRes?.documents) ? docsRes.documents : [];
+        const seenDocKeys = new Set();
+        state.projectDocs = rawDocs.filter((d) => {
+            const dk = String(d?.doc_key || '').trim();
+            if (!dk || seenDocKeys.has(dk)) return false;
+            seenDocKeys.add(dk);
+            return true;
+        });
 
         const validSetIds = new Set(state.sets.map((s) => s.id));
-        for (const id of Array.from(state.selectedSetIds)) {
-            if (!validSetIds.has(id)) state.selectedSetIds.delete(id);
-        }
+        pruneSetCacheByIds(validSetIds);
         const validCycleIds = new Set(state.uatCycles.map((c) => c.id));
         for (const id of Array.from(state.selectedCycleIds)) {
             if (!validCycleIds.has(id)) state.selectedCycleIds.delete(id);
@@ -476,11 +841,19 @@ async function loadAllMetadata() {
         if (state.exp.templateId && !validTplIds.has(state.exp.templateId)) {
             state.exp.templateId = '';
         }
+        if (state.picker.referenceDocKey && !seenDocKeys.has(state.picker.referenceDocKey)) {
+            state.picker.referenceDocKey = '';
+        }
     } catch (err) {
         state.metaError = err?.message || t('Không tải được dữ liệu so sánh.', 'Failed to load compare metadata.');
     } finally {
         state.loadingMeta = false;
         render();
+        if (hasInFlightJobs()) {
+            ensureJobPolling();
+        } else {
+            stopJobPolling();
+        }
     }
 }
 
@@ -538,6 +911,8 @@ export async function openComparison(comparisonId) {
         const comp = res?.comparison || res;
         state.activeComparison = comp;
         state.merge.title = comp?.title ? `${comp.title} — Golden Suite` : 'Golden Suite';
+        state.specCoverageExpanded = true;
+        state.specCoverageFilter = 'all';
         state.filterTab = Number(comp?.summary_metrics?.conflict_count || 0) > 0 ? 'conflict' : 'all';
         state.searchQuery = '';
         hydrateDraftResolutions(comp);
@@ -628,10 +1003,178 @@ async function deleteSavedSet(setId, setTitle) {
             { method: 'DELETE' }
         );
         state.selectedSetIds.delete(setId);
+        state.expandedSetIds.delete(setId);
+        state.setAddOpenIds.delete(setId);
+        state.setMutatingIds.delete(setId);
+        delete state.setDetailsById[setId];
+        delete state.setFilters[setId];
+        delete state.setAddDrafts[setId];
         PBWorkbench.showToast(t('Đã xóa bộ test case.', 'Deleted testcase set.'), 'success');
         await refreshSets();
     } catch (err) {
         PBWorkbench.showToast(err?.message || t('Xóa thất bại.', 'Failed to delete set.'), 'error');
+    }
+}
+
+async function fetchSetDetails(setId) {
+    const sid = String(setId || '').trim();
+    if (!sid) return;
+    const targetProject = state.projectId;
+    state.setDetailsById[sid] = {
+        ...(state.setDetailsById[sid] || {}),
+        loading: true,
+        error: ''
+    };
+    render();
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/qa/testcase-sets/${encodeURIComponent(sid)}?project_id=${encodeURIComponent(targetProject)}`
+        );
+        if (state.projectId !== targetProject) return;
+        const setData = res?.set || res || {};
+        const testcases = Array.isArray(setData.testcases) ? setData.testcases : [];
+        state.setDetailsById[sid] = {
+            loading: false,
+            error: '',
+            testcases,
+            loadedAt: Date.now()
+        };
+        const listEntry = state.sets.find((s) => s.id === sid);
+        if (listEntry) {
+            listEntry.testcase_count = Number.isFinite(Number(setData.testcase_count))
+                ? Number(setData.testcase_count)
+                : testcases.length;
+        }
+    } catch (err) {
+        if (state.projectId !== targetProject) return;
+        state.setDetailsById[sid] = {
+            loading: false,
+            error: err?.message || t('Không tải được chi tiết bộ test case.', 'Failed to load testcase set details.'),
+            testcases: state.setDetailsById[sid]?.testcases || []
+        };
+    } finally {
+        render();
+    }
+}
+
+function toggleExpandSet(setId) {
+    const sid = String(setId || '').trim();
+    if (!sid) return;
+    if (state.expandedSetIds.has(sid)) {
+        state.expandedSetIds.delete(sid);
+        render();
+        return;
+    }
+    state.expandedSetIds.add(sid);
+    const cached = state.setDetailsById[sid];
+    if (!cached || (!cached.loading && !Array.isArray(cached.testcases))) {
+        fetchSetDetails(sid);
+    } else {
+        render();
+    }
+}
+
+function ensureSetAddDraft(setId) {
+    if (!state.setAddDrafts[setId]) {
+        state.setAddDrafts[setId] = {
+            title: '',
+            priority: 'P2',
+            steps: '',
+            expected_result: ''
+        };
+    }
+    return state.setAddDrafts[setId];
+}
+
+function syncUpdatedSetPayload(setId, res) {
+    const updated = res?.set || res || {};
+    const testcases = Array.isArray(updated.testcases) ? updated.testcases : [];
+    state.setDetailsById[setId] = {
+        loading: false,
+        error: '',
+        testcases,
+        loadedAt: Date.now()
+    };
+    const listEntry = state.sets.find((s) => s.id === setId);
+    if (listEntry) {
+        listEntry.testcase_count = Number.isFinite(Number(updated.testcase_count))
+            ? Number(updated.testcase_count)
+            : testcases.length;
+        if (updated.title) listEntry.title = updated.title;
+        if (updated.author_member) listEntry.author_member = updated.author_member;
+    }
+}
+
+async function removeTestCaseFromSet(setId, idx) {
+    const sid = String(setId || '').trim();
+    const numericIdx = Number(idx);
+    if (!sid || !Number.isInteger(numericIdx) || numericIdx < 0) return;
+    if (state.setMutatingIds.has(sid)) return;
+    state.setMutatingIds.add(sid);
+    render();
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/qa/testcase-sets/${encodeURIComponent(sid)}`,
+            {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: state.projectId,
+                    remove_indices: [numericIdx]
+                })
+            }
+        );
+        syncUpdatedSetPayload(sid, res);
+        PBWorkbench.showToast(t('Đã xóa test case khỏi bộ.', 'Removed test case from set.'), 'success');
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || t('Xóa test case thất bại.', 'Failed to remove test case.'), 'error');
+    } finally {
+        state.setMutatingIds.delete(sid);
+        render();
+    }
+}
+
+async function addTestCaseToSet(setId) {
+    const sid = String(setId || '').trim();
+    if (!sid || state.setMutatingIds.has(sid)) return;
+    const draft = ensureSetAddDraft(sid);
+    const title = String(draft.title || '').trim();
+    if (!title) {
+        PBWorkbench.showToast(t('Vui lòng nhập tiêu đề test case.', 'Please enter a test case title.'), 'warning');
+        const safeSid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(sid) : sid;
+        const inputEl = hostContainer?.querySelector(`[data-qcc-add-field="title"][data-set-id="${safeSid}"]`);
+        inputEl?.focus();
+        return;
+    }
+    state.setMutatingIds.add(sid);
+    render();
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/qa/testcase-sets/${encodeURIComponent(sid)}`,
+            {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: state.projectId,
+                    add_testcases: [
+                        {
+                            title,
+                            priority: String(draft.priority || 'P2').toUpperCase(),
+                            steps: formatListLines(draft.steps),
+                            expected_result: String(draft.expected_result || '').trim()
+                        }
+                    ]
+                })
+            }
+        );
+        syncUpdatedSetPayload(sid, res);
+        state.setAddDrafts[sid] = { title: '', priority: 'P2', steps: '', expected_result: '' };
+        PBWorkbench.showToast(t('Đã thêm test case vào bộ.', 'Added test case to set.'), 'success');
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || t('Thêm test case thất bại.', 'Failed to add test case.'), 'error');
+    } finally {
+        state.setMutatingIds.delete(sid);
+        render();
     }
 }
 
@@ -683,6 +1226,8 @@ async function runComparison() {
 
     const setIds = Array.from(state.selectedSetIds);
     const cycleIds = Array.from(state.selectedCycleIds);
+    const refDocKey = String(state.picker.referenceDocKey || '').trim();
+    const runBg = Boolean(state.picker.runInBackground);
     const metaPayload = {
         project_id: state.projectId,
         branch: state.branch || 'main',
@@ -692,7 +1237,10 @@ async function runComparison() {
         cycle_ids: cycleIds,
         similarity_threshold: Number(state.picker.threshold) || 0.65,
         match_strategy: state.picker.matchStrategy || 'hybrid_deterministic',
-        use_llm_tiebreak: Boolean(state.picker.useLlmTiebreak)
+        use_llm_tiebreak: Boolean(state.picker.useLlmTiebreak),
+        use_project_requirements: Boolean(state.picker.useProjectRequirements),
+        reference_doc_key: refDocKey || null,
+        background: runBg
     };
 
     try {
@@ -719,26 +1267,38 @@ async function runComparison() {
             });
         }
 
-        state.activeComparison = data;
-        state.picker.warnings = Array.isArray(data?.warnings) ? data.warnings : [];
-        state.merge.title = data?.title ? `${data.title} — Golden Suite` : 'Golden Suite';
-        state.merge.result = null;
-        state.merge.error = '';
-        state.exp.error = '';
-        state.filterTab = Number(data?.summary_metrics?.conflict_count || 0) > 0 ? 'conflict' : 'all';
-        state.searchQuery = '';
-        hydrateDraftResolutions(data);
-        PBWorkbench.showToast(
-            `${t('Đã hoàn tất so sánh', 'Comparison completed')}: ${data?.summary_metrics?.total_clusters || 0} ${t('cụm', 'clusters')}`,
-            'success'
-        );
-        // Refresh history list in background
-        PBWorkbench.apiJson(`/qa/comparisons?${buildQs({ limit: 100 })}`)
-            .then((res) => {
-                state.history = Array.isArray(res?.comparisons) ? res.comparisons : [];
-                render();
-            })
-            .catch(() => {});
+        if (runBg && data?.job_id) {
+            const newJob = {
+                job_id: String(data.job_id),
+                project_id: data.project_id || state.projectId,
+                title: metaPayload.title || `${total} ${t('nguồn test case', 'sources')}`,
+                status: String(data.status || 'running').toLowerCase(),
+                progress: Number.isFinite(Number(data.progress)) ? Number(data.progress) : 5,
+                phase: String(data.phase || 'matching'),
+                message: String(data.message || ''),
+                uses_llm: Boolean(data.uses_llm),
+                created_at: Date.now(),
+                updated_at: Date.now(),
+                comparison_id: null,
+                error: null
+            };
+            state.dismissedJobIds.delete(newJob.job_id);
+            state.activeJobs = [newJob, ...state.activeJobs.filter((j) => j.job_id !== newJob.job_id)];
+            state.picker.running = false;
+            PBWorkbench.showToast(
+                t(
+                    'Đã khởi chạy so sánh nền — bạn có thể tiếp tục chỉnh sửa bộ test case hoặc dừng bất cứ lúc nào.',
+                    'Background comparison started — you can keep editing sets or stop it anytime.'
+                ),
+                'info'
+            );
+            render();
+            ensureJobPolling();
+            return;
+        }
+
+        applyCompletedComparison(data);
+        refreshHistorySilently();
     } catch (err) {
         state.picker.error = err?.message || t('Chạy so sánh thất bại.', 'Comparison failed.');
         PBWorkbench.showToast(state.picker.error, 'error');
@@ -1000,7 +1560,16 @@ function renderHistoryPanel(canWrite) {
                                             <div class="qcc-muted code-font">${esc(id)}</div>
                                         </td>
                                         <td><span class="qcc-pill ${statusPillClass(cmp.status)}">${esc(cmp.status || 'completed')}</span></td>
-                                        <td><strong>${esc(String(m.agreement_score ?? 0))}%</strong></td>
+                                        <td>
+                                            <div><strong>${esc(String(m.agreement_score ?? 0))}%</strong></div>
+                                            ${m.spec_coverage && Number(m.spec_coverage.total_requirements || 0) > 0 ? `
+                                                <div style="margin-top:0.2rem;">
+                                                    <span class="qcc-pill ${Number(m.spec_coverage.uncovered_count || 0) > 0 ? 'qcc-pill-warn' : 'qcc-pill-ok'}">
+                                                        Spec: ${esc(Number(m.spec_coverage.spec_coverage_pct ?? 0).toFixed(1))}% (${esc(String(m.spec_coverage.covered_count ?? 0))}/${esc(String(m.spec_coverage.total_requirements ?? 0))})
+                                                    </span>
+                                                </div>
+                                            ` : ''}
+                                        </td>
                                         <td>${mems.length} <span class="qcc-muted">(${esc(mems.slice(0, 3).map((x) => x.member_key || x.author_member).join(', '))}${mems.length > 3 ? '…' : ''})</span></td>
                                         <td>${esc(String(m.total_clusters ?? 0))} / <span style="color:var(--danger);font-weight:600;">${esc(String(m.conflict_count ?? 0))}</span></td>
                                         <td class="qcc-muted">${esc(formatTimestamp(cmp.updated_at || cmp.created_at))}</td>
@@ -1027,11 +1596,294 @@ function renderHistoryPanel(canWrite) {
     `;
 }
 
+function jobPhaseLabel(phase) {
+    const p = String(phase || '').toLowerCase();
+    if (p === 'indexing') return t('indexing · Đánh chỉ mục', 'indexing');
+    if (p === 'matching') return t('matching · Đối khớp', 'matching');
+    if (p === 'clustering') return t('clustering · Gom cụm', 'clustering');
+    if (p === 'spec_coverage') return t('spec_coverage · Đối chiếu Spec', 'spec_coverage');
+    if (p === 'saving') return t('saving · Đang lưu', 'saving');
+    if (p === 'cancelling') return t('cancelling · Đang dừng', 'cancelling');
+    if (p === 'cancelled') return t('cancelled · Đã dừng', 'cancelled');
+    if (p === 'done') return t('done · Hoàn tất', 'done');
+    if (p === 'failed') return t('failed · Lỗi', 'failed');
+    return p || 'running';
+}
+
+function getVisibleJobs() {
+    const visible = (state.activeJobs || []).filter((j) => j && !state.dismissedJobIds.has(j.job_id));
+    const running = visible.filter((j) => !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    const done = visible.filter((j) => TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    return [...running, ...done].slice(0, MAX_DISPLAY_JOBS);
+}
+
+function renderJobsBarInnerHtml(canWrite) {
+    const jobs = getVisibleJobs();
+    if (!jobs.length) return '';
+    return `
+        <div class="qcc-panel-head" role="status" aria-live="polite">
+            <span class="qcc-col-title" style="margin:0;">
+                <i class="fa-solid fa-bars-progress" aria-hidden="true"></i>
+                ${esc(t('Tác vụ so sánh nền', 'Background Comparison Jobs'))}
+                <span class="qcc-pill qcc-pill-neutral">${jobs.length}</span>
+            </span>
+        </div>
+        ${jobs.map((job) => {
+            const status = String(job.status || 'running').toLowerCase();
+            const isTerminal = TERMINAL_JOB_STATUSES.has(status);
+            const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? (status === 'completed' ? 100 : 0)))));
+            const jobTitle = job.title || job.job_id;
+            const llmBadge = job.uses_llm
+                ? `<span class="qcc-pill qcc-pill-warn"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> ${esc(t('LLM Tie-Break', 'LLM Tie-Break'))}</span>`
+                : `<span class="qcc-pill qcc-pill-ok"><i class="fa-solid fa-bolt" aria-hidden="true"></i> ${esc(t('Không dùng LLM', 'No LLM'))}</span>`;
+            const statusPillCls = status === 'completed'
+                ? 'qcc-pill-ok'
+                : (status === 'failed' ? 'qcc-pill-danger' : (status === 'cancelling' ? 'qcc-pill-warn' : (status === 'cancelled' ? 'qcc-pill-neutral' : 'qcc-pill-brand')));
+            return `
+                <div class="qcc-job-card is-${esc(status)}" data-qcc-job-id="${esc(job.job_id)}">
+                    <div class="qcc-job-head">
+                        <div class="qcc-btn-row" style="min-width:0;">
+                            <strong style="font-size:0.82rem;color:var(--text-primary);">${esc(jobTitle)}</strong>
+                            <span class="qcc-pill ${statusPillCls}">${esc(status)}</span>
+                            <span class="qcc-pill qcc-pill-neutral code-font">${esc(jobPhaseLabel(job.phase))}</span>
+                            ${llmBadge}
+                            <span class="qcc-muted"><strong>${pct}%</strong></span>
+                        </div>
+                        <div class="qcc-btn-row">
+                            ${!isTerminal && canWrite ? `
+                                <button type="button" class="btn btn-danger btn-sm" data-qcc-cancel-job="${esc(job.job_id)}" ${status === 'cancelling' ? 'disabled' : ''}>
+                                    <i class="fa-solid fa-stop" aria-hidden="true"></i>
+                                    ${esc(status === 'cancelling' ? t('Đang dừng...', 'Stopping...') : t('Dừng ngay', 'Stop Now'))}
+                                </button>
+                            ` : ''}
+                            ${status === 'completed' && job.comparison_id ? `
+                                <button type="button" class="btn btn-primary btn-sm" data-qcc-open-job-cmp="${esc(job.comparison_id)}">
+                                    <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+                                    ${esc(t('Mở kết quả', 'Open Result'))}
+                                </button>
+                            ` : ''}
+                            ${isTerminal ? `
+                                <button type="button" class="btn btn-secondary btn-sm" data-qcc-dismiss-job="${esc(job.job_id)}" aria-label="${esc(t('Ẩn tác vụ', 'Dismiss job'))}">
+                                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                                </button>
+                            ` : ''}
+                        </div>
+                    </div>
+                    <div class="qcc-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(jobTitle)}">
+                        <div class="qcc-progress-fill is-${esc(status)}" style="width:${pct}%;"></div>
+                    </div>
+                    ${job.message && status !== 'failed' ? `<div class="qcc-muted" style="font-size:0.74rem;">${esc(job.message)}</div>` : ''}
+                    ${status === 'failed' && job.error ? `<div style="font-size:0.75rem;color:var(--danger);font-weight:600;">${esc(job.error)}</div>` : ''}
+                </div>
+            `;
+        }).join('')}
+    `;
+}
+
+function bindJobsBarEvents(barEl) {
+    if (!barEl) return;
+    barEl.querySelectorAll('[data-qcc-cancel-job]').forEach((btn) => {
+        btn.addEventListener('click', () => cancelBackgroundJob(btn.getAttribute('data-qcc-cancel-job')));
+    });
+    barEl.querySelectorAll('[data-qcc-open-job-cmp]').forEach((btn) => {
+        btn.addEventListener('click', () => openComparison(btn.getAttribute('data-qcc-open-job-cmp')));
+    });
+    barEl.querySelectorAll('[data-qcc-dismiss-job]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const jid = btn.getAttribute('data-qcc-dismiss-job');
+            if (jid) state.dismissedJobIds.add(jid);
+            patchJobsBarDom();
+        });
+    });
+}
+
+function patchJobsBarDom() {
+    const barEl = hostContainer?.querySelector('#qccJobsBar');
+    if (!barEl) return;
+    const jobs = getVisibleJobs();
+    if (!jobs.length) {
+        barEl.hidden = true;
+        barEl.innerHTML = '';
+        return;
+    }
+    barEl.hidden = false;
+    barEl.innerHTML = renderJobsBarInnerHtml(canMutateQc());
+    bindJobsBarEvents(barEl);
+}
+
+function filterSetTestcasesWithIndex(testcases, queryText) {
+    const list = Array.isArray(testcases) ? testcases : [];
+    const q = String(queryText || '').trim().toLowerCase();
+    const out = [];
+    list.forEach((tc, idx) => {
+        const item = tc && typeof tc === 'object' ? tc : {};
+        if (q) {
+            const hay = [
+                item.case_id,
+                item.title,
+                item.priority,
+                item.expected_result,
+                formatListLines(item.steps).join(' ')
+            ].join(' ').toLowerCase();
+            if (!hay.includes(q)) return;
+        }
+        out.push({ tc: item, idx });
+    });
+    return out;
+}
+
+function renderSetDrawerTableHtml(setId, detail, filterText, canWrite) {
+    const isMutating = state.setMutatingIds.has(setId);
+    if (detail?.loading && !Array.isArray(detail.testcases)) {
+        return `<div class="qcc-empty"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(t('Đang tải danh sách test case...', 'Loading test cases...'))}</div>`;
+    }
+    if (detail?.error && !Array.isArray(detail.testcases)) {
+        return `<div class="qcc-banner is-danger"><span>${esc(detail.error)}</span></div>`;
+    }
+    const allTcs = Array.isArray(detail?.testcases) ? detail.testcases : [];
+    const matched = filterSetTestcasesWithIndex(allTcs, filterText);
+    if (!allTcs.length) {
+        return `<div class="qcc-empty">${esc(t('Bộ này chưa có test case nào.', 'No test cases in this set yet.'))}</div>`;
+    }
+    if (!matched.length) {
+        return `<div class="qcc-empty">${esc(t('Không có test case nào khớp bộ lọc.', 'No test cases match this filter.'))}</div>`;
+    }
+    return `
+        <div class="qcc-set-tc-table-wrap" tabindex="0" role="region" aria-label="${esc(t('Danh sách test case trong bộ', 'Test cases in saved set'))}">
+            <table class="qcc-table">
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>${esc(t('Mã TC', 'Case ID'))}</th>
+                        <th>${esc(t('Tiêu đề', 'Title'))}</th>
+                        <th>${esc(t('Ưu tiên', 'Priority'))}</th>
+                        <th>${esc(t('Kết quả mong đợi', 'Expected Result'))}</th>
+                        ${canWrite ? `<th>${esc(t('Xóa', 'Delete'))}</th>` : ''}
+                    </tr>
+                </thead>
+                <tbody>
+                    ${matched.map(({ tc, idx }) => `
+                        <tr>
+                            <td class="qcc-muted">${idx + 1}</td>
+                            <td><span class="code-font">${esc(tc.case_id || '—')}</span></td>
+                            <td>
+                                <div style="font-weight:600;color:var(--text-primary);word-break:break-word;">${esc(tc.title || '')}</div>
+                                ${Array.isArray(tc.steps) && tc.steps.length ? `<div class="qcc-muted" style="font-size:0.72rem;margin-top:0.15rem;">${esc(tc.steps.length)} ${esc(t('bước', 'step(s)'))}</div>` : ''}
+                            </td>
+                            <td><span class="qcc-pill ${priorityPillClass(tc.priority)}">${esc(tc.priority || 'P2')}</span></td>
+                            <td class="qcc-tc-expected">${esc(tc.expected_result || '—')}</td>
+                            ${canWrite ? `
+                                <td>
+                                    <button type="button" class="btn btn-danger btn-sm" data-qcc-remove-tc-set="${esc(setId)}" data-qcc-remove-tc-idx="${idx}" ${isMutating ? 'disabled' : ''}>
+                                        <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                                        ${esc(t('Xóa', 'Delete'))}
+                                    </button>
+                                </td>
+                            ` : ''}
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        </div>
+    `;
+}
+
+function patchSetDrawerTableDom(setId) {
+    const safeSid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(setId) : setId;
+    const container = hostContainer?.querySelector(`[data-qcc-set-tc-region="${safeSid}"]`);
+    if (!container) return;
+    const detail = state.setDetailsById[setId] || {};
+    const filterText = state.setFilters[setId] || '';
+    const canWrite = canMutateQc();
+    container.innerHTML = renderSetDrawerTableHtml(setId, detail, filterText, canWrite);
+    container.querySelectorAll('[data-qcc-remove-tc-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            removeTestCaseFromSet(
+                btn.getAttribute('data-qcc-remove-tc-set'),
+                Number(btn.getAttribute('data-qcc-remove-tc-idx'))
+            );
+        });
+    });
+}
+
+function renderSetDrawerHtml(s, canWrite) {
+    const sid = s.id;
+    const detail = state.setDetailsById[sid] || { loading: true, error: '', testcases: null };
+    const filterText = state.setFilters[sid] || '';
+    const addOpen = state.setAddOpenIds.has(sid);
+    const isMutating = state.setMutatingIds.has(sid);
+    const draft = addOpen ? ensureSetAddDraft(sid) : null;
+    const totalCount = Array.isArray(detail.testcases) ? detail.testcases.length : Number(s.testcase_count || 0);
+
+    return `
+        <div class="qcc-set-drawer" data-qcc-set-drawer="${esc(sid)}">
+            <div class="qcc-set-drawer-bar">
+                <div class="qcc-btn-row" style="flex:1;min-width:180px;">
+                    <input type="search" class="qcc-search-input" style="min-width:180px;max-width:300px;flex:1;" data-qcc-set-filter="${esc(sid)}" value="${esc(filterText)}" placeholder="${esc(t('Lọc theo mã, tiêu đề, kết quả mong đợi...', 'Filter by ID, title, expected result...'))}" aria-label="${esc(t('Lọc test case trong bộ', 'Filter test cases in set'))}">
+                    <span class="qcc-muted">${esc(String(totalCount))} TCs</span>
+                </div>
+                <div class="qcc-btn-row">
+                    <button type="button" class="btn btn-secondary btn-sm" data-qcc-refresh-set="${esc(sid)}" ${detail.loading ? 'disabled' : ''}>
+                        <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                        ${esc(t('Tải lại', 'Reload'))}
+                    </button>
+                    ${canWrite ? `
+                        <button type="button" class="btn btn-primary btn-sm" data-qcc-toggle-add-tc="${esc(sid)}" ${isMutating ? 'disabled' : ''}>
+                            <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                            ${esc(addOpen ? t('Đóng form thêm', 'Close Add Form') : t('+ Thêm Test Case', '+ Add Test Case'))}
+                        </button>
+                    ` : ''}
+                </div>
+            </div>
+
+            ${canWrite && addOpen && draft ? `
+                <div class="qcc-set-add-form" data-qcc-add-form="${esc(sid)}">
+                    <div class="qcc-col-title">${esc(t('Thêm Test Case mới vào bộ', 'Add New Test Case to Set'))}</div>
+                    <div class="qcc-set-add-grid">
+                        <div class="form-group" style="margin:0;">
+                            <label>${esc(t('Tiêu đề *', 'Title *'))}</label>
+                            <input type="text" class="qcc-input-sm" data-qcc-add-field="title" data-set-id="${esc(sid)}" value="${esc(draft.title)}" placeholder="${esc(t('VD: Đăng nhập sai mật khẩu 3 lần', 'e.g. Login fails after 3 bad attempts'))}" aria-label="${esc(t('Tiêu đề test case mới', 'New test case title'))}" ${isMutating ? 'disabled' : ''}>
+                        </div>
+                        <div class="form-group" style="margin:0;">
+                            <label>${esc(t('Ưu tiên', 'Priority'))}</label>
+                            <select class="qcc-input-sm" data-qcc-add-field="priority" data-set-id="${esc(sid)}" aria-label="${esc(t('Độ ưu tiên test case mới', 'New test case priority'))}" ${isMutating ? 'disabled' : ''}>
+                                ${['P0', 'P1', 'P2', 'P3'].map((p) => `<option value="${p}"${String(draft.priority || 'P2').toUpperCase() === p ? ' selected' : ''}>${p}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin:0;">
+                        <label>${esc(t('Các bước thực hiện (mỗi dòng 1 bước)', 'Steps (one per line)'))}</label>
+                        <textarea rows="2" class="qcc-input-sm" data-qcc-add-field="steps" data-set-id="${esc(sid)}" placeholder="${esc(t('1. Mở trang đăng nhập\n2. Nhập sai mật khẩu', '1. Open login page\n2. Enter wrong password'))}" aria-label="${esc(t('Các bước test case mới', 'New test case steps'))}" ${isMutating ? 'disabled' : ''}>${esc(draft.steps)}</textarea>
+                    </div>
+                    <div class="form-group" style="margin:0;">
+                        <label>${esc(t('Kết quả mong đợi', 'Expected Result'))}</label>
+                        <input type="text" class="qcc-input-sm" data-qcc-add-field="expected_result" data-set-id="${esc(sid)}" value="${esc(draft.expected_result)}" placeholder="${esc(t('VD: Hiển thị thông báo lỗi và tạm khóa tài khoản', 'e.g. Show error and lock account temporarily'))}" aria-label="${esc(t('Kết quả mong đợi test case mới', 'New test case expected result'))}" ${isMutating ? 'disabled' : ''}>
+                    </div>
+                    <div class="qcc-btn-row" style="justify-content:flex-end;">
+                        <button type="button" class="btn btn-secondary btn-sm" data-qcc-toggle-add-tc="${esc(sid)}" ${isMutating ? 'disabled' : ''}>${esc(t('Hủy', 'Cancel'))}</button>
+                        <button type="button" class="btn btn-primary btn-sm" data-qcc-submit-add-tc="${esc(sid)}" ${isMutating ? 'disabled' : ''}>
+                            <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                            ${esc(isMutating ? t('Đang thêm...', 'Adding...') : t('Thêm Test Case', 'Add Test Case'))}
+                        </button>
+                    </div>
+                </div>
+            ` : ''}
+
+            <div data-qcc-set-tc-region="${esc(sid)}">
+                ${renderSetDrawerTableHtml(sid, detail, filterText, canWrite)}
+            </div>
+        </div>
+    `;
+}
+
 function renderSourcePickerPanel(canWrite) {
     const total = getTotalSelectedSources();
     const countValid = total >= MIN_SOURCES && total <= MAX_SOURCES;
     const countPillCls = countValid ? 'qcc-pill-ok' : (total > MAX_SOURCES ? 'qcc-pill-danger' : 'qcc-pill-warn');
     const activeSampleLang = clampSampleLang(state.sampleLang || getLocale());
+    const visibleJobs = getVisibleJobs();
+    const llmMeta = getLlmModeBadgeMeta();
+    const hasExpandedSet = state.sets.some((s) => state.expandedSetIds.has(s.id));
 
     return `
         <div class="qcc-panel">
@@ -1050,13 +1902,17 @@ function renderSourcePickerPanel(canWrite) {
                 </div>
             </div>
 
+            <div id="qccJobsBar" class="qcc-jobs-bar" role="region" aria-label="${esc(t('Tác vụ so sánh nền', 'Background comparison jobs'))}"${visibleJobs.length ? '' : ' hidden'}>
+                ${visibleJobs.length ? renderJobsBarInnerHtml(canWrite) : ''}
+            </div>
+
             ${!canWrite ? `
                 <div class="qcc-banner is-info">
                     <span><i class="fa-solid fa-eye" aria-hidden="true"></i> ${esc(t('Chế độ chỉ đọc: bạn có thể xem lịch sử và xuất báo cáo so sánh, nhưng không thể tạo hoặc phân xử.', 'Read-only mode: you can view saved comparisons and export reports, but cannot run comparisons or edit resolutions.'))}</span>
                 </div>
             ` : ''}
 
-            <div class="qcc-picker-grid">
+            <div class="qcc-picker-grid${hasExpandedSet ? ' has-expanded-set' : ''}">
                 <!-- Column 1: Multi-File Upload -->
                 <div class="qcc-picker-col">
                     <div class="qcc-col-title">
@@ -1113,7 +1969,7 @@ function renderSourcePickerPanel(canWrite) {
                 </div>
 
                 <!-- Column 2: Saved Member Test Case Sets -->
-                <div class="qcc-picker-col">
+                <div class="qcc-picker-col qcc-picker-col-sets${hasExpandedSet ? ' has-expanded-set' : ''}">
                     <div class="qcc-col-title">
                         <span><i class="fa-solid fa-database" aria-hidden="true"></i> ${esc(t('Bộ Test Case đã lưu', 'Saved Test Case Sets'))}</span>
                         <span class="qcc-pill qcc-pill-neutral">${state.selectedSetIds.size} / ${state.sets.length}</span>
@@ -1121,24 +1977,34 @@ function renderSourcePickerPanel(canWrite) {
                     <div class="qcc-scroll-list">
                         ${state.sets.length ? state.sets.map((s) => {
                             const checked = state.selectedSetIds.has(s.id);
+                            const expanded = state.expandedSetIds.has(s.id);
                             return `
-                                <div class="qcc-item-row ${checked ? 'is-selected' : ''}">
-                                    <label class="qcc-check-label" style="flex:1;align-items:flex-start;min-width:0;">
-                                        <input type="checkbox" data-qcc-toggle-set="${esc(s.id)}" ${checked ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
-                                        <div style="min-width:0;">
-                                            <div style="font-weight:600;word-break:break-word;">${esc(s.title || s.id)}</div>
-                                            <div class="qcc-btn-row" style="margin-top:0.2rem;gap:0.25rem;">
-                                                <span class="qcc-pill qcc-pill-brand">${esc(s.author_member || 'unknown')}</span>
-                                                <span class="qcc-pill qcc-pill-neutral">${esc(s.source_type || 'upload')}</span>
-                                                <span class="qcc-muted">${esc(String(s.testcase_count || 0))} TCs</span>
+                                <div class="qcc-set-group${checked ? ' is-selected' : ''}">
+                                    <div class="qcc-item-row">
+                                        <label class="qcc-check-label" style="flex:1;align-items:flex-start;min-width:0;">
+                                            <input type="checkbox" data-qcc-toggle-set="${esc(s.id)}" ${checked ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
+                                            <div style="min-width:0;">
+                                                <div style="font-weight:600;word-break:break-word;">${esc(s.title || s.id)}</div>
+                                                <div class="qcc-btn-row" style="margin-top:0.2rem;gap:0.25rem;">
+                                                    <span class="qcc-pill qcc-pill-brand">${esc(s.author_member || 'unknown')}</span>
+                                                    <span class="qcc-pill qcc-pill-neutral">${esc(s.source_type || 'upload')}</span>
+                                                    <span class="qcc-muted">${esc(String(s.testcase_count || 0))} TCs</span>
+                                                </div>
                                             </div>
+                                        </label>
+                                        <div class="qcc-btn-row" style="flex-shrink:0;gap:0.28rem;">
+                                            <button type="button" class="btn btn-secondary btn-sm" data-qcc-expand-set="${esc(s.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
+                                                <i class="fa-solid ${expanded ? 'fa-chevron-up' : 'fa-chevron-down'}" aria-hidden="true"></i>
+                                                ${esc(expanded ? t('Thu gọn', 'Collapse') : t('Mở rộng', 'Expand'))}
+                                            </button>
+                                            ${canWrite ? `
+                                                <button type="button" class="btn btn-secondary btn-sm" data-qcc-del-set="${esc(s.id)}" data-qcc-del-title="${esc(s.title || s.id)}" aria-label="${esc(t('Xóa bộ test case', 'Delete set'))}">
+                                                    <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                                                </button>
+                                            ` : ''}
                                         </div>
-                                    </label>
-                                    ${canWrite ? `
-                                        <button type="button" class="btn btn-secondary btn-sm" data-qcc-del-set="${esc(s.id)}" data-qcc-del-title="${esc(s.title || s.id)}" aria-label="${esc(t('Xóa bộ test case', 'Delete set'))}">
-                                            <i class="fa-solid fa-trash" aria-hidden="true"></i>
-                                        </button>
-                                    ` : ''}
+                                    </div>
+                                    ${expanded ? renderSetDrawerHtml(s, canWrite) : ''}
                                 </div>
                             `;
                         }).join('') : `<div class="qcc-empty">${esc(t('Chưa có bộ test case đã lưu.', 'No saved testcase sets yet.'))}</div>`}
@@ -1195,15 +2061,50 @@ function renderSourcePickerPanel(canWrite) {
                         <option value="hybrid_llm"${state.picker.matchStrategy === 'hybrid_llm' ? ' selected' : ''}>Hybrid + LLM Tie-Break</option>
                     </select>
                 </div>
-                <div style="display:flex;flex-direction:column;gap:0.45rem;">
-                    <label class="qcc-check-label">
-                        <input type="checkbox" id="qccUseLlmTiebreak" ${state.picker.useLlmTiebreak ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
-                        ${esc(t('LLM tie-break', 'Use LLM tie-break'))}
-                    </label>
+                <div style="display:flex;flex-direction:column;gap:0.45rem;align-items:stretch;">
                     <button type="button" class="btn btn-primary" id="qccRunCompareBtn" ${(!canWrite || state.picker.running || !countValid) ? 'disabled' : ''}>
                         <i class="fa-solid fa-code-compare" aria-hidden="true"></i>
                         ${esc(state.picker.running ? t('Đang so sánh...', 'Comparing...') : t('Chạy so sánh', 'Run Comparison'))}
                     </button>
+                </div>
+            </div>
+
+            <div class="qcc-run-meta-bar">
+                <div class="qcc-btn-row" style="gap:0.65rem;">
+                    <label class="qcc-check-label">
+                        <input type="checkbox" id="qccUseLlmTiebreak" ${state.picker.useLlmTiebreak ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
+                        ${esc(t('LLM tie-break', 'Use LLM tie-break'))}
+                    </label>
+                    <span id="qccLlmModeBadge" class="qcc-pill ${llmMeta.cls}" role="status" aria-live="polite">
+                        <i class="fa-solid ${llmMeta.icon}" aria-hidden="true"></i> ${esc(llmMeta.text)}
+                    </span>
+                </div>
+                <label class="qcc-check-label">
+                    <input type="checkbox" id="qccRunBackgroundCheck" ${state.picker.runInBackground ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
+                    ${esc(t('Chạy nền (không khóa màn hình, có thể dừng)', 'Run in background (non-blocking, cancellable)'))}
+                </label>
+            </div>
+
+            <div class="qcc-spec-baseline-bar">
+                <div class="form-group" style="margin:0;">
+                    <span class="qcc-field-lbl">${esc(t('Chuẩn đối chiếu Spec / BA RTM (tùy chọn)', 'Reference Spec / BA RTM Baseline (optional)', '仕様書 / BA RTM 基準照合 (任意)'))}</span>
+                    <label class="qcc-check-label" style="margin-top:0.35rem;">
+                        <input type="checkbox" id="qccUseProjectReqs" ${state.picker.useProjectRequirements ? 'checked' : ''} ${!canWrite ? 'disabled' : ''}>
+                        <span>${esc(t('Đối chiếu với BA Requirements (RTM) của dự án', 'Cross-check against Project BA Requirements (RTM)', 'プロジェクトBA要件(RTM)と照合'))}</span>
+                    </label>
+                </div>
+                <div class="form-group" style="margin:0;">
+                    <label for="qccRefDocSelect">${esc(t('Đối chiếu với tài liệu Spec DMS (tùy chọn)', 'Cross-check against DMS Spec Document (optional)', 'DMS仕様書ドキュメントと照合 (任意)'))}</label>
+                    <select id="qccRefDocSelect" class="qcc-input-sm" ${!canWrite ? 'disabled' : ''}>
+                        <option value="">${esc(t('— Không chọn tài liệu Spec —', '— No Spec document selected —', '— 仕様書を選択しない —'))}</option>
+                        ${state.projectDocs.map((doc) => {
+                            const dk = String(doc.doc_key || '');
+                            const docTitle = String(doc.title || dk);
+                            const display = docTitle !== dk ? `${docTitle} (${dk})` : dk;
+                            const roleTag = doc.doc_role ? ` [${doc.doc_role}]` : '';
+                            return `<option value="${esc(dk)}"${state.picker.referenceDocKey === dk ? ' selected' : ''}>${esc(display + roleTag)}</option>`;
+                        }).join('')}
+                    </select>
                 </div>
             </div>
 
@@ -1490,9 +2391,138 @@ function renderClusterCard(cluster, allMemberKeys, canWrite) {
     `;
 }
 
+function getSpecCoverage(comp) {
+    const sc = comp?.summary_metrics?.spec_coverage;
+    if (!sc || typeof sc !== 'object') return null;
+    const total = Number(sc.total_requirements ?? 0);
+    const reqs = Array.isArray(sc.requirements) ? sc.requirements : [];
+    const uncovered = Array.isArray(sc.uncovered_requirements) ? sc.uncovered_requirements : [];
+    if (total <= 0 && reqs.length === 0 && uncovered.length === 0) return null;
+    return sc;
+}
+
+function renderSpecCoveragePanel(specCov) {
+    if (!specCov) return '';
+    const rawReqs = Array.isArray(specCov.requirements) && specCov.requirements.length
+        ? specCov.requirements
+        : (Array.isArray(specCov.uncovered_requirements) ? specCov.uncovered_requirements : []);
+    const uncoveredReqs = rawReqs.filter((r) => !r?.covered);
+    const coveredReqs = rawReqs.filter((r) => Boolean(r?.covered));
+    const orderedReqs = [...uncoveredReqs, ...coveredReqs];
+
+    const totalReqs = Number(specCov.total_requirements ?? orderedReqs.length);
+    const coveredCount = Number(specCov.covered_count ?? coveredReqs.length);
+    const uncoveredCount = Number(specCov.uncovered_count ?? uncoveredReqs.length);
+    const pctText = Number(specCov.spec_coverage_pct ?? 0).toFixed(1);
+
+    const activeFilter = state.specCoverageFilter || 'all';
+    const visibleReqs = activeFilter === 'uncovered'
+        ? uncoveredReqs
+        : (activeFilter === 'covered' ? coveredReqs : orderedReqs);
+
+    return `
+        <div class="qcc-spec-panel${uncoveredCount > 0 ? ' has-gaps' : ''}" id="qccSpecCoveragePanel">
+            <div class="qcc-panel-head">
+                <div class="qcc-btn-row">
+                    <h4 class="qcc-panel-title" style="font-size:0.9rem;">
+                        <i class="fa-solid fa-bullseye" aria-hidden="true"></i>
+                        ${esc(t('Đối chiếu độ phủ Spec / RTM (Spec Coverage Gaps)', 'Spec / RTM Coverage Gaps', '仕様書 / RTM カバレッジギャップ'))}
+                    </h4>
+                    <span class="qcc-pill ${uncoveredCount > 0 ? 'qcc-pill-warn' : 'qcc-pill-ok'}">
+                        Spec Coverage: ${esc(pctText)}% (${esc(String(coveredCount))}/${esc(String(totalReqs))})
+                    </span>
+                    ${uncoveredCount > 0 ? `
+                        <span class="qcc-pill qcc-pill-danger">
+                            <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                            ${esc(String(uncoveredCount))} ${esc(t('chưa có Test Case', 'uncovered', '未カバー'))}
+                        </span>
+                    ` : `
+                        <span class="qcc-pill qcc-pill-ok">
+                            <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                            ${esc(t('Đã phủ toàn bộ yêu cầu', 'All requirements covered', '全要件カバー済み'))}
+                        </span>
+                    `}
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" data-qcc-action="toggle-spec-coverage" aria-expanded="${state.specCoverageExpanded ? 'true' : 'false'}">
+                    ${esc(state.specCoverageExpanded ? t('Thu gọn', 'Collapse', '折りたたむ') : t('Mở rộng', 'Expand', '展開'))}
+                </button>
+            </div>
+
+            ${state.specCoverageExpanded ? `
+                <div class="qcc-filter-tabs" role="tablist" aria-label="${esc(t('Lọc yêu cầu Spec / RTM', 'Filter Spec / RTM requirements', '仕様/RTM要件フィルター'))}">
+                    ${[
+                        ['all', t('Tất cả yêu cầu', 'All Requirements', 'すべて'), orderedReqs.length, 'qcc-pill-neutral'],
+                        ['uncovered', t('Chưa có Test Case', 'Uncovered Gaps', '未カバー'), uncoveredReqs.length, uncoveredReqs.length > 0 ? 'qcc-pill-danger' : 'qcc-pill-neutral'],
+                        ['covered', t('Đã phủ', 'Covered', 'カバー済み'), coveredReqs.length, 'qcc-pill-ok']
+                    ].map(([key, label, count, pillCls]) => `
+                        <button type="button" role="tab" class="qcc-tab-btn ${activeFilter === key ? 'active' : ''}" aria-selected="${activeFilter === key ? 'true' : 'false'}" data-qcc-spec-filter="${key}">
+                            ${esc(label)} <span class="qcc-pill ${pillCls}">${count}</span>
+                        </button>
+                    `).join('')}
+                </div>
+
+                ${visibleReqs.length ? `
+                    <div class="qcc-table-wrap">
+                        <table class="qcc-table">
+                            <thead>
+                                <tr>
+                                    <th>${esc(t('Mã yêu cầu', 'Req Code', '要件コード'))}</th>
+                                    <th>${esc(t('Yêu cầu / Spec', 'Requirement Title', '要件タイトル'))}</th>
+                                    <th>${esc(t('Ưu tiên', 'Priority', '優先度'))}</th>
+                                    <th>${esc(t('Trạng thái', 'Status', 'ステータス'))}</th>
+                                    <th>${esc(t('Thành viên đã viết TC', 'Covered By Members', '担当メンバー'))}</th>
+                                    <th>${esc(t('Điểm khớp (Best Score)', 'Best Score', '一致スコア'))}</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${visibleReqs.map((req) => {
+                                    const isCovered = Boolean(req?.covered);
+                                    const coveredBy = Array.isArray(req?.covered_by_members) ? req.covered_by_members.filter(Boolean) : [];
+                                    const matchedClusters = Array.isArray(req?.matched_cluster_ids) ? req.matched_cluster_ids.filter(Boolean) : [];
+                                    const bestScoreNum = Number(req?.best_score ?? 0);
+                                    const bestScorePct = Math.round(bestScoreNum * 100);
+                                    return `
+                                        <tr class="${isCovered ? '' : 'qcc-spec-row-uncovered'}">
+                                            <td><span class="code-font" style="font-weight:700;">${esc(req?.req_code || '—')}</span></td>
+                                            <td>
+                                                <div style="font-weight:600;color:var(--text-primary);">${esc(req?.title || '')}</div>
+                                                ${matchedClusters.length ? `<div class="qcc-muted code-font" style="margin-top:0.15rem;">${esc(t('Cụm khớp', 'Clusters', 'クラスタ'))}: ${esc(matchedClusters.join(', '))}</div>` : ''}
+                                            </td>
+                                            <td><span class="qcc-pill ${priorityPillClass(req?.priority)}">${esc(req?.priority || 'P2')}</span></td>
+                                            <td>
+                                                ${isCovered
+                                                    ? `<span class="qcc-pill qcc-pill-ok"><i class="fa-solid fa-circle-check" aria-hidden="true"></i> ${esc(t('Đã phủ', 'Covered', 'カバー済み'))}</span>`
+                                                    : `<span class="qcc-pill qcc-pill-danger"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i> ${esc(t('Thiếu Test Case', 'Uncovered', '未カバー'))}</span>`}
+                                            </td>
+                                            <td>
+                                                ${isCovered && coveredBy.length
+                                                    ? `<div class="qcc-badge-wrap">${coveredBy.map((mk) => `<span class="qcc-pill qcc-pill-brand">${esc(mk)}</span>`).join('')}</div>`
+                                                    : `<span class="qcc-spec-gap-msg"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ${esc(t('Chưa có thành viên nào viết Test Case', 'No member has written a Test Case yet', 'テストケースを作成したメンバーがいません'))}</span>`}
+                                            </td>
+                                            <td>
+                                                <strong>${esc(bestScoreNum.toFixed(2))}</strong>
+                                                <span class="qcc-muted">(${esc(String(bestScorePct))}%)</span>
+                                            </td>
+                                        </tr>
+                                    `;
+                                }).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                ` : `<div class="qcc-empty">${esc(t('Không có yêu cầu nào khớp bộ lọc.', 'No requirements match this filter.', '該当する要件はありません。'))}</div>`}
+            ` : ''}
+        </div>
+    `;
+}
+
 function renderResultsDashboard(comp, canWrite) {
     const compId = comp.id || comp.comparison_id;
     const m = comp.summary_metrics || {};
+    const specCov = getSpecCoverage(comp);
+    const specTotal = specCov ? Number(specCov.total_requirements ?? 0) : 0;
+    const specCovered = specCov ? Number(specCov.covered_count ?? 0) : 0;
+    const specUncovered = specCov ? Number(specCov.uncovered_count ?? Math.max(0, specTotal - specCovered)) : 0;
+    const specPctText = specCov ? Number(specCov.spec_coverage_pct ?? 0).toFixed(1) : '0.0';
     const members = Array.isArray(comp.members) ? comp.members : [];
     const allMemberKeys = members.map((x) => x.member_key || x.author_member || '');
     const allClusters = Array.isArray(comp.clusters) ? comp.clusters : [];
@@ -1515,6 +2545,21 @@ function renderResultsDashboard(comp, canWrite) {
                         </h3>
                         <span class="qcc-pill ${statusPillClass(comp.status)}">${esc(comp.status || 'completed')}</span>
                         <span class="qcc-pill qcc-pill-neutral code-font">${esc(comp.match_strategy || 'hybrid_deterministic')} @ ${esc(Number(comp.similarity_threshold || 0.65).toFixed(2))}</span>
+                        ${m.uses_llm
+                            ? `<span class="qcc-pill qcc-pill-warn" data-qcc-llm-result="true"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> ${esc(t(`LLM Tie-Break: ${Number(m.llm_calls_used ?? 0)} lượt`, `LLM Tie-Break: ${Number(m.llm_calls_used ?? 0)} call(s)`))}</span>`
+                            : `<span class="qcc-pill qcc-pill-ok" data-qcc-llm-result="true"><i class="fa-solid fa-bolt" aria-hidden="true"></i> ${esc(t('Không dùng LLM', 'No LLM Used'))}</span>`}
+                        ${specCov ? `
+                            <span class="qcc-pill ${specUncovered > 0 ? 'qcc-pill-warn' : 'qcc-pill-ok'}" data-qcc-spec-kpi="summary">
+                                <i class="fa-solid fa-bullseye" aria-hidden="true"></i>
+                                Spec Coverage: ${esc(specPctText)}% (${esc(String(specCovered))}/${esc(String(specTotal))})
+                            </span>
+                            ${specUncovered > 0 ? `
+                                <span class="qcc-pill qcc-pill-danger" data-qcc-spec-kpi="uncovered">
+                                    <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                                    ${esc(String(specUncovered))} ${esc(t('chưa phủ', 'uncovered', '未カバー'))}
+                                </span>
+                            ` : ''}
+                        ` : ''}
                     </div>
                     <div class="qcc-muted" style="margin-top:0.2rem;">
                         ID: <span class="code-font">${esc(compId)}</span> · ${esc(t('Thành viên', 'Members'))}: ${esc(allMemberKeys.join(', '))}
@@ -1563,7 +2608,19 @@ function renderResultsDashboard(comp, canWrite) {
                     <div class="qcc-kpi-val" style="color:var(--amber);">${esc(String((m.duplicate_cluster_count ?? 0) + (m.duplicate_within_member_count ?? 0)))}</div>
                     <div class="qcc-kpi-sub">${esc(String(m.duplicate_within_member_count ?? 0))} ${esc(t('nội bộ', 'within-member'))}</div>
                 </div>
+                ${specCov ? `
+                    <div class="qcc-kpi-card">
+                        <div class="qcc-kpi-label">${esc(t('Độ phủ Spec / RTM', 'Spec Coverage'))}</div>
+                        <div class="qcc-kpi-val" style="color:${specUncovered > 0 ? 'var(--danger)' : 'var(--success)'};">${esc(specPctText)}%</div>
+                        <div class="qcc-kpi-sub">
+                            ${esc(String(specCovered))}/${esc(String(specTotal))}
+                            ${specUncovered > 0 ? `<span class="qcc-pill qcc-pill-danger" style="margin-left:0.25rem;">${esc(String(specUncovered))} ${esc(t('chưa phủ', 'uncovered', '未カバー'))}</span>` : ''}
+                        </div>
+                    </div>
+                ` : ''}
             </div>
+
+            ${specCov ? renderSpecCoveragePanel(specCov) : ''}
 
             ${renderOverlapAndCoverage(comp)}
 
@@ -1821,13 +2878,71 @@ function bindEvents() {
         });
     });
 
-    // Saved sets & delete
+    // Background jobs bar actions
+    bindJobsBarEvents(hostContainer.querySelector('#qccJobsBar'));
+
+    // Saved sets, expand drawer, filter, add/remove test cases & delete
     hostContainer.querySelectorAll('[data-qcc-toggle-set]').forEach((chk) => {
         chk.addEventListener('change', (e) => {
             const sid = chk.getAttribute('data-qcc-toggle-set');
             if (e.target.checked) state.selectedSetIds.add(sid);
             else state.selectedSetIds.delete(sid);
             render();
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-expand-set]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            toggleExpandSet(btn.getAttribute('data-qcc-expand-set'));
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-refresh-set]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            fetchSetDetails(btn.getAttribute('data-qcc-refresh-set'));
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-set-filter]').forEach((input) => {
+        input.addEventListener('input', (e) => {
+            const sid = input.getAttribute('data-qcc-set-filter');
+            if (!sid) return;
+            state.setFilters[sid] = e.target.value;
+            patchSetDrawerTableDom(sid);
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-remove-tc-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            removeTestCaseFromSet(
+                btn.getAttribute('data-qcc-remove-tc-set'),
+                Number(btn.getAttribute('data-qcc-remove-tc-idx'))
+            );
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-toggle-add-tc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const sid = btn.getAttribute('data-qcc-toggle-add-tc');
+            if (!sid) return;
+            if (state.setAddOpenIds.has(sid)) {
+                state.setAddOpenIds.delete(sid);
+            } else {
+                state.setAddOpenIds.add(sid);
+                ensureSetAddDraft(sid);
+            }
+            render();
+        });
+    });
+    hostContainer.querySelectorAll('[data-qcc-add-field]').forEach((el) => {
+        const handler = (e) => {
+            const sid = el.getAttribute('data-set-id');
+            const field = el.getAttribute('data-qcc-add-field');
+            if (!sid || !field) return;
+            const draft = ensureSetAddDraft(sid);
+            draft[field] = e.target.value;
+        };
+        el.addEventListener('input', handler);
+        el.addEventListener('change', handler);
+    });
+    hostContainer.querySelectorAll('[data-qcc-submit-add-tc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            addTestCaseToSet(btn.getAttribute('data-qcc-submit-add-tc'));
         });
     });
     hostContainer.querySelectorAll('[data-qcc-del-set]').forEach((btn) => {
@@ -1858,11 +2973,34 @@ function bindEvents() {
     });
     hostContainer.querySelector('#qccStrategySel')?.addEventListener('change', (e) => {
         state.picker.matchStrategy = e.target.value;
+        updateLlmModeBadgeDom();
     });
     hostContainer.querySelector('#qccUseLlmTiebreak')?.addEventListener('change', (e) => {
         state.picker.useLlmTiebreak = e.target.checked;
+        updateLlmModeBadgeDom();
+    });
+    hostContainer.querySelector('#qccRunBackgroundCheck')?.addEventListener('change', (e) => {
+        state.picker.runInBackground = e.target.checked;
+    });
+    hostContainer.querySelector('#qccUseProjectReqs')?.addEventListener('change', (e) => {
+        state.picker.useProjectRequirements = e.target.checked;
+    });
+    hostContainer.querySelector('#qccRefDocSelect')?.addEventListener('change', (e) => {
+        state.picker.referenceDocKey = e.target.value || '';
     });
     hostContainer.querySelector('#qccRunCompareBtn')?.addEventListener('click', runComparison);
+
+    // Spec / RTM coverage panel controls
+    hostContainer.querySelector('[data-qcc-action="toggle-spec-coverage"]')?.addEventListener('click', () => {
+        state.specCoverageExpanded = !state.specCoverageExpanded;
+        render();
+    });
+    hostContainer.querySelectorAll('[data-qcc-spec-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.specCoverageFilter = btn.getAttribute('data-qcc-spec-filter') || 'all';
+            render();
+        });
+    });
 
     // History table actions
     hostContainer.querySelectorAll('[data-qcc-open-cmp]').forEach((btn) => {
@@ -1978,21 +3116,42 @@ function syncContextFields(ctx = {}) {
     const nextBr = rawBr === '%' ? 'main' : (rawBr || 'main');
     const changed = nextProj !== state.projectId || nextSrc !== state.sourceId || nextBr !== state.branch;
     if (changed) {
+        stopJobPolling();
         state.projectId = nextProj;
         state.sourceId = nextSrc;
         state.branch = nextBr;
         state.activeComparison = null;
+        state.activeJobs = [];
+        state.dismissedJobIds.clear();
+        state.expandedSetIds.clear();
+        state.setDetailsById = {};
+        state.setFilters = {};
+        state.setAddOpenIds.clear();
+        state.setAddDrafts = {};
+        state.setMutatingIds.clear();
         state.draftResolutions = {};
         state.dirtyResolutionIds.clear();
         state.selectedSetIds.clear();
         state.selectedCycleIds.clear();
+        state.projectDocs = [];
+        state.picker.referenceDocKey = '';
+        state.specCoverageExpanded = true;
+        state.specCoverageFilter = 'all';
         state.merge.result = null;
     }
     return changed;
 }
 
+function bindLifecycleCleanup() {
+    if (lifecycleCleanupBound || typeof window === 'undefined') return;
+    lifecycleCleanupBound = true;
+    window.addEventListener('pagehide', stopJobPolling);
+    window.addEventListener('beforeunload', stopJobPolling);
+}
+
 export async function mountEmbedded(containerEl, opts = {}) {
     if (!containerEl) return;
+    bindLifecycleCleanup();
     isEmbedded = true;
     embeddedHideHeader = opts.hideHeader !== false;
     hostContainer = containerEl;
@@ -2006,6 +3165,8 @@ export async function mountEmbedded(containerEl, opts = {}) {
     render();
     if (changed || (!state.sets.length && !state.history.length && !state.loadingMeta)) {
         await loadAllMetadata();
+    } else {
+        await loadActiveJobs();
     }
     if (opts.comparisonId) {
         await openComparison(opts.comparisonId);
@@ -2013,6 +3174,7 @@ export async function mountEmbedded(containerEl, opts = {}) {
 }
 
 export async function onActivate(payload = {}) {
+    bindLifecycleCleanup();
     isEmbedded = false;
     embeddedHideHeader = false;
     if (payload.container) {
@@ -2055,7 +3217,7 @@ PBWorkbench.subscribeContext((nextCtx) => {
     }
 });
 
-const PBQcCompare = { init, onActivate, mountEmbedded, openComparison, refreshSets };
+const PBQcCompare = { init, onActivate, mountEmbedded, openComparison, refreshSets, stopPolling: stopJobPolling };
 
 if (typeof window !== 'undefined') {
     window.PBQcCompare = PBQcCompare;

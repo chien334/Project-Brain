@@ -127,6 +127,50 @@ def _truncate_str(value: str, limit: int) -> str:
     return value[: limit - 3] + "..."
 
 
+def _diversify_items_by_source_id(
+    items: Union[List[Any], Tuple[Any, ...]],
+    limit: int,
+) -> List[Any]:
+    """Select up to ``limit`` items via deterministic round-robin across ``source_id``."""
+    if limit <= 0:
+        return []
+    if len(items) <= limit:
+        return list(items)
+    if not all(isinstance(it, dict) for it in items):
+        return list(items[:limit])
+
+    buckets: Dict[str, List[Any]] = {}
+    has_source_id = False
+    for it in items:
+        raw_src = it.get("source_id")
+        if not raw_src and isinstance(it.get("metadata"), dict):
+            raw_src = it["metadata"].get("source_id")
+        src = str(raw_src or "").strip()
+        if src:
+            has_source_id = True
+        buckets.setdefault(src, []).append(it)
+
+    if not has_source_id or len(buckets) <= 1:
+        return list(items[:limit])
+
+    selected: List[Any] = []
+    source_keys = list(buckets.keys())
+    idx = 0
+    while len(selected) < limit:
+        added = False
+        for sk in source_keys:
+            bucket = buckets[sk]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added = True
+                if len(selected) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
 def _compact_mcp_payload(
     data: Any,
     *,
@@ -185,7 +229,7 @@ def _compact_mcp_payload(
                 return []
             if len(obj) > items_cap:
                 truncated_flag[0] = True
-                sliced = list(obj[:items_cap])
+                sliced = _diversify_items_by_source_id(obj, items_cap)
             else:
                 sliced = list(obj)
             return [

@@ -52,8 +52,12 @@ const state = {
         previousReleaseTag: '',
         title: '',
         docKey: '',
-        saveAsDoc: false
+        saveAsDoc: false,
+        templateId: ''
     },
+    releaseTemplates: [],
+    loadingReleaseTemplates: false,
+    exportingTemplate: false,
     notesResult: null,
     notesPreviewTab: 'technical', // technical | client
     generatingNotes: false,
@@ -316,6 +320,46 @@ async function loadExportsList() {
     }
 }
 
+async function loadReleaseTemplates() {
+    if (PBWorkbench.isPortalOnly()) return;
+    state.loadingReleaseTemplates = true;
+    try {
+        const params = new URLSearchParams({
+            project_id: state.projectId || 'default',
+            active_only: 'true'
+        });
+        const data = await PBWorkbench.apiJson(`/templates?${params.toString()}`);
+        const raw = Array.isArray(data?.templates)
+            ? data.templates
+            : (Array.isArray(data) ? data : []);
+        state.releaseTemplates = raw.filter((tpl) => {
+            const cat = String(tpl?.category || '').trim().toLowerCase();
+            const persona = String(tpl?.target_persona || '').trim().toLowerCase();
+            const role = String(tpl?.doc_role || '').trim().toLowerCase();
+            return (
+                cat === 'pm' ||
+                cat === 'general' ||
+                persona === 'pm' ||
+                persona === 'general' ||
+                role === 'release_notes'
+            );
+        });
+        if (
+            state.notesForm.templateId &&
+            !state.releaseTemplates.some((tpl) => String(tpl?.id || '') === state.notesForm.templateId)
+        ) {
+            state.notesForm.templateId = '';
+        }
+    } catch {
+        state.releaseTemplates = [];
+    } finally {
+        state.loadingReleaseTemplates = false;
+        if (state.activeSubTab === 'notes') {
+            renderMain();
+        }
+    }
+}
+
 async function runGenerateReleaseNotes() {
     if (PBWorkbench.isPortalOnly()) return;
     state.generatingNotes = true;
@@ -324,6 +368,7 @@ async function runGenerateReleaseNotes() {
     try {
         const toTag = state.notesForm.releaseTag.trim() || state.gateForm.releaseTag.trim() || 'v1.0.0';
         const fromTag = state.notesForm.previousReleaseTag.trim() || state.gateForm.previousReleaseTag.trim() || 'initial';
+        const selectedTemplateId = String(state.notesForm.templateId || '').trim();
         const payload = {
             project_id: state.projectId || 'default',
             branch: effectiveBranch(),
@@ -333,6 +378,9 @@ async function runGenerateReleaseNotes() {
             save_as_doc: Boolean(state.notesForm.saveAsDoc),
             doc_key: state.notesForm.docKey.trim() || undefined
         };
+        if (selectedTemplateId) {
+            payload.template_id = selectedTemplateId;
+        }
         const res = await PBWorkbench.apiJson('/pm/release-notes/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -345,6 +393,65 @@ async function runGenerateReleaseNotes() {
         PBWorkbench.showToast(state.notesError, 'error');
     } finally {
         state.generatingNotes = false;
+        renderMain();
+    }
+}
+
+async function exportReleaseNotesWithTemplate() {
+    if (PBWorkbench.isPortalOnly() || state.exportingTemplate) return;
+    const templateId = String(state.notesForm.templateId || '').trim();
+    const res = state.notesResult;
+    if (!templateId || !res) return;
+
+    const technicalMd = res.technical_markdown || res.technical_notes || res.markdown || res.release_notes || '';
+    const releaseTag = state.notesForm.releaseTag.trim() || state.gateForm.releaseTag.trim() || 'v1.0.0';
+    const title = state.notesForm.title.trim() || `Release Notes ${releaseTag}`;
+
+    state.exportingTemplate = true;
+    renderMain();
+    try {
+        const resp = await PBWorkbench.apiFetch(`/templates/${encodeURIComponent(templateId)}/render-export`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                title,
+                markdown_content: technicalMd,
+                output_format: 'native'
+            })
+        });
+        if (!resp.ok) {
+            const msg = await PBWorkbench.extractApiError(resp, `Template export failed (${resp.status})`);
+            throw new Error(msg);
+        }
+        const blob = await resp.blob();
+        let filename = `release-notes-${releaseTag}`;
+        const cd = resp.headers.get('content-disposition') || '';
+        const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
+        if (m && m[1]) {
+            try {
+                filename = decodeURIComponent(m[1].replace(/"/g, '').trim());
+            } catch {
+                filename = m[1].replace(/"/g, '').trim();
+            }
+        } else {
+            const matchedTpl = state.releaseTemplates.find((tpl) => String(tpl?.id || '') === templateId);
+            const ext = String(matchedTpl?.format_type || 'md').toLowerCase() === 'docx' ? 'docx' : 'md';
+            filename = `${filename}.${ext}`;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        PBWorkbench.showToast(`Downloaded ${filename}`, 'success', 2800);
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Failed to export release notes with template.', 'error');
+    } finally {
+        state.exportingTemplate = false;
         renderMain();
     }
 }
@@ -886,6 +993,9 @@ function renderReleaseNotesPanelHtml() {
     const clientMd = res?.client_summary || res?.client_markdown || '';
     const activeMd = state.notesPreviewTab === 'client' ? (clientMd || technicalMd) : (technicalMd || clientMd);
     const savedDoc = res?.saved_document || res?.saved_doc || null;
+    const tplApplied = res?.template_applied && typeof res.template_applied === 'object' ? res.template_applied : null;
+    const selectedTemplateId = String(state.notesForm.templateId || '').trim();
+    const canExportTemplate = Boolean(selectedTemplateId && res && (technicalMd || clientMd));
 
     return `
         <div class="card">
@@ -907,6 +1017,21 @@ function renderReleaseNotesPanelHtml() {
                     <div class="pm-field">
                         <label for="pmNotesDocKey">${esc(t('pm.notes.docKey', 'Document Key (optional)'))}</label>
                         <input id="pmNotesDocKey" class="pm-input" value="${esc(state.notesForm.docKey)}" placeholder="release-notes-v1-0-0" />
+                    </div>
+                    <div class="pm-field">
+                        <label for="pmReleaseTemplateSelect">Template</label>
+                        <select id="pmReleaseTemplateSelect" class="pm-select" aria-label="Release Notes Template">
+                            <option value="">Mặc định hệ thống (Built-in)</option>
+                            ${(state.releaseTemplates || []).map((tpl) => {
+                                const tplId = String(tpl?.id || '');
+                                const parts = [tpl?.title || tpl?.template_key || tplId];
+                                const fmt = String(tpl?.format_type || '').trim().toLowerCase();
+                                if (fmt) parts.push(`(.${fmt})`);
+                                if (tpl?.is_default) parts.push('[Default]');
+                                if (tpl?.version) parts.push(`v${tpl.version}`);
+                                return `<option value="${esc(tplId)}"${selectedTemplateId === tplId ? ' selected' : ''}>${esc(parts.join(' '))}</option>`;
+                            }).join('')}
+                        </select>
                     </div>
                 </div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
@@ -936,8 +1061,15 @@ function renderReleaseNotesPanelHtml() {
                         </button>
                     </div>
                     <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+                        ${tplApplied ? `<span class="pm-pill pm-pill-waiver" data-pm-template-applied="true"><i class="fa-solid fa-file-invoice" aria-hidden="true"></i> Template: ${esc(tplApplied.title || tplApplied.template_key || tplApplied.id || '')}${tplApplied.version ? ` v${esc(tplApplied.version)}` : ''}</span>` : ''}
                         ${res.provider_used ? `<span class="pm-pill">${esc(res.provider_used)}</span>` : ''}
                         ${savedDoc ? `<span class="pm-pill pm-pill-go">Saved: ${esc(savedDoc.doc_key)}@${esc(savedDoc.version || 'v1')} (${esc(savedDoc.approval_status || savedDoc.status || 'saved')})</span>` : ''}
+                        ${canExportTemplate ? `
+                            <button type="button" id="pmReleaseExportTemplateBtn" class="btn btn-secondary btn-sm" data-pm-action="export-release-template" ${state.exportingTemplate ? 'disabled' : ''}>
+                                <i class="fa-solid ${state.exportingTemplate ? 'fa-spinner fa-spin' : 'fa-file-export'}" aria-hidden="true"></i>
+                                ${esc(state.exportingTemplate ? 'Đang xuất...' : 'Xuất theo Template (.docx/.md)')}
+                            </button>
+                        ` : ''}
                     </div>
                 </div>
 
@@ -1250,6 +1382,15 @@ function bindEvents(container) {
         if (e.target.id === 'pmNotesSaveAsDoc') {
             state.notesForm.saveAsDoc = Boolean(e.target.checked);
         }
+        if (e.target.id === 'pmReleaseTemplateSelect') {
+            state.notesForm.releaseTag = container.querySelector('#pmNotesReleaseTag')?.value?.trim() || state.notesForm.releaseTag;
+            state.notesForm.previousReleaseTag = container.querySelector('#pmNotesPrevTag')?.value?.trim() ?? state.notesForm.previousReleaseTag;
+            state.notesForm.title = container.querySelector('#pmNotesTitle')?.value?.trim() ?? state.notesForm.title;
+            state.notesForm.docKey = container.querySelector('#pmNotesDocKey')?.value?.trim() ?? state.notesForm.docKey;
+            state.notesForm.saveAsDoc = Boolean(container.querySelector('#pmNotesSaveAsDoc')?.checked);
+            state.notesForm.templateId = e.target.value || '';
+            renderMain();
+        }
     });
 
     container.addEventListener('submit', async (e) => {
@@ -1265,6 +1406,7 @@ function bindEvents(container) {
             state.notesForm.title = container.querySelector('#pmNotesTitle')?.value?.trim() || '';
             state.notesForm.docKey = container.querySelector('#pmNotesDocKey')?.value?.trim() || '';
             state.notesForm.saveAsDoc = Boolean(container.querySelector('#pmNotesSaveAsDoc')?.checked);
+            state.notesForm.templateId = container.querySelector('#pmReleaseTemplateSelect')?.value?.trim() || '';
             await runGenerateReleaseNotes();
         }
     });
@@ -1280,6 +1422,8 @@ function bindEvents(container) {
             renderMain();
             if (tab === 'gate' && !state.readiness && !state.loadingReadiness) {
                 await loadReleaseReadiness();
+            } else if (tab === 'notes' && !state.loadingReleaseTemplates) {
+                await loadReleaseTemplates();
             } else if (tab === 'radar' && !state.radar && !state.loadingRadar) {
                 await loadRiskRadar();
             } else if (tab === 'exports' && !state.loadingExports) {
@@ -1297,6 +1441,8 @@ function bindEvents(container) {
         } else if (action === 'notes-tab') {
             state.notesPreviewTab = btn.getAttribute('data-tab') === 'client' ? 'client' : 'technical';
             renderMain();
+        } else if (action === 'export-release-template') {
+            await exportReleaseNotesWithTemplate();
         } else if (action === 'refresh-radar') {
             await loadRiskRadar();
         } else if (action === 'refresh-exports') {
@@ -1355,10 +1501,14 @@ async function onActivate(payload = {}) {
         await Promise.allSettled([
             loadReleaseReadiness(),
             loadRiskRadar(),
-            loadExportsList()
+            loadExportsList(),
+            loadReleaseTemplates()
         ]);
     } else {
         renderMain();
+        if (state.activeSubTab === 'notes' && !state.loadingReleaseTemplates) {
+            await loadReleaseTemplates();
+        }
     }
 }
 
@@ -1387,12 +1537,14 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.readiness = null;
     state.radar = null;
     state.exportsList = [];
+    state.releaseTemplates = [];
+    state.notesForm.templateId = '';
     contextDirty = true;
 
     const tabEl = hostContainer || (typeof document !== 'undefined' ? document.getElementById('pmReleaseHubTab') : null);
     if (tabEl && tabEl.classList.contains('active') && !PBWorkbench.isPortalOnly()) {
         contextDirty = false;
-        Promise.allSettled([loadReleaseReadiness(), loadRiskRadar(), loadExportsList()]);
+        Promise.allSettled([loadReleaseReadiness(), loadRiskRadar(), loadExportsList(), loadReleaseTemplates()]);
     }
 });
 

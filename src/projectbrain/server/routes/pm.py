@@ -44,7 +44,7 @@ from ...ai.runtime_settings import (
 )
 from ...core.db import db
 from ...core.tenant_manager import parse_tenant_spec
-from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, pm_release
+from ...graphify_engine import doc_governance, doc_scope_engine, doc_versioning, pm_release, template_hub
 from ...graphify_engine.v31_contracts import get_learned_rules_provider
 from ...main import Memory
 from ...memory.hsg import resolve_cross_source_relations_summary
@@ -207,6 +207,8 @@ class ReleaseNotesGenerateRequest(BaseModel):
     release_tag: Optional[str] = None
     save_as_doc: bool = False
     doc_key: Optional[str] = None
+    template_id: Optional[str] = None
+    template_key: Optional[str] = None
 
 
 class AISettingsUpdateRequest(BaseModel):
@@ -3403,10 +3405,20 @@ async def generate_release_notes_endpoint(
             release_tag=req.release_tag,
             save_as_doc=req.save_as_doc,
             doc_key=req.doc_key,
+            template_id=req.template_id,
+            template_key=req.template_key,
             actor_username=actor_username,
             auth_method=auth_method,
         )
         return {"status": "success", **res}
+    except template_hub.TemplateNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "template_not_found",
+                "message": "Requested template was not found in this project.",
+            },
+        )
     except doc_versioning.ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:

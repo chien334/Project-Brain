@@ -48,6 +48,8 @@ const state = {
     rows: [],
     summary: null,
     sources: [],
+    xlsxTemplates: [],
+    selectedTemplateId: '',
     loading: false,
     exporting: false,
     error: ''
@@ -370,6 +372,16 @@ function renderMainView() {
                 </p>
             </div>
             <div class="dh-header-actions">
+                <select id="baRtmTemplateSelect" aria-label="RTM Excel Template" style="width:auto;min-width:190px;max-width:260px;">
+                    <option value="">Mẫu mặc định (2-sheet RTM)</option>
+                    ${(state.xlsxTemplates || []).map((tpl) => {
+                        const tplId = String(tpl?.id || '');
+                        const labelParts = [tpl?.title || tpl?.template_key || tplId];
+                        if (tpl?.is_default) labelParts.push('[Default]');
+                        if (tpl?.version) labelParts.push(`v${tpl.version}`);
+                        return `<option value="${esc(tplId)}"${state.selectedTemplateId === tplId ? ' selected' : ''}>${esc(labelParts.join(' '))}</option>`;
+                    }).join('')}
+                </select>
                 <button type="button" class="btn btn-primary btn-sm" data-rtm-action="export-xlsx" ${state.exporting ? 'disabled' : ''}>
                     <i class="fa-solid ${state.exporting ? 'fa-spinner fa-spin' : 'fa-file-excel'}" aria-hidden="true"></i> ${state.exporting ? 'Exporting...' : 'Export RTM (.xlsx)'}
                 </button>
@@ -476,9 +488,16 @@ async function loadRtmData() {
         filter: apiFilter
     });
 
-    const [rtmRes, srcRes] = await Promise.allSettled([
+    const tplParams = new URLSearchParams({
+        project_id: state.projectId || 'default',
+        format_type: 'xlsx',
+        active_only: 'true'
+    });
+
+    const [rtmRes, srcRes, tplRes] = await Promise.allSettled([
         PBWorkbench.apiJson(`/ba/rtm?${params.toString()}`),
-        PBWorkbench.apiJson(`/master/sources?project_id=${encodeURIComponent(state.projectId || 'default')}&branch=${encodeURIComponent(effectiveBranch())}`)
+        PBWorkbench.apiJson(`/master/sources?project_id=${encodeURIComponent(state.projectId || 'default')}&branch=${encodeURIComponent(effectiveBranch())}`),
+        PBWorkbench.apiJson(`/templates?${tplParams.toString()}`)
     ]);
 
     if (seq !== activeFetchSeq) return;
@@ -499,6 +518,24 @@ async function loadRtmData() {
         state.sources = Array.isArray(srcRes.value?.sources) ? srcRes.value.sources : [];
     }
 
+    if (tplRes.status === 'fulfilled') {
+        const rawTpls = Array.isArray(tplRes.value?.templates)
+            ? tplRes.value.templates
+            : (Array.isArray(tplRes.value) ? tplRes.value : []);
+        state.xlsxTemplates = rawTpls.filter((tpl) => {
+            const fmt = String(tpl?.format_type || '').trim().toLowerCase();
+            return !fmt || fmt === 'xlsx';
+        });
+        if (
+            state.selectedTemplateId &&
+            !state.xlsxTemplates.some((tpl) => String(tpl?.id || '') === state.selectedTemplateId)
+        ) {
+            state.selectedTemplateId = '';
+        }
+    } else {
+        state.xlsxTemplates = [];
+    }
+
     state.loading = false;
     renderMainView();
 }
@@ -515,6 +552,10 @@ async function exportRtmXlsx() {
         });
         if (state.filter && state.filter !== 'all' && state.filter !== 'covered') {
             params.set('filter', state.filter);
+        }
+        const selectedTemplateId = String(state.selectedTemplateId || '').trim();
+        if (selectedTemplateId) {
+            params.set('template_id', selectedTemplateId);
         }
         const url = `/ba/rtm/export.xlsx?${params.toString()}`;
         const res = await PBWorkbench.apiFetch(url);
@@ -724,6 +765,8 @@ function bindContainerEvents(container) {
         if (e.target.id === 'rtmPriorityFilter') {
             state.priorityFilter = e.target.value || '';
             updateRtmTableOnly();
+        } else if (e.target.id === 'baRtmTemplateSelect') {
+            state.selectedTemplateId = e.target.value || '';
         }
     });
 
@@ -791,6 +834,8 @@ PBWorkbench.subscribeContext((nextCtx) => {
     state.projectId = nextProj;
     state.sourceId = nextSrc;
     state.branch = nextBr;
+    state.xlsxTemplates = [];
+    state.selectedTemplateId = '';
 
     if (tabEl && tabEl.classList.contains('active')) {
         loadRtmData();

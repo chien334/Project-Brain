@@ -35,7 +35,7 @@ from ..core.tenant_manager import (
     tenant_context,
     tenant_manager,
 )
-from . import ba_rtm, doc_governance, doc_versioning
+from . import ba_rtm, doc_governance, doc_versioning, template_hub
 from .kb_linker import UnifiedKBBuilder
 from .v31_contracts import get_audit_hook, get_learned_rules_provider, get_uat_status_provider
 
@@ -1156,6 +1156,8 @@ async def generate_release_notes(
     release_tag: Optional[str] = None,
     save_as_doc: bool = False,
     doc_key: Optional[str] = None,
+    template_id: Optional[str] = None,
+    template_key: Optional[str] = None,
     actor_username: str = "system",
     auth_method: str = "internal",
 ) -> Dict[str, Any]:
@@ -1165,6 +1167,23 @@ async def generate_release_notes(
     clean_to = str(to_ref or "").strip()
     if not clean_from or not clean_to:
         raise ValidationError("from_ref and to_ref are required")
+
+    req_tpl_id = str(template_id or "").strip() or None
+    req_tpl_key = str(template_key or "").strip().lower() or None
+    tpl: Optional[Dict[str, Any]] = None
+    if req_tpl_id:
+        tpl = template_hub.get_hub_template(req_tpl_id, project_id=proj)
+        if not tpl.get("is_active", True):
+            raise template_hub.TemplateNotFoundError(
+                f"Template '{req_tpl_id}' is inactive."
+            )
+    elif req_tpl_key:
+        tpl = template_hub.resolve_effective_template(
+            proj,
+            template_key=req_tpl_key,
+            target_persona="pm",
+            doc_role="release_notes",
+        )
 
     eff_tag = str(release_tag or clean_to).strip() or clean_to
     now_ms = _now_ms()
@@ -1287,6 +1306,74 @@ async def generate_release_notes(
             client_rules = []
 
     # 8. Build Technical Markdown (internal)
+    baseline_diff_lines: List[str] = []
+    if baseline_diff is not None:
+        b_sum = baseline_diff.get("summary") or {}
+        baseline_diff_lines.extend(
+            [
+                f"- Added Docs: {b_sum.get('added_count', 0)}",
+                f"- Updated Docs: {b_sum.get('changed_count', 0)}",
+                f"- Removed Docs: {b_sum.get('removed_count', 0)}",
+            ]
+        )
+        for item in baseline_diff.get("added_docs", []):
+            baseline_diff_lines.append(f"  - [ADDED] `{item['doc_key']}` ({item['version']})")
+        for item in baseline_diff.get("changed_docs", []):
+            baseline_diff_lines.append(
+                f"  - [UPDATED] `{item['doc_key']}` ({item['from_version']} -> {item['to_version']})"
+            )
+        for item in baseline_diff.get("removed_docs", []):
+            baseline_diff_lines.append(f"  - [REMOVED] `{item['doc_key']}` ({item['version']})")
+
+    approved_docs_lines: List[str] = []
+    if approved_docs:
+        for d in approved_docs[:25]:
+            approved_docs_lines.append(
+                f"- `{d.get('doc_key')}` `{d.get('version')}` ({d.get('doc_role', 'general')}) — {d.get('title') or d.get('filename')}"
+            )
+    else:
+        approved_docs_lines.append("- No approved documents recorded.")
+
+    verified_reqs_lines: List[str] = []
+    if verified_reqs:
+        for r in verified_reqs[:30]:
+            verified_reqs_lines.append(
+                f"- **{r.get('req_code')}** [{r.get('priority', 'P1')}]: {r.get('title')}"
+            )
+    else:
+        verified_reqs_lines.append("- No verified requirements in scope.")
+
+    passed_uat_lines: List[str] = []
+    if passed_uat:
+        for ex in passed_uat[:30]:
+            passed_uat_lines.append(f"- [{ex.get('priority', 'P1')}] {ex.get('title')}")
+    else:
+        passed_uat_lines.append("- No passed UAT executions recorded.")
+
+    resolved_rca_lines: List[str] = []
+    if resolved_rca:
+        for rca in resolved_rca[:20]:
+            hint = rca.get("self_heal_hint") or ""
+            hint_suffix = f" | Hint: {hint}" if hint else ""
+            resolved_rca_lines.append(
+                f"- `{rca.get('incident_id')}` [{rca.get('severity', 'medium')}] "
+                f"({rca.get('fault_domain')}): {rca.get('normalized_signature', '')[:120]}{hint_suffix}"
+            )
+    else:
+        resolved_rca_lines.append("- No resolved RCA incidents in scope.")
+
+    cs_rels_lines: List[str] = [
+        f"- `{rel.get('src_source_id')}` -> `{rel.get('dst_source_id')}` "
+        f"({rel.get('relation_type')}, status=`{rel.get('status')}`)"
+        for rel in cs_rels[:20]
+    ]
+
+    internal_rules_lines: List[str] = [
+        f"- [{rule.get('rule_code')}] ({rule.get('visibility', 'internal')}): "
+        f"{rule.get('verified_correction')}"
+        for rule in internal_rules
+    ]
+
     tech_lines: List[str] = [
         f"# Technical Release Notes: {eff_tag}",
         "",
@@ -1297,85 +1384,67 @@ async def generate_release_notes(
     ]
 
     if baseline_diff is not None:
-        b_sum = baseline_diff.get("summary") or {}
-        tech_lines.extend(
-            [
-                "## Baseline Changes",
-                f"- Added Docs: {b_sum.get('added_count', 0)}",
-                f"- Updated Docs: {b_sum.get('changed_count', 0)}",
-                f"- Removed Docs: {b_sum.get('removed_count', 0)}",
-            ]
+        tech_lines.extend(["## Baseline Changes", *baseline_diff_lines, ""])
+
+    tech_lines.extend(["## Approved Documents", *approved_docs_lines, ""])
+    tech_lines.extend(["## Verified Requirements", *verified_reqs_lines, ""])
+    tech_lines.extend(["## Passed UAT Verifications", *passed_uat_lines, ""])
+    tech_lines.extend(["## Resolved RCA Incidents", *resolved_rca_lines, ""])
+
+    if cs_rels_lines:
+        tech_lines.extend(["## Cross-Source Contracts", *cs_rels_lines, ""])
+
+    if internal_rules_lines:
+        tech_lines.extend(["## Applied Domain Knowledge (M8)", *internal_rules_lines, ""])
+
+    default_technical_markdown = "\n".join(tech_lines).strip() + "\n"
+    technical_markdown = default_technical_markdown
+
+    template_applied: Optional[Dict[str, Any]] = None
+    if tpl is not None:
+        template_applied = {
+            "id": tpl.get("id"),
+            "template_key": tpl.get("template_key"),
+            "title": tpl.get("title"),
+            "format_type": tpl.get("format_type") or "markdown",
+            "version": int(tpl.get("version") or 1),
+        }
+        sections_map: Dict[str, str] = {
+            "approved_documents": "\n".join(approved_docs_lines),
+            "verified_requirements": "\n".join(verified_reqs_lines),
+            "passed_uat": "\n".join(passed_uat_lines),
+            "resolved_rca": "\n".join(resolved_rca_lines),
+        }
+        if baseline_diff_lines:
+            sections_map["baseline_changes"] = "\n".join(baseline_diff_lines)
+        if cs_rels_lines:
+            sections_map["cross_source_contracts"] = "\n".join(cs_rels_lines)
+        if internal_rules_lines:
+            sections_map["applied_domain_knowledge"] = "\n".join(internal_rules_lines)
+
+        date_str = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000.0))
+        technical_markdown = template_hub.render_markdown_template(
+            str(tpl.get("markdown_template") or ""),
+            title=f"Technical Release Notes: {eff_tag}",
+            variables={
+                "project_name": proj,
+                "release_tag": eff_tag,
+                "from_ref": clean_from,
+                "to_ref": clean_to,
+                "date": date_str,
+                "owner": actor_username,
+                "author": actor_username,
+                "approved_docs_count": len(approved_docs),
+                "verified_requirements_count": len(verified_reqs),
+                "uat_pass_count": len(passed_uat),
+                "resolved_rca_count": len(resolved_rca),
+            },
+            sections=sections_map,
+            markdown_content=default_technical_markdown,
+            schema=tpl.get("schema_json") if isinstance(tpl.get("schema_json"), dict) else None,
         )
-        for item in baseline_diff.get("added_docs", []):
-            tech_lines.append(f"  - [ADDED] `{item['doc_key']}` ({item['version']})")
-        for item in baseline_diff.get("changed_docs", []):
-            tech_lines.append(
-                f"  - [UPDATED] `{item['doc_key']}` ({item['from_version']} -> {item['to_version']})"
-            )
-        for item in baseline_diff.get("removed_docs", []):
-            tech_lines.append(f"  - [REMOVED] `{item['doc_key']}` ({item['version']})")
-        tech_lines.append("")
-
-    tech_lines.append("## Approved Documents")
-    if approved_docs:
-        for d in approved_docs[:25]:
-            tech_lines.append(
-                f"- `{d.get('doc_key')}` `{d.get('version')}` ({d.get('doc_role', 'general')}) — {d.get('title') or d.get('filename')}"
-            )
-    else:
-        tech_lines.append("- No approved documents recorded.")
-    tech_lines.append("")
-
-    tech_lines.append("## Verified Requirements")
-    if verified_reqs:
-        for r in verified_reqs[:30]:
-            tech_lines.append(
-                f"- **{r.get('req_code')}** [{r.get('priority', 'P1')}]: {r.get('title')}"
-            )
-    else:
-        tech_lines.append("- No verified requirements in scope.")
-    tech_lines.append("")
-
-    tech_lines.append("## Passed UAT Verifications")
-    if passed_uat:
-        for ex in passed_uat[:30]:
-            tech_lines.append(f"- [{ex.get('priority', 'P1')}] {ex.get('title')}")
-    else:
-        tech_lines.append("- No passed UAT executions recorded.")
-    tech_lines.append("")
-
-    tech_lines.append("## Resolved RCA Incidents")
-    if resolved_rca:
-        for rca in resolved_rca[:20]:
-            hint = rca.get("self_heal_hint") or ""
-            hint_suffix = f" | Hint: {hint}" if hint else ""
-            tech_lines.append(
-                f"- `{rca.get('incident_id')}` [{rca.get('severity', 'medium')}] "
-                f"({rca.get('fault_domain')}): {rca.get('normalized_signature', '')[:120]}{hint_suffix}"
-            )
-    else:
-        tech_lines.append("- No resolved RCA incidents in scope.")
-    tech_lines.append("")
-
-    if cs_rels:
-        tech_lines.append("## Cross-Source Contracts")
-        for rel in cs_rels[:20]:
-            tech_lines.append(
-                f"- `{rel.get('src_source_id')}` -> `{rel.get('dst_source_id')}` "
-                f"({rel.get('relation_type')}, status=`{rel.get('status')}`)"
-            )
-        tech_lines.append("")
-
-    if internal_rules:
-        tech_lines.append("## Applied Domain Knowledge (M8)")
-        for rule in internal_rules:
-            tech_lines.append(
-                f"- [{rule.get('rule_code')}] ({rule.get('visibility', 'internal')}): "
-                f"{rule.get('verified_correction')}"
-            )
-        tech_lines.append("")
-
-    technical_markdown = "\n".join(tech_lines).strip() + "\n"
+        if not technical_markdown.endswith("\n"):
+            technical_markdown += "\n"
 
     # 9. Build Client Summary (strictly client-safe, NO internal rules/comments/stacktraces)
     client_lines: List[str] = [
@@ -1466,6 +1535,7 @@ async def generate_release_notes(
         },
         "applied_learned_rules": [_format_rule_attribution(r) for r in internal_rules],
         "applied_client_learned_rules": [_format_rule_attribution(r) for r in client_rules],
+        "template_applied": template_applied,
         "saved_doc": saved_doc,
         "generated_at": now_ms,
     }

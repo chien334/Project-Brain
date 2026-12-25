@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import io
 import json
 import logging
+import math
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -29,7 +32,9 @@ from ...ai.runtime_settings import (
     sanitize_secret,
 )
 from ...core.db import db
+from ...core.tenant_manager import _effective_root_branch, tenant_context
 from ...graphify_engine import (
+    ba_rtm,
     doc_governance,
     doc_scope_engine,
     doc_versioning,
@@ -42,6 +47,7 @@ from ..security_guards import (
     sanitize_download_filename,
     sanitize_project_slug,
     sanitize_spreadsheet_cell,
+    validate_doc_key,
 )
 from . import auth
 from .pm import _filter_graph_nodes_by_doc_scope, _retrieve_applied_learned_rules
@@ -52,6 +58,107 @@ router = APIRouter(prefix="/qa", tags=["qa"])
 
 _compare_llm_rate_limiter = SlidingWindowRateLimiter()
 _qa_llm_rate_limiter = SlidingWindowRateLimiter()
+
+_COMPARE_JOBS_MAX = 200
+_COMPARE_JOBS_LOCK = threading.Lock()
+_COMPARE_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_COMPARE_JOB_TASKS: Set[asyncio.Task[Any]] = set()
+_TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+
+def _prune_compare_jobs_locked() -> None:
+    while len(_COMPARE_JOBS) > _COMPARE_JOBS_MAX:
+        evict_key: Optional[str] = None
+        for k, v in _COMPARE_JOBS.items():
+            if v.get("status") in _TERMINAL_JOB_STATUSES:
+                evict_key = k
+                break
+        if evict_key is None:
+            evict_key = next(iter(_COMPARE_JOBS))
+        _COMPARE_JOBS.pop(evict_key, None)
+
+
+def _serialize_compare_job(
+    job: Dict[str, Any],
+    *,
+    include_comparison: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "job_id": job["job_id"],
+        "project_id": job["project_id"],
+        "branch": job["branch"],
+        "title": job["title"],
+        "status": job["status"],
+        "progress": job["progress"],
+        "phase": job["phase"],
+        "message": job["message"],
+        "uses_llm": bool(job["uses_llm"]),
+        "created_by": job["created_by"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "comparison_id": job["comparison_id"],
+        "error": job["error"],
+        "warnings": list(job.get("warnings") or []),
+    }
+    if include_comparison and job["status"] == "completed":
+        out["comparison"] = job.get("comparison")
+    return out
+
+
+def _create_compare_job(
+    *,
+    project_id: str,
+    branch: str,
+    title: str,
+    uses_llm: bool,
+    created_by: str,
+) -> Dict[str, Any]:
+    job_id = f"qccj_{uuid.uuid4().hex}"
+    now_ms = int(time.time() * 1000)
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "branch": branch,
+        "title": title,
+        "status": "running",
+        "progress": 5,
+        "phase": "matching",
+        "message": "Comparison started in background.",
+        "uses_llm": bool(uses_llm),
+        "created_by": created_by,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+        "comparison_id": None,
+        "comparison": None,
+        "error": None,
+        "warnings": [],
+        "cancel_event": threading.Event(),
+    }
+    with _COMPARE_JOBS_LOCK:
+        _COMPARE_JOBS[job_id] = job
+        _COMPARE_JOBS.move_to_end(job_id)
+        _prune_compare_jobs_locked()
+    return job
+
+
+def _update_compare_job(job_id: str, **updates: Any) -> None:
+    now_ms = int(time.time() * 1000)
+    with _COMPARE_JOBS_LOCK:
+        job = _COMPARE_JOBS.get(job_id)
+        if job is None:
+            return
+        cur_status = job.get("status")
+        next_status = updates.get("status")
+        if cur_status in ("cancelling", "cancelled") and next_status == "running":
+            updates.pop("status", None)
+        if cur_status == "cancelling" and next_status is None:
+            updates.pop("phase", None)
+            updates.pop("message", None)
+        if cur_status in _TERMINAL_JOB_STATUSES and next_status not in _TERMINAL_JOB_STATUSES:
+            return
+        job.update(updates)
+        job["updated_at"] = now_ms
+        _COMPARE_JOBS.move_to_end(job_id)
 
 
 def _get_qa_llm_rate_limit() -> int:
@@ -243,6 +350,18 @@ class CreateTestcaseSetRequest(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
 
 
+class UpdateTestcaseSetRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    title: Optional[str] = None
+    author_member: Optional[str] = None
+    add_testcases: Optional[List[Dict[str, Any]]] = None
+    remove_indices: Optional[List[int]] = None
+    remove_case_ids: Optional[List[str]] = None
+    replace_testcases: Optional[List[Dict[str, Any]]] = None
+
+
 class CompareTestcasesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -258,6 +377,10 @@ class CompareTestcasesRequest(BaseModel):
     similarity_threshold: float = qc_compare.DEFAULT_SIMILARITY_THRESHOLD
     use_llm_tiebreak: bool = False
     match_strategy: str = "hybrid_deterministic"
+    use_project_requirements: bool = False
+    reference_doc_key: Optional[str] = None
+    reference_requirement_ids: Optional[List[str]] = None
+    background: bool = False
 
 
 class ResolutionItemRequest(BaseModel):
@@ -2429,6 +2552,34 @@ async def get_testcase_set_detail(
         return _handle_domain_error(exc, "get_testcase_set_detail")
 
 
+@router.patch("/testcase-sets/{set_id}")
+async def patch_testcase_set_endpoint(
+    set_id: str,
+    req: UpdateTestcaseSetRequest,
+    request: Request,
+):
+    """Update metadata or testcases of a saved QC testcase set atomically."""
+    proj, _ = _authorize_qa_mutation(
+        request,
+        project_id=req.project_id,
+        capability="qa:run",
+    )
+    try:
+        updated = qc_compare.update_testcase_set(
+            proj,
+            set_id,
+            title=req.title,
+            author_member=req.author_member,
+            add_testcases=req.add_testcases,
+            remove_indices=req.remove_indices,
+            remove_case_ids=req.remove_case_ids,
+            replace_testcases=req.replace_testcases,
+        )
+        return {**updated, "set": updated}
+    except Exception as exc:
+        return _handle_domain_error(exc, "patch_testcase_set_endpoint")
+
+
 @router.delete("/testcase-sets/{set_id}")
 async def delete_testcase_set_endpoint(
     set_id: str,
@@ -2458,6 +2609,11 @@ async def post_compare_testcases(request: Request):
     content_type = str(request.headers.get("content-type") or "").lower()
     parse_warnings: List[str] = []
     uploaded_sources: List[Dict[str, Any]] = []
+    query_background = _parse_bool_flag(
+        request.query_params.get("background"),
+        default=False,
+    )
+    body_background = False
 
     try:
         if "multipart/form-data" in content_type:
@@ -2497,6 +2653,10 @@ async def post_compare_testcases(request: Request):
             if raw_tiebreak is None:
                 raw_tiebreak = form.get("use_llm_tiebreak")
             use_llm_tiebreak = _parse_bool_flag(raw_tiebreak, default=False)
+            raw_bg = meta.get("background")
+            if raw_bg is None:
+                raw_bg = form.get("background")
+            body_background = _parse_bool_flag(raw_bg, default=False)
             match_strategy = str(
                 meta.get("match_strategy")
                 or form.get("match_strategy")
@@ -2516,6 +2676,42 @@ async def post_compare_testcases(request: Request):
             if raw_header_row in (None, ""):
                 raw_header_row = form.get("header_row")
             header_row = _parse_optional_int(raw_header_row, field_name="header_row")
+
+            raw_use_proj_reqs = meta.get("use_project_requirements")
+            if raw_use_proj_reqs is None:
+                raw_use_proj_reqs = form.get("use_project_requirements")
+            use_project_requirements = _parse_bool_flag(raw_use_proj_reqs, default=False)
+
+            raw_ref_doc_key = meta.get("reference_doc_key")
+            if raw_ref_doc_key in (None, ""):
+                raw_ref_doc_key = form.get("reference_doc_key")
+            reference_doc_key = (
+                str(raw_ref_doc_key).strip()
+                if isinstance(raw_ref_doc_key, str) and raw_ref_doc_key.strip()
+                else None
+            )
+
+            raw_ref_req_ids = meta.get("reference_requirement_ids")
+            if raw_ref_req_ids is None:
+                raw_form_req_ids = form.get("reference_requirement_ids")
+                if isinstance(raw_form_req_ids, str) and raw_form_req_ids.strip():
+                    try:
+                        raw_ref_req_ids = json.loads(raw_form_req_ids)
+                    except json.JSONDecodeError as exc:
+                        raise qc_compare.QcCompareValidationError(
+                            f"Invalid reference_requirement_ids: {exc}",
+                            code="invalid_reference_requirement_ids",
+                        ) from exc
+            if raw_ref_req_ids is not None and not isinstance(raw_ref_req_ids, list):
+                raise qc_compare.QcCompareValidationError(
+                    "reference_requirement_ids must be a list of strings.",
+                    code="invalid_reference_requirement_ids",
+                )
+            reference_requirement_ids = (
+                [str(r).strip() for r in raw_ref_req_ids if str(r or "").strip()]
+                if raw_ref_req_ids
+                else None
+            )
 
             proj, account = _authorize_qa_mutation(
                 request,
@@ -2608,11 +2804,23 @@ async def post_compare_testcases(request: Request):
             title = str(req.title or "").strip()
             similarity_threshold = float(req.similarity_threshold)
             use_llm_tiebreak = bool(req.use_llm_tiebreak)
+            body_background = bool(req.background)
             match_strategy = str(req.match_strategy or "hybrid_deterministic").strip().lower()
             set_ids = list(req.set_ids or [])
             cycle_ids = list(req.cycle_ids or []) + list(req.uat_cycle_ids or [])
             inline_sources = req.inline_sources
             inline_testcases = req.inline_testcases
+            use_project_requirements = bool(req.use_project_requirements)
+            reference_doc_key = (
+                str(req.reference_doc_key).strip()
+                if req.reference_doc_key and str(req.reference_doc_key).strip()
+                else None
+            )
+            reference_requirement_ids = (
+                [str(r).strip() for r in req.reference_requirement_ids if str(r or "").strip()]
+                if req.reference_requirement_ids
+                else None
+            )
 
         sources: List[Dict[str, Any]] = []
         for sid in set_ids:
@@ -2647,6 +2855,208 @@ async def post_compare_testcases(request: Request):
                 code="invalid_source_count",
             )
 
+        if (
+            not math.isfinite(similarity_threshold)
+            or similarity_threshold <= 0.0
+            or similarity_threshold > 1.0
+        ):
+            raise qc_compare.QcCompareValidationError(
+                "similarity_threshold must be in (0.0, 1.0].",
+                code="invalid_similarity_threshold",
+            )
+        if match_strategy not in qc_compare.VALID_MATCH_STRATEGIES:
+            raise qc_compare.QcCompareValidationError(
+                f"Invalid match_strategy '{match_strategy}'. "
+                f"Must be one of: {', '.join(sorted(qc_compare.VALID_MATCH_STRATEGIES))}",
+                code="invalid_match_strategy",
+            )
+        if reference_requirement_ids and len(reference_requirement_ids) > 500:
+            raise qc_compare.QcCompareValidationError(
+                "reference_requirement_ids exceeds maximum of 500 entries.",
+                code="too_many_reference_requirement_ids",
+            )
+
+        reference_requirements: List[Dict[str, Any]] = []
+        seen_ref_keys: Set[str] = set()
+
+        def _append_ref_reqs(items: List[Dict[str, Any]]) -> None:
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                rk = str(
+                    it.get("id") or it.get("req_code") or it.get("title") or ""
+                ).strip().lower()
+                if rk and rk in seen_ref_keys:
+                    continue
+                if rk:
+                    seen_ref_keys.add(rk)
+                reference_requirements.append(it)
+
+        eff_branch = (branch or "main").strip() or "main"
+        eff_source = source_id if source_id and source_id != "__default__" else None
+        run_in_background = bool(query_background or body_background)
+
+        auth_doc_scope: Optional[Dict[str, Any]] = None
+        denied_doc_keys: Set[str] = set()
+        authorized_doc_keys: Optional[Set[str]] = None
+        scope_restricted = False
+        is_trainee = False
+
+        if reference_doc_key or use_project_requirements or reference_requirement_ids:
+            from . import sources as sources_routes
+
+            is_trainee = sources_routes._is_approved_only_account(account)
+            principal = sources_routes._extract_scope_principal(account)
+            auth_doc_scope = doc_scope_engine.resolve_authorized_doc_keys(
+                proj,
+                username=principal["username"],
+                role=principal["role"],
+                persona=principal["persona"],
+                branch=eff_branch,
+                source_id=eff_source,
+                approved_only=is_trainee,
+            )
+            denied_doc_keys = {
+                str(k).strip()
+                for k in (auth_doc_scope.get("denied_doc_keys") or set())
+                if str(k).strip()
+            }
+            raw_auth_keys = auth_doc_scope.get("authorized_doc_keys")
+            authorized_doc_keys = (
+                {str(k).strip() for k in raw_auth_keys if str(k).strip()}
+                if raw_auth_keys is not None
+                else None
+            )
+            scope_restricted = bool(auth_doc_scope.get("restricted"))
+
+        def _filter_reqs_by_doc_acl(reqs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if auth_doc_scope is None:
+                return reqs
+            filtered: List[Dict[str, Any]] = []
+            for r in reqs:
+                if not isinstance(r, dict):
+                    continue
+                dk = str(r.get("doc_key") or "").strip()
+                if dk:
+                    if dk in denied_doc_keys:
+                        continue
+                    if scope_restricted and (
+                        authorized_doc_keys is None or dk not in authorized_doc_keys
+                    ):
+                        continue
+                filtered.append(r)
+            return filtered
+
+        if reference_doc_key:
+            from . import sources as sources_routes
+
+            reference_doc_key = validate_doc_key(reference_doc_key)
+            sources_routes._enforce_doc_access(
+                proj,
+                reference_doc_key,
+                account=account,
+                branch=eff_branch,
+                source_id=eff_source,
+                approved_only=is_trainee,
+            )
+            with tenant_context(proj, _effective_root_branch()):
+                doc_req_res = ba_rtm.list_requirements(
+                    proj,
+                    branch=eff_branch,
+                    doc_key=reference_doc_key,
+                    limit=500,
+                )
+            doc_reqs = _filter_reqs_by_doc_acl(
+                list(doc_req_res.get("requirements") or [])
+            )
+            if not doc_reqs:
+                used_fallback_src = False
+                doc_versions = doc_versioning.list_document_versions(
+                    project_id=proj,
+                    doc_key=reference_doc_key,
+                    branch=eff_branch,
+                    source_id=eff_source,
+                    include_archived=False,
+                    approved_only=is_trainee,
+                )
+                if not doc_versions and eff_source is not None:
+                    used_fallback_src = True
+                    doc_versions = doc_versioning.list_document_versions(
+                        project_id=proj,
+                        doc_key=reference_doc_key,
+                        branch=eff_branch,
+                        source_id=None,
+                        include_archived=False,
+                        approved_only=is_trainee,
+                    )
+                if doc_versions:
+                    chosen_ver = next(
+                        (
+                            v
+                            for v in doc_versions
+                            if str(v.get("status") or "").strip().lower() == "active"
+                        ),
+                        doc_versions[0],
+                    )
+                    ver_str = str(chosen_ver.get("version") or "").strip()
+                    ver_src = str(chosen_ver.get("source_id") or "").strip() or eff_source
+                    if ver_str:
+                        if used_fallback_src or ver_src != eff_source:
+                            sources_routes._enforce_doc_access(
+                                proj,
+                                reference_doc_key,
+                                account=account,
+                                branch=eff_branch,
+                                source_id=ver_src,
+                                approved_only=is_trainee,
+                            )
+                        md_chunks: List[str] = []
+                        unit_offset = 0
+                        for _page in range(4):
+                            content = doc_versioning.get_document_content(
+                                project_id=proj,
+                                doc_key=reference_doc_key,
+                                version=ver_str,
+                                branch=eff_branch,
+                                source_id=ver_src,
+                                unit_offset=unit_offset,
+                                unit_limit=500,
+                                format="markdown",
+                                approved_only=is_trainee,
+                            )
+                            chunk_md = str(content.get("markdown_content") or "").strip()
+                            if chunk_md:
+                                md_chunks.append(chunk_md)
+                            if not content.get("has_more"):
+                                break
+                            unit_offset += int(content.get("unit_limit") or 500)
+                        doc_reqs = qc_compare.extract_requirements_from_markdown(
+                            "\n\n".join(md_chunks),
+                            doc_key=reference_doc_key,
+                        )
+                else:
+                    parse_warnings.append(f"reference_doc_not_found:{reference_doc_key}")
+            _append_ref_reqs(doc_reqs)
+
+        if use_project_requirements or reference_requirement_ids:
+            with tenant_context(proj, _effective_root_branch()):
+                proj_req_res = ba_rtm.list_requirements(
+                    proj,
+                    branch=eff_branch,
+                    limit=500,
+                )
+            proj_reqs = list(proj_req_res.get("requirements") or [])
+            if reference_requirement_ids:
+                wanted_req_ids = {rid.lower() for rid in reference_requirement_ids}
+                proj_reqs = [
+                    r
+                    for r in proj_reqs
+                    if str(r.get("id") or "").strip().lower() in wanted_req_ids
+                    or str(r.get("req_code") or "").strip().lower() in wanted_req_ids
+                ]
+            proj_reqs = _filter_reqs_by_doc_acl(proj_reqs)
+            _append_ref_reqs(proj_reqs)
+
         sync_llm_caller = None
         if use_llm_tiebreak or match_strategy == "hybrid_llm":
             actor_key = str(
@@ -2677,6 +3087,113 @@ async def post_compare_testcases(request: Request):
 
                 sync_llm_caller = _sync_llm_bridge
 
+        actor = _actor_meta(account)
+        uses_llm = bool(sync_llm_caller is not None)
+
+        if run_in_background:
+            job = _create_compare_job(
+                project_id=proj,
+                branch=branch,
+                title=title,
+                uses_llm=uses_llm,
+                created_by=actor["actor_username"],
+            )
+            job_id = job["job_id"]
+            cancel_event: threading.Event = job["cancel_event"]
+
+            def _progress_cb(pct: int, phase: str, message: str) -> None:
+                eff_pct = min(int(pct), 99)
+                eff_phase = "saving" if int(pct) >= 100 else phase
+                eff_msg = "Saving comparison results..." if int(pct) >= 100 else message
+                _update_compare_job(
+                    job_id,
+                    progress=eff_pct,
+                    phase=eff_phase,
+                    message=eff_msg,
+                )
+
+            async def _run_compare_job() -> None:
+                try:
+                    cmp_result = await asyncio.to_thread(
+                        qc_compare.compare_testcase_sources,
+                        sources,
+                        similarity_threshold=similarity_threshold,
+                        match_strategy=match_strategy,
+                        use_llm_tiebreak=use_llm_tiebreak,
+                        llm_caller=sync_llm_caller,
+                        reference_requirements=reference_requirements or None,
+                        cancel_event=cancel_event,
+                        progress_callback=_progress_cb,
+                    )
+                    if cancel_event.is_set():
+                        _update_compare_job(
+                            job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+                    all_warnings = list(parse_warnings) + list(cmp_result.get("warnings") or [])
+                    if all_warnings:
+                        cmp_result["warnings"] = all_warnings
+                    saved_bg = await asyncio.to_thread(
+                        qc_compare.save_comparison,
+                        proj,
+                        cmp_result,
+                        title=title,
+                        branch=branch,
+                        source_id=source_id,
+                        created_by=actor["actor_username"],
+                    )
+                    if all_warnings:
+                        saved_bg["warnings"] = all_warnings
+                    _update_compare_job(
+                        job_id,
+                        status="completed",
+                        progress=100,
+                        phase="done",
+                        message="Comparison completed.",
+                        comparison_id=saved_bg.get("id") or saved_bg.get("comparison_id"),
+                        comparison=saved_bg,
+                        warnings=all_warnings,
+                        uses_llm=bool(
+                            (saved_bg.get("summary_metrics") or {}).get("uses_llm", uses_llm)
+                        ),
+                    )
+                except qc_compare.QcCompareCancelledError:
+                    _update_compare_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                except Exception as exc:
+                    logger.exception("Background comparison job '%s' failed", job_id)
+                    _update_compare_job(
+                        job_id,
+                        status="failed",
+                        phase="failed",
+                        message="Comparison failed.",
+                        error=str(exc)[:400],
+                    )
+
+            task = asyncio.create_task(_run_compare_job())
+            _COMPARE_JOB_TASKS.add(task)
+            task.add_done_callback(_COMPARE_JOB_TASKS.discard)
+
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "job_id": job_id,
+                    "project_id": proj,
+                    "status": "running",
+                    "progress": 5,
+                    "phase": "matching",
+                    "uses_llm": uses_llm,
+                    "message": "Comparison started in background.",
+                },
+            )
+
         cmp_result = await asyncio.to_thread(
             qc_compare.compare_testcase_sources,
             sources,
@@ -2684,12 +3201,12 @@ async def post_compare_testcases(request: Request):
             match_strategy=match_strategy,
             use_llm_tiebreak=use_llm_tiebreak,
             llm_caller=sync_llm_caller,
+            reference_requirements=reference_requirements or None,
         )
         all_warnings = list(parse_warnings) + list(cmp_result.get("warnings") or [])
         if all_warnings:
             cmp_result["warnings"] = all_warnings
 
-        actor = _actor_meta(account)
         saved = qc_compare.save_comparison(
             proj,
             cmp_result,
@@ -2703,6 +3220,75 @@ async def post_compare_testcases(request: Request):
         return JSONResponse(status_code=201, content=saved)
     except Exception as exc:
         return _handle_domain_error(exc, "post_compare_testcases")
+
+
+@router.get("/compare/jobs")
+async def get_compare_jobs(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """List active and recent background comparison jobs scoped to `project_id`."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    with _COMPARE_JOBS_LOCK:
+        jobs = [
+            _serialize_compare_job(job, include_comparison=False)
+            for job in _COMPARE_JOBS.values()
+            if job.get("project_id") == proj
+        ]
+    jobs.sort(key=lambda j: (int(j.get("created_at") or 0), j.get("job_id") or ""), reverse=True)
+    return {"project_id": proj, "total": len(jobs), "jobs": jobs}
+
+
+@router.get("/compare/jobs/{job_id}")
+async def get_compare_job_detail(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch status, progress, and completed comparison payload for a background compare job."""
+    proj, _ = _authorize_qa(request, min_role="reader", project_id=project_id)
+    with _COMPARE_JOBS_LOCK:
+        job = _COMPARE_JOBS.get(job_id)
+        if job is None or job.get("project_id") != proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Comparison job '{job_id}' not found in project '{proj}'.",
+            )
+        payload = _serialize_compare_job(job, include_comparison=True)
+    return payload
+
+
+@router.post("/compare/jobs/{job_id}/cancel")
+async def cancel_compare_job(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Request cancellation of a running background comparison job."""
+    proj, _ = _authorize_qa_mutation(
+        request,
+        project_id=project_id,
+        capability="qa:run",
+    )
+    with _COMPARE_JOBS_LOCK:
+        job = _COMPARE_JOBS.get(job_id)
+        if job is None or job.get("project_id") != proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Comparison job '{job_id}' not found in project '{proj}'.",
+            )
+        cur_status = str(job.get("status") or "")
+        if cur_status in _TERMINAL_JOB_STATUSES:
+            return {"job_id": job_id, "status": cur_status}
+        cancel_ev: Optional[threading.Event] = job.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        job["status"] = "cancelling"
+        job["phase"] = "cancelling"
+        job["message"] = "Cancellation requested."
+        job["updated_at"] = int(time.time() * 1000)
+        _COMPARE_JOBS.move_to_end(job_id)
+        return {"job_id": job_id, "status": "cancelling"}
 
 
 @router.get("/comparisons")

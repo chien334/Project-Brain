@@ -24,7 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...graphify_engine import ba_rtm, doc_scope_engine
+from ...graphify_engine import ba_rtm, doc_scope_engine, template_hub
 from ...graphify_engine.doc_versioning import list_document_versions
 from ..security_guards import (
     sanitize_download_filename,
@@ -625,6 +625,8 @@ async def export_ba_rtm_xlsx(
     filter: Optional[str] = Query(default=None),
     priority: Optional[str] = Query(default=None),
     doc_key: Optional[str] = Query(default=None),
+    template_id: Optional[str] = Query(default=None),
+    template_key: Optional[str] = Query(default=None),
 ):
     eff_proj = _normalize_project_id(project_id)
     _authorize_ba(
@@ -644,6 +646,8 @@ async def export_ba_rtm_xlsx(
             filter_mode=eff_filter,
             priority=priority,
             doc_key=doc_key,
+            template_id=template_id,
+            template_key=template_key,
         )
         return Response(
             content=xlsx_bytes,
@@ -652,6 +656,14 @@ async def export_ba_rtm_xlsx(
                 "Content-Disposition": f'attachment; filename="{safe_filename}"',
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "sandbox",
+            },
+        )
+    except template_hub.TemplateNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "template_not_found",
+                "message": "Requested template was not found in this project.",
             },
         )
     except Exception as exc:

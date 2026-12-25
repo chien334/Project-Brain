@@ -102,6 +102,7 @@ _MASTER_PROJECT_WORKSPACE_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("docs_rel_path", "TEXT"),
     ("strict_fixed_doc_folders", "INTEGER NOT NULL DEFAULT 1"),
     ("sync_uploads_to_disk", "INTEGER NOT NULL DEFAULT 1"),
+    ("folder_mapping_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
 
 _MASTER_SOURCE_BUILD_COLUMNS: Tuple[Tuple[str, str], ...] = (
@@ -1573,6 +1574,7 @@ _MASTER_CATALOG_STATEMENTS: Tuple[str, ...] = (
         docs_rel_path TEXT,
         strict_fixed_doc_folders INTEGER NOT NULL DEFAULT 1,
         sync_uploads_to_disk INTEGER NOT NULL DEFAULT 1,
+        folder_mapping_json TEXT NOT NULL DEFAULT '{}',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     )
@@ -3751,6 +3753,25 @@ class ProjectDatabaseManager:
         strict_int = 1 if strict_raw is None else (1 if int(strict_raw) else 0)
         sync_raw = row.get("sync_uploads_to_disk")
         sync_int = 1 if sync_raw is None else (1 if int(sync_raw) else 0)
+        raw_fm = row.get("folder_mapping_json")
+        fm_dict: Dict[str, str] = {}
+        fm_json_str = "{}"
+        if isinstance(raw_fm, dict):
+            fm_dict = {str(k): str(v) for k, v in raw_fm.items() if isinstance(k, str) and isinstance(v, str)}
+            fm_json_str = json.dumps(fm_dict, ensure_ascii=False, separators=(",", ":"))
+        elif isinstance(raw_fm, str) and raw_fm.strip():
+            try:
+                parsed_fm = json.loads(raw_fm)
+                if isinstance(parsed_fm, dict):
+                    fm_dict = {
+                        str(k): str(v)
+                        for k, v in parsed_fm.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                    fm_json_str = json.dumps(fm_dict, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                fm_dict = {}
+                fm_json_str = "{}"
         workspace_bound = bool(ws_rel_clean and ws_rel_clean not in (".", "..", "/"))
         return {
             "project_id": str(row["project_id"]),
@@ -3762,6 +3783,8 @@ class ProjectDatabaseManager:
             "docs_rel_path": docs_rel_clean,
             "strict_fixed_doc_folders": strict_int,
             "sync_uploads_to_disk": sync_int,
+            "folder_mapping_json": fm_json_str,
+            "folder_mapping": fm_dict,
             "workspace_bound": workspace_bound,
             "updated_at": row.get("updated_at"),
         }
@@ -3791,7 +3814,7 @@ class ProjectDatabaseManager:
             row = self._master_fetchone(
                 "SELECT project_id, name, parent_program, workspace_root_id, "
                 "workspace_rel_path, source_rel_path, docs_rel_path, "
-                "strict_fixed_doc_folders, sync_uploads_to_disk, updated_at "
+                "strict_fixed_doc_folders, sync_uploads_to_disk, folder_mapping_json, updated_at "
                 "FROM master_projects WHERE project_id = ?",
                 (proj,),
             )
@@ -3841,6 +3864,14 @@ class ProjectDatabaseManager:
                     if val is not None:
                         set_clauses.append(f"{key} = ?")
                         params.append(1 if int(bool(val)) else 0)
+                elif key in ("folder_mapping_json", "folder_mapping"):
+                    if key == "folder_mapping" and "folder_mapping_json" in fields:
+                        continue
+                    from ..graphify_engine.doc_taxonomy import normalize_custom_folder_mapping
+
+                    clean_fm = normalize_custom_folder_mapping(val)
+                    set_clauses.append("folder_mapping_json = ?")
+                    params.append(json.dumps(clean_fm, ensure_ascii=False, separators=(",", ":")))
 
             if not set_clauses:
                 return existing
@@ -5890,6 +5921,8 @@ class ProjectDatabaseManager:
                         "docs_rel_path": ws_binding["docs_rel_path"],
                         "strict_fixed_doc_folders": ws_binding["strict_fixed_doc_folders"],
                         "sync_uploads_to_disk": ws_binding["sync_uploads_to_disk"],
+                        "folder_mapping_json": ws_binding["folder_mapping_json"],
+                        "folder_mapping": ws_binding["folder_mapping"],
                         "workspace_bound": ws_binding["workspace_bound"],
                         "created_at": p.get("created_at"),
                         "updated_at": p.get("updated_at"),

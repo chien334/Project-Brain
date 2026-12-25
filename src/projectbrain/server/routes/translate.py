@@ -119,6 +119,19 @@ class GlossaryTermUpdateRequest(BaseModel):
     is_active: Optional[bool] = None
 
 
+class AutoExtractGlossaryRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    doc_keys: Optional[List[str]] = Field(default=None, max_length=50)
+    branch: str = "main"
+    source_id: str = "__default__"
+    source_lang: str = "auto"
+    target_lang: str = "vi"
+    max_candidates: int = Field(default=50, ge=1, le=200)
+    use_llm: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Security, RBAC, Rate-Limit & Error Helpers
 # ---------------------------------------------------------------------------
@@ -792,6 +805,97 @@ async def post_translate_file(
         return _handle_domain_error(exc, "post_translate_file")
 
 
+@router.post("/batch")
+async def post_translate_batch(
+    request: Request,
+    project_id: str = Form(..., min_length=1),
+    branch: str = Form(default="main"),
+    source_id: str = Form(default="__default__"),
+    source_lang: str = Form(default="auto"),
+    target_lang: str = Form(default="vi"),
+    tone_preset: str = Form(default="technical_spec"),
+    output_mode: str = Form(default="replace"),
+    use_glossary: bool = Form(default=True),
+    translate_headers: bool = Form(default=True),
+    files: List[UploadFile] = File(...),
+):
+    """Batch-translate 1..N files or a single `.zip` archive into a jailed downloadable `.zip`."""
+    _check_read_only()
+    proj, account = _authorize_translate(
+        request,
+        min_role="collaborator",
+        capability="copilot:ask",
+        project_id=project_id,
+        source_id=source_id,
+    )
+    if _is_restricted_role(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Restricted or read-only accounts cannot run batch translations.",
+        )
+    _enforce_rate_limit(request, account, "translate_file")
+
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one file is required")
+
+    try:
+        max_files = max(1, int(translator.MAX_BATCH_FILES))
+        max_total = max(1, int(translator.MAX_BATCH_TOTAL_BYTES))
+        if len(files) > max_files:
+            raise translator.TranslatorValidationError(
+                f"Batch exceeds maximum allowed file count ({max_files})",
+                error_code="batch_file_limit_exceeded",
+            )
+
+        files_list: List[Tuple[str, bytes]] = []
+        total_read = 0
+        for upload in files:
+            fname = str(upload.filename or "").strip()
+            if not fname:
+                raise HTTPException(status_code=400, detail="Uploaded filename is required")
+            remaining = max_total - total_read
+            if remaining <= 0:
+                raise translator.TranslatorValidationError(
+                    f"Batch total size exceeds maximum allowed ({max_total} bytes)",
+                    error_code="batch_size_limit_exceeded",
+                )
+            data = await _read_upload_bounded(upload, remaining)
+            total_read += len(data)
+            files_list.append((fname, data))
+
+        actor = _actor_username(account)
+        sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
+            username=actor,
+            project_id=proj,
+        )
+        result = await asyncio.to_thread(
+            translator.translate_batch_files,
+            proj,
+            files_list,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            tone_preset=tone_preset,
+            output_mode=output_mode,
+            use_glossary=use_glossary,
+            translate_headers=translate_headers,
+            llm_caller=sync_caller,
+            provider_used=prov_used,
+            model_used=model_used,
+            actor_username=actor,
+            branch=branch or "main",
+            source_id=source_id or "__default__",
+        )
+        return _sanitize_job_response(result)
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_translate_batch")
+    finally:
+        for upload in files:
+            try:
+                await upload.close()
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # DMS Document Translation Endpoint
 # ---------------------------------------------------------------------------
@@ -1173,6 +1277,172 @@ async def download_glossary_sample(
         )
     except Exception as exc:
         return _handle_domain_error(exc, "download_glossary_sample")
+
+
+@router.post("/glossary/auto-extract")
+async def post_glossary_auto_extract(
+    req: AutoExtractGlossaryRequest,
+    request: Request,
+):
+    """Auto-extract glossary term candidates from ACL-authorized project DMS documents."""
+    proj, account = _authorize_translate(
+        request,
+        min_role="reader",
+        capability="copilot:ask",
+        project_id=req.project_id,
+        source_id=req.source_id,
+    )
+    _enforce_rate_limit(request, account, "translate_text")
+
+    eff_branch = str(req.branch or "main").strip() or "main"
+    eff_source_id = str(req.source_id or "__default__").strip() or "__default__"
+    is_trainee = _is_trainee_account(account)
+
+    try:
+        translator.validate_lang_code(req.source_lang, allow_auto=True)
+        translator.validate_lang_code(req.target_lang, allow_auto=False)
+
+        texts: List[str] = []
+        scanned_doc_keys: List[str] = []
+        skipped_unauthorized = 0
+        total_chars = 0
+        max_total_chars = int(translator._MAX_EXTRACT_TOTAL_CHARS)
+
+        if req.doc_keys:
+            seen_dks: set[str] = set()
+            for raw_dk in req.doc_keys:
+                if total_chars >= max_total_chars:
+                    break
+                dk = validate_doc_key(str(raw_dk or "").strip())
+                if dk in seen_dks:
+                    continue
+                seen_dks.add(dk)
+                # INV-SEC-06: Enforce document ACL BEFORE reading metadata/content; fail 403 on explicit doc_key.
+                sources._enforce_doc_access(
+                    proj,
+                    dk,
+                    account=account,
+                    branch=eff_branch,
+                    source_id=eff_source_id,
+                    approved_only=is_trainee,
+                )
+                resolved_ver = _resolve_dms_doc_version(
+                    proj,
+                    dk,
+                    "latest",
+                    branch=eff_branch,
+                    source_id=eff_source_id,
+                    approved_only=is_trainee,
+                )
+                if not resolved_ver:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Document '{dk}' not found on branch '{eff_branch}'",
+                    )
+                md_text, _ = _load_full_dms_markdown(
+                    proj,
+                    dk,
+                    resolved_ver,
+                    branch=eff_branch,
+                    source_id=eff_source_id,
+                    approved_only=is_trainee,
+                )
+                if md_text.strip():
+                    remaining = max_total_chars - total_chars
+                    if remaining <= 0:
+                        break
+                    chunk = md_text[:remaining]
+                    if chunk.strip():
+                        texts.append(chunk)
+                        total_chars += len(chunk)
+                        scanned_doc_keys.append(dk)
+        else:
+            docs = doc_versioning.list_documents(
+                project_id=proj,
+                branch=eff_branch,
+                status="active",
+                source_id=eff_source_id,
+                approved_only=is_trainee,
+            )
+            seen_pairs: set[Tuple[str, str]] = set()
+            max_docs = 15
+            for doc in docs:
+                if len(scanned_doc_keys) >= max_docs or total_chars >= max_total_chars:
+                    break
+                dk = str(doc.get("doc_key") or "").strip()
+                doc_sid = str(doc.get("source_id") or eff_source_id).strip() or eff_source_id
+                if not dk or (dk, doc_sid) in seen_pairs:
+                    continue
+                seen_pairs.add((dk, doc_sid))
+                # INV-SEC-06: Enforce document ACL BEFORE reading any doc content when auto-scanning.
+                try:
+                    sources._enforce_doc_access(
+                        proj,
+                        dk,
+                        account=account,
+                        branch=eff_branch,
+                        source_id=doc_sid,
+                        approved_only=is_trainee,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        skipped_unauthorized += 1
+                        continue
+                    raise
+                ver = str(doc.get("version") or "").strip() or _resolve_dms_doc_version(
+                    proj,
+                    dk,
+                    "latest",
+                    branch=eff_branch,
+                    source_id=doc_sid,
+                    approved_only=is_trainee,
+                )
+                if not ver:
+                    continue
+                md_text, _ = _load_full_dms_markdown(
+                    proj,
+                    dk,
+                    ver,
+                    branch=eff_branch,
+                    source_id=doc_sid,
+                    approved_only=is_trainee,
+                )
+                if md_text.strip():
+                    remaining = max_total_chars - total_chars
+                    if remaining <= 0:
+                        break
+                    chunk = md_text[:remaining]
+                    if chunk.strip():
+                        texts.append(chunk)
+                        total_chars += len(chunk)
+                        scanned_doc_keys.append(dk)
+
+        sync_caller: Optional[Callable[..., Any]] = None
+        if req.use_llm:
+            actor = _actor_username(account)
+            sync_caller, _, _, _ = await _resolve_translation_llm_caller(
+                username=actor,
+                project_id=proj,
+            )
+
+        result = await asyncio.to_thread(
+            translator.extract_glossary_candidates_from_texts,
+            proj,
+            texts,
+            source_lang=req.source_lang,
+            target_lang=req.target_lang,
+            max_candidates=req.max_candidates,
+            llm_caller=sync_caller,
+        )
+        return {
+            "project_id": proj,
+            "docs_scanned": len(scanned_doc_keys),
+            "doc_keys_scanned": scanned_doc_keys,
+            "skipped_unauthorized": skipped_unauthorized,
+            **result,
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_glossary_auto_extract")
 
 
 @router.get("/glossary/export")

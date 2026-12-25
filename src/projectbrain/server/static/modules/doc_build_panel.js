@@ -156,6 +156,7 @@ const stripRegistry = new Set(); // Active toolbar strip instances for live refr
 
 const modalState = {
     projectId: 'default',
+    account: null,
     sourceId: '',
     branch: 'main',
     taxonomy: null,
@@ -190,6 +191,23 @@ const modalState = {
     folderMode: 'taxonomy',
     saveTarget: true,
     targetDisplayName: '',
+
+    folderSettings: {
+        expanded: true,
+        loading: false,
+        loaded: false,
+        saving: false,
+        dirty: false,
+        readOnly: false,
+        readOnlyReason: '',
+        error: '',
+        statusMsg: '',
+        strictFixedDocFolders: true,
+        folderMapping: {},
+        taxonomyGroups: [],
+        draftPattern: '',
+        draftGroup: '02-design'
+    },
 
     scanning: false,
     hasScanned: false,
@@ -404,6 +422,38 @@ export function canImportServerDocs(account, projectId = '') {
 
 function isAdminUser(account = null) {
     return getEffectiveProjectMembershipRole(account) === 'admin';
+}
+
+const FOLDER_SETTINGS_BLOCKED_ROLES = new Set(['client', 'auditor', 'trainee', 'kb_reader', 'doc_reader']);
+
+/**
+ * Capability + Scoped Membership Gate for saving per-project document folder settings
+ * (`PUT /sources/doc-build/folder-settings`). Mirrors backend `_require_folder_settings_manager`.
+ */
+export function canManageDocFolderSettings(account, projectId = '') {
+    const acc = resolveAccount(account);
+    if (!acc || typeof acc !== 'object') return false;
+
+    const caps = normalizeCapabilities(acc.capabilities ?? acc.effective_capabilities);
+    if (caps.includes('portal:only')) return false;
+
+    const role = String(acc.role || '').trim().toLowerCase();
+    const membershipRole = getEffectiveProjectMembershipRole(acc, projectId);
+    if (role === 'admin' || membershipRole === 'admin' || caps.includes('*')) return true;
+
+    const persona = String(acc.primary_persona || '').trim().toLowerCase();
+    const preset = String(acc.role_preset || '').trim().toLowerCase();
+    if (
+        FOLDER_SETTINGS_BLOCKED_ROLES.has(membershipRole)
+        || FOLDER_SETTINGS_BLOCKED_ROLES.has(persona)
+        || FOLDER_SETTINGS_BLOCKED_ROLES.has(preset)
+    ) {
+        return false;
+    }
+
+    if (role === 'reader' || role === 'viewer') return false;
+    if (membershipRole === 'lead') return true;
+    return caps.includes('docs:manage_folders');
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +716,42 @@ export async function fetchDocBuildTargets(projectId) {
     const data = await res.json();
     const list = Array.isArray(data) ? data : (Array.isArray(data?.targets) ? data.targets : []);
     return { targets: list, raw: data };
+}
+
+export async function fetchDocFolderSettings(projectId) {
+    const pid = resolveProjectId(projectId);
+    const qs = new URLSearchParams({ project_id: pid });
+    const res = await PBWorkbench.apiFetch(`/sources/doc-build/folder-settings?${qs.toString()}`, { method: 'GET' });
+    if (!res.ok) {
+        const info = await parseErrorInfo(res, t('Không thể tải cấu hình thư mục dự án', 'Failed to load project folder settings'));
+        const err = new Error(info.message);
+        err.info = info;
+        err.status = info.status;
+        throw err;
+    }
+    return res.json();
+}
+
+export async function saveDocFolderSettings({ projectId, strictFixedDocFolders, folderMapping } = {}) {
+    const pid = resolveProjectId(projectId);
+    const payload = {
+        project_id: pid,
+        strict_fixed_doc_folders: Boolean(strictFixedDocFolders),
+        folder_mapping: (folderMapping && typeof folderMapping === 'object') ? { ...folderMapping } : {}
+    };
+    const res = await PBWorkbench.apiFetch('/sources/doc-build/folder-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+        const info = await parseErrorInfo(res, t('Không thể lưu cấu hình thư mục dự án', 'Failed to save project folder settings'));
+        const err = new Error(info.message);
+        err.info = info;
+        err.status = info.status;
+        throw err;
+    }
+    return res.json();
 }
 
 export async function runDocBuildPreview(params = {}) {
@@ -1858,6 +1944,7 @@ function ensureModalDialog() {
         dialog.addEventListener('dblclick', handleModalDblClick);
         dialog.addEventListener('change', handleModalChange);
         dialog.addEventListener('input', handleModalInput);
+        dialog.addEventListener('keydown', handleModalKeyDown);
     }
     return dialog;
 }
@@ -1973,6 +2060,190 @@ function renderModalDirectoriesHtml() {
             </div>
         `;
     }).join('');
+}
+
+function getFolderSettingsTaxonomyGroups() {
+    const fs = modalState.folderSettings;
+    if (Array.isArray(fs.taxonomyGroups) && fs.taxonomyGroups.length > 0) {
+        return fs.taxonomyGroups;
+    }
+    if (modalState.taxonomy && Array.isArray(modalState.taxonomy.groups) && modalState.taxonomy.groups.length > 0) {
+        return modalState.taxonomy.groups;
+    }
+    return DEFAULT_DOC_TAXONOMY.groups;
+}
+
+function renderProjectFolderSettingsCardHtml() {
+    const fs = modalState.folderSettings;
+    const isEn = getLocale() === 'en';
+    const groups = getFolderSettingsTaxonomyGroups();
+    const groupLabelMap = new Map();
+    groups.forEach((g) => {
+        const gid = String(g.id || '');
+        if (!gid) return;
+        const label = isEn ? (g.label_en || g.label || gid) : (g.label_vi || g.label_en || gid);
+        groupLabelMap.set(gid, label);
+    });
+
+    const entries = Object.entries(fs.folderMapping || {});
+    const isReadOnly = Boolean(fs.readOnly);
+    const isDisabled = isReadOnly || fs.saving || fs.loading;
+    const defaultDraftGroup = groupLabelMap.has(fs.draftGroup)
+        ? fs.draftGroup
+        : (groups[0]?.id || '01-requirements');
+
+    const groupOptionsHtml = groups.map((g) => {
+        const gid = String(g.id || '');
+        const label = isEn ? (g.label_en || g.label || gid) : (g.label_vi || g.label_en || gid);
+        return `<option value="${esc(gid)}" ${gid === defaultDraftGroup ? 'selected' : ''}>${esc(gid)} · ${esc(label)}</option>`;
+    }).join('');
+
+    const mappingRowsHtml = entries.length === 0
+        ? `<div class="dbp-strip-meta" style="padding:0.25rem 0;">${esc(t(
+            'Chưa có ánh xạ thư mục tùy chỉnh nào. Thêm mẫu đường dẫn bên dưới để ưu tiên phân nhóm.',
+            'No custom folder mappings yet. Add a folder pattern below to route matching paths.'
+        ))}</div>`
+        : entries.map(([pattern, groupId]) => {
+            const gLabel = groupLabelMap.get(groupId) || groupId;
+            return `
+                <div class="dbp-target-item" style="padding:0.3rem 0.48rem;">
+                    <div class="dbp-target-main" style="flex-direction:row;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                        <code class="dbp-badge dbp-badge-mono" title="${esc(pattern)}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;">${esc(pattern)}</code>
+                        <span class="dbp-strip-meta" aria-hidden="true">→</span>
+                        <span class="dbp-badge dbp-badge-new" title="${esc(groupId)}">${esc(groupId)} · ${esc(gLabel)}</span>
+                    </div>
+                    ${!isReadOnly ? `
+                        <button type="button"
+                                class="dbp-btn dbp-btn-ghost dbp-btn-xs"
+                                data-dbp-folder-map-remove="${esc(pattern)}"
+                                aria-label="${esc(t('Xóa ánh xạ', 'Remove mapping'))} ${esc(pattern)}"
+                                title="${esc(t('Xóa quy tắc ánh xạ', 'Remove mapping rule'))}"
+                                ${fs.saving ? 'disabled' : ''}>
+                            ${esc(t('Xóa', 'Remove'))}
+                        </button>
+                    ` : ''}
+                </div>
+            `;
+        }).join('');
+
+    return `
+        <div class="dbp-card" id="dbpProjectFolderRulesCard" style="margin-top:0.35rem;padding:0.62rem 0.72rem;gap:0.48rem;">
+            <div class="dbp-card-title">
+                <button type="button"
+                        class="dbp-group-toggle-btn"
+                        data-dbp-action="toggle-folder-settings"
+                        aria-expanded="${fs.expanded ? 'true' : 'false'}"
+                        aria-controls="dbpFolderRulesBody"
+                        style="width:100%;justify-content:space-between;font-size:0.78rem;">
+                    <span>${esc(t('Quy tắc thư mục dự án (Folder Rules)', 'Per-Project Folder Rules'))}</span>
+                    <span style="display:inline-flex;align-items:center;gap:0.3rem;">
+                        ${fs.dirty ? `<span class="dbp-badge dbp-badge-modified">${esc(t('Chưa lưu', 'Unsaved'))}</span>` : ''}
+                        <span class="dbp-badge">${entries.length} ${esc(t('ánh xạ', 'rules'))}</span>
+                        <span aria-hidden="true">${fs.expanded ? '▾' : '▸'}</span>
+                    </span>
+                </button>
+            </div>
+
+            <div id="dbpFolderRulesBody" ${fs.expanded ? '' : 'hidden'} style="display:flex;flex-direction:column;gap:0.5rem;">
+                ${fs.loading ? `<div class="dbp-strip-meta">${esc(t('Đang tải cấu hình thư mục dự án...', 'Loading project folder settings...'))}</div>` : ''}
+
+                <label class="dbp-check-label" style="align-items:flex-start;">
+                    <input type="checkbox"
+                           id="dbpStrictFixedFoldersCheck"
+                           class="dbp-checkbox"
+                           data-dbp-folder-opt="strictFixedDocFolders"
+                           style="margin-top:0.12rem;"
+                           ${fs.strictFixedDocFolders ? 'checked' : ''}
+                           ${isDisabled ? 'disabled' : ''}>
+                    <span>${esc(t(
+                        'Bắt buộc gom vào 11 thư mục chuẩn (tắt để giữ nguyên cây thư mục thực tế của dự án)',
+                        'Enforce 11 fixed taxonomy folders (turn off to preserve actual project folder tree)'
+                    ))}</span>
+                </label>
+
+                ${!fs.strictFixedDocFolders ? `
+                    <div class="dbp-banner dbp-banner-info" role="status" style="padding:0.42rem 0.58rem;font-size:0.74rem;">
+                        <div class="dbp-banner-body">
+                            <span>${esc(t(
+                                'Chế độ "Giữ cấu trúc thư mục gốc (Preserve)" đã được kích hoạt để giữ nguyên cây thư mục thực tế của dự án.',
+                                '"Preserve source subfolder layout" mode is highlighted to keep the actual project folder tree.'
+                            ))}</span>
+                        </div>
+                    </div>
+                ` : ''}
+
+                <div class="dbp-field" style="gap:0.32rem;">
+                    <label for="dbpMapPatternInput">${esc(t('Ánh xạ thư mục tùy chỉnh (Folder → Taxonomy Group)', 'Custom Folder-to-Group Mapping'))}</label>
+                    <div id="dbpFolderMappingList" class="dbp-saved-targets-list" style="max-height:132px;">
+                        ${mappingRowsHtml}
+                    </div>
+
+                    ${!isReadOnly ? `
+                        <div style="display:flex;flex-direction:column;gap:0.35rem;margin-top:0.15rem;">
+                            <input type="text"
+                                   id="dbpMapPatternInput"
+                                   class="dbp-input dbp-input-mono"
+                                   data-dbp-folder-opt="draftPattern"
+                                   value="${esc(fs.draftPattern)}"
+                                   placeholder="${esc(t('vd: 02_基本設計 hoặc Specs/Screen', 'e.g. 02_基本設計 or Specs/Screen'))}"
+                                   maxlength="160"
+                                   autocomplete="off"
+                                   ${isDisabled ? 'disabled' : ''}>
+                            <div style="display:flex;align-items:center;gap:0.35rem;">
+                                <select id="dbpMapGroupSelect"
+                                        class="dbp-select"
+                                        data-dbp-folder-opt="draftGroup"
+                                        aria-label="${esc(t('Chọn nhóm Taxonomy đích', 'Select target taxonomy group'))}"
+                                        ${isDisabled ? 'disabled' : ''}>
+                                    ${groupOptionsHtml}
+                                </select>
+                                <button type="button"
+                                        id="dbpMapAddBtn"
+                                        class="dbp-btn dbp-btn-secondary dbp-btn-sm"
+                                        data-dbp-action="add-folder-mapping"
+                                        ${isDisabled ? 'disabled' : ''}>
+                                    ${esc(t('Thêm', 'Add'))}
+                                </button>
+                            </div>
+                        </div>
+                    ` : ''}
+                </div>
+
+                ${fs.error ? `
+                    <div class="dbp-banner dbp-banner-danger" role="alert" style="padding:0.42rem 0.58rem;font-size:0.74rem;">
+                        <div class="dbp-banner-body"><span>${esc(fs.error)}</span></div>
+                    </div>
+                ` : ''}
+
+                ${fs.statusMsg ? `
+                    <div class="dbp-banner dbp-banner-info" role="status" style="padding:0.42rem 0.58rem;font-size:0.74rem;">
+                        <div class="dbp-banner-body"><span>${esc(fs.statusMsg)}</span></div>
+                    </div>
+                ` : ''}
+
+                ${isReadOnly ? `
+                    <div class="dbp-banner dbp-banner-warn" role="status" style="padding:0.42rem 0.58rem;font-size:0.73rem;">
+                        <div class="dbp-banner-body">
+                            <span>${esc(fs.readOnlyReason || t(
+                                'Chế độ chỉ đọc: Cần quyền docs:manage_folders hoặc Quản trị viên để lưu cấu hình thư mục dự án.',
+                                'Read-only: docs:manage_folders permission or Admin role is required to save project folder settings.'
+                            ))}</span>
+                        </div>
+                    </div>
+                ` : ''}
+
+                <div style="display:flex;align-items:center;justify-content:flex-end;gap:0.4rem;">
+                    <button type="button"
+                            id="dbpSaveFolderSettingsBtn"
+                            class="dbp-btn dbp-btn-primary dbp-btn-sm"
+                            data-dbp-action="save-folder-settings"
+                            ${isReadOnly ? 'hidden disabled aria-disabled="true"' : (fs.saving || fs.loading ? 'disabled' : '')}>
+                        ${esc(fs.saving ? t('Đang lưu...', 'Saving...') : t('Lưu cấu hình thư mục dự án', 'Save project folder settings'))}
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
 function renderSavedTargetsListHtml() {
@@ -2364,13 +2635,24 @@ function renderDocBuildModal() {
                             <span>${esc(t('Quét đệ quy các thư mục con', 'Scan subdirectories recursively'))}</span>
                         </label>
                         <div class="dbp-field">
-                            <label for="dbpFolderModeSelect">${esc(t('Chế độ sắp xếp thư mục', 'Folder routing mode'))}</label>
-                            <select id="dbpFolderModeSelect" class="dbp-select" data-dbp-opt="folderMode">
+                            <label for="dbpFolderModeSelect" style="display:flex;align-items:center;justify-content:space-between;gap:0.35rem;flex-wrap:wrap;">
+                                <span>${esc(t('Chế độ sắp xếp thư mục', 'Folder routing mode'))}</span>
+                                ${!modalState.folderSettings.strictFixedDocFolders && modalState.folderMode === 'preserve'
+                                    ? `<span class="dbp-badge dbp-badge-new">${esc(t('Preserve đang bật', 'Preserve active'))}</span>`
+                                    : ''}
+                            </label>
+                            <select id="dbpFolderModeSelect"
+                                    class="dbp-select"
+                                    data-dbp-opt="folderMode"
+                                    ${!modalState.folderSettings.strictFixedDocFolders && modalState.folderMode === 'preserve'
+                                        ? 'style="border-color:var(--dbp-accent);background:var(--dbp-accent-soft);font-weight:600;"'
+                                        : ''}>
                                 <option value="taxonomy" ${modalState.folderMode === 'taxonomy' ? 'selected' : ''}>${esc(t('11 Fixed Taxonomy Folders (Khuyên dùng)', '11 Fixed Taxonomy Folders (Recommended)'))}</option>
-                                <option value="preserve" ${modalState.folderMode === 'preserve' ? 'selected' : ''}>${esc(t('Giữ cấu trúc thư mục gốc', 'Preserve source subfolder layout'))}</option>
+                                <option value="preserve" ${modalState.folderMode === 'preserve' ? 'selected' : ''}>${esc(t('Giữ cấu trúc thư mục gốc (Preserve)', 'Preserve source subfolder layout'))}</option>
                                 <option value="flat" ${modalState.folderMode === 'flat' ? 'selected' : ''}>${esc(t('Phẳng (Flat)', 'Flat'))}</option>
                             </select>
                         </div>
+                        ${renderProjectFolderSettingsCardHtml()}
                         <label class="dbp-check-label">
                             <input type="checkbox" id="dbpSaveTargetCheck" class="dbp-checkbox" data-dbp-opt="saveTarget" ${modalState.saveTarget ? 'checked' : ''}>
                             <span><strong>${esc(t('Lưu đường dẫn này cho lần sync sau', 'Save this path for future quick sync'))}</strong></span>
@@ -2475,6 +2757,184 @@ function renderDocBuildModal() {
 // Modal Data Flows (Roots, Browse, Scan Dry-Run, Save Target, Submit Job)
 // ---------------------------------------------------------------------------
 
+async function loadModalFolderSettings(projectId, account = null) {
+    const fs = modalState.folderSettings;
+    fs.loading = true;
+    fs.error = '';
+    fs.statusMsg = '';
+    fs.readOnly = !canManageDocFolderSettings(account, projectId);
+    fs.readOnlyReason = fs.readOnly
+        ? t(
+            'Chế độ chỉ đọc: Cần quyền docs:manage_folders hoặc Quản trị viên để lưu cấu hình thư mục dự án.',
+            'Read-only: docs:manage_folders permission or Admin role is required to save project folder settings.'
+        )
+        : '';
+
+    try {
+        const data = await fetchDocFolderSettings(projectId);
+        if (modalState.projectId !== projectId) return;
+        fs.strictFixedDocFolders = data?.strict_fixed_doc_folders !== undefined
+            ? Boolean(data.strict_fixed_doc_folders)
+            : true;
+        fs.folderMapping = (data?.folder_mapping && typeof data.folder_mapping === 'object')
+            ? { ...data.folder_mapping }
+            : {};
+        if (Array.isArray(data?.taxonomy_groups) && data.taxonomy_groups.length > 0) {
+            fs.taxonomyGroups = data.taxonomy_groups;
+        } else {
+            fs.taxonomyGroups = modalState.taxonomy?.groups || DEFAULT_DOC_TAXONOMY.groups;
+        }
+        fs.loaded = true;
+        fs.dirty = false;
+        if (!fs.strictFixedDocFolders && !modalState.activeTargetId) {
+            modalState.folderMode = 'preserve';
+        }
+    } catch (err) {
+        if (modalState.projectId !== projectId) return;
+        const info = err?.info || await parseErrorInfo(err, t('Không thể tải cấu hình thư mục dự án', 'Failed to load project folder settings'));
+        if (info.status === 403) {
+            fs.readOnly = true;
+            fs.readOnlyReason = info.message;
+        } else if (info.status !== 404) {
+            fs.error = info.message;
+        }
+        fs.taxonomyGroups = modalState.taxonomy?.groups || DEFAULT_DOC_TAXONOMY.groups;
+    } finally {
+        if (modalState.projectId === projectId) {
+            fs.loading = false;
+            renderDocBuildModal();
+        }
+    }
+}
+
+function addDraftFolderMapping() {
+    const fs = modalState.folderSettings;
+    if (fs.readOnly || fs.saving || fs.loading) return;
+
+    const rawPattern = String(fs.draftPattern || '');
+    const normalized = rawPattern.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) {
+        fs.error = t(
+            'Vui lòng nhập mẫu tên thư mục (vd: 02_基本設計 hoặc Specs/Screen).',
+            'Please enter a folder pattern (e.g. 02_基本設計 or Specs/Screen).'
+        );
+        fs.statusMsg = '';
+        renderDocBuildModal();
+        return;
+    }
+    if (
+        /(^|\/)\.\.(\/|$)/.test(normalized)
+        || /^[a-zA-Z]:/.test(normalized)
+        || /[\u0000-\u001F\u007F]/.test(normalized)
+    ) {
+        fs.error = t(
+            'Mẫu đường dẫn không hợp lệ (không được chứa "..", ổ đĩa hoặc ký tự điều khiển).',
+            'Invalid folder pattern (cannot contain "..", drive prefix, or control characters).'
+        );
+        fs.statusMsg = '';
+        renderDocBuildModal();
+        return;
+    }
+
+    const groups = getFolderSettingsTaxonomyGroups();
+    const validGroupIds = new Set(groups.map((g) => String(g.id || '')).filter(Boolean));
+    const chosenGroup = validGroupIds.has(fs.draftGroup)
+        ? fs.draftGroup
+        : (groups[0]?.id || '11-general');
+
+    const existingKeys = Object.keys(fs.folderMapping || {});
+    if (!Object.prototype.hasOwnProperty.call(fs.folderMapping || {}, normalized) && existingKeys.length >= 100) {
+        fs.error = t('Đã đạt giới hạn tối đa 100 quy tắc ánh xạ thư mục.', 'Maximum of 100 custom folder mapping rules reached.');
+        fs.statusMsg = '';
+        renderDocBuildModal();
+        return;
+    }
+
+    fs.folderMapping = {
+        ...(fs.folderMapping || {}),
+        [normalized]: chosenGroup
+    };
+    fs.draftPattern = '';
+    fs.dirty = true;
+    fs.error = '';
+    fs.statusMsg = '';
+    renderDocBuildModal();
+
+    const inputEl = document.querySelector(`#${MODAL_ID} #dbpMapPatternInput`);
+    if (inputEl && typeof inputEl.focus === 'function') {
+        inputEl.focus();
+    }
+}
+
+function removeFolderMapping(pattern) {
+    const fs = modalState.folderSettings;
+    if (fs.readOnly || fs.saving || fs.loading || !pattern) return;
+    if (!fs.folderMapping || !Object.prototype.hasOwnProperty.call(fs.folderMapping, pattern)) return;
+
+    const next = { ...fs.folderMapping };
+    delete next[pattern];
+    fs.folderMapping = next;
+    fs.dirty = true;
+    fs.error = '';
+    fs.statusMsg = '';
+    renderDocBuildModal();
+}
+
+async function submitProjectFolderSettings() {
+    const fs = modalState.folderSettings;
+    if (fs.saving || fs.loading) return;
+    if (fs.readOnly || !canManageDocFolderSettings(modalState.account, modalState.projectId)) {
+        fs.readOnly = true;
+        fs.readOnlyReason = t(
+            'Chế độ chỉ đọc: Cần quyền docs:manage_folders hoặc Quản trị viên để lưu cấu hình thư mục dự án.',
+            'Read-only: docs:manage_folders permission or Admin role is required to save project folder settings.'
+        );
+        renderDocBuildModal();
+        return;
+    }
+
+    fs.saving = true;
+    fs.error = '';
+    fs.statusMsg = '';
+    renderDocBuildModal();
+
+    try {
+        const saved = await saveDocFolderSettings({
+            projectId: modalState.projectId,
+            strictFixedDocFolders: fs.strictFixedDocFolders,
+            folderMapping: fs.folderMapping
+        });
+        fs.strictFixedDocFolders = saved?.strict_fixed_doc_folders !== undefined
+            ? Boolean(saved.strict_fixed_doc_folders)
+            : fs.strictFixedDocFolders;
+        fs.folderMapping = (saved?.folder_mapping && typeof saved.folder_mapping === 'object')
+            ? { ...saved.folder_mapping }
+            : { ...fs.folderMapping };
+        if (Array.isArray(saved?.taxonomy_groups) && saved.taxonomy_groups.length > 0) {
+            fs.taxonomyGroups = saved.taxonomy_groups;
+        }
+        fs.dirty = false;
+        fs.saving = false;
+        fs.statusMsg = t('Đã lưu cấu hình thư mục dự án thành công.', 'Project folder settings saved.');
+        PBWorkbench.showToast(fs.statusMsg, 'success');
+        renderDocBuildModal();
+
+        if (modalState.hasScanned && !modalState.scanning && !modalState.unconfigured && !modalState.unbound) {
+            scanModalCurrentDirectory();
+        }
+    } catch (err) {
+        fs.saving = false;
+        const info = err?.info || await parseErrorInfo(err, t('Không thể lưu cấu hình thư mục dự án', 'Failed to save project folder settings'));
+        if (info.status === 403) {
+            fs.readOnly = true;
+            fs.readOnlyReason = info.message;
+        }
+        fs.error = info.message;
+        PBWorkbench.showToast(info.message, 'error');
+        renderDocBuildModal();
+    }
+}
+
 async function loadModalTargetsAndRoots(preferredTargetId = '', initialRelPath = '') {
     modalState.loadingTargets = true;
     modalState.loadingRoots = true;
@@ -2484,7 +2944,8 @@ async function loadModalTargetsAndRoots(preferredTargetId = '', initialRelPath =
     modalState.browseError = '';
     renderDocBuildModal();
 
-    // 1. Load saved doc build targets for the project
+    // 1. Load saved doc build targets & per-project folder settings in parallel
+    const folderSettingsPromise = loadModalFolderSettings(modalState.projectId, modalState.account);
     let targets = [];
     try {
         const res = await fetchDocBuildTargets(modalState.projectId);
@@ -2492,6 +2953,7 @@ async function loadModalTargetsAndRoots(preferredTargetId = '', initialRelPath =
     } catch (_) {
         targets = [];
     }
+    await folderSettingsPromise;
     modalState.targets = targets;
     modalState.loadingTargets = false;
 
@@ -2504,10 +2966,11 @@ async function loadModalTargetsAndRoots(preferredTargetId = '', initialRelPath =
     }
     if (selectedTarget) {
         modalState.activeTargetId = String(selectedTarget.target_id || '');
-        modalState.folderMode = String(selectedTarget.folder_mode || 'taxonomy');
+        modalState.folderMode = String(selectedTarget.folder_mode || (modalState.folderSettings.strictFixedDocFolders ? 'taxonomy' : 'preserve'));
         modalState.targetDisplayName = String(selectedTarget.display_name || selectedTarget.workspace_rel_path || '');
     } else {
         modalState.activeTargetId = '';
+        modalState.folderMode = modalState.folderSettings.strictFixedDocFolders ? 'taxonomy' : 'preserve';
     }
 
     // 2. Load jailed workspace roots with scope_kind=docs
@@ -2950,9 +3413,28 @@ function handleModalClick(e) {
         return;
     }
 
+    const mapRemoveBtn = e.target.closest('[data-dbp-folder-map-remove]');
+    if (mapRemoveBtn) {
+        removeFolderMapping(mapRemoveBtn.dataset.dbpFolderMapRemove || '');
+        return;
+    }
+
     const actionEl = e.target.closest('[data-dbp-action]');
     if (actionEl) {
         const action = actionEl.dataset.dbpAction;
+        if (action === 'toggle-folder-settings') {
+            modalState.folderSettings.expanded = !modalState.folderSettings.expanded;
+            renderDocBuildModal();
+            return;
+        }
+        if (action === 'add-folder-mapping') {
+            addDraftFolderMapping();
+            return;
+        }
+        if (action === 'save-folder-settings') {
+            submitProjectFolderSettings();
+            return;
+        }
         if (action === 'close-modal') {
             closeDocBuildModal();
             return;
@@ -3072,6 +3554,29 @@ function handleModalChange(e) {
         return;
     }
 
+    const folderOptKey = target.dataset.dbpFolderOpt;
+    if (folderOptKey) {
+        const fs = modalState.folderSettings;
+        if (folderOptKey === 'strictFixedDocFolders') {
+            const nextStrict = Boolean(target.checked);
+            fs.strictFixedDocFolders = nextStrict;
+            fs.dirty = true;
+            fs.error = '';
+            fs.statusMsg = '';
+            if (!nextStrict) {
+                modalState.folderMode = 'preserve';
+            } else if (modalState.folderMode === 'preserve') {
+                modalState.folderMode = 'taxonomy';
+            }
+            renderDocBuildModal();
+            return;
+        }
+        if (folderOptKey === 'draftGroup') {
+            fs.draftGroup = String(target.value || '').trim();
+            return;
+        }
+    }
+
     const optKey = target.dataset.dbpOpt;
     if (optKey) {
         if (target.type === 'checkbox') {
@@ -3139,6 +3644,11 @@ function handleModalInput(e) {
         return;
     }
 
+    if (target.dataset.dbpFolderOpt === 'draftPattern') {
+        modalState.folderSettings.draftPattern = String(target.value || '');
+        return;
+    }
+
     if (target.dataset.dbpPreviewFilter === 'search') {
         modalState.previewSearch = String(target.value || '');
         const groupsEl = document.querySelector(`#${MODAL_ID} .dbp-taxonomy-groups`);
@@ -3150,6 +3660,13 @@ function handleModalInput(e) {
                 restored.setSelectionRange(restored.value.length, restored.value.length);
             }
         }
+    }
+}
+
+function handleModalKeyDown(e) {
+    if (e.key === 'Enter' && e.target && e.target.id === 'dbpMapPatternInput') {
+        e.preventDefault();
+        addDraftFolderMapping();
     }
 }
 
@@ -3176,9 +3693,11 @@ export async function openDocBuildModal(options = {}) {
     const taxonomy = await loadTaxonomy(options.taxonomy || null);
 
     modalState.projectId = projectId;
+    modalState.account = account || null;
     modalState.sourceId = String(options.sourceId || '').trim();
     modalState.branch = resolveBranch(options.branch);
     modalState.taxonomy = taxonomy;
+    modalState.folderMode = 'taxonomy';
     modalState.onComplete = typeof options.onComplete === 'function' ? options.onComplete : null;
     modalState.onTargetsChanged = typeof options.onTargetsChanged === 'function' ? options.onTargetsChanged : null;
 
@@ -3190,6 +3709,27 @@ export async function openDocBuildModal(options = {}) {
     modalState.previewSyncFilter = '';
     modalState.saveTarget = true;
     modalState.submitting = false;
+    modalState.folderSettings = {
+        expanded: true,
+        loading: false,
+        loaded: false,
+        saving: false,
+        dirty: false,
+        readOnly: !canManageDocFolderSettings(account, projectId),
+        readOnlyReason: !canManageDocFolderSettings(account, projectId)
+            ? t(
+                'Chế độ chỉ đọc: Cần quyền docs:manage_folders hoặc Quản trị viên để lưu cấu hình thư mục dự án.',
+                'Read-only: docs:manage_folders permission or Admin role is required to save project folder settings.'
+            )
+            : '',
+        error: '',
+        statusMsg: '',
+        strictFixedDocFolders: true,
+        folderMapping: {},
+        taxonomyGroups: taxonomy?.groups || DEFAULT_DOC_TAXONOMY.groups,
+        draftPattern: '',
+        draftGroup: taxonomy?.groups?.[0]?.id || '01-requirements'
+    };
 
     const dialog = ensureModalDialog();
     if (!dialog) return;
@@ -3213,6 +3753,7 @@ export async function openDocBuildModal(options = {}) {
 const PBDocBuildPanel = {
     ensureDocBuildPanelStyles,
     canImportServerDocs,
+    canManageDocFolderSettings,
     getEffectiveProjectMembershipRole,
     renderDocBuildToolbarStrip,
     openDocBuildModal,
@@ -3221,6 +3762,8 @@ const PBDocBuildPanel = {
     disconnectDocBuildJobStream,
     triggerQuickDocSync,
     fetchDocBuildTargets,
+    fetchDocFolderSettings,
+    saveDocFolderSettings,
     runDocBuildPreview,
     DEFAULT_DOC_TAXONOMY
 };
