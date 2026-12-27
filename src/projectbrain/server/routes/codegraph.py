@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, File, UploadFile, 
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any, Tuple
 import sqlite3
+import re
 import time
 import json
 import logging
@@ -609,6 +610,85 @@ def _enforce_codegraph_read_access(
     return account
 
 
+_DIFF_BRANCH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DIFF_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*$")
+
+
+def _validate_diff_project_spec(raw_spec: str, field_name: str) -> Tuple[str, str]:
+    raw = str(raw_spec or "")
+    if (
+        not raw
+        or len(raw) > 256
+        or "\x00" in raw
+        or "\\" in raw
+        or ".." in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: contains forbidden traversal, whitespace, or control characters.",
+        )
+    eff_root = _effective_root_branch()
+    proj, br = parse_project_and_branch(raw, default_branch=eff_root)
+    if (
+        not proj
+        or len(proj) > 128
+        or "/" in proj
+        or ".." in proj
+        or not _DIFF_PROJECT_ID_RE.match(proj)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: unsafe project identifier.",
+        )
+    if (
+        not br
+        or len(br) > 128
+        or ".." in br
+        or br.startswith("/")
+        or br.endswith("/")
+        or "//" in br
+        or any(not _DIFF_BRANCH_SEG_RE.match(seg) for seg in br.split("/"))
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: unsafe branch/ref name.",
+        )
+    return proj, br
+
+
+def _codegraph_project_exists(proj: str, raw_project_id: str, store: Any = None) -> bool:
+    if store is not None:
+        try:
+            store_projects = store.list_projects() or []
+            for sp in store_projects:
+                s = str(sp or "")
+                if s == proj or s.startswith(f"{proj}@") or s.startswith(f"{proj}::"):
+                    return True
+        except Exception:
+            pass
+    try:
+        mp = tenant_manager._master_fetchone(
+            "SELECT 1 FROM master_projects WHERE project_id = ?",
+            (proj,),
+        )
+        if mp is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        db.connect()
+        row = db.fetchone(
+            "SELECT 1 FROM projects WHERE id = ? OR id = ?",
+            (proj, raw_project_id),
+        )
+        if row is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 @router.get("/diff")
 async def diff_projects(
     base_project_id: str,
@@ -617,13 +697,25 @@ async def diff_projects(
 ):
     _enforce_codegraph_read_access(request, base_project_id)
     _enforce_codegraph_read_access(request, target_project_id)
+    base_proj, base_br = _validate_diff_project_spec(base_project_id, "base_project_id")
+    target_proj, target_br = _validate_diff_project_spec(target_project_id, "target_project_id")
     # Try GraphStore diff first
     try:
         from ...graphify_engine.store import get_graph_store
         store = _get_store()
         try:
-            base_proj, base_br = parse_project_and_branch(base_project_id)
-            target_proj, target_br = parse_project_and_branch(target_project_id)
+            if not _codegraph_project_exists(base_proj, base_project_id, store=store):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Project '{base_proj}' not found.",
+                )
+            if target_proj != base_proj and not _codegraph_project_exists(
+                target_proj, target_project_id, store=store
+            ):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Project '{target_proj}' not found.",
+                )
             if base_proj == target_proj:
                 base_stats = store.get_stats(base_proj, base_br)
                 target_stats = store.get_stats(target_proj, target_br)
@@ -647,15 +739,13 @@ async def diff_projects(
                     }
         finally:
             store.close()
+    except HTTPException:
+        raise
     except Exception as ge:
         logger.debug(f"GraphStore diff fallback: {ge}")
 
     db.connect()
     try:
-        eff_root = _effective_root_branch()
-        base_proj, base_br = parse_project_and_branch(base_project_id, default_branch=eff_root)
-        target_proj, target_br = parse_project_and_branch(target_project_id, default_branch=eff_root)
-
         with tenant_context(base_proj, base_br):
             base_rows = db.fetchall(
                 "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line, docstring, signature "
@@ -668,6 +758,21 @@ async def diff_projects(
                 "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line, docstring, signature "
                 "FROM project_nodes WHERE project_id = ?",
                 (target_project_id,),
+            )
+
+        if not base_rows and not _codegraph_project_exists(base_proj, base_project_id):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Project '{base_proj}' not found.",
+            )
+        if (
+            target_proj != base_proj
+            and not target_rows
+            and not _codegraph_project_exists(target_proj, target_project_id)
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Project '{target_proj}' not found.",
             )
 
         base_nodes = [dict(r) for r in base_rows]
@@ -717,6 +822,8 @@ async def diff_projects(
             "deleted": deleted,
             "modified": modified
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to diff projects: {str(e)}")
 

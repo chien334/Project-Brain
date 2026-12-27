@@ -1748,10 +1748,18 @@ def render_docx_template(
     return out_buf.getvalue()
 
 
-_FORMULA_RANGE_OR_CELL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<c1>\$?[A-Z]{1,3}\$?)(?P<r1>\d+):(?P<c2>\$?[A-Z]{1,3}\$?)(?P<r2>\d+)(?![A-Za-z0-9_(])"
-    r"|(?<![A-Za-z0-9_])(?P<col>\$?[A-Z]{1,3})(?P<row_abs>\$?)(?P<row>\d+)(?![A-Za-z0-9_(])"
+_FORMULA_TOKEN_RE = re.compile(
+    r'(?P<dquote>"(?:""|[^"])*")'
+    r"|(?P<sheet_ref>"
+    r"(?:'(?:''|[^'])*'(?::'(?:''|[^'])*')?"
+    r"|(?<![A-Za-z0-9_])\$?[A-Za-z0-9_\[\]]+(?:[:.][A-Za-z0-9_\[\]]+)*)"
+    r"[!.]\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?(?![A-Za-z0-9_(])"
+    r")"
+    r"|(?P<squote>'(?:''|[^'])*')"
+    r"|(?<![A-Za-z0-9_!.])(?P<c1>\$?[A-Z]{1,3}\$?)(?P<r1>\d+):(?P<c2>\$?[A-Z]{1,3}\$?)(?P<r2>\d+)(?![A-Za-z0-9_(])"
+    r"|(?<![A-Za-z0-9_!.])(?P<col>\$?[A-Z]{1,3})(?P<row_abs>\$?)(?P<row>\d+)(?![A-Za-z0-9_(])"
 )
+_FORMULA_RANGE_OR_CELL_RE = _FORMULA_TOKEN_RE
 
 
 def _shift_formula_rows(
@@ -1761,11 +1769,17 @@ def _shift_formula_rows(
     shift: int,
     expand_range_end_row: Optional[int] = None,
 ) -> str:
-    """Shift formula row references `>= threshold_row` down by `shift` without mutating quoted strings."""
+    """Shift same-sheet formula row refs `>= threshold_row` down by `shift` without mutating strings or cross-sheet refs."""
     if shift <= 0 or not formula.startswith("="):
         return formula
 
     def _replace_ref(m: re.Match[str]) -> str:
+        if (
+            m.group("dquote") is not None
+            or m.group("sheet_ref") is not None
+            or m.group("squote") is not None
+        ):
+            return m.group(0)
         if m.group("c1") is not None:
             c1, c2 = m.group("c1"), m.group("c2")
             r1, r2 = int(m.group("r1")), int(m.group("r2"))
@@ -1782,10 +1796,7 @@ def _shift_formula_rows(
             return f"{m.group('col')}{m.group('row_abs')}{row_num + shift}"
         return m.group(0)
 
-    parts = re.split(r"('(?:''|[^'])*'|\"(?:[^\"]|\"\")*\")", formula)
-    for idx in range(0, len(parts), 2):
-        parts[idx] = _FORMULA_RANGE_OR_CELL_RE.sub(_replace_ref, parts[idx])
-    return "".join(parts)
+    return _FORMULA_TOKEN_RE.sub(_replace_ref, formula)
 
 
 def _copy_cell_style(src_cell: Any, dst_cell: Any) -> None:
@@ -2224,7 +2235,7 @@ def read_template_bytes(template: Dict[str, Any]) -> Tuple[bytes, str, str]:
     if storage_key and fmt in ("docx", "xlsx", "csv"):
         blob_path = _resolve_blob_path(proj, storage_key)
         if not blob_path.is_file():
-            raise TemplateValidationError(
+            raise TemplateNotFoundError(
                 "Stored template file is missing from template vault.",
                 code="template_blob_missing",
             )
@@ -2288,14 +2299,14 @@ def render_template_export(
     if eff_fmt == "docx":
         if native_fmt == "docx":
             if not storage_key:
-                raise TemplateValidationError(
-                    "DOCX binary template blob is missing.",
+                raise TemplateNotFoundError(
+                    "Stored template file is missing from template vault.",
                     code="template_blob_missing",
                 )
             blob_path = _resolve_blob_path(proj, storage_key)
             if not blob_path.is_file():
-                raise TemplateValidationError(
-                    "DOCX binary template blob is missing.",
+                raise TemplateNotFoundError(
+                    "Stored template file is missing from template vault.",
                     code="template_blob_missing",
                 )
             out_bytes = render_docx_template(
@@ -2321,14 +2332,14 @@ def render_template_export(
     if eff_fmt == "xlsx":
         if native_fmt == "xlsx":
             if not storage_key:
-                raise TemplateValidationError(
-                    "XLSX binary template blob is missing.",
+                raise TemplateNotFoundError(
+                    "Stored template file is missing from template vault.",
                     code="template_blob_missing",
                 )
             blob_path = _resolve_blob_path(proj, storage_key)
             if not blob_path.is_file():
-                raise TemplateValidationError(
-                    "XLSX binary template blob is missing.",
+                raise TemplateNotFoundError(
+                    "Stored template file is missing from template vault.",
                     code="template_blob_missing",
                 )
             out_bytes = render_xlsx_template(
@@ -3141,8 +3152,8 @@ def clone_template(
     if src_storage_key:
         src_path = _resolve_blob_path(src_proj, src_storage_key)
         if not src_path.is_file():
-            raise TemplateValidationError(
-                "Source template binary blob is missing.",
+            raise TemplateNotFoundError(
+                "Stored template file is missing from template vault.",
                 code="template_blob_missing",
             )
         ext = Path(src_storage_key).suffix.lower() or EXT_BY_FORMAT.get(str(src.get("format_type") or ""), ".bin")

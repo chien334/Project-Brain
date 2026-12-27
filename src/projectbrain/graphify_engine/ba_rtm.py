@@ -237,6 +237,13 @@ def _normalize_status(status: Optional[str]) -> str:
     return val
 
 
+def _normalize_req_type(req_type: Optional[str]) -> str:
+    val = str(req_type or "functional").strip().lower() or "functional"
+    if val not in VALID_REQ_TYPES:
+        raise ValidationError(f"Invalid req_type '{req_type}'; allowed: {VALID_REQ_TYPES}")
+    return val
+
+
 def _normalize_tags(tags: Optional[Sequence[str]]) -> List[str]:
     if not tags:
         return []
@@ -415,7 +422,7 @@ def create_requirement(
 
     eff_priority = _normalize_priority(priority)
     eff_status = _normalize_status(status)
-    eff_type = str(req_type or "functional").strip().lower() or "functional"
+    eff_type = _normalize_req_type(req_type)
     clean_tags = _normalize_tags(tags)
     eff_actor = str(actor_username or "system").strip() or "system"
     eff_doc_key = str(doc_key).strip() if doc_key is not None and str(doc_key).strip() else None
@@ -601,7 +608,7 @@ def update_requirement(
         new_desc = description if description is not None else existing.get("description", "")
         new_gherkin = gherkin_ac if gherkin_ac is not None else existing.get("gherkin_ac", "")
         new_type = (
-            str(req_type).strip().lower()
+            _normalize_req_type(req_type)
             if req_type is not None
             else existing.get("req_type", "functional")
         )

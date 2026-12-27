@@ -718,6 +718,7 @@ def validate_dag_definition(dag: dict[str, Any]) -> list[str]:
 
     node_order: list[str] = []
     node_set: set[str] = set()
+    node_types: dict[str, str] = {}
 
     for idx, node in enumerate(nodes):
         if not isinstance(node, dict):
@@ -827,6 +828,7 @@ def validate_dag_definition(dag: dict[str, Any]) -> list[str]:
 
         node_set.add(node_id)
         node_order.append(node_id)
+        node_types[node_id] = node_type
 
     # Validate edges & build adjacency / in-degree maps
     adj: dict[str, list[str]] = {nid: [] for nid in node_order}
@@ -872,7 +874,8 @@ def validate_dag_definition(dag: dict[str, Any]) -> list[str]:
         in_degree[dst] += 1
 
     # Kahn's topological sort (deterministic declaration-order tie breaking)
-    queue: deque[str] = deque(nid for nid in node_order if in_degree[nid] == 0)
+    root_nodes: list[str] = [nid for nid in node_order if in_degree[nid] == 0]
+    queue: deque[str] = deque(root_nodes)
     topo_order: list[str] = []
 
     while queue:
@@ -890,6 +893,22 @@ def validate_dag_definition(dag: dict[str, Any]) -> list[str]:
             code="cycle_detected",
             details={"cyclic_nodes": cyclic_nodes},
         )
+
+    # Require a 'trigger' start node for workflow DAGs (terminal/routing/gate
+    # nodes or multi-node/connected graphs cannot execute without an entry trigger).
+    _non_start_node_types = frozenset({"sink", "join", "condition", "switch", "approval"})
+    has_trigger_start = any(node_types[nid] == "trigger" for nid in root_nodes)
+    if not has_trigger_start:
+        invalid_roots = [nid for nid in root_nodes if node_types[nid] in _non_start_node_types]
+        if invalid_roots or len(edges) > 0 or len(node_order) > 1:
+            raise WorkflowSchemaError(
+                "DAG must contain at least one 'trigger' start node",
+                code="invalid_dag",
+                details={
+                    "missing_start_trigger": True,
+                    "root_nodes": root_nodes,
+                },
+            )
 
     return topo_order
 

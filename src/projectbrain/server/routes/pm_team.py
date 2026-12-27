@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -205,6 +206,18 @@ class ProjectMembershipUpsertRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Authorization & Scope Helpers (INV-01, INV-02, INV-04)
 # ---------------------------------------------------------------------------
+
+
+def _check_read_only() -> None:
+    """Raise 403 Forbidden if server is running in Read-Only mode."""
+    if (
+        os.getenv("PB_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+        or os.getenv("OM_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operation not permitted: Server is running in Read-Only mode.",
+        )
 
 
 def _parse_project_set(raw_projects: Any) -> Set[str]:
@@ -1145,6 +1158,7 @@ async def list_team_users(
 async def create_team_user(req: TeamUserCreateRequest, request: Request) -> JSONResponse:
     """Create a managed ODC account strictly within caller role and project ceilings."""
     actor = _require_team_actor(request)
+    _check_read_only()
     is_admin = bool(actor["is_admin"])
     fields_set = getattr(req, "model_fields_set", set())
 
@@ -1506,6 +1520,7 @@ async def patch_team_user(
 ) -> Dict[str, Any]:
     """Update a managed user's profile, preset, project scope, or LLM policy."""
     actor = _require_team_actor(request)
+    _check_read_only()
     is_admin = bool(actor["is_admin"])
     fields_set = getattr(req, "model_fields_set", set())
 
@@ -1908,6 +1923,7 @@ async def set_team_user_status(
 ) -> Dict[str, Any]:
     """Toggle account status between ``active`` and ``suspended`` (admin-only reactivate of ``disabled``)."""
     actor = _require_team_actor(request)
+    _check_read_only()
     new_status = (req.status or "").strip().lower()
     if new_status not in ("active", "suspended"):
         raise HTTPException(
@@ -2007,6 +2023,7 @@ async def offboard_team_user(
 ) -> Dict[str, Any]:
     """Execute 1-Click Offboarding Kill Switch for ``username`` (INV-05)."""
     actor = _require_team_actor(request)
+    _check_read_only()
     try:
         counts = offboard_user(
             username,
@@ -2030,6 +2047,7 @@ async def reset_team_password(
 ) -> Dict[str, Any]:
     """Reset a managed user's password and optionally revoke active sessions/refresh tokens."""
     actor = _require_team_actor(request)
+    _check_read_only()
     _validate_password(req.new_password)
 
     bundle = _load_target_bundle(username)
@@ -2118,6 +2136,7 @@ async def put_team_user_permissions(
 ) -> Dict[str, Any]:
     """Customize or reset a managed user's effective capabilities and MCP tools."""
     actor = _require_team_actor(request)
+    _check_read_only()
     is_admin = bool(actor["is_admin"])
     bundle = _load_target_bundle(username)
     if bundle is None:
@@ -2245,6 +2264,7 @@ async def provision_team_key(
 ) -> JSONResponse:
     """Provision a scoped expiring ``pb_pat_*`` or ``pb_gw_*`` key; plaintext returned once."""
     actor = _require_team_actor(request)
+    _check_read_only()
     is_admin = bool(actor["is_admin"])
     bundle = _load_target_bundle(username)
     if bundle is None:
@@ -2365,6 +2385,7 @@ async def revoke_team_key(
 ) -> Dict[str, Any]:
     """Revoke a single ``gateway_keys`` or ``auth_api_keys`` credential immediately."""
     actor = _require_team_actor(request)
+    _check_read_only()
     is_admin = bool(actor["is_admin"])
     bundle = _load_target_bundle(username)
     if bundle is None:
@@ -2707,6 +2728,7 @@ async def team_live_sessions(
 async def team_cancel_live_session(request_id: str, request: Request) -> JSONResponse:
     """Cancel a live gateway session if it belongs to a project managed by the caller."""
     actor = _require_team_actor(request)
+    _check_read_only()
     clean_rid = (request_id or "").strip()
     if not clean_rid or len(clean_rid) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_rid):
         raise HTTPException(
@@ -2802,6 +2824,7 @@ async def upsert_project_membership_endpoint(
 ) -> Dict[str, Any]:
     """Grant or update a user's scoped membership role on ``project_id``."""
     actor, clean_pid, can_grant_lead = _require_project_membership_manager(request, project_id)
+    _check_read_only()
     target_username = (username or "").strip()
     if not target_username:
         raise HTTPException(status_code=400, detail="username is required.")
@@ -2909,6 +2932,7 @@ async def delete_project_membership_endpoint(
 ) -> Dict[str, Any]:
     """Revoke a user's scoped membership on ``project_id`` and synchronize ``allowed_projects``."""
     actor, clean_pid, can_grant_lead = _require_project_membership_manager(request, project_id)
+    _check_read_only()
     target_username = (username or "").strip()
     if not target_username:
         raise HTTPException(status_code=400, detail="username is required.")

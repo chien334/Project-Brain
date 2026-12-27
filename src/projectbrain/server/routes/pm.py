@@ -270,6 +270,24 @@ def _is_approved_only_account(account: Optional[Dict[str, Any]]) -> bool:
     return _is_portal_only(account) or persona in ("client", "trainee")
 
 
+def _redact_active_scope(
+    scope: Optional[Dict[str, Any]],
+    account: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Strip denied/unauthorized document key names from `active_scope` for non-admin callers."""
+    if not isinstance(scope, dict):
+        return scope
+    role = str((account or {}).get("role") or "").strip().lower()
+    if role == "admin":
+        return scope
+    redacted = dict(scope)
+    if "denied_doc_keys" in redacted:
+        redacted["denied_doc_keys"] = []
+    if "revoked_or_unauthorized_doc_keys" in redacted:
+        redacted["revoked_or_unauthorized_doc_keys"] = []
+    return redacted
+
+
 def _can_download_documents(account: Optional[Dict[str, Any]]) -> bool:
     """Return True iff caller holds `export:download` capability (or anonymous mode is enabled)."""
     if account is None:
@@ -1550,6 +1568,7 @@ async def put_ai_settings_endpoint(
     probe_ollama: bool = Query(default=False),
 ):
     account = _enforce_admin_if_authenticated(request)
+    _check_read_only()
     payload = _dump_request_dict(req)
     try:
         _, audit_summary = update_ai_settings(payload)
@@ -2142,6 +2161,7 @@ async def _prepare_pm_search_context(
             "eff_persona": eff_persona,
             "eff_visibility": eff_visibility,
             "actor_username": actor_username,
+            "auth_account": auth_account,
             "scope": scope,
             "pinned_docs_meta": pinned_docs_meta,
             "source_documents": source_documents,
@@ -2432,6 +2452,7 @@ async def _prepare_pm_doc_context(
             "actor_username": actor_username,
             "actor_role": actor_role,
             "auth_method": auth_method,
+            "auth_account": auth_account,
             "scope": scope,
             "pinned_docs_meta": pinned_docs_meta,
             "source_documents": source_documents,
@@ -2503,7 +2524,7 @@ async def pm_search(req: PMSearchRequest, request: Request = None):
     eff_persona = ctx["eff_persona"]
     eff_visibility = ctx["eff_visibility"]
     actor_username = ctx["actor_username"]
-    scope = ctx["scope"]
+    scope = _redact_active_scope(ctx["scope"], ctx.get("auth_account"))
     pinned_docs_meta = ctx["pinned_docs_meta"]
     source_documents = ctx["source_documents"]
     mems = ctx["mems"]
@@ -2628,7 +2649,7 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
     eff_persona = ctx["eff_persona"]
     eff_visibility = ctx["eff_visibility"]
     actor_username = ctx["actor_username"]
-    scope = ctx["scope"]
+    scope = _redact_active_scope(ctx["scope"], ctx.get("auth_account"))
     pinned_docs_meta = ctx["pinned_docs_meta"]
     source_documents = ctx["source_documents"]
     mems = ctx["mems"]
@@ -2788,7 +2809,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
     eff_persona = ctx["eff_persona"]
     eff_visibility = ctx["eff_visibility"]
     actor_username = ctx["actor_username"]
-    scope = ctx["scope"]
+    scope = _redact_active_scope(ctx["scope"], ctx.get("auth_account"))
     pinned_docs_meta = ctx["pinned_docs_meta"]
     source_documents = ctx["source_documents"]
     tpl_row = ctx["tpl_row"]
@@ -2906,7 +2927,7 @@ async def pm_generate_doc_stream(req: PMDocRequest, request: Request = None):
     eff_persona = ctx["eff_persona"]
     eff_visibility = ctx["eff_visibility"]
     actor_username = ctx["actor_username"]
-    scope = ctx["scope"]
+    scope = _redact_active_scope(ctx["scope"], ctx.get("auth_account"))
     pinned_docs_meta = ctx["pinned_docs_meta"]
     source_documents = ctx["source_documents"]
     tpl_row = ctx["tpl_row"]
@@ -3103,7 +3124,7 @@ async def pm_copilot_unified_search(
         source_id=req.source_id,
     )
     auth_account = account if account is not None else auth.get_authenticated_account(request)
-    is_client = _is_portal_only(auth_account)
+    is_approved_only = _is_approved_only_account(auth_account)
     username = str((auth_account or {}).get("username") or "anonymous").strip() or "anonymous"
     role = str((auth_account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
     persona = str((auth_account or {}).get("primary_persona") or "developer").strip().lower() or "developer"
@@ -3121,11 +3142,9 @@ async def pm_copilot_unified_search(
             use_active_working_set=req.use_active_working_set,
         )
         graph_cands = (
-            preloaded_cands if not _is_approved_only_account(auth_account) else None
+            preloaded_cands if not is_approved_only else None
         )
-        unified_preloaded_auth = (
-            preloaded_auth if _is_approved_only_account(auth_account) == is_client else None
-        )
+        unified_preloaded_auth = preloaded_auth
 
         enriched_docs: List[Dict[str, Any]] = []
         total_authorized_docs = 0
@@ -3141,7 +3160,7 @@ async def pm_copilot_unified_search(
                 source_id=req.source_id,
                 doc_role=req.doc_role,
                 folder_prefix=req.folder_prefix,
-                approved_only=is_client,
+                approved_only=is_approved_only,
                 top_k=safe_top_k,
                 preloaded_auth=unified_preloaded_auth,
             )
@@ -3161,7 +3180,7 @@ async def pm_copilot_unified_search(
                             branch=doc_branch,
                             source_id=doc_source,
                             include_archived=False,
-                            approved_only=is_client,
+                            approved_only=is_approved_only,
                         )
                         if not ver_rows and doc_source is not None:
                             ver_rows = doc_versioning.list_document_versions(
@@ -3170,7 +3189,7 @@ async def pm_copilot_unified_search(
                                 branch=doc_branch,
                                 source_id=None,
                                 include_archived=False,
-                                approved_only=is_client,
+                                approved_only=is_approved_only,
                             )
                         for vr in ver_rows:
                             v = str(vr.get("version") or "").strip()
@@ -3273,6 +3292,7 @@ async def waive_release_blocker_endpoint(
         project_id=req.project_id,
         block_default_seed_token=True,
     )
+    _check_read_only()
     if account:
         eff_requester = account["username"]
         eff_role = (
@@ -3355,6 +3375,7 @@ async def revoke_release_waiver_endpoint(
         project_id=req.project_id,
         block_default_seed_token=True,
     )
+    _check_read_only()
     actor_username = (account or {}).get("username") or "system"
     actor_role = (
         "admin"
@@ -3388,6 +3409,7 @@ async def generate_release_notes_endpoint(
             capability="doc:write",
             project_id=req.project_id,
         )
+        _check_read_only()
     else:
         account = _authorize_pm(
             request,

@@ -129,6 +129,7 @@ _READ_ONLY_POST_ROUTES = {
     "/graphify/local-diff",
     "/pm/search",
     "/pm/search/stream",
+    "/pm/copilot/unified-search",
     "/v3/script-cache/lookup",
     "/v3/planner/test-dag",
     "/v3/oracle/context",
@@ -257,6 +258,8 @@ _WORKFLOW_RUNNER_POST_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"^/workflows/clients/[^/]+/poll$"),
     re.compile(r"^/workflows/clients/[^/]+/tasks/[^/]+/(?:ack|log|artifact|complete)$"),
 )
+
+_TRACKER_WEBHOOK_POST_RE = re.compile(r"^/v3/webhooks/tracker/[^/]+$")
 
 _CLIENT_SELF_SERVICE_POST_PATHS = frozenset(
     {
@@ -704,7 +707,7 @@ class _McpAsgiMiddleware:
         method = (scope.get("method") or "GET").upper()
         logged_status = 500
         req = Request(scope)
-        token = auth.extract_bearer_token(req)
+        token = auth.extract_bearer_token(req, allow_query=True)
         req_project_id = (
             req.query_params.get("project_id")
             or req.query_params.get("user_id")
@@ -1429,24 +1432,13 @@ def create_app() -> FastAPI:
         if method == "POST" and any(p.match(normalized_path) for p in _WORKFLOW_RUNNER_POST_PATTERNS):
             return await call_next(request)
 
-        if (
-            method == "GET"
-            and (
-                (
-                    normalized_path.startswith("/graphify/build-jobs/")
-                    and normalized_path.endswith("/stream")
-                )
-                or (
-                    normalized_path.startswith("/sources/doc-build/jobs/")
-                    and normalized_path.endswith("/stream")
-                )
-                or (
-                    normalized_path.startswith("/workflows/runs/")
-                    and normalized_path.endswith("/stream")
-                )
-            )
-            and any(k in request.query_params for k in ("token", "access_token", "api_key"))
-        ):
+        # External tracker webhooks authenticate via per-project HMAC-SHA256 +
+        # timestamp skew + nonce replay cache inside plugins_v3.py.
+        if method == "POST" and _TRACKER_WEBHOOK_POST_RE.match(normalized_path):
+            return await call_next(request)
+
+        # Reject credential query parameters on protected REST endpoints (never leak tokens in URLs).
+        if any(k in request.query_params for k in ("token", "access_token", "api_key")):
             return JSONResponse(
                 status_code=400,
                 content={

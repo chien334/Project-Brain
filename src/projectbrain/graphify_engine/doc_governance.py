@@ -810,7 +810,7 @@ def transition_document_version(
         )
 
     # Seed-token guard on sensitive governance actions (Q1/AC-SEC-03)
-    if has_default_token and act in ("approve", "publish"):
+    if has_default_token and act in ("approve", "publish", "archive"):
         _emit_audit(
             project_id=proj,
             entity_type="document",

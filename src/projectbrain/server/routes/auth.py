@@ -19,6 +19,7 @@ from ...core.db import db
 from ...core.tenant_manager import is_multi_db_enabled
 from ...gateway.config import apply_odc_auth_locks, is_odc_local_only
 from ...gateway.project_memberships import (
+    _expand_effective_read_caps,
     build_effective_memberships_map,
     ensure_project_memberships_schema,
     resolve_project_auth_context,
@@ -722,15 +723,17 @@ except Exception:
     pass
 
 
-def extract_bearer_token(request: Optional[Request]) -> Optional[str]:
-    """Extract token from Authorization Bearer header, query params, or pb_session cookie."""
+def extract_bearer_token(
+    request: Optional[Request], *, allow_query: bool = False
+) -> Optional[str]:
+    """Extract token from Authorization Bearer header, pb_session cookie, or (when opted in) query params."""
     if not request:
         return None
     auth_header = request.headers.get("Authorization", "")
     token = None
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
-    if not token:
+    if not token and allow_query:
         token = request.query_params.get("token") or request.query_params.get("api_key")
         if token:
             token = token.strip()
@@ -1389,6 +1392,7 @@ def _require_capability(
                 detail=detail,
             )
             raise HTTPException(status_code=403, detail=detail)
+        eff_caps = _expand_effective_read_caps(resolved_account, eff_caps)
         resolved_account["effective_project_role"] = eff_role
         resolved_account["effective_project_capabilities"] = sorted(eff_caps)
         resolved_account["project_membership_role"] = membership_role
@@ -2943,9 +2947,20 @@ async def create_or_update_account(req: AccountRequest, request: Request = None)
     actor = _enforce_rest_auth_if_configured(request)
     ts = int(time.time())
 
-    username = (req.username or "").strip()
+    raw_username = req.username or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_username):
+        raise HTTPException(
+            status_code=400,
+            detail="Username must be 3-48 characters using letters, numbers, '_', '.', or '-'.",
+        )
+    username = raw_username.strip()
     if not username:
         raise HTTPException(status_code=400, detail="Username is required.")
+    if not _USERNAME_RE.fullmatch(username):
+        raise HTTPException(
+            status_code=400,
+            detail="Username must be 3-48 characters using letters, numbers, '_', '.', or '-'.",
+        )
 
     role = req.role.lower().strip()
     if role not in _ROLE_RANK:

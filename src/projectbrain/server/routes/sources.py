@@ -1521,7 +1521,7 @@ async def upload_batch(
         if disk_synced_count > 0 and batch_disk_reason is None:
             batch_disk_reason = "synced"
 
-        return {
+        payload = {
             "project_id": base_proj,
             "branch": eff_branch,
             "source_id": eff_source_id,
@@ -1536,6 +1536,19 @@ async def upload_batch(
             **res,
             "uploaded": uploaded_out,
         }
+        batch_errors = res.get("errors") or []
+        batch_skipped = res.get("skipped_unchanged") or []
+        if len(uploaded_out) == 0 and len(batch_skipped) == 0 and len(batch_errors) > 0:
+            first_err = batch_errors[0]
+            first_msg = (
+                str(first_err.get("error") or "")
+                if isinstance(first_err, dict)
+                else str(first_err or "")
+            ) or "All files in batch failed validation."
+            payload["status"] = "failed"
+            payload["detail"] = first_msg
+            return JSONResponse(status_code=400, content=payload)
+        return payload
     except HTTPException:
         raise
     except Exception as e:

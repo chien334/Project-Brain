@@ -406,22 +406,14 @@ def resolve_safe_dir(
     if root is None:
         raise WorkspacePathError(f"Unknown workspace root: '{rid}'", code="unknown_root")
 
-    if rel_path is None:
-        raw_rel = ""
-    elif isinstance(rel_path, str):
-        raw_rel = rel_path
-    else:
-        raise WorkspacePathError("rel_path must be a string", code="invalid_path")
+    segments, cleaned = _validate_and_split_rel_segments(
+        rel_path,
+        allow_empty=True,
+        escape_code="invalid_path",
+        allow_zwsp=allow_zwsp,
+    )
 
-    # Reject control / BiDi / format characters BEFORE stripping so trailing \r / \n / \x00 cannot slip through.
-    if _has_forbidden_unicode_or_control(raw_rel, allow_zwsp=allow_zwsp):
-        raise WorkspacePathError(
-            "Path contains disallowed control, NUL, or BiDi characters",
-            code="invalid_path",
-        )
-
-    cleaned = raw_rel.strip()
-    if cleaned in ("", "."):
+    if not segments:
         try:
             root_resolved = root.path.resolve(strict=True)
         except (OSError, RuntimeError) as exc:
@@ -435,33 +427,6 @@ def resolve_safe_dir(
                 code="not_directory",
             )
         return root, root_resolved
-
-    if cleaned.startswith("/") or cleaned.startswith("\\"):
-        raise WorkspacePathError("Absolute paths are not allowed", code="invalid_path")
-
-    if _WIN_DRIVE_PREFIX_RE.match(cleaned):
-        raise WorkspacePathError("Drive-qualified paths are not allowed", code="invalid_path")
-
-    normalized = cleaned.replace("\\", "/")
-    raw_segments = normalized.split("/")
-    segments: List[str] = []
-    for seg in raw_segments:
-        if seg == "..":
-            raise WorkspacePathError(
-                "Parent directory traversal ('..') is not allowed",
-                code="invalid_path",
-            )
-        if seg in ("", "."):
-            continue
-        if seg.lower() in _BLOCKED_DIRECT_SEGMENTS:
-            raise WorkspacePathError(
-                f"Access to restricted hidden directory '{seg}' is not allowed",
-                code="invalid_path",
-            )
-        segments.append(seg)
-
-    if not segments:
-        return root, root.path
 
     # Walk segment-by-segment checking lstat/symlink at EVERY level before resolving.
     cur = root.path

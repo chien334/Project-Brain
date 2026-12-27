@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import uuid
 from typing import Any, Dict, List, Literal, Optional
 
@@ -188,6 +189,18 @@ class MemoryRestoreRequest(BaseModel):
 # =========================================================================
 
 
+def _check_read_only() -> None:
+    """Raise 403 Forbidden if server is running in Read-Only mode."""
+    if (
+        os.getenv("PB_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+        or os.getenv("OM_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operation not permitted: Server is running in Read-Only mode.",
+        )
+
+
 def _is_portal_client(account: Optional[Dict[str, Any]]) -> bool:
     if not account:
         return False
@@ -309,6 +322,7 @@ async def create_learning_feedback(req: FeedbackCreateRequest, request: Request)
             project_id=req.project_id,
             source_id=req.source_id,
         )
+        _check_read_only()
         proj = _require_non_empty_project_id(req.project_id)
         is_client = _is_portal_client(account)
 
@@ -395,6 +409,7 @@ async def promote_comment_to_learning_feedback(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot promote document comments.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(req.project_id)
 
         if account:
@@ -493,6 +508,7 @@ async def review_learning_feedback(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot review feedback.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(req.project_id)
 
         if account:
@@ -599,6 +615,7 @@ async def rate_rule_endpoint(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts are not permitted to rate learned rules.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(req.project_id)
         actor_username = str((account or {}).get("username") or "anonymous").strip()
 
@@ -639,6 +656,7 @@ async def revoke_rule_endpoint(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot revoke learned rules.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(req.project_id)
         reason = str(req.reason or "").strip()
         if not reason:
@@ -923,6 +941,7 @@ async def trigger_learning_consolidation(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot trigger mistake consolidation.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(eff_project_id)
         eff_branch = _resolve_project_branch(proj, req.branch if req else None)
         actor_username = str((account or {}).get("username") or "").strip() or None
@@ -963,6 +982,7 @@ async def ingest_learning_mistake_report(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot ingest mistake reports.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(eff_project_id)
         if req.items is not None and len(req.items) > MAX_REPORT_BATCH_SIZE:
             raise HTTPException(
@@ -1018,6 +1038,7 @@ async def restore_learning_quarantined_memory(
                 status_code=403,
                 detail="Permission denied: Client/portal accounts cannot restore quarantined memories.",
             )
+        _check_read_only()
         proj = _require_non_empty_project_id(eff_project_id)
         actor_username = str((account or {}).get("username") or "reviewer").strip() or "reviewer"
         result = restore_quarantined_memory(

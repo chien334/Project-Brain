@@ -256,7 +256,7 @@ def _is_client_account(account: Dict[str, Any], raw_caps: Set[str]) -> bool:
     base_role = str(account.get("role") or "reader").strip().lower()
     return (
         primary_persona == "client"
-        or role_preset == "client"
+        or role_preset in ("client", "client_portal")
         or (base_role == "reader" and "portal:only" in raw_caps)
     )
 
@@ -492,8 +492,11 @@ def resolve_project_auth_context(
       strictly to the intersection of the account's effective read capabilities
       and ``KB_READER_CAPABILITIES`` / ``DOC_READER_CAPABILITIES``.
     - ``lead`` elevates internal non-restricted accounts to ``'collaborator'``
-      unioned with ``LEAD_PROJECT_CAPABILITY_FLOOR`` (never admin/gateway/portal caps).
-    - ``member`` preserves the account's role and capabilities unchanged.
+      unioned with ``LEAD_PROJECT_CAPABILITY_FLOOR`` (never admin/gateway/portal
+      caps, and never escalating restricted personas or reader-scoped PATs).
+    - ``member`` preserves the account's role and capabilities with baseline
+      implied ``doc:read`` / ``doc:read_approved`` expanded for non-restricted
+      doc-capable accounts (never escalating restricted personas or narrowed tokens).
     """
     if not isinstance(account, dict):
         return ("reader", set(), None)
@@ -518,18 +521,21 @@ def resolve_project_auth_context(
             admin_caps = set(ODC_ROLE_PRESETS["admin"].capabilities)
         return ("admin", admin_caps, membership_role)
 
+    expanded = _expand_effective_read_caps(account, raw_caps)
+
     if membership_role == "kb_reader":
-        expanded = _expand_effective_read_caps(account, raw_caps)
         return ("reader", expanded & KB_READER_CAPABILITIES, "kb_reader")
 
     if membership_role == "doc_reader":
-        expanded = _expand_effective_read_caps(account, raw_caps)
         return ("reader", expanded & DOC_READER_CAPABILITIES, "doc_reader")
 
     if membership_role == "lead":
-        if _is_restricted_read_account(account, raw_caps):
-            return (base_role, set(raw_caps), membership_role)
-        combined = raw_caps | LEAD_PROJECT_CAPABILITY_FLOOR
+        if _is_restricted_read_account(account, raw_caps) or (
+            base_role == "reader"
+            and str(account.get("auth_method") or "").strip().lower() == "api_key"
+        ):
+            return (base_role, expanded, membership_role)
+        combined = expanded | LEAD_PROJECT_CAPABILITY_FLOOR
         capped = {
             cap
             for cap in combined
@@ -538,7 +544,7 @@ def resolve_project_auth_context(
         }
         return ("collaborator", capped, "lead")
 
-    return (base_role, set(raw_caps), "member")
+    return (base_role, expanded, "member")
 
 
 def resolve_effective_capabilities_for_project(

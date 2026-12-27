@@ -998,6 +998,86 @@ async def search_graph(
         raise HTTPException(status_code=500, detail=f"Failed to search graph: {str(e)}")
 
 
+_DIFF_BRANCH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DIFF_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*$")
+
+
+def _validate_diff_branch_name(value: Optional[str], field_name: str = "branch") -> None:
+    if value is None:
+        return
+    raw = str(value)
+    if (
+        not raw
+        or len(raw) > 128
+        or ".." in raw
+        or "\\" in raw
+        or "\x00" in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+        or raw.startswith("/")
+        or raw.endswith("/")
+        or "//" in raw
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: must be a safe branch/ref name without traversal or control characters.",
+        )
+    segments = raw.split("/")
+    if not segments or any(not _DIFF_BRANCH_SEG_RE.match(seg) for seg in segments):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: must contain only safe alphanumeric branch segments.",
+        )
+
+
+def _validate_diff_project_id(value: str, field_name: str = "project_id") -> None:
+    raw = str(value or "")
+    if (
+        not raw
+        or len(raw) > 128
+        or ".." in raw
+        or "/" in raw
+        or "\\" in raw
+        or "\x00" in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+        or not _DIFF_PROJECT_ID_RE.match(raw)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: must be a safe project identifier.",
+        )
+
+
+def _project_exists_for_diff(base_proj: str, store: Any, raw_project_id: Optional[str] = None) -> bool:
+    try:
+        store_projects = store.list_projects() or []
+        for sp in store_projects:
+            s = str(sp or "")
+            if s == base_proj or s.startswith(f"{base_proj}@") or s.startswith(f"{base_proj}::"):
+                return True
+    except Exception:
+        pass
+    try:
+        mp = tenant_manager._master_fetchone(
+            "SELECT 1 FROM master_projects WHERE project_id = ?",
+            (base_proj,),
+        )
+        if mp is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        db.connect()
+        row = db.fetchone(
+            "SELECT 1 FROM projects WHERE id = ? OR id = ?",
+            (base_proj, raw_project_id or base_proj),
+        )
+        if row is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 @router.get("/diff")
 async def diff_graph(
     project_id: str,
@@ -1009,13 +1089,27 @@ async def diff_graph(
     source_id: Optional[str] = None,
     request: Request = None,
 ):
-    base_proj, _, eff_src, _ = _normalize_read_source_spec(
+    base_proj, parsed_br, eff_src, _ = _normalize_read_source_spec(
         project_id, branch=branch or "main", source_id=source_id
     )
     _enforce_graph_read_access(request, base_proj)
+    _validate_diff_project_id(base_proj, "project_id")
+    if branch is not None:
+        _validate_diff_branch_name(branch, "branch")
+    if base_branch is not None:
+        _validate_diff_branch_name(base_branch, "base_branch")
+    if target_branch is not None:
+        _validate_diff_branch_name(target_branch, "target_branch")
+    if parsed_br:
+        _validate_diff_branch_name(parsed_br, "branch")
     try:
         store = _get_store()
         try:
+            if not _project_exists_for_diff(base_proj, store, raw_project_id=project_id):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Project '{base_proj}' not found.",
+                )
             effective_base = base_branch or store.root_branch
             if target_branch:
                 fn = store.diff_branches
@@ -1051,6 +1145,8 @@ async def diff_graph(
         elif hasattr(res, "model_dump"):
             return res.model_dump()
         return res
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to compute diff for {project_id}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to diff graph: {str(e)}")

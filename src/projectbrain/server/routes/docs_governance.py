@@ -486,7 +486,7 @@ async def transition_document(
         scope=req.scope,
     )
 
-    if act in ("approve", "request_changes", "reject", "publish"):
+    if act in ("approve", "request_changes", "reject", "publish", "archive"):
         account = _require_capability(
             request,
             min_role="collaborator",
