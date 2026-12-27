@@ -2243,11 +2243,27 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
         if any(
             kw in combined
             for kw in (
+                "http 400",
+                "http 401",
+                "http 403",
+                "http 404",
+                "http 409",
+                "http 422",
+                "http 429",
                 "http 500",
                 "http 502",
                 "http 503",
                 "http 504",
                 "internal server error",
+                "unauthorized",
+                "forbidden",
+                "webhook",
+                "invalidsignature",
+                "signature",
+                "jwt",
+                "oauth",
+                "graphql",
+                "rest api",
                 "fastapi",
                 "uvicorn",
                 "sqlalchemy",
@@ -2255,6 +2271,8 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
                 "postgresql",
                 "traceback (most recent call last)",
                 "gateway timeout",
+                "cors",
+                "rate limit",
             )
         ):
             return "Backend"
@@ -2297,6 +2315,10 @@ class RCATriageMemoryPlugin(BrainConsumerPlugin):
             )
         ):
             return "FlakyScript"
+
+        # 6. Generic network/API timeouts (after Firmware/App/FlakyScript checks)
+        if "timeout" in combined:
+            return "Backend"
 
         return "Firmware"
 

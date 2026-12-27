@@ -1311,7 +1311,7 @@ async function runComparison() {
 async function saveResolutions() {
     const comp = state.activeComparison;
     const compId = comp?.id || comp?.comparison_id;
-    if (!comp || !compId || state.savingResolutions) return;
+    if (!comp || !compId || state.savingResolutions) return false;
 
     const idsToSave = Array.from(state.dirtyResolutionIds);
     const payloadList = idsToSave
@@ -1337,7 +1337,7 @@ async function saveResolutions() {
 
     if (payloadList.length === 0) {
         PBWorkbench.showToast(t('Chưa có thay đổi phân xử mới.', 'No pending resolution changes.'), 'info');
-        return;
+        return true;
     }
 
     state.savingResolutions = true;
@@ -1368,8 +1368,10 @@ async function saveResolutions() {
             `${t('Đã lưu phân xử', 'Saved resolutions')}: ${res?.resolved_count ?? payloadList.length} (${t('còn', 'remaining')} ${res?.unresolved_conflicts ?? 0} ${t('xung đột', 'conflicts')})`,
             'success'
         );
+        return true;
     } catch (err) {
         PBWorkbench.showToast(err?.message || t('Lưu phân xử thất bại.', 'Failed to save resolutions.'), 'error');
+        return false;
     } finally {
         state.savingResolutions = false;
         render();
@@ -1381,12 +1383,9 @@ async function runMergeGoldenSuite() {
     const compId = comp?.id || comp?.comparison_id;
     if (!comp || !compId || state.merge.running) return;
 
-    if (state.dirtyResolutionIds.size > 0) {
-        PBWorkbench.showToast(
-            t('Lưu các thay đổi phân xử trước khi gộp Golden Suite.', 'Save pending resolutions before merging Golden Suite.'),
-            'warning'
-        );
-        return;
+    if (state.dirtyResolutionIds && state.dirtyResolutionIds.size > 0) {
+        const saved = await saveResolutions();
+        if (!saved) return;
     }
 
     state.merge.running = true;
@@ -2665,8 +2664,8 @@ function renderResultsDashboard(comp, canWrite) {
                         </div>
                     </div>
                     <div class="qcc-btn-row" style="justify-content:space-between;">
-                        <span class="qcc-muted">${state.dirtyResolutionIds.size ? esc(t('Lưu phân xử trước khi gộp', 'Save resolutions first')) : ''}</span>
-                        <button type="button" class="btn btn-primary btn-sm" id="qccMergeBtn" ${(!canWrite || state.merge.running) ? 'disabled' : ''}>
+                        <span class="qcc-muted">${state.dirtyResolutionIds.size ? esc(t('Sẽ tự động lưu phân xử khi gộp', 'Unsaved resolutions will auto-save on merge')) : ''}</span>
+                        <button type="button" class="btn btn-primary btn-sm" id="qccMergeBtn" ${(!canWrite || state.merge.running || state.savingResolutions) ? 'disabled' : ''}>
                             <i class="fa-solid fa-code-merge" aria-hidden="true"></i>
                             ${esc(state.merge.running ? t('Đang gộp...', 'Merging...') : t('Gộp Golden Suite', 'Merge Golden Suite'))}
                         </button>
