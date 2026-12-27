@@ -115,6 +115,8 @@ const RESTRICTED_WRITE_MEMBERSHIPS = new Set(['kb_reader', 'doc_reader']);
 const ADMIN_ROLES = new Set(['admin', 'superadmin', 'owner', 'system_admin']);
 
 let hostContainer = null;
+let boundContainer = null;
+let documentKeydownBound = false;
 let initialized = false;
 let contextDirty = false;
 let listFetchSeq = 0;
@@ -1955,12 +1957,36 @@ function renderModalHtml() {
     return '';
 }
 
+function focusFirstModalElement(modalBackdrop) {
+    if (!modalBackdrop) return;
+    const target =
+        modalBackdrop.querySelector(
+            'input:not([type="hidden"]):not([type="file"]):not([disabled]), textarea:not([disabled]), select:not([disabled])'
+        ) ||
+        modalBackdrop.querySelector('button[data-tph-action="close-modal"]:not([disabled])') ||
+        modalBackdrop.querySelector('button:not([disabled]), [tabindex]:not([tabindex="-1"])');
+    if (target && typeof target.focus === 'function') {
+        try {
+            target.focus({ preventScroll: true });
+        } catch (_) {
+            target.focus();
+        }
+    }
+}
+
 function renderMainView() {
     if (!hostContainer) return;
     const prevActive = typeof document !== 'undefined' ? document.activeElement : null;
     const restoreSearchFocus = Boolean(prevActive && prevActive.id === 'tphFilterSearch');
-    const prevSelStart = restoreSearchFocus && typeof prevActive.selectionStart === 'number' ? prevActive.selectionStart : null;
-    const prevSelEnd = restoreSearchFocus && typeof prevActive.selectionEnd === 'number' ? prevActive.selectionEnd : null;
+    const prevModalFocusId = (
+        prevActive &&
+        prevActive.id &&
+        typeof prevActive.closest === 'function' &&
+        Boolean(prevActive.closest('.tph-modal-backdrop'))
+    ) ? prevActive.id : '';
+    const captureSel = restoreSearchFocus || Boolean(prevModalFocusId);
+    const prevSelStart = captureSel && typeof prevActive.selectionStart === 'number' ? prevActive.selectionStart : null;
+    const prevSelEnd = captureSel && typeof prevActive.selectionEnd === 'number' ? prevActive.selectionEnd : null;
 
     if (PBWorkbench.isPortalOnly()) {
         hostContainer.innerHTML = `
@@ -2079,7 +2105,26 @@ function renderMainView() {
         ${renderModalHtml()}
     `;
 
-    if (restoreSearchFocus) {
+    if (state.modal.type) {
+        const modalBackdrop = hostContainer.querySelector('.tph-modal-backdrop');
+        if (modalBackdrop) {
+            const restoredEl = prevModalFocusId && typeof document !== 'undefined'
+                ? document.getElementById(prevModalFocusId)
+                : null;
+            if (restoredEl && modalBackdrop.contains(restoredEl) && !restoredEl.disabled && typeof restoredEl.focus === 'function') {
+                try {
+                    restoredEl.focus({ preventScroll: true });
+                } catch (_) {
+                    restoredEl.focus();
+                }
+                if (prevSelStart !== null && prevSelEnd !== null && typeof restoredEl.setSelectionRange === 'function') {
+                    try { restoredEl.setSelectionRange(prevSelStart, prevSelEnd); } catch (_) {}
+                }
+            } else {
+                focusFirstModalElement(modalBackdrop);
+            }
+        }
+    } else if (restoreSearchFocus) {
         const searchEl = hostContainer.querySelector('#tphFilterSearch');
         if (searchEl && typeof searchEl.focus === 'function') {
             searchEl.focus({ preventScroll: true });
@@ -2134,7 +2179,27 @@ function handleSelectedUploadFile(file) {
     renderMainView();
 }
 
+function handleDocumentKeydown(e) {
+    if (e.key !== 'Escape' || !state.modal.type || state.modal.submitting) return;
+    if (!hostContainer || !hostContainer.querySelector('.tph-modal-backdrop')) return;
+    const isHiddenTab = hostContainer.classList?.contains('tab-content') && !hostContainer.classList.contains('active');
+    if (isHiddenTab) return;
+    e.preventDefault();
+    closeModal();
+}
+
+function bindDocumentKeydownOnce() {
+    if (documentKeydownBound || typeof document === 'undefined') return;
+    document.addEventListener('keydown', handleDocumentKeydown);
+    documentKeydownBound = true;
+}
+
 function bindContainerEvents(container) {
+    if (!container) return;
+    bindDocumentKeydownOnce();
+    if (boundContainer === container) return;
+    boundContainer = container;
+
     container.addEventListener('click', async (e) => {
         if (e.target.getAttribute && e.target.getAttribute('data-tph-modal-backdrop') === 'true') {
             if (!state.modal.submitting) closeModal();
@@ -2269,12 +2334,6 @@ function bindContainerEvents(container) {
         dz.classList.remove('is-dragover');
         const file = e.dataTransfer?.files?.[0];
         if (file) handleSelectedUploadFile(file);
-    });
-
-    container.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && state.modal.type && !state.modal.submitting) {
-            closeModal();
-        }
     });
 }
 
