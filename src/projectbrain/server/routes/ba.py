@@ -17,10 +17,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
+import time
 import uuid
-from typing import Any, Dict, List, Optional
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,11 +35,114 @@ from ..security_guards import (
     validate_doc_key,
     validate_doc_version,
 )
-from .auth import _require_capability
+from .auth import _record_capability_denial, _require_capability
 
 logger = logging.getLogger("server.routes.ba")
 
 router = APIRouter(tags=["ba"])
+
+_BA_EXTRACT_JOBS_MAX = 200
+_BA_EXTRACT_JOBS_LOCK = threading.Lock()
+_BA_EXTRACT_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_BA_EXTRACT_JOB_TASKS: Set[asyncio.Task[Any]] = set()
+_TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+
+def _prune_ba_extract_jobs_locked() -> None:
+    while len(_BA_EXTRACT_JOBS) > _BA_EXTRACT_JOBS_MAX:
+        evict_key: Optional[str] = None
+        for k, v in _BA_EXTRACT_JOBS.items():
+            if v.get("status") in _TERMINAL_JOB_STATUSES:
+                evict_key = k
+                break
+        if evict_key is None:
+            evict_key = next(iter(_BA_EXTRACT_JOBS))
+        _BA_EXTRACT_JOBS.pop(evict_key, None)
+
+
+def _serialize_ba_extract_job(
+    job: Dict[str, Any],
+    *,
+    include_result: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "job_id": job["job_id"],
+        "project_id": job["project_id"],
+        "branch": job["branch"],
+        "source_id": job["source_id"],
+        "doc_key": job["doc_key"],
+        "doc_version": job["doc_version"],
+        "extraction_mode": job["extraction_mode"],
+        "status": job["status"],
+        "progress": job["progress"],
+        "phase": job["phase"],
+        "message": job["message"],
+        "created_by": job["created_by"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "error": job["error"],
+    }
+    if include_result and job["status"] == "completed":
+        out["result"] = job.get("result")
+    return out
+
+
+def _create_ba_extract_job(
+    *,
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+    doc_key: str,
+    doc_version: str,
+    extraction_mode: str,
+    created_by: str,
+) -> Dict[str, Any]:
+    job_id = f"baej_{uuid.uuid4().hex}"
+    now_ms = int(time.time() * 1000)
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "branch": branch,
+        "source_id": source_id,
+        "doc_key": doc_key,
+        "doc_version": doc_version,
+        "extraction_mode": extraction_mode,
+        "status": "queued",
+        "progress": 0,
+        "phase": "queued",
+        "message": "Extraction queued in background.",
+        "created_by": created_by,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+        "result": None,
+        "error": None,
+        "cancel_event": threading.Event(),
+    }
+    with _BA_EXTRACT_JOBS_LOCK:
+        _BA_EXTRACT_JOBS[job_id] = job
+        _BA_EXTRACT_JOBS.move_to_end(job_id)
+        _prune_ba_extract_jobs_locked()
+    return job
+
+
+def _update_ba_extract_job(job_id: str, **updates: Any) -> None:
+    now_ms = int(time.time() * 1000)
+    with _BA_EXTRACT_JOBS_LOCK:
+        job = _BA_EXTRACT_JOBS.get(job_id)
+        if job is None:
+            return
+        cur_status = str(job.get("status") or "")
+        next_status = updates.get("status")
+        if cur_status in _TERMINAL_JOB_STATUSES:
+            return
+        if cur_status in ("cancelling", "cancelled") and next_status in ("queued", "running"):
+            updates.pop("status", None)
+        if cur_status == "cancelling" and next_status is None:
+            updates.pop("phase", None)
+            updates.pop("message", None)
+        job.update(updates)
+        job["updated_at"] = now_ms
+        _BA_EXTRACT_JOBS.move_to_end(job_id)
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +195,18 @@ def _authorize_ba(
     return account
 
 
+def _is_approved_only_account(account: Optional[Dict[str, Any]]) -> bool:
+    """Return True when caller may only access approved active document versions (client/trainee)."""
+    if not account:
+        return False
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return False
+    caps = set(account.get("capabilities") or ())
+    persona = str(account.get("primary_persona") or "").strip().lower()
+    return ("portal:only" in caps) or persona in ("client", "trainee")
+
+
 def _enforce_ba_doc_acl(
     *,
     project_id: str,
@@ -104,6 +222,7 @@ def _enforce_ba_doc_acl(
     role = str(account.get("role") or "collaborator").strip().lower() or "collaborator"
     persona = str(account.get("primary_persona") or "ba").strip().lower() or "ba"
     eff_branch = (branch or "main").strip() or "main"
+    approved_only = _is_approved_only_account(account)
     if not doc_scope_engine.is_doc_authorized(
         project_id,
         doc_key,
@@ -112,7 +231,7 @@ def _enforce_ba_doc_acl(
         persona=persona,
         branch=eff_branch,
         source_id=source_id,
-        approved_only=False,
+        approved_only=approved_only,
     ):
         raise HTTPException(
             status_code=403,
@@ -265,6 +384,14 @@ class ExtractFromDocRequest(BaseModel):
     extraction_mode: str = Field(default="auto")
     max_units: int = Field(default=25, ge=1, le=100)
     unit_offset: int = Field(default=0, ge=0)
+    background: bool = False
+
+
+class AutoLinkRTMRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: Optional[str] = None
+    branch: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -346,17 +473,22 @@ async def create_ba_requirement(req: CreateRequirementRequest, request: Request)
 
 
 @router.post("/ba/requirements/extract-from-doc")
-async def extract_ba_requirements_from_doc(req: ExtractFromDocRequest, request: Request):
-    _check_read_only()
+async def extract_ba_requirements_from_doc(
+    req: ExtractFromDocRequest,
+    request: Request,
+    background: bool = Query(default=False),
+):
     eff_proj = _normalize_project_id(req.project_id)
     eff_doc_key = validate_doc_key(req.doc_key.strip())
     eff_source = req.source_id.strip() if isinstance(req.source_id, str) and req.source_id.strip() else None
     account = _authorize_ba(
         request,
         min_role="collaborator",
+        capability="req:write",
         project_id=eff_proj,
         source_id=eff_source,
     )
+    _check_read_only()
     _enforce_ba_doc_acl(
         project_id=eff_proj,
         doc_key=eff_doc_key,
@@ -378,21 +510,300 @@ async def extract_ba_requirements_from_doc(req: ExtractFromDocRequest, request: 
         )
 
     actor_username = str((account or {}).get("username") or "system")
+    eff_branch = (req.branch or "main").strip() or "main"
+    eff_background = bool(req.background or background)
+
+    if eff_background:
+        job = _create_ba_extract_job(
+            project_id=eff_proj,
+            branch=eff_branch,
+            source_id=eff_source,
+            doc_key=eff_doc_key,
+            doc_version=eff_version,
+            extraction_mode=eff_extraction_mode,
+            created_by=actor_username,
+        )
+        job_id = job["job_id"]
+        cancel_event: threading.Event = job["cancel_event"]
+
+        def _progress_cb(pct: int, phase: str, message: str) -> None:
+            eff_pct = max(0, min(int(pct), 99))
+            eff_phase = "finalizing" if int(pct) >= 100 else str(phase or "running")
+            eff_msg = "Finalizing extraction results..." if int(pct) >= 100 else str(message or "")
+            _update_ba_extract_job(
+                job_id,
+                progress=eff_pct,
+                phase=eff_phase,
+                message=eff_msg,
+            )
+
+        async def _run_extract_job() -> None:
+            try:
+                if cancel_event.is_set():
+                    _update_ba_extract_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                    return
+                _update_ba_extract_job(
+                    job_id,
+                    status="running",
+                    progress=5,
+                    phase="loading",
+                    message=f"Extracting requirements from {eff_doc_key}@{eff_version}...",
+                )
+                extract_res = await asyncio.to_thread(
+                    ba_rtm.extract_requirements_from_doc,
+                    project_id=eff_proj,
+                    doc_key=eff_doc_key,
+                    version=eff_version,
+                    branch=eff_branch,
+                    source_id=eff_source,
+                    actor_username=actor_username,
+                    username=actor_username,
+                    extraction_mode=eff_extraction_mode,
+                    max_units=req.max_units,
+                    unit_offset=req.unit_offset,
+                    cancel_event=cancel_event,
+                    progress_callback=_progress_cb,
+                )
+                if cancel_event.is_set():
+                    _update_ba_extract_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                    return
+                result_payload = dict(extract_res or {})
+                reqs_list = list(result_payload.get("requirements") or [])
+                result_payload.setdefault("requirements", reqs_list)
+                result_payload.setdefault("extracted_count", len(reqs_list))
+                result_payload.setdefault("created_count", int(result_payload["extracted_count"]))
+                _update_ba_extract_job(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    phase="done",
+                    message=f"Extracted {result_payload['extracted_count']} requirements.",
+                    result=result_payload,
+                )
+            except ba_rtm.BAExtractionCancelledError:
+                _update_ba_extract_job(
+                    job_id,
+                    status="cancelled",
+                    phase="cancelled",
+                    message="Cancelled by user",
+                )
+            except asyncio.CancelledError:
+                _update_ba_extract_job(
+                    job_id,
+                    status="cancelled",
+                    phase="cancelled",
+                    message="Cancelled by user",
+                )
+                raise
+            except (
+                ba_rtm.ValidationError,
+                ba_rtm.GovernancePermissionError,
+                ba_rtm.NotFoundError,
+                ba_rtm.ConflictError,
+                KeyError,
+                ValueError,
+            ) as exc:
+                _update_ba_extract_job(
+                    job_id,
+                    status="failed",
+                    phase="failed",
+                    message="Extraction failed.",
+                    error=str(exc)[:300],
+                )
+            except Exception:
+                correlation_id = uuid.uuid4().hex[:12]
+                logger.exception(
+                    "Background BA extraction job '%s' [correlation_id=%s] failed",
+                    job_id,
+                    correlation_id,
+                )
+                _update_ba_extract_job(
+                    job_id,
+                    status="failed",
+                    phase="failed",
+                    message="Extraction failed.",
+                    error=f"Internal server error (ref: {correlation_id}).",
+                )
+
+        task = asyncio.create_task(_run_extract_job())
+        _BA_EXTRACT_JOB_TASKS.add(task)
+        task.add_done_callback(_BA_EXTRACT_JOB_TASKS.discard)
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "project_id": eff_proj,
+                "doc_key": eff_doc_key,
+                "status": "queued",
+                "progress": 0,
+                "phase": "queued",
+                "message": "Extraction queued in background.",
+            },
+        )
+
     try:
         return await asyncio.to_thread(
             ba_rtm.extract_requirements_from_doc,
             project_id=eff_proj,
             doc_key=eff_doc_key,
             version=eff_version,
-            branch=req.branch,
+            branch=eff_branch,
             source_id=eff_source,
             actor_username=actor_username,
+            username=actor_username,
             extraction_mode=eff_extraction_mode,
             max_units=req.max_units,
             unit_offset=req.unit_offset,
         )
     except Exception as exc:
         return _sanitized_error_response(exc, "extract_ba_requirements_from_doc")
+
+
+@router.get("/ba/extract/jobs")
+async def list_ba_extract_jobs(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """List active and recent BA extraction jobs scoped to `project_id`."""
+    eff_proj = _normalize_project_id(project_id)
+    account = _authorize_ba(request, min_role="reader", project_id=eff_proj)
+    with _BA_EXTRACT_JOBS_LOCK:
+        candidates = [
+            _serialize_ba_extract_job(job, include_result=False)
+            for job in _BA_EXTRACT_JOBS.values()
+            if job.get("project_id") == eff_proj
+        ]
+    jobs: List[Dict[str, Any]] = []
+    approved_only = _is_approved_only_account(account)
+    for item in candidates:
+        if account is not None:
+            username = str(account.get("username") or "anonymous").strip() or "anonymous"
+            role = str(account.get("role") or "collaborator").strip().lower() or "collaborator"
+            persona = str(account.get("primary_persona") or "ba").strip().lower() or "ba"
+            if not doc_scope_engine.is_doc_authorized(
+                eff_proj,
+                str(item.get("doc_key") or ""),
+                username=username,
+                role=role,
+                persona=persona,
+                branch=str(item.get("branch") or "main"),
+                source_id=item.get("source_id"),
+                approved_only=approved_only,
+            ):
+                continue
+        jobs.append(item)
+    jobs.sort(key=lambda j: (int(j.get("created_at") or 0), j.get("job_id") or ""), reverse=True)
+    return {"project_id": eff_proj, "total": len(jobs), "jobs": jobs}
+
+
+@router.get("/ba/extract/jobs/{job_id}")
+async def get_ba_extract_job_detail(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch status, progress, and completed result for a BA extraction job."""
+    eff_proj = _normalize_project_id(project_id)
+    account = _authorize_ba(request, min_role="reader", project_id=eff_proj)
+    with _BA_EXTRACT_JOBS_LOCK:
+        job = _BA_EXTRACT_JOBS.get(job_id)
+        if job is None or job.get("project_id") != eff_proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"BA extraction job '{job_id}' not found in project '{eff_proj}'.",
+            )
+        job_doc_key = str(job.get("doc_key") or "")
+        job_branch = str(job.get("branch") or "main")
+        job_source_id = job.get("source_id")
+        payload = _serialize_ba_extract_job(job, include_result=True)
+    try:
+        _enforce_ba_doc_acl(
+            project_id=eff_proj,
+            doc_key=job_doc_key,
+            account=account,
+            branch=job_branch,
+            source_id=job_source_id,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise HTTPException(
+                status_code=404,
+                detail=f"BA extraction job '{job_id}' not found in project '{eff_proj}'.",
+            ) from exc
+        raise
+    return payload
+
+
+@router.post("/ba/extract/jobs/{job_id}/cancel")
+async def cancel_ba_extract_job(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Request cancellation of a queued or running BA extraction job."""
+    eff_proj = _normalize_project_id(project_id)
+    account = _authorize_ba(
+        request,
+        min_role="collaborator",
+        capability="req:write",
+        project_id=eff_proj,
+    )
+    _check_read_only()
+    with _BA_EXTRACT_JOBS_LOCK:
+        job = _BA_EXTRACT_JOBS.get(job_id)
+        if job is None or job.get("project_id") != eff_proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"BA extraction job '{job_id}' not found in project '{eff_proj}'.",
+            )
+        job_doc_key = str(job.get("doc_key") or "")
+        job_branch = str(job.get("branch") or "main")
+        job_source_id = job.get("source_id")
+    try:
+        _enforce_ba_doc_acl(
+            project_id=eff_proj,
+            doc_key=job_doc_key,
+            account=account,
+            branch=job_branch,
+            source_id=job_source_id,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise HTTPException(
+                status_code=404,
+                detail=f"BA extraction job '{job_id}' not found in project '{eff_proj}'.",
+            ) from exc
+        raise
+    with _BA_EXTRACT_JOBS_LOCK:
+        job = _BA_EXTRACT_JOBS.get(job_id)
+        if job is None or job.get("project_id") != eff_proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"BA extraction job '{job_id}' not found in project '{eff_proj}'.",
+            )
+        cur_status = str(job.get("status") or "")
+        if cur_status in _TERMINAL_JOB_STATUSES:
+            return {"job_id": job_id, "status": cur_status}
+        cancel_ev: Optional[threading.Event] = job.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        job["status"] = "cancelling"
+        job["phase"] = "cancelling"
+        job["message"] = "Cancellation requested."
+        job["updated_at"] = int(time.time() * 1000)
+        _BA_EXTRACT_JOBS.move_to_end(job_id)
+        return {"job_id": job_id, "status": "cancelling"}
 
 
 @router.get("/ba/requirements/{req_id}")
@@ -585,6 +996,55 @@ async def link_ba_requirement(
 # ---------------------------------------------------------------------------
 # Interactive RTM & Formula-Safe Excel Export
 # ---------------------------------------------------------------------------
+
+
+@router.post("/ba/rtm/auto-link")
+async def auto_link_ba_rtm(
+    request: Request,
+    req: Optional[AutoLinkRTMRequest] = Body(default=None),
+    project_id: Optional[str] = Query(default=None),
+    branch: Optional[str] = Query(default=None),
+):
+    """Idempotently auto-link active requirements to matching UAT executions and QC test sets."""
+    eff_proj = _normalize_project_id((req.project_id if req else None) or project_id)
+    eff_branch = ((req.branch if req else None) or branch or "main").strip() or "main"
+    account = _authorize_ba(
+        request,
+        min_role="collaborator",
+        project_id=eff_proj,
+    )
+    if account is not None:
+        eff_role = str(account.get("effective_project_role") or account.get("role") or "").strip().lower()
+        eff_caps = set(account.get("effective_project_capabilities") or account.get("capabilities") or ())
+        allowed_caps = {"req:write", "uat:write", "release:gate", "uat:signoff"}
+        if eff_role != "admin" and not (allowed_caps & eff_caps):
+            detail = "Permission denied: Missing required capability (req:write, uat:write, or release:gate)."
+            _record_capability_denial(
+                account,
+                request,
+                project_id=eff_proj,
+                source_id=None,
+                reason="missing_capability",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+    _check_read_only()
+    actor = str((account or {}).get("username") or "system")
+    try:
+        result = await asyncio.to_thread(
+            ba_rtm.sync_requirement_links_from_uat_and_sets,
+            eff_proj,
+            branch=eff_branch,
+            actor=actor,
+        )
+        return {
+            "status": "ok",
+            "project_id": eff_proj,
+            "branch": eff_branch,
+            **result,
+        }
+    except Exception as exc:
+        return _sanitized_error_response(exc, "auto_link_ba_rtm")
 
 
 @router.get("/ba/rtm")

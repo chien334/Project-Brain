@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import inspect
 import io
 import json
 import logging
@@ -13,7 +14,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -23,10 +24,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
 
 from ...ai.runtime_settings import (
+    OllamaAdapter,
     _call_explicit_provider,
+    _enforce_local_only_url,
     _pick_ollama_model,
     _probe_ollama_async,
+    _resolve_gateway_model_alias,
     _select_auto_llm_candidate,
+    _stream_gateway_chat_completion,
     get_effective_ai_settings,
     lookup_project_graph_matches,
     sanitize_secret,
@@ -50,7 +55,12 @@ from ..security_guards import (
     validate_doc_key,
 )
 from . import auth
-from .pm import _filter_graph_nodes_by_doc_scope, _retrieve_applied_learned_rules
+from .pm import (
+    _SSE_HEADERS,
+    _filter_graph_nodes_by_doc_scope,
+    _format_sse_event,
+    _retrieve_applied_learned_rules,
+)
 
 logger = logging.getLogger("server.routes.qa_uat")
 
@@ -237,6 +247,13 @@ class SignoffUATCycleRequest(BaseModel):
     decision: str = "signed_off"
     force_override: bool = False
     notes: str = ""
+
+
+class SyncRTMLinksRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: Optional[str] = None
+    branch: Optional[str] = None
 
 
 class CreateUATExecutionRequest(BaseModel):
@@ -1164,6 +1181,74 @@ async def post_signoff_uat_cycle(
         return _handle_domain_error(exc, "post_signoff_uat_cycle")
 
 
+@router.post("/uat/cycles/{cycle_id}/sync-rtm-links")
+async def post_sync_uat_cycle_rtm_links(
+    cycle_id: str,
+    request: Request,
+    req: Optional[SyncRTMLinksRequest] = None,
+    project_id: Optional[str] = Query(default=None),
+):
+    """Idempotently sync requirement links from UAT executions and QC test sets for a cycle's project/branch."""
+    _check_read_only()
+    body_proj = str(req.project_id or "").strip() if req is not None else ""
+    query_proj = str(project_id or "").strip()
+    if body_proj and query_proj and body_proj != query_proj:
+        raise HTTPException(
+            status_code=400,
+            detail="Conflicting project_id values in request body and query parameter.",
+        )
+    raw_proj = body_proj or query_proj
+    eff_proj, account = _authorize_qa(
+        request,
+        min_role="collaborator",
+        project_id=raw_proj,
+    )
+    if account is not None:
+        eff_role = str(
+            account.get("effective_project_role") or account.get("role") or ""
+        ).strip().lower()
+        eff_caps = set(
+            account.get("effective_project_capabilities")
+            or account.get("capabilities")
+            or []
+        )
+        if eff_role != "admin" and not ({"uat:write", "req:write"} & eff_caps):
+            detail = (
+                "Permission denied: Missing required capability 'uat:write' or 'req:write'."
+            )
+            auth._record_capability_denial(
+                account,
+                request,
+                project_id=eff_proj,
+                source_id=None,
+                reason="missing_capability",
+                detail=detail,
+            )
+            raise HTTPException(status_code=403, detail=detail)
+    actor = _actor_meta(account)["actor_username"]
+    try:
+        cycle = qc_uat.get_uat_cycle(eff_proj, cycle_id)
+        if cycle is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"UAT cycle '{cycle_id}' not found in project '{eff_proj}'",
+            )
+        cycle_branch = (
+            (str(req.branch or "").strip() if req is not None else "")
+            or str(cycle.get("branch") or "main").strip()
+            or "main"
+        )
+        sync_result = await asyncio.to_thread(
+            ba_rtm.sync_requirement_links_from_uat_and_sets,
+            eff_proj,
+            branch=cycle_branch,
+            actor=actor,
+        )
+        return {"status": "ok", "cycle_id": cycle_id, **sync_result}
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_sync_uat_cycle_rtm_links")
+
+
 # ---------------------------------------------------------------------------
 # UAT Execution Endpoints
 # ---------------------------------------------------------------------------
@@ -1295,10 +1380,22 @@ async def patch_uat_execution(
 # ---------------------------------------------------------------------------
 
 
-async def _resolve_qa_llm_caller():
+async def _resolve_qa_llm_caller(
+    username: str = "system",
+    project_id: Optional[str] = None,
+    *,
+    think: Optional[bool] = False,
+    stream_emit: Optional[Any] = None,
+):
     """Return `(llm_caller, provider_label)` backed by runtime AI settings when an LLM is configured."""
     eff = get_effective_ai_settings()
     prov = str(eff.get("provider") or "auto").strip().lower() or "auto"
+    clean_user = str(username or "").strip() or "system"
+    clean_proj = (
+        str(project_id).strip()
+        if isinstance(project_id, str) and project_id.strip()
+        else None
+    )
     if prov == "local_rag":
         return None, None
     if prov == "auto":
@@ -1333,7 +1430,12 @@ async def _resolve_qa_llm_caller():
                 target_eff["ollama_model"] = _pick_ollama_model(
                     target_eff.get("ollama_model") or "", models
                 )
-        elif target_prov not in {"gemini", "openai", "minimax", "local_ai", "ollama"}:
+        elif target_prov == "gateway":
+            gw_model_name = _resolve_gateway_model_alias(target_eff, project_id=clean_proj)
+            if not gw_model_name:
+                return None, None
+            target_eff["gateway_model"] = gw_model_name
+        elif target_prov not in {"gemini", "openai", "minimax", "local_ai", "ollama", "gateway"}:
             return None, None
 
     model_name = (
@@ -1342,7 +1444,11 @@ async def _resolve_qa_llm_caller():
         else (
             target_eff.get("local_ai_model") or "default"
             if target_prov == "local_ai"
-            else target_eff.get(f"{target_prov}_model") or target_prov
+            else (
+                target_eff.get("gateway_model") or "gateway"
+                if target_prov == "gateway"
+                else target_eff.get(f"{target_prov}_model") or target_prov
+            )
         )
     )
     provider_label = f"{target_prov}:{model_name}"
@@ -1362,8 +1468,86 @@ async def _resolve_qa_llm_caller():
             {"role": "user", "content": prompt},
         ]
         try:
-            reply, _, _, _ = await _call_explicit_provider(target_prov, messages, target_eff)
+            is_real_provider_fn = (
+                getattr(_call_explicit_provider, "__module__", "")
+                == "projectbrain.ai.runtime_settings"
+            )
+            if stream_emit is not None and is_real_provider_fn and target_prov in ("gateway", "ollama"):
+                can_stream = True
+                if target_prov == "gateway":
+                    from ...gateway import proxy as gateway_proxy
+
+                    can_stream = (
+                        getattr(gateway_proxy.invoke_internal_chat, "__module__", "")
+                        == "projectbrain.gateway.proxy"
+                    )
+                if can_stream:
+                    chunks: List[str] = []
+                    stream_gen = None
+                    try:
+                        if target_prov == "gateway":
+                            stream_gen = _stream_gateway_chat_completion(
+                                messages,
+                                target_eff,
+                                username=clean_user,
+                                project_id=clean_proj,
+                            )
+                        else:
+                            validated_ollama = _enforce_local_only_url(
+                                "ollama_url", target_eff.get("ollama_url")
+                            )
+                            adapter = OllamaAdapter(base_url=validated_ollama)
+                            ollama_stream_kwargs: Dict[str, Any] = {"max_continuations": 0}
+                            if think is not None:
+                                ollama_stream_kwargs["think"] = bool(think)
+                            stream_gen = adapter.chat_stream(
+                                messages, model=model_name, **ollama_stream_kwargs
+                            )
+                        async for chunk in stream_gen:
+                            if not chunk:
+                                continue
+                            chunks.append(chunk)
+                            emitted = stream_emit(chunk)
+                            if inspect.isawaitable(emitted):
+                                await emitted
+                        if chunks:
+                            return "".join(chunks)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as stream_exc:
+                        if chunks:
+                            raise stream_exc
+                        logger.debug(
+                            "Streaming fallback to non-streaming %s in qa_uat: %s",
+                            target_prov,
+                            sanitize_secret(stream_exc, *secrets_tuple),
+                        )
+                    finally:
+                        aclose_fn = getattr(stream_gen, "aclose", None)
+                        if callable(aclose_fn):
+                            await aclose_fn()
+
+            call_kwargs: Dict[str, Any] = {}
+            try:
+                sig_params = inspect.signature(_call_explicit_provider).parameters
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+            except (TypeError, ValueError):
+                sig_params = {}
+                accepts_var_kw = False
+            if accepts_var_kw or "username" in sig_params:
+                call_kwargs["username"] = clean_user
+            if clean_proj is not None and (accepts_var_kw or "project_id" in sig_params):
+                call_kwargs["project_id"] = clean_proj
+            if think is not None and (accepts_var_kw or "think" in sig_params):
+                call_kwargs["think"] = think
+            reply, _, _, _ = await _call_explicit_provider(
+                target_prov, messages, target_eff, **call_kwargs
+            )
             return reply
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             clean_err = sanitize_secret(exc, *secrets_tuple).strip() or type(exc).__name__
             raise RuntimeError(clean_err[:400]) from exc
@@ -1500,7 +1684,12 @@ async def post_suggest_testcases_from_diff(
 
         if req.use_llm:
             _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
-        llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
+        llm_username = str((account or {}).get("username") or "system").strip() or "system"
+        llm_caller, llm_label = (
+            (await _resolve_qa_llm_caller(username=llm_username, project_id=proj))
+            if req.use_llm
+            else (None, None)
+        )
         result = await qc_uat.suggest_testcases_from_diff(
             project_id=proj,
             doc_key=req.doc_key,
@@ -1536,12 +1725,11 @@ async def post_suggest_testcases_from_diff(
         return _handle_domain_error(exc, "post_suggest_testcases_from_diff")
 
 
-@router.post("/generate-testcases")
-async def post_generate_testcases(
+async def _prepare_generate_testcases_context(
     req: GenerateTestcasesRequest,
     request: Request,
-):
-    """Unified QC Testcase Generator supporting Diff mode, Doc Version + Source Code + Prompt mode, M9 ACL, and optional UAT cycle insertion."""
+) -> Dict[str, Any]:
+    """Validate RBAC, read-only guards, template, M9 ACL scope, context docs, and rate limit for testcase generation."""
     proj, account = _authorize_qa(
         request,
         min_role="collaborator",
@@ -1576,422 +1764,742 @@ async def post_generate_testcases(
 
     auth_account = account if account is not None else auth.get_authenticated_account(request)
     username = str((auth_account or {}).get("username") or "anonymous").strip() or "anonymous"
+    llm_username = str((auth_account or {}).get("username") or "system").strip() or "system"
     role = str((auth_account or {}).get("role") or "collaborator").strip().lower() or "collaborator"
     persona = str((auth_account or {}).get("primary_persona") or "qc").strip().lower() or "qc"
     eff_branch = (req.branch or "main").strip() or "main"
     safe_max_cases = max(1, min(int(req.max_cases or 25), 100))
     clean_prompt = str(req.prompt or "").strip()
 
+    effective_template: Optional[Dict[str, Any]] = None
+    template_schema_prompt: Optional[str] = None
+    template_applied: Optional[Dict[str, Any]] = None
+    req_tpl_id = str(req.template_id or "").strip() or None
+    if req_tpl_id:
+        template_hub.get_hub_template(req_tpl_id, project_id=proj)
     try:
-        effective_template: Optional[Dict[str, Any]] = None
-        template_schema_prompt: Optional[str] = None
-        template_applied: Optional[Dict[str, Any]] = None
-        req_tpl_id = str(req.template_id or "").strip() or None
-        if req_tpl_id:
-            template_hub.get_hub_template(req_tpl_id, project_id=proj)
-        try:
-            resolved_tpl = template_hub.resolve_effective_template(
-                proj,
-                template_id=req_tpl_id,
-                template_key=req.template_key,
-                target_persona="qc",
-                doc_role="test_plan",
-            )
-            if req_tpl_id and resolved_tpl is None:
-                raise template_hub.TemplateNotFoundError(
-                    f"Template '{req_tpl_id}' not found or inactive in project '{proj}'."
-                )
-            if resolved_tpl:
-                effective_template = resolved_tpl
-                tpl_schema = resolved_tpl.get("schema_json")
-                tpl_prompt = template_hub.format_template_prompt_block(
-                    resolved_tpl.get("markdown_template"),
-                    tpl_schema if isinstance(tpl_schema, dict) else {},
-                    nonce=uuid.uuid4().hex[:12],
-                )
-                template_schema_prompt = tpl_prompt or None
-                template_applied = {
-                    "id": resolved_tpl.get("id"),
-                    "template_key": resolved_tpl.get("template_key"),
-                    "format_type": resolved_tpl.get("format_type"),
-                    "title": resolved_tpl.get("title"),
-                }
-        except template_hub.TemplateHubError:
-            if req_tpl_id or req.template_key:
-                raise
-        except Exception as tpl_exc:
-            if req_tpl_id or req.template_key:
-                logger.warning(
-                    "Failed to resolve requested template in generate-testcases: %s",
-                    tpl_exc,
-                )
-                raise
-            else:
-                logger.debug(
-                    "No default QC template resolved in generate-testcases: %s",
-                    tpl_exc,
-                )
-
-        requested_doc_keys = _merge_qa_doc_keys(req.doc_key, req.doc_keys, req.doc_versions)
-        scope = doc_scope_engine.resolve_effective_doc_scope(
+        resolved_tpl = template_hub.resolve_effective_template(
             proj,
+            template_id=req_tpl_id,
+            template_key=req.template_key,
+            target_persona="qc",
+            doc_role="test_plan",
+        )
+        if req_tpl_id and resolved_tpl is None:
+            raise template_hub.TemplateNotFoundError(
+                f"Template '{req_tpl_id}' not found or inactive in project '{proj}'."
+            )
+        if resolved_tpl:
+            effective_template = resolved_tpl
+            tpl_schema = resolved_tpl.get("schema_json")
+            tpl_prompt = template_hub.format_template_prompt_block(
+                resolved_tpl.get("markdown_template"),
+                tpl_schema if isinstance(tpl_schema, dict) else {},
+                nonce=uuid.uuid4().hex[:12],
+            )
+            template_schema_prompt = tpl_prompt or None
+            template_applied = {
+                "id": resolved_tpl.get("id"),
+                "template_key": resolved_tpl.get("template_key"),
+                "format_type": resolved_tpl.get("format_type"),
+                "title": resolved_tpl.get("title"),
+            }
+    except template_hub.TemplateHubError:
+        if req_tpl_id or req.template_key:
+            raise
+    except Exception as tpl_exc:
+        if req_tpl_id or req.template_key:
+            logger.warning(
+                "Failed to resolve requested template in generate-testcases: %s",
+                tpl_exc,
+            )
+            raise
+        else:
+            logger.debug(
+                "No default QC template resolved in generate-testcases: %s",
+                tpl_exc,
+            )
+
+    requested_doc_keys = _merge_qa_doc_keys(req.doc_key, req.doc_keys, req.doc_versions)
+    scope = doc_scope_engine.resolve_effective_doc_scope(
+        proj,
+        username=username,
+        role=role,
+        persona=persona,
+        branch=eff_branch,
+        source_id=req.source_id,
+        working_set_id=req.working_set_id,
+        doc_keys=requested_doc_keys,
+        use_active_working_set=req.use_active_working_set,
+        approved_only=False,
+    )
+
+    allowed_list = scope.get("allowed_doc_keys")
+    allowed_set: Optional[Set[str]] = (
+        {str(k).strip() for k in allowed_list if str(k).strip()}
+        if allowed_list is not None
+        else None
+    )
+    denied_set: Set[str] = {
+        str(k).strip() for k in (scope.get("denied_doc_keys") or []) if str(k).strip()
+    }
+
+    def _is_dk_allowed(dk: str) -> bool:
+        if dk in denied_set:
+            return False
+        if allowed_set is not None:
+            return dk in allowed_set
+        return True
+
+    is_diff_mode = bool(
+        (req.doc_key or "").strip()
+        and (req.from_version or "").strip()
+        and (req.to_version or "").strip()
+    )
+
+    used_documents: List[Dict[str, Any]] = []
+    source_symbol_labels: List[str] = []
+    mode = "diff" if is_diff_mode else "unified"
+    default_doc_key: Optional[str] = None
+    default_doc_version: Optional[str] = None
+    target_dk: Optional[str] = None
+    combined_text = ""
+    applied_rules: List[Dict[str, Any]] = []
+
+    if is_diff_mode:
+        target_dk = str(req.doc_key).strip()
+        is_auth = _is_dk_allowed(target_dk) and doc_scope_engine.is_doc_authorized(
+            proj,
+            target_dk,
             username=username,
             role=role,
             persona=persona,
             branch=eff_branch,
             source_id=req.source_id,
-            working_set_id=req.working_set_id,
-            doc_keys=requested_doc_keys,
-            use_active_working_set=req.use_active_working_set,
             approved_only=False,
         )
-
-        allowed_list = scope.get("allowed_doc_keys")
-        allowed_set: Optional[Set[str]] = (
-            {str(k).strip() for k in allowed_list if str(k).strip()}
-            if allowed_list is not None
-            else None
+        if not is_auth:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: document '{target_dk}' is restricted by M9 document ACL.",
+            )
+        default_doc_key = target_dk
+        default_doc_version = str(req.to_version).strip()
+        used_documents.append(
+            {
+                "doc_key": target_dk,
+                "from_version": str(req.from_version).strip(),
+                "to_version": str(req.to_version).strip(),
+                "version": str(req.to_version).strip(),
+            }
         )
-        denied_set: Set[str] = {
-            str(k).strip() for k in (scope.get("denied_doc_keys") or []) if str(k).strip()
-        }
-
-        def _is_dk_allowed(dk: str) -> bool:
-            if dk in denied_set:
-                return False
-            if allowed_set is not None:
-                return dk in allowed_set
-            return True
-
-        is_diff_mode = bool(
-            (req.doc_key or "").strip()
-            and (req.from_version or "").strip()
-            and (req.to_version or "").strip()
-        )
-
-        used_documents: List[Dict[str, Any]] = []
-        source_symbol_labels: List[str] = []
-        mode = "diff" if is_diff_mode else "unified"
-        default_doc_key: Optional[str] = None
-        default_doc_version: Optional[str] = None
-
-        if is_diff_mode:
-            target_dk = str(req.doc_key).strip()
-            is_auth = _is_dk_allowed(target_dk) and doc_scope_engine.is_doc_authorized(
+        if req.use_llm:
+            _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
+    else:
+        selected_doc_keys: List[str] = []
+        if requested_doc_keys:
+            selected_doc_keys = [dk for dk in requested_doc_keys if _is_dk_allowed(dk)]
+            if not selected_doc_keys and scope.get("revoked_count", 0) > 0 and not clean_prompt:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Permission denied: all requested documents are restricted by M9 document ACL.",
+                )
+        elif allowed_set is not None:
+            selected_doc_keys = sorted(allowed_set)[:10]
+        elif clean_prompt:
+            triage = doc_scope_engine.discover_relevant_documents(
                 proj,
-                target_dk,
+                query=clean_prompt,
                 username=username,
                 role=role,
                 persona=persona,
                 branch=eff_branch,
                 source_id=req.source_id,
                 approved_only=False,
+                top_k=5,
             )
-            if not is_auth:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Permission denied: document '{target_dk}' is restricted by M9 document ACL.",
+            for cand in triage.get("candidates") or []:
+                dk = str(cand.get("doc_key") or "").strip()
+                if dk and _is_dk_allowed(dk) and dk not in selected_doc_keys:
+                    selected_doc_keys.append(dk)
+
+        doc_sections: List[str] = []
+        pinned_map = req.doc_versions if isinstance(req.doc_versions, dict) else {}
+
+        for dk in selected_doc_keys:
+            eff_ver = str(pinned_map.get(dk) or "").strip() or _resolve_latest_doc_version(
+                proj, dk, branch=eff_branch, source_id=req.source_id
+            )
+            if not eff_ver:
+                continue
+            try:
+                content_res = doc_versioning.get_document_content(
+                    project_id=proj,
+                    doc_key=dk,
+                    version=eff_ver,
+                    branch=eff_branch,
+                    source_id=req.source_id,
+                    format="markdown",
+                    unit_offset=0,
+                    unit_limit=25,
                 )
-            default_doc_key = target_dk
-            default_doc_version = str(req.to_version).strip()
+            except Exception as exc:
+                logger.debug(
+                    "Skipping document '%s'@'%s' in generate-testcases: %s",
+                    dk,
+                    eff_ver,
+                    exc,
+                )
+                continue
+
+            md = str(content_res.get("markdown_content") or "").strip()
+            title = str(content_res.get("title") or dk)
             used_documents.append(
                 {
-                    "doc_key": target_dk,
-                    "from_version": str(req.from_version).strip(),
-                    "to_version": str(req.to_version).strip(),
-                    "version": str(req.to_version).strip(),
+                    "doc_key": dk,
+                    "version": eff_ver,
+                    "title": title,
+                    "source_id": str(content_res.get("source_id") or req.source_id or "__default__"),
+                    "branch": str(content_res.get("branch") or eff_branch),
                 }
+            )
+            if md:
+                doc_sections.append(f"## {title} ({dk} @ {eff_ver})\n{md[:8000]}")
+
+        if used_documents:
+            default_doc_key = used_documents[0]["doc_key"]
+            default_doc_version = used_documents[0]["version"]
+
+        if req.include_source_code:
+            sym_query = clean_prompt or " ".join(selected_doc_keys)
+            if sym_query.strip():
+                raw_nodes = lookup_project_graph_matches(
+                    sym_query,
+                    f"{proj}:{eff_branch}",
+                    limit=12,
+                    source_id=req.source_id,
+                    include_shared_docs=True,
+                    relation_depth=1,
+                )
+                filtered_nodes = _filter_graph_nodes_by_doc_scope(
+                    list(raw_nodes or []),
+                    scope,
+                    project_id=proj,
+                    branch=eff_branch,
+                    source_id=req.source_id,
+                )
+                sym_lines: List[str] = []
+                for node in filtered_nodes[:12]:
+                    label = str(node.get("label") or node.get("id") or "").strip()
+                    if not label:
+                        continue
+                    src_file = str(node.get("source_file") or "").strip()
+                    kind = str(node.get("kind") or "symbol").strip()
+                    sym_display = f"{label} ({src_file})" if src_file else label
+                    if sym_display not in source_symbol_labels:
+                        source_symbol_labels.append(sym_display)
+                    sym_lines.append(
+                        f"- Must verify `{label}` (`{kind}`) in `{src_file or 'codebase'}` handles valid and invalid inputs."
+                    )
+                if sym_lines:
+                    doc_sections.append("## Source Code & Architecture Symbols\n" + "\n".join(sym_lines))
+
+        if clean_prompt:
+            doc_sections.append(f"## QC Focus & Prompt Requirements\n- {clean_prompt}")
+
+        combined_text = "\n\n".join(s for s in doc_sections if s.strip()).strip()
+        if combined_text:
+            rule_query = " ".join(
+                p for p in [clean_prompt, default_doc_key or "", combined_text[:600]] if p
+            ).strip()
+            applied_rules = await _retrieve_applied_learned_rules(
+                project_id=proj,
+                query=rule_query,
+                source_id=req.source_id,
+                doc_key=default_doc_key,
+                persona="qc" if persona == "developer" else persona,
+                visibility_filter=None,
+                source_surface="diff_to_tests",
+                actor_username=username,
             )
             if req.use_llm:
                 _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
-            llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
-            raw_result = await qc_uat.suggest_testcases_from_diff(
-                project_id=proj,
-                doc_key=target_dk,
-                from_version=str(req.from_version).strip(),
-                to_version=str(req.to_version).strip(),
-                branch=eff_branch,
-                source_id=req.source_id,
-                use_llm=req.use_llm,
-                max_cases=safe_max_cases,
-                llm_caller=llm_caller,
-                llm_provider_label=llm_label,
-                template_schema_prompt=template_schema_prompt,
-                include_boundary_rules=req.include_boundary_rules,
-            )
-        else:
-            selected_doc_keys: List[str] = []
-            if requested_doc_keys:
-                selected_doc_keys = [dk for dk in requested_doc_keys if _is_dk_allowed(dk)]
-                if not selected_doc_keys and scope.get("revoked_count", 0) > 0 and not clean_prompt:
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Permission denied: all requested documents are restricted by M9 document ACL.",
-                    )
-            elif allowed_set is not None:
-                selected_doc_keys = sorted(allowed_set)[:10]
-            elif clean_prompt:
-                triage = doc_scope_engine.discover_relevant_documents(
-                    proj,
-                    query=clean_prompt,
-                    username=username,
-                    role=role,
-                    persona=persona,
-                    branch=eff_branch,
-                    source_id=req.source_id,
-                    approved_only=False,
-                    top_k=5,
-                )
-                for cand in triage.get("candidates") or []:
-                    dk = str(cand.get("doc_key") or "").strip()
-                    if dk and _is_dk_allowed(dk) and dk not in selected_doc_keys:
-                        selected_doc_keys.append(dk)
 
-            doc_sections: List[str] = []
-            pinned_map = req.doc_versions if isinstance(req.doc_versions, dict) else {}
+    return {
+        "proj": proj,
+        "account": account,
+        "auth_account": auth_account,
+        "username": username,
+        "llm_username": llm_username,
+        "role": role,
+        "persona": persona,
+        "eff_branch": eff_branch,
+        "safe_max_cases": safe_max_cases,
+        "clean_prompt": clean_prompt,
+        "effective_template": effective_template,
+        "template_schema_prompt": template_schema_prompt,
+        "template_applied": template_applied,
+        "scope": scope,
+        "is_diff_mode": is_diff_mode,
+        "mode": mode,
+        "target_dk": target_dk,
+        "default_doc_key": default_doc_key,
+        "default_doc_version": default_doc_version,
+        "used_documents": used_documents,
+        "source_symbol_labels": source_symbol_labels,
+        "combined_text": combined_text,
+        "applied_rules": applied_rules,
+    }
 
-            for dk in selected_doc_keys:
-                eff_ver = str(pinned_map.get(dk) or "").strip() or _resolve_latest_doc_version(
-                    proj, dk, branch=eff_branch, source_id=req.source_id
-                )
-                if not eff_ver:
-                    continue
-                try:
-                    content_res = doc_versioning.get_document_content(
-                        project_id=proj,
-                        doc_key=dk,
-                        version=eff_ver,
-                        branch=eff_branch,
-                        source_id=req.source_id,
-                        format="markdown",
-                        unit_offset=0,
-                        unit_limit=25,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping document '%s'@'%s' in generate-testcases: %s",
-                        dk,
-                        eff_ver,
-                        exc,
-                    )
-                    continue
 
-                md = str(content_res.get("markdown_content") or "").strip()
-                title = str(content_res.get("title") or dk)
-                used_documents.append(
-                    {
-                        "doc_key": dk,
-                        "version": eff_ver,
-                        "title": title,
-                        "source_id": str(content_res.get("source_id") or req.source_id or "__default__"),
-                        "branch": str(content_res.get("branch") or eff_branch),
-                    }
-                )
-                if md:
-                    doc_sections.append(f"## {title} ({dk} @ {eff_ver})\n{md[:8000]}")
+def _finalize_generated_testcases(
+    req: GenerateTestcasesRequest,
+    ctx: Dict[str, Any],
+    raw_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Normalize, bind symbols, validate 6 QC rules, optionally persist executions/sets, and shape response payload."""
+    proj = ctx["proj"]
+    username = ctx["username"]
+    eff_branch = ctx["eff_branch"]
+    safe_max_cases = ctx["safe_max_cases"]
+    effective_template = ctx["effective_template"]
+    template_applied = ctx["template_applied"]
+    scope = ctx["scope"]
+    is_diff_mode = ctx["is_diff_mode"]
+    mode = ctx["mode"]
+    default_doc_key = ctx["default_doc_key"]
+    default_doc_version = ctx["default_doc_version"]
+    used_documents = ctx["used_documents"]
+    source_symbol_labels = ctx["source_symbol_labels"]
+    applied_rules = ctx["applied_rules"]
 
-            if len(used_documents) == 1:
-                default_doc_key = used_documents[0]["doc_key"]
-                default_doc_version = used_documents[0]["version"]
-            elif used_documents:
-                default_doc_key = used_documents[0]["doc_key"]
-                default_doc_version = used_documents[0]["version"]
-
-            if req.include_source_code:
-                sym_query = clean_prompt or " ".join(selected_doc_keys)
-                if sym_query.strip():
-                    raw_nodes = lookup_project_graph_matches(
-                        sym_query,
-                        f"{proj}:{eff_branch}",
-                        limit=12,
-                        source_id=req.source_id,
-                        include_shared_docs=True,
-                        relation_depth=1,
-                    )
-                    filtered_nodes = _filter_graph_nodes_by_doc_scope(
-                        list(raw_nodes or []),
-                        scope,
-                        project_id=proj,
-                        branch=eff_branch,
-                        source_id=req.source_id,
-                    )
-                    sym_lines: List[str] = []
-                    for node in filtered_nodes[:12]:
-                        label = str(node.get("label") or node.get("id") or "").strip()
-                        if not label:
-                            continue
-                        src_file = str(node.get("source_file") or "").strip()
-                        kind = str(node.get("kind") or "symbol").strip()
-                        sym_display = f"{label} ({src_file})" if src_file else label
-                        if sym_display not in source_symbol_labels:
-                            source_symbol_labels.append(sym_display)
-                        sym_lines.append(f"- Must verify `{label}` (`{kind}`) in `{src_file or 'codebase'}` handles valid and invalid inputs.")
-                    if sym_lines:
-                        doc_sections.append("## Source Code & Architecture Symbols\n" + "\n".join(sym_lines))
-
-            if clean_prompt:
-                doc_sections.append(f"## QC Focus & Prompt Requirements\n- {clean_prompt}")
-
-            combined_text = "\n\n".join(s for s in doc_sections if s.strip()).strip()
-            applied_rules: List[Dict[str, Any]] = []
-            if combined_text:
-                rule_query = " ".join(
-                    p for p in [clean_prompt, default_doc_key or "", combined_text[:600]] if p
-                ).strip()
-                applied_rules = await _retrieve_applied_learned_rules(
-                    project_id=proj,
-                    query=rule_query,
-                    source_id=req.source_id,
-                    doc_key=default_doc_key,
-                    persona="qc" if persona == "developer" else persona,
-                    visibility_filter=None,
-                    source_surface="diff_to_tests",
-                    actor_username=username,
-                )
-                if req.use_llm:
-                    _enforce_qa_llm_rate_limit(request, account, "qa_llm_generation")
-                llm_caller, llm_label = (await _resolve_qa_llm_caller()) if req.use_llm else (None, None)
-                raw_result = await qc_uat.suggest_testcases_from_diff(
-                    project_id=proj,
-                    doc_key=default_doc_key or (req.doc_key or "unified_spec"),
-                    diff_text=combined_text,
-                    use_llm=req.use_llm,
-                    max_cases=safe_max_cases,
-                    llm_caller=llm_caller,
-                    llm_provider_label=llm_label,
-                    learned_rules=applied_rules,
-                    template_schema_prompt=template_schema_prompt,
-                    include_boundary_rules=req.include_boundary_rules,
-                )
-            else:
-                raw_result = {
-                    "testcases": [],
-                    "total": 0,
-                    "provider_used": "heuristic_local",
-                    "fallback_reason": "no_authorized_context",
-                }
-
-        raw_testcases = list(raw_result.get("testcases") or [])[:safe_max_cases]
-        normalized_testcases = [
-            _normalize_generated_testcase(
-                tc,
-                default_doc_key=default_doc_key,
-                default_doc_version=default_doc_version,
-                source_symbols=[],
-            )
-            for tc in raw_testcases
-            if isinstance(tc, dict)
-        ]
-
-        if source_symbol_labels:
-            normalized_testcases = qc_uat.bind_symbols_per_testcase(
-                normalized_testcases,
-                source_symbol_labels,
-                max_per_case=4,
-            )
-            for tc in normalized_testcases:
-                if not tc.get("source_symbols") and tc.get("doc_key"):
-                    doc_ctx_tc = {
-                        "title": str(tc.get("doc_key") or "").replace("_", " ").replace("-", " "),
-                        "description": "",
-                        "steps": [],
-                        "expected_result": "",
-                        "linked_requirements": [],
-                    }
-                    doc_bound = qc_uat.bind_symbols_per_testcase(
-                        [doc_ctx_tc],
-                        source_symbol_labels,
-                        max_per_case=2,
-                    )
-                    if doc_bound and doc_bound[0].get("source_symbols"):
-                        tc["source_symbols"] = doc_bound[0]["source_symbols"]
-
-        normalized_testcases, sanity_warnings = qc_uat.validate_generated_testcases(
-            normalized_testcases
+    raw_testcases = list(raw_result.get("testcases") or [])[:safe_max_cases]
+    normalized_testcases = [
+        _normalize_generated_testcase(
+            tc,
+            default_doc_key=default_doc_key,
+            default_doc_version=default_doc_version,
+            source_symbols=[],
         )
+        for tc in raw_testcases
+        if isinstance(tc, dict)
+    ]
 
-        added_executions: List[Dict[str, Any]] = []
-        if req.auto_add_to_cycle and req.target_cycle_id:
-            cycle_id = str(req.target_cycle_id).strip()
-            for tc in normalized_testcases:
-                linked_reqs = tc.get("linked_requirements")
-                req_id = (
-                    str(linked_reqs[0]).strip()
-                    if isinstance(linked_reqs, list) and linked_reqs
-                    else None
+    if source_symbol_labels:
+        normalized_testcases = qc_uat.bind_symbols_per_testcase(
+            normalized_testcases,
+            source_symbol_labels,
+            max_per_case=4,
+        )
+        for tc in normalized_testcases:
+            if not tc.get("source_symbols") and tc.get("doc_key"):
+                doc_ctx_tc = {
+                    "title": str(tc.get("doc_key") or "").replace("_", " ").replace("-", " "),
+                    "description": "",
+                    "steps": [],
+                    "expected_result": "",
+                    "linked_requirements": [],
+                }
+                doc_bound = qc_uat.bind_symbols_per_testcase(
+                    [doc_ctx_tc],
+                    source_symbol_labels,
+                    max_per_case=2,
                 )
-                note_parts: List[str] = []
-                if tc.get("doc_key"):
-                    ref = (
-                        f"{tc['doc_key']}@{tc['doc_version']}"
-                        if tc.get("doc_version")
-                        else str(tc["doc_key"])
-                    )
-                    note_parts.append(f"Doc: {ref}")
-                if tc.get("category"):
-                    note_parts.append(f"Category: {tc['category']}")
-                created_exec = qc_uat.add_uat_execution(
-                    project_id=proj,
-                    cycle_id=cycle_id,
-                    title=tc["title"],
-                    priority=tc["priority"],
-                    severity=tc["severity"],
-                    requirement_id=req_id,
-                    test_intent_id=tc.get("intent_id"),
-                    expected_result=tc["expected_result"],
-                    steps=tc["steps"],
-                    status="pending",
-                    notes=" | ".join(note_parts),
+                if doc_bound and doc_bound[0].get("source_symbols"):
+                    tc["source_symbols"] = doc_bound[0]["source_symbols"]
+
+    normalized_testcases, sanity_warnings = qc_uat.validate_generated_testcases(
+        normalized_testcases
+    )
+
+    cycle_id = str(req.target_cycle_id or "").strip()
+    has_auto_add = bool(req.auto_add_to_cycle and cycle_id)
+    added_executions: List[Dict[str, Any]] = []
+    if has_auto_add:
+        for tc in normalized_testcases:
+            linked_reqs = tc.get("linked_requirements")
+            req_id = (
+                str(linked_reqs[0]).strip()
+                if isinstance(linked_reqs, list) and linked_reqs
+                else None
+            )
+            note_parts: List[str] = []
+            if tc.get("doc_key"):
+                ref = (
+                    f"{tc['doc_key']}@{tc['doc_version']}"
+                    if tc.get("doc_version")
+                    else str(tc["doc_key"])
                 )
-                added_executions.append(created_exec)
-
-        saved_set_id: Optional[str] = None
-        if req.save_as_set:
-            eff_author = str(req.author_member or "").strip() or username
-            eff_set_title = str(req.set_title or "").strip() or (
-                f"AI Testcases ({default_doc_key})" if default_doc_key else f"AI Testcases ({proj})"
+                note_parts.append(f"Doc: {ref}")
+            if tc.get("category"):
+                note_parts.append(f"Category: {tc['category']}")
+            created_exec = qc_uat.add_uat_execution(
+                project_id=proj,
+                cycle_id=cycle_id,
+                title=tc["title"],
+                priority=tc["priority"],
+                severity=tc["severity"],
+                requirement_id=req_id,
+                test_intent_id=tc.get("intent_id"),
+                expected_result=tc["expected_result"],
+                steps=tc["steps"],
+                status="pending",
+                notes=" | ".join(note_parts),
             )
-            saved_set = qc_compare.save_testcase_set(
-                proj,
-                title=eff_set_title,
-                author_member=eff_author,
-                testcases=normalized_testcases,
-                branch=eff_branch,
-                source_id=str(req.source_id or "__default__"),
-                source_type="ai_generated",
-                source_ref=(
-                    f"{default_doc_key}@{default_doc_version}"
-                    if (default_doc_key and default_doc_version)
-                    else (default_doc_key or "")
-                ),
-                template_id=effective_template.get("id") if effective_template else None,
-                created_by=username,
-            )
-            saved_set_id = saved_set.get("id") or None
+            added_executions.append(created_exec)
 
-        return {
-            "project_id": proj,
-            "branch": eff_branch,
-            "source_id": req.source_id,
-            "mode": mode,
-            "testcases": normalized_testcases,
-            "total": len(normalized_testcases),
-            "used_documents": used_documents,
-            "source_symbols": source_symbol_labels,
-            "sanity_warnings": sanity_warnings,
-            "applied_learned_rules": applied_rules if not is_diff_mode else [],
-            "active_scope": scope,
-            "provider_used": raw_result.get("provider_used", "heuristic_local"),
-            "fallback_reason": raw_result.get("fallback_reason", ""),
-            "target_cycle_id": req.target_cycle_id if req.auto_add_to_cycle else None,
-            "added_executions": added_executions,
-            "added_count": len(added_executions),
-            "template_applied": template_applied,
-            "saved_set_id": saved_set_id,
-            "boundary_rules_applied": _boundary_rules_applied_meta(req.include_boundary_rules),
-        }
+    saved_set_id: Optional[str] = None
+    if req.save_as_set:
+        eff_author = str(req.author_member or "").strip() or username
+        eff_set_title = str(req.set_title or "").strip() or (
+            f"AI Testcases ({default_doc_key})" if default_doc_key else f"AI Testcases ({proj})"
+        )
+        saved_set = qc_compare.save_testcase_set(
+            proj,
+            title=eff_set_title,
+            author_member=eff_author,
+            testcases=normalized_testcases,
+            branch=eff_branch,
+            source_id=str(req.source_id or "__default__"),
+            source_type="ai_generated",
+            source_ref=(
+                f"{default_doc_key}@{default_doc_version}"
+                if (default_doc_key and default_doc_version)
+                else (default_doc_key or "")
+            ),
+            template_id=effective_template.get("id") if effective_template else None,
+            created_by=username,
+        )
+        saved_set_id = saved_set.get("id") or None
+
+    return {
+        "project_id": proj,
+        "branch": eff_branch,
+        "source_id": req.source_id,
+        "mode": mode,
+        "testcases": normalized_testcases,
+        "total": len(normalized_testcases),
+        "used_documents": used_documents,
+        "source_symbols": source_symbol_labels,
+        "sanity_warnings": sanity_warnings,
+        "applied_learned_rules": applied_rules if not is_diff_mode else [],
+        "active_scope": scope,
+        "provider_used": raw_result.get("provider_used", "heuristic_local"),
+        "fallback_reason": raw_result.get("fallback_reason", ""),
+        "target_cycle_id": cycle_id if has_auto_add else None,
+        "added_executions": added_executions,
+        "added_count": len(added_executions),
+        "template_applied": template_applied,
+        "saved_set_id": saved_set_id,
+        "boundary_rules_applied": _boundary_rules_applied_meta(req.include_boundary_rules),
+    }
+
+
+async def _run_generate_testcases_synthesis(
+    req: GenerateTestcasesRequest,
+    ctx: Dict[str, Any],
+    *,
+    llm_caller: Any,
+    llm_label: Optional[str],
+) -> Dict[str, Any]:
+    if ctx["is_diff_mode"]:
+        return await qc_uat.suggest_testcases_from_diff(
+            project_id=ctx["proj"],
+            doc_key=ctx["target_dk"],
+            from_version=str(req.from_version).strip(),
+            to_version=str(req.to_version).strip(),
+            branch=ctx["eff_branch"],
+            source_id=req.source_id,
+            use_llm=req.use_llm,
+            max_cases=ctx["safe_max_cases"],
+            llm_caller=llm_caller,
+            llm_provider_label=llm_label,
+            template_schema_prompt=ctx["template_schema_prompt"],
+            include_boundary_rules=req.include_boundary_rules,
+        )
+    if ctx["combined_text"]:
+        return await qc_uat.suggest_testcases_from_diff(
+            project_id=ctx["proj"],
+            doc_key=ctx["default_doc_key"] or (req.doc_key or "unified_spec"),
+            diff_text=ctx["combined_text"],
+            use_llm=req.use_llm,
+            max_cases=ctx["safe_max_cases"],
+            llm_caller=llm_caller,
+            llm_provider_label=llm_label,
+            learned_rules=ctx["applied_rules"],
+            template_schema_prompt=ctx["template_schema_prompt"],
+            include_boundary_rules=req.include_boundary_rules,
+        )
+    return {
+        "testcases": [],
+        "total": 0,
+        "provider_used": "heuristic_local",
+        "fallback_reason": "no_authorized_context",
+    }
+
+
+def _split_provider_label(label: Optional[str]) -> Tuple[str, str]:
+    raw = str(label or "heuristic_local").strip() or "heuristic_local"
+    if ":" in raw:
+        prov_part, model_part = raw.split(":", 1)
+        return (prov_part.strip() or raw), (model_part.strip() or raw)
+    return raw, raw
+
+
+@router.post("/generate-testcases")
+async def post_generate_testcases(
+    req: GenerateTestcasesRequest,
+    request: Request,
+):
+    """Unified QC Testcase Generator supporting Diff mode, Doc Version + Source Code + Prompt mode, M9 ACL, and optional UAT cycle insertion."""
+    try:
+        ctx = await _prepare_generate_testcases_context(req, request)
+        should_resolve_llm = bool(req.use_llm and (ctx["is_diff_mode"] or ctx["combined_text"]))
+        llm_caller, llm_label = (
+            (
+                await _resolve_qa_llm_caller(
+                    username=ctx["llm_username"],
+                    project_id=ctx["proj"],
+                )
+            )
+            if should_resolve_llm
+            else (None, None)
+        )
+        raw_result = await _run_generate_testcases_synthesis(
+            req,
+            ctx,
+            llm_caller=llm_caller,
+            llm_label=llm_label,
+        )
+        return _finalize_generated_testcases(req, ctx, raw_result)
     except Exception as exc:
         return _handle_domain_error(exc, "post_generate_testcases")
+
+
+@router.post("/generate-testcases/stream")
+async def post_generate_testcases_stream(
+    req: GenerateTestcasesRequest,
+    request: Request,
+):
+    """Stream Unified QC Testcase Generation over SSE (`meta` -> `delta` -> `done` / `error`) with disconnect cancellation."""
+    try:
+        ctx = await _prepare_generate_testcases_context(req, request)
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_generate_testcases_stream")
+
+    async def _event_generator() -> AsyncIterator[str]:
+        t0 = time.perf_counter()
+        gen_task: Optional[asyncio.Task[Dict[str, Any]]] = None
+        try:
+            should_resolve_llm = bool(
+                req.use_llm and (ctx["is_diff_mode"] or ctx["combined_text"])
+            )
+            event_queue: asyncio.Queue[Tuple[str, Dict[str, Any]]] = asyncio.Queue()
+
+            async def _emit_token(chunk: str) -> None:
+                await event_queue.put(
+                    ("delta", {"text": chunk, "phase": "generating", "progress": 65})
+                )
+
+            llm_caller, llm_label = (
+                (
+                    await _resolve_qa_llm_caller(
+                        username=ctx["llm_username"],
+                        project_id=ctx["proj"],
+                        stream_emit=_emit_token,
+                    )
+                )
+                if should_resolve_llm
+                else (None, None)
+            )
+            meta_provider, meta_model = _split_provider_label(llm_label)
+            yield _format_sse_event(
+                "meta",
+                {
+                    "project_id": ctx["proj"],
+                    "doc_key": ctx["default_doc_key"] or req.doc_key,
+                    "template_id": (
+                        ctx["effective_template"].get("id")
+                        if ctx["effective_template"]
+                        else None
+                    ),
+                    "boundary_rules_count": (
+                        len(qc_uat.QC_BOUNDARY_GENERATION_RULES)
+                        if req.include_boundary_rules
+                        else 0
+                    ),
+                    "provider": meta_provider,
+                    "model": meta_model,
+                    "phase": "preparing",
+                },
+            )
+            if await request.is_disconnected():
+                return
+
+            yield _format_sse_event(
+                "delta",
+                {
+                    "text": "Retrieving scoped docs & glossary...\n",
+                    "phase": "retrieving",
+                    "progress": 15,
+                },
+            )
+            if await request.is_disconnected():
+                return
+
+            rules_msg = (
+                "Applying B1-B8 boundary rules & template...\n"
+                if req.include_boundary_rules
+                else "Applying template & context rules...\n"
+            )
+            yield _format_sse_event(
+                "delta",
+                {
+                    "text": rules_msg,
+                    "phase": "rules",
+                    "progress": 35,
+                },
+            )
+            if await request.is_disconnected():
+                return
+
+            yield _format_sse_event(
+                "delta",
+                {
+                    "text": f"Synthesizing test cases via {meta_provider}/{meta_model}...\n",
+                    "phase": "generating",
+                    "progress": 55,
+                },
+            )
+
+            async def _run_synthesis_task() -> Dict[str, Any]:
+                try:
+                    result = await _run_generate_testcases_synthesis(
+                        req,
+                        ctx,
+                        llm_caller=llm_caller,
+                        llm_label=llm_label,
+                    )
+                    await event_queue.put(("internal_done", {"result": result}))
+                    return result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as task_exc:
+                    await event_queue.put(("internal_error", {"exc": task_exc}))
+                    return {}
+
+            gen_task = asyncio.create_task(_run_synthesis_task())
+            raw_result: Optional[Dict[str, Any]] = None
+            while True:
+                if await request.is_disconnected():
+                    gen_task.cancel()
+                    try:
+                        await gen_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    return
+                try:
+                    ev_kind, ev_data = await asyncio.wait_for(
+                        event_queue.get(), timeout=0.25
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                if ev_kind == "delta":
+                    yield _format_sse_event("delta", ev_data)
+                elif ev_kind == "internal_done":
+                    raw_result = ev_data["result"]
+                    break
+                elif ev_kind == "internal_error":
+                    raise ev_data["exc"]
+
+            if await request.is_disconnected():
+                return
+
+            yield _format_sse_event(
+                "delta",
+                {
+                    "text": "Validating 6 QC rules...\n",
+                    "phase": "validating",
+                    "progress": 88,
+                },
+            )
+            if await request.is_disconnected():
+                return
+
+            payload = _finalize_generated_testcases(req, ctx, raw_result or {})
+            eff_provider_used = str(payload.get("provider_used") or "heuristic_local")
+            _, eff_model_used = _split_provider_label(eff_provider_used)
+            sanity_warnings = payload.get("sanity_warnings") or []
+            done_payload = {
+                **payload,
+                "validation": {
+                    "valid": not any(
+                        isinstance(w, dict)
+                        and str(w.get("severity") or "").lower() == "error"
+                        for w in sanity_warnings
+                    ),
+                    "warning_count": len(sanity_warnings),
+                    "warnings": sanity_warnings,
+                },
+                "model_used": eff_model_used,
+                "auto_added_count": int(payload.get("added_count") or 0),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            yield _format_sse_event("done", done_payload)
+        except (asyncio.CancelledError, GeneratorExit):
+            if gen_task is not None and not gen_task.done():
+                gen_task.cancel()
+                try:
+                    await gen_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                err_msg = sanitize_secret(exc.detail)
+                err_code = f"http_{exc.status_code}"
+            elif isinstance(
+                exc,
+                (
+                    qc_compare.QcCompareError,
+                    template_hub.TemplateHubError,
+                    qc_uat.ValidationError,
+                    qc_uat.NotFoundError,
+                    qc_uat.ConflictError,
+                    qc_uat.GovernancePermissionError,
+                    doc_governance.ValidationError,
+                    doc_governance.NotFoundError,
+                    doc_governance.ConflictError,
+                    doc_governance.GovernancePermissionError,
+                    ValueError,
+                    PermissionError,
+                    LookupError,
+                ),
+            ):
+                err_msg = sanitize_secret(exc)
+                err_code = str(getattr(exc, "code", None) or type(exc).__name__)
+            else:
+                correlation_id = uuid.uuid4().hex[:12]
+                logger.exception(
+                    "Unhandled error in qa_uat route 'post_generate_testcases_stream' [correlation_id=%s]",
+                    correlation_id,
+                )
+                err_msg = f"Internal server error (ref: {correlation_id})."
+                err_code = "internal_error"
+            yield _format_sse_event("error", {"error": err_code, "detail": err_msg})
+        finally:
+            if gen_task is not None and not gen_task.done():
+                gen_task.cancel()
+                try:
+                    await gen_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
 
 
 @router.post("/export-testcases-xlsx")
@@ -3070,7 +3578,11 @@ async def post_compare_testcases(request: Request):
                 window_seconds=60.0,
             )
             loop = asyncio.get_running_loop()
-            async_llm_caller, _llm_label = await _resolve_qa_llm_caller()
+            llm_username = str((account or {}).get("username") or "system").strip() or "system"
+            async_llm_caller, _llm_label = await _resolve_qa_llm_caller(
+                username=llm_username,
+                project_id=proj,
+            )
             if async_llm_caller is not None:
 
                 def _sync_llm_bridge(prompt: str) -> str:

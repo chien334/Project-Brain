@@ -13432,6 +13432,8 @@ header.ges-topbar-clean,
 #gesHiddenNavPool[hidden],
 #notificationBellSlot[hidden],
 #gesQuickConnectBtn[hidden],
+#gesGatewayHealthPill[hidden],
+.ges-gateway-health-pill[hidden],
 #gesAvatarMenuBtn[hidden],
 #notificationFeedDropdown[hidden],
 #gesAvatarPreviewRow[hidden],
@@ -15884,5 +15886,123 @@ dialog.ges-learning-dialog::backdrop {
     .trs-split-grid,
     .trs-form-grid {
         grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+/* ==========================================================================
+   Topbar Live AI Gateway Health Indicator Pill
+   ========================================================================== */
+.ges-topbar-clean .ges-gateway-health-pill,
+.ges-gateway-health-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 10px;
+    max-width: 210px;
+    min-width: 0;
+    border-radius: 999px;
+    border: 1px solid var(--ges-border, var(--border-subtle));
+    background: var(--ges-subtle, var(--bg-elevated));
+    color: var(--ges-text, var(--text-primary));
+    font-family: var(--font-sans);
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    flex: 0 1 auto;
+    overflow: hidden;
+    box-shadow: none;
+    transition: background-color var(--transition), border-color var(--transition), color var(--transition);
+}
+
+.ges-topbar-clean .ges-gateway-health-pill:hover,
+.ges-gateway-health-pill:hover {
+    border-color: var(--ges-border-strong, var(--border-strong));
+    background: var(--ges-surface, var(--bg-surface));
+    color: var(--ges-text, var(--text-primary));
+}
+
+.ges-topbar-clean .ges-gateway-health-pill:focus-visible,
+.ges-gateway-health-pill:focus-visible {
+    outline: 2px solid var(--ges-accent, var(--brand));
+    outline-offset: 2px;
+}
+
+.ges-gateway-health-pill .gw-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: inline-block;
+    background: var(--text-muted);
+}
+
+.ges-gateway-health-pill.is-online .gw-status-dot {
+    background: var(--success);
+}
+
+.ges-gateway-health-pill.is-degraded .gw-status-dot {
+    background: var(--amber);
+}
+
+.ges-gateway-health-pill.is-degraded {
+    border-color: var(--amber);
+}
+
+.ges-gateway-health-pill.is-offline .gw-status-dot {
+    background: var(--danger);
+}
+
+.ges-gateway-health-pill.is-offline {
+    border-color: var(--danger);
+}
+
+.ges-gateway-health-pill.is-unconfigured .gw-status-dot {
+    background: var(--text-muted);
+}
+
+.ges-gateway-health-pill.is-checking .gw-status-dot {
+    background: var(--info);
+}
+
+.ges-gateway-health-pill .gw-pill-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+@media (max-width: 1280px) {
+    .ges-topbar-clean .ges-gateway-health-pill,
+    .ges-gateway-health-pill {
+        max-width: 150px;
+        padding: 0 9px;
+        font-size: 0.75rem;
+    }
+}
+
+@media (max-width: 1024px) {
+    .ges-topbar-clean .ges-gateway-health-pill,
+    .ges-gateway-health-pill {
+        max-width: 112px;
+        padding: 0 8px;
+        gap: 5px;
+        font-size: 0.74rem;
+    }
+}
+
+@media (max-width: 860px) {
+    .ges-topbar-clean .ges-gateway-health-pill,
+    .ges-gateway-health-pill {
+        width: 32px;
+        max-width: 32px;
+        padding: 0;
+        justify-content: center;
+    }
+
+    .ges-gateway-health-pill .gw-pill-label {
+        display: none;
     }
 }

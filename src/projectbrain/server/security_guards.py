@@ -901,7 +901,7 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
 
 
 _PB_DELIMITER_RE = re.compile(
-    r"</?(?:pb_(?:learned_rules|doc_nonce|pitfalls|context|system)[a-z0-9_-]*|hindsight_memory(?:\s[^<>]*)?)>",
+    r"</?(?:pb_(?:learned_rules|doc_nonce|glossary|pitfalls|context|system)[a-z0-9_-]*|hindsight_memory(?:\s[^<>]*)?)>",
     re.IGNORECASE,
 )
 _LLM_CHATML_RE = re.compile(

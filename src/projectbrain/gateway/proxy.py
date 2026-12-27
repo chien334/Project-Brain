@@ -120,6 +120,7 @@ _HARD_DENY_LLM_PRESETS: FrozenSet[str] = frozenset({"auditor", "client"})
 _MAX_PREVIEW_CHARS = 16384
 _MAX_ERROR_CHARS = 2000
 _MAX_UPSTREAM_ERR_BYTES = 65536
+_FAILOVER_HTTP_STATUSES: FrozenSet[int] = frozenset({502, 503, 504})
 _CHAT_SCAN_FIELDS: Tuple[str, ...] = ("messages", "input", "prompt", "system", "tools")
 _CHAT_ALLOWED_FIELDS: FrozenSet[str] = frozenset(
     {
@@ -827,6 +828,109 @@ def _resolve_upstream(upstream_id: str) -> Tuple[Dict[str, Any], str]:
     return upstream_row, validated_base_url
 
 
+def _pick_and_resolve_failover_target(
+    primary_upstream_id: str, *, model_type: str = "chat"
+) -> Optional[Tuple[str, Dict[str, Any], str, Optional[str]]]:
+    """Return the first healthy, SSRF-validated backup upstream candidate, or None.
+
+    Never bypasses ``_resolve_upstream`` / ``revalidate_upstream_before_connect``.
+    """
+    try:
+        candidates = registry.list_failover_candidates(
+            primary_upstream_id, model_type=model_type
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to enumerate failover candidates for '%s': %s",
+            primary_upstream_id,
+            type(exc).__name__,
+        )
+        return None
+
+    for cand in candidates:
+        if cand.get("in_cooldown"):
+            continue
+        if str(cand.get("health_status") or "unknown").lower() == "unhealthy":
+            continue
+        backup_id = str(cand.get("upstream_id") or "").strip()
+        if not backup_id or backup_id == str(primary_upstream_id or "").strip():
+            continue
+        try:
+            backup_row, backup_base_url = _resolve_upstream(backup_id)
+        except GatewayError as exc:
+            if exc.code == "upstream_blocked":
+                registry.mark_upstream_unhealthy(backup_id, "upstream_blocked")
+            logger.warning(
+                "Skipping failover backup '%s' (primary='%s'): %s",
+                backup_id,
+                primary_upstream_id,
+                exc.code,
+            )
+            continue
+        raw_model = cand.get("model_name")
+        backup_model = (
+            str(raw_model).strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else None
+        )
+        return backup_id, backup_row, backup_base_url, backup_model
+    return None
+
+
+def _resolve_effective_upstream(
+    primary_upstream_id: str,
+    primary_model_name: str,
+    *,
+    model_type: str,
+) -> Tuple[str, Dict[str, Any], str, str, Optional[str]]:
+    """Resolve primary upstream, or pre-select one healthy backup if unavailable/in cooldown.
+
+    Returns ``(upstream_id, upstream_row, base_url, model_name, failover_from)``.
+    Security blocks (``upstream_blocked``) fail closed and never trigger failover.
+    """
+    primary_id = str(primary_upstream_id or "").strip()
+    primary_in_cooldown = registry.is_upstream_in_cooldown(primary_id)
+
+    if primary_in_cooldown:
+        backup = _pick_and_resolve_failover_target(primary_id, model_type=model_type)
+        if backup is not None:
+            b_id, b_row, b_url, b_model = backup
+            logger.info(
+                "Primary upstream '%s' in cooldown; pre-routing to backup '%s'",
+                primary_id,
+                b_id,
+            )
+            return b_id, b_row, b_url, b_model or primary_model_name, primary_id
+
+    try:
+        upstream_row, base_url = _resolve_upstream(primary_id)
+        return primary_id, upstream_row, base_url, primary_model_name, None
+    except GatewayError as exc:
+        if exc.code != "upstream_unavailable":
+            raise
+        backup = _pick_and_resolve_failover_target(primary_id, model_type=model_type)
+        if backup is None:
+            raise
+        b_id, b_row, b_url, b_model = backup
+        logger.info(
+            "Primary upstream '%s' unavailable; routing to backup '%s'",
+            primary_id,
+            b_id,
+        )
+        return b_id, b_row, b_url, b_model or primary_model_name, primary_id
+
+
+def _attach_failover_header(
+    response_headers: Optional[Dict[str, str]],
+    failover_from: Optional[str],
+    active_upstream_id: str,
+) -> None:
+    if failover_from and response_headers is not None:
+        response_headers["X-PB-Upstream-Failover"] = (
+            f"{failover_from}->{active_upstream_id}"
+        )
+
+
 def _compile_project_dlp(project_policy: Mapping[str, Any]) -> List[CustomPattern]:
     raw = project_policy.get("custom_dlp_patterns_json")
     if not raw:
@@ -1422,6 +1526,7 @@ async def handle_embeddings(
     identity: GatewayIdentity,
     payload: Dict[str, Any],
     client_ip: Optional[str] = None,
+    response_headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Handle ``POST /v1/embeddings`` with alias validation, DLP, quota, and queue."""
     if not isinstance(payload, dict):
@@ -1438,9 +1543,19 @@ async def handle_embeddings(
         identity, payload.get("model"), expected_type="embedding"
     )
     alias_id = str(model_row["alias_id"])
-    upstream_id = str(model_row["upstream_id"])
-    upstream_model_name = str(model_row["upstream_model_name"])
-    upstream_row, base_url = _resolve_upstream(upstream_id)
+    primary_upstream_id = str(model_row["upstream_id"])
+    primary_model_name = str(model_row["upstream_model_name"])
+    (
+        upstream_id,
+        upstream_row,
+        base_url,
+        upstream_model_name,
+        failover_from,
+    ) = _resolve_effective_upstream(
+        primary_upstream_id,
+        primary_model_name,
+        model_type="embedding",
+    )
     upstream_api_key = upstream_row.get("api_key")
     req_timeout = max(5.0, float(upstream_row.get("request_timeout_seconds") or 180))
 
@@ -1507,212 +1622,298 @@ async def handle_embeddings(
     )
 
     try:
-        try:
-            ticket = await queue.acquire(
-                identity.username,
-                cancel_event=cancel_event,
-                max_concurrent_per_user=user_limits["max_concurrent_per_user"],
-                max_queued_per_user=user_limits["max_queued_per_user"],
-                min_request_interval_ms=user_limits["min_request_interval_ms"],
-            )
-            live_sessions.mark_running(trace_id, task=cur_task)
-        except (UserQueueFullError, SpamBurstError) as exc:
-            session_status = "rate_limited"
-            live_sessions.record_spam_rejection(
-                identity.username, identity.project_id, exc.code
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "rate_limited",
-                    "http_status": 429,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": str(exc),
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                429,
-                exc.code,
-                str(exc),
-                error_type="rate_limit_error",
-                retry_after=exc.retry_after,
-            ) from exc
-        except QueueFullError as exc:
-            session_status = "rate_limited"
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "rate_limited",
-                    "http_status": 429,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": "Upstream concurrency queue is full.",
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                429,
-                "queue_full",
-                "Upstream concurrency queue is full. Please retry shortly.",
-                error_type="rate_limit_error",
-                retry_after=5,
-            ) from exc
-        except QueueTimeoutError as exc:
-            session_status = "error"
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_timeout",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "error",
-                    "http_status": 504,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": "Timed out waiting in upstream concurrency queue.",
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                504,
-                "queue_timeout",
-                "Timed out waiting for an available inference slot.",
-                error_type="server_error",
-            ) from exc
+        while True:
+            try:
+                ticket = await queue.acquire(
+                    identity.username,
+                    cancel_event=cancel_event,
+                    max_concurrent_per_user=user_limits["max_concurrent_per_user"],
+                    max_queued_per_user=user_limits["max_queued_per_user"],
+                    min_request_interval_ms=user_limits["min_request_interval_ms"],
+                )
+                live_sessions.mark_running(trace_id, task=cur_task)
+            except (UserQueueFullError, SpamBurstError) as exc:
+                session_status = "rate_limited"
+                live_sessions.record_spam_rejection(
+                    identity.username, identity.project_id, exc.code
+                )
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": str(exc),
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    429,
+                    exc.code,
+                    str(exc),
+                    error_type="rate_limit_error",
+                    retry_after=exc.retry_after,
+                ) from exc
+            except QueueFullError as exc:
+                session_status = "rate_limited"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": "Upstream concurrency queue is full.",
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    429,
+                    "queue_full",
+                    "Upstream concurrency queue is full. Please retry shortly.",
+                    error_type="rate_limit_error",
+                    retry_after=5,
+                ) from exc
+            except QueueTimeoutError as exc:
+                session_status = "error"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_timeout",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "error",
+                        "http_status": 504,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": "Timed out waiting in upstream concurrency queue.",
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    504,
+                    "queue_timeout",
+                    "Timed out waiting for an available inference slot.",
+                    error_type="server_error",
+                ) from exc
 
-        base_url = _revalidate_upstream_post_queue(
-            upstream_id, str(upstream_row.get("base_url") or "")
-        )
-        target_url = f"{base_url.rstrip('/')}/embeddings"
-        out_headers = _sanitize_request_headers(upstream_api_key=upstream_api_key)
+            base_url = _revalidate_upstream_post_queue(
+                upstream_id, str(upstream_row.get("base_url") or "")
+            )
+            target_url = f"{base_url.rstrip('/')}/embeddings"
+            out_headers = _sanitize_request_headers(upstream_api_key=upstream_api_key)
+            attempt_outbound = dict(outbound)
+            attempt_outbound["model"] = upstream_model_name
 
-        async with httpx.AsyncClient(
-            follow_redirects=False, trust_env=False, timeout=req_timeout
-        ) as client:
-            response = await client.post(target_url, json=outbound, headers=out_headers)
-        _ = _filter_response_headers(response.headers)
+            try:
+                async with httpx.AsyncClient(
+                    follow_redirects=False, trust_env=False, timeout=req_timeout
+                ) as client:
+                    response = await client.post(
+                        target_url, json=attempt_outbound, headers=out_headers
+                    )
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                is_timeout = isinstance(exc, httpx.TimeoutException)
+                safe_msg = (
+                    "Upstream request timed out."
+                    if is_timeout
+                    else _scrub_upstream_text(
+                        str(exc),
+                        base_url=base_url,
+                        upstream_api_key=upstream_api_key,
+                        upstream_model_name=upstream_model_name,
+                        model_alias=alias_id,
+                    )
+                )
+                registry.mark_upstream_unhealthy(upstream_id, safe_msg)
+                if failover_from is None:
+                    backup = _pick_and_resolve_failover_target(
+                        upstream_id, model_type="embedding"
+                    )
+                    if backup is not None:
+                        old_id = upstream_id
+                        if ticket is not None:
+                            queue.release(ticket)
+                            ticket = None
+                        b_id, b_row, b_url, b_model = backup
+                        failover_from = old_id
+                        upstream_id = b_id
+                        upstream_row = b_row
+                        base_url = b_url
+                        upstream_model_name = b_model or primary_model_name
+                        upstream_api_key = b_row.get("api_key")
+                        req_timeout = max(
+                            5.0, float(b_row.get("request_timeout_seconds") or 180)
+                        )
+                        queue = registry.queue_for(upstream_id, upstream_row)
+                        user_limits = _resolve_user_queue_limits(
+                            identity, upstream_row, settings
+                        )
+                        logger.info(
+                            "Embeddings failover %s -> %s after %s",
+                            old_id,
+                            b_id,
+                            type(exc).__name__,
+                        )
+                        continue
+                raise
 
-        if response.status_code < 200 or response.status_code >= 300:
-            session_status = "error"
-            err = _map_upstream_http_error(
-                response.status_code,
-                response.content[:_MAX_UPSTREAM_ERR_BYTES],
-                base_url=base_url,
-                upstream_api_key=upstream_api_key,
-                upstream_model_name=upstream_model_name,
-                model_alias=alias_id,
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="error",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": ticket.waited_ms,
-                    "status": "error",
-                    "http_status": err.status_code,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": err.message,
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise err
+            _ = _filter_response_headers(response.headers)
+
+            if response.status_code < 200 or response.status_code >= 300:
+                err = _map_upstream_http_error(
+                    response.status_code,
+                    response.content[:_MAX_UPSTREAM_ERR_BYTES],
+                    base_url=base_url,
+                    upstream_api_key=upstream_api_key,
+                    upstream_model_name=upstream_model_name,
+                    model_alias=alias_id,
+                )
+                if response.status_code in _FAILOVER_HTTP_STATUSES:
+                    registry.mark_upstream_unhealthy(upstream_id, err.message)
+                    if failover_from is None:
+                        backup = _pick_and_resolve_failover_target(
+                            upstream_id, model_type="embedding"
+                        )
+                        if backup is not None:
+                            old_id = upstream_id
+                            if ticket is not None:
+                                queue.release(ticket)
+                                ticket = None
+                            b_id, b_row, b_url, b_model = backup
+                            failover_from = old_id
+                            upstream_id = b_id
+                            upstream_row = b_row
+                            base_url = b_url
+                            upstream_model_name = b_model or primary_model_name
+                            upstream_api_key = b_row.get("api_key")
+                            req_timeout = max(
+                                5.0, float(b_row.get("request_timeout_seconds") or 180)
+                            )
+                            queue = registry.queue_for(upstream_id, upstream_row)
+                            user_limits = _resolve_user_queue_limits(
+                                identity, upstream_row, settings
+                            )
+                            logger.info(
+                                "Embeddings failover %s -> %s after HTTP %d",
+                                old_id,
+                                b_id,
+                                response.status_code,
+                            )
+                            continue
+                session_status = "error"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="error",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": ticket.waited_ms,
+                        "status": "error",
+                        "http_status": err.status_code,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": err.message,
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise err
+
+            break
 
         try:
             resp_data = response.json()
@@ -1731,6 +1932,9 @@ async def handle_embeddings(
             raise GatewayError(
                 502, "upstream_error", "Upstream returned unexpected response shape."
             )
+
+        registry.mark_upstream_healthy(upstream_id)
+        _attach_failover_header(response_headers, failover_from, upstream_id)
 
         resp_data["model"] = alias_id
         p_tok, c_tok, t_tok = _extract_usage_counts(
@@ -2237,9 +2441,19 @@ async def _handle_chat_json_impl(
         identity, payload.get("model"), expected_type="chat"
     )
     alias_id = str(model_row["alias_id"])
-    upstream_id = str(model_row["upstream_id"])
-    upstream_model_name = str(model_row["upstream_model_name"])
-    upstream_row, base_url = _resolve_upstream(upstream_id)
+    primary_upstream_id = str(model_row["upstream_id"])
+    primary_model_name = str(model_row["upstream_model_name"])
+    (
+        upstream_id,
+        upstream_row,
+        base_url,
+        upstream_model_name,
+        failover_from,
+    ) = _resolve_effective_upstream(
+        primary_upstream_id,
+        primary_model_name,
+        model_type="chat",
+    )
     upstream_api_key = upstream_row.get("api_key")
     req_timeout = (
         max(1.0, float(timeout_override))
@@ -2339,212 +2553,308 @@ async def _handle_chat_json_impl(
     )
 
     try:
-        try:
-            ticket = await queue.acquire(
-                identity.username,
-                cancel_event=cancel_event,
-                max_concurrent_per_user=user_limits["max_concurrent_per_user"],
-                max_queued_per_user=user_limits["max_queued_per_user"],
-                min_request_interval_ms=user_limits["min_request_interval_ms"],
-            )
-            live_sessions.mark_running(trace_id, task=cur_task)
-        except (UserQueueFullError, SpamBurstError) as exc:
-            session_status = "rate_limited"
-            live_sessions.record_spam_rejection(
-                identity.username, identity.project_id, exc.code
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "rate_limited",
-                    "http_status": 429,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": str(exc),
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                429,
-                exc.code,
-                str(exc),
-                error_type="rate_limit_error",
-                retry_after=exc.retry_after,
-            ) from exc
-        except QueueFullError as exc:
-            session_status = "rate_limited"
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "rate_limited",
-                    "http_status": 429,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": "Upstream concurrency queue is full.",
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                429,
-                "queue_full",
-                "Upstream concurrency queue is full. Please retry shortly.",
-                error_type="rate_limit_error",
-                retry_after=5,
-            ) from exc
-        except QueueTimeoutError as exc:
-            session_status = "error"
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_timeout",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": 0,
-                    "status": "error",
-                    "http_status": 504,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": "Timed out waiting in upstream concurrency queue.",
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise GatewayError(
-                504,
-                "queue_timeout",
-                "Timed out waiting for an available inference slot.",
-                error_type="server_error",
-            ) from exc
+        while True:
+            try:
+                ticket = await queue.acquire(
+                    identity.username,
+                    cancel_event=cancel_event,
+                    max_concurrent_per_user=user_limits["max_concurrent_per_user"],
+                    max_queued_per_user=user_limits["max_queued_per_user"],
+                    min_request_interval_ms=user_limits["min_request_interval_ms"],
+                )
+                live_sessions.mark_running(trace_id, task=cur_task)
+            except (UserQueueFullError, SpamBurstError) as exc:
+                session_status = "rate_limited"
+                live_sessions.record_spam_rejection(
+                    identity.username, identity.project_id, exc.code
+                )
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": str(exc),
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    429,
+                    exc.code,
+                    str(exc),
+                    error_type="rate_limit_error",
+                    retry_after=exc.retry_after,
+                ) from exc
+            except QueueFullError as exc:
+                session_status = "rate_limited"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": "Upstream concurrency queue is full.",
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    429,
+                    "queue_full",
+                    "Upstream concurrency queue is full. Please retry shortly.",
+                    error_type="rate_limit_error",
+                    retry_after=5,
+                ) from exc
+            except QueueTimeoutError as exc:
+                session_status = "error"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_timeout",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": 0,
+                        "status": "error",
+                        "http_status": 504,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": "Timed out waiting in upstream concurrency queue.",
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise GatewayError(
+                    504,
+                    "queue_timeout",
+                    "Timed out waiting for an available inference slot.",
+                    error_type="server_error",
+                ) from exc
 
-        base_url = _revalidate_upstream_post_queue(
-            upstream_id, str(upstream_row.get("base_url") or "")
-        )
-        target_url = f"{base_url.rstrip('/')}/chat/completions"
-        out_headers = _sanitize_request_headers(upstream_api_key=upstream_api_key)
+            base_url = _revalidate_upstream_post_queue(
+                upstream_id, str(upstream_row.get("base_url") or "")
+            )
+            target_url = f"{base_url.rstrip('/')}/chat/completions"
+            out_headers = _sanitize_request_headers(upstream_api_key=upstream_api_key)
+            attempt_outbound = dict(outbound)
+            attempt_outbound["model"] = upstream_model_name
 
-        async with httpx.AsyncClient(
-            follow_redirects=False, trust_env=False, timeout=req_timeout
-        ) as client:
-            response = await client.post(target_url, json=outbound, headers=out_headers)
-        _ = _filter_response_headers(response.headers)
+            try:
+                async with httpx.AsyncClient(
+                    follow_redirects=False, trust_env=False, timeout=req_timeout
+                ) as client:
+                    response = await client.post(
+                        target_url, json=attempt_outbound, headers=out_headers
+                    )
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                is_timeout = isinstance(exc, httpx.TimeoutException)
+                safe_msg = (
+                    "Upstream request timed out."
+                    if is_timeout
+                    else _scrub_upstream_text(
+                        str(exc),
+                        base_url=base_url,
+                        upstream_api_key=upstream_api_key,
+                        upstream_model_name=upstream_model_name,
+                        model_alias=alias_id,
+                    )
+                )
+                registry.mark_upstream_unhealthy(upstream_id, safe_msg)
+                if failover_from is None:
+                    backup = _pick_and_resolve_failover_target(
+                        upstream_id, model_type="chat"
+                    )
+                    if backup is not None:
+                        old_id = upstream_id
+                        if ticket is not None:
+                            queue.release(ticket)
+                            ticket = None
+                        b_id, b_row, b_url, b_model = backup
+                        failover_from = old_id
+                        upstream_id = b_id
+                        upstream_row = b_row
+                        base_url = b_url
+                        upstream_model_name = b_model or primary_model_name
+                        upstream_api_key = b_row.get("api_key")
+                        req_timeout = (
+                            max(1.0, float(timeout_override))
+                            if timeout_override is not None
+                            else max(
+                                5.0,
+                                float(b_row.get("request_timeout_seconds") or 180),
+                            )
+                        )
+                        queue = registry.queue_for(upstream_id, upstream_row)
+                        user_limits = _resolve_user_queue_limits(
+                            identity, upstream_row, settings
+                        )
+                        logger.info(
+                            "Chat JSON failover %s -> %s after %s",
+                            old_id,
+                            b_id,
+                            type(exc).__name__,
+                        )
+                        continue
+                raise
 
-        if response.status_code < 200 or response.status_code >= 300:
-            session_status = "error"
-            err = _map_upstream_http_error(
-                response.status_code,
-                response.content[:_MAX_UPSTREAM_ERR_BYTES],
-                base_url=base_url,
-                upstream_api_key=upstream_api_key,
-                upstream_model_name=upstream_model_name,
-                model_alias=alias_id,
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="error",
-            )
-            _safe_write_audit(
-                {
-                    "trace_id": trace_id,
-                    "actor_username": identity.username,
-                    "role_preset": identity.persona,
-                    "project_id": identity.project_id,
-                    "key_alias": identity.key_alias,
-                    "session_id": identity.session_id,
-                    "client_type": identity.client_type,
-                    "client_ip": client_ip,
-                    "endpoint": endpoint,
-                    "model_alias": alias_id,
-                    "upstream_id": upstream_id,
-                    "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
-                    "queue_wait_ms": ticket.waited_ms,
-                    "status": "error",
-                    "http_status": err.status_code,
-                    "dlp_findings_count": len(dlp_rules),
-                    "dlp_rules": dlp_rules,
-                    "error_message": err.message,
-                    "custom_dlp_patterns": custom_patterns,
-                },
-                settings=settings,
-            )
-            raise err
+            _ = _filter_response_headers(response.headers)
+
+            if response.status_code < 200 or response.status_code >= 300:
+                err = _map_upstream_http_error(
+                    response.status_code,
+                    response.content[:_MAX_UPSTREAM_ERR_BYTES],
+                    base_url=base_url,
+                    upstream_api_key=upstream_api_key,
+                    upstream_model_name=upstream_model_name,
+                    model_alias=alias_id,
+                )
+                if response.status_code in _FAILOVER_HTTP_STATUSES:
+                    registry.mark_upstream_unhealthy(upstream_id, err.message)
+                    if failover_from is None:
+                        backup = _pick_and_resolve_failover_target(
+                            upstream_id, model_type="chat"
+                        )
+                        if backup is not None:
+                            old_id = upstream_id
+                            if ticket is not None:
+                                queue.release(ticket)
+                                ticket = None
+                            b_id, b_row, b_url, b_model = backup
+                            failover_from = old_id
+                            upstream_id = b_id
+                            upstream_row = b_row
+                            base_url = b_url
+                            upstream_model_name = b_model or primary_model_name
+                            upstream_api_key = b_row.get("api_key")
+                            req_timeout = (
+                                max(1.0, float(timeout_override))
+                                if timeout_override is not None
+                                else max(
+                                    5.0,
+                                    float(b_row.get("request_timeout_seconds") or 180),
+                                )
+                            )
+                            queue = registry.queue_for(upstream_id, upstream_row)
+                            user_limits = _resolve_user_queue_limits(
+                                identity, upstream_row, settings
+                            )
+                            logger.info(
+                                "Chat JSON failover %s -> %s after HTTP %d",
+                                old_id,
+                                b_id,
+                                response.status_code,
+                            )
+                            continue
+                session_status = "error"
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="error",
+                )
+                _safe_write_audit(
+                    {
+                        "trace_id": trace_id,
+                        "actor_username": identity.username,
+                        "role_preset": identity.persona,
+                        "project_id": identity.project_id,
+                        "key_alias": identity.key_alias,
+                        "session_id": identity.session_id,
+                        "client_type": identity.client_type,
+                        "client_ip": client_ip,
+                        "endpoint": endpoint,
+                        "model_alias": alias_id,
+                        "upstream_id": upstream_id,
+                        "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+                        "queue_wait_ms": ticket.waited_ms,
+                        "status": "error",
+                        "http_status": err.status_code,
+                        "dlp_findings_count": len(dlp_rules),
+                        "dlp_rules": dlp_rules,
+                        "error_message": err.message,
+                        "custom_dlp_patterns": custom_patterns,
+                    },
+                    settings=settings,
+                )
+                raise err
+
+            break
 
         try:
             resp_data = response.json()
@@ -2563,6 +2873,9 @@ async def _handle_chat_json_impl(
             raise GatewayError(
                 502, "upstream_error", "Upstream returned unexpected response shape."
             )
+
+        registry.mark_upstream_healthy(upstream_id)
+        _attach_failover_header(response_headers, failover_from, upstream_id)
 
         resp_data["model"] = alias_id
         out_chars, _ = _extract_delta_text_len(resp_data)
@@ -2848,9 +3161,19 @@ async def stream_chat_completions(
         identity, payload.get("model"), expected_type="chat"
     )
     alias_id = str(model_row["alias_id"])
-    upstream_id = str(model_row["upstream_id"])
-    upstream_model_name = str(model_row["upstream_model_name"])
-    upstream_row, base_url = _resolve_upstream(upstream_id)
+    primary_upstream_id = str(model_row["upstream_id"])
+    primary_model_name = str(model_row["upstream_model_name"])
+    (
+        upstream_id,
+        upstream_row,
+        base_url,
+        upstream_model_name,
+        failover_from,
+    ) = _resolve_effective_upstream(
+        primary_upstream_id,
+        primary_model_name,
+        model_type="chat",
+    )
     upstream_api_key = upstream_row.get("api_key")
     req_timeout = max(5.0, float(upstream_row.get("request_timeout_seconds") or 180))
 
@@ -2954,6 +3277,7 @@ async def stream_chat_completions(
     usage_recorded = False
     audit_written = False
     yielded_any = False
+    marked_healthy = False
     saw_done = False
     final_status = "ok"
     final_http = 200
@@ -2969,246 +3293,382 @@ async def stream_chat_completions(
     preview_parts: List[str] = []
     preview_len = 0
 
+    def _record_stream_healthy() -> None:
+        nonlocal marked_healthy
+        if not marked_healthy:
+            marked_healthy = True
+            registry.mark_upstream_healthy(upstream_id)
+            _attach_failover_header(response_headers, failover_from, upstream_id)
+
     try:
-        try:
-            ticket = await queue.acquire(
-                identity.username,
-                cancel_event=cancel_event,
-                max_concurrent_per_user=user_limits["max_concurrent_per_user"],
-                max_queued_per_user=user_limits["max_queued_per_user"],
-                min_request_interval_ms=user_limits["min_request_interval_ms"],
-            )
-            live_sessions.mark_running(trace_id, task=cur_task)
-        except (UserQueueFullError, SpamBurstError) as exc:
-            final_status, final_http, final_error = (
-                "rate_limited",
-                429,
-                str(exc),
-            )
-            live_sessions.record_spam_rejection(
-                identity.username, identity.project_id, exc.code
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            usage_recorded = True
-            raise GatewayError(
-                429,
-                exc.code,
-                str(exc),
-                error_type="rate_limit_error",
-                retry_after=exc.retry_after,
-            ) from exc
-        except QueueFullError as exc:
-            final_status, final_http, final_error = (
-                "rate_limited",
-                429,
-                "Upstream concurrency queue is full.",
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_full",
-            )
-            usage_recorded = True
-            raise GatewayError(
-                429,
-                "queue_full",
-                "Upstream concurrency queue is full. Please retry shortly.",
-                error_type="rate_limit_error",
-                retry_after=5,
-            ) from exc
-        except QueueTimeoutError as exc:
-            final_status, final_http, final_error = (
-                "error",
-                504,
-                "Timed out waiting in upstream concurrency queue.",
-            )
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="queue_timeout",
-            )
-            usage_recorded = True
-            raise GatewayError(
-                504,
-                "queue_timeout",
-                "Timed out waiting for an available inference slot.",
-                error_type="server_error",
-            ) from exc
-
-        try:
-            base_url = _revalidate_upstream_post_queue(
-                upstream_id, str(upstream_row.get("base_url") or "")
-            )
-        except GatewayError as exc:
-            final_status, final_http, final_error = "error", exc.status_code, exc.message
-            raise
-
-        target_url = f"{base_url.rstrip('/')}/chat/completions"
-        out_headers = _sanitize_request_headers(
-            upstream_api_key=upstream_api_key, accept="text/event-stream"
-        )
-        client = httpx.AsyncClient(
-            follow_redirects=False, trust_env=False, timeout=req_timeout
-        )
-        stream_cm = client.stream("POST", target_url, json=outbound, headers=out_headers)
-        response = await stream_cm.__aenter__()
-        _ = _filter_response_headers(response.headers)
-
-        if response.status_code < 200 or response.status_code >= 300:
-            raw_err = await response.aread()
-            err = _map_upstream_http_error(
-                response.status_code,
-                raw_err[:_MAX_UPSTREAM_ERR_BYTES],
-                base_url=base_url,
-                upstream_api_key=upstream_api_key,
-                upstream_model_name=upstream_model_name,
-                model_alias=alias_id,
-            )
-            final_status, final_http, final_error = "error", err.status_code, err.message
-            reconcile_tpm(tpm_key, est_tokens, 0)
-            reconciled = True
-            _safe_record_usage(
-                usage_date,
-                identity.username,
-                project_key,
-                alias_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-                status="error",
-            )
-            usage_recorded = True
-            raise err
-
-        content_type = (response.headers.get("content-type") or "").lower()
-        if content_type.startswith("application/json"):
-            raw_json = await response.aread()
+        while True:
             try:
-                resp_data = json.loads(raw_json.decode("utf-8", errors="replace"))
-            except ValueError as exc:
+                ticket = await queue.acquire(
+                    identity.username,
+                    cancel_event=cancel_event,
+                    max_concurrent_per_user=user_limits["max_concurrent_per_user"],
+                    max_queued_per_user=user_limits["max_queued_per_user"],
+                    min_request_interval_ms=user_limits["min_request_interval_ms"],
+                )
+                live_sessions.mark_running(trace_id, task=cur_task)
+            except (UserQueueFullError, SpamBurstError) as exc:
+                final_status, final_http, final_error = (
+                    "rate_limited",
+                    429,
+                    str(exc),
+                )
+                live_sessions.record_spam_rejection(
+                    identity.username, identity.project_id, exc.code
+                )
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                usage_recorded = True
+                raise GatewayError(
+                    429,
+                    exc.code,
+                    str(exc),
+                    error_type="rate_limit_error",
+                    retry_after=exc.retry_after,
+                ) from exc
+            except QueueFullError as exc:
+                final_status, final_http, final_error = (
+                    "rate_limited",
+                    429,
+                    "Upstream concurrency queue is full.",
+                )
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_full",
+                )
+                usage_recorded = True
+                raise GatewayError(
+                    429,
+                    "queue_full",
+                    "Upstream concurrency queue is full. Please retry shortly.",
+                    error_type="rate_limit_error",
+                    retry_after=5,
+                ) from exc
+            except QueueTimeoutError as exc:
                 final_status, final_http, final_error = (
                     "error",
-                    502,
-                    "Upstream returned invalid JSON.",
+                    504,
+                    "Timed out waiting in upstream concurrency queue.",
                 )
+                reconcile_tpm(tpm_key, est_tokens, 0)
+                reconciled = True
+                _safe_record_usage(
+                    usage_date,
+                    identity.username,
+                    project_key,
+                    alias_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    status="queue_timeout",
+                )
+                usage_recorded = True
                 raise GatewayError(
-                    502, "upstream_error", "Upstream returned invalid JSON."
+                    504,
+                    "queue_timeout",
+                    "Timed out waiting for an available inference slot.",
+                    error_type="server_error",
                 ) from exc
-            if isinstance(resp_data, dict):
-                resp_data["model"] = alias_id
-                captured_usage = (
-                    resp_data.get("usage")
-                    if isinstance(resp_data.get("usage"), dict)
-                    else None
+
+            try:
+                base_url = _revalidate_upstream_post_queue(
+                    upstream_id, str(upstream_row.get("base_url") or "")
                 )
-                captured_timings = (
-                    resp_data.get("timings")
-                    if isinstance(resp_data.get("timings"), dict)
-                    else None
+            except GatewayError as exc:
+                final_status, final_http, final_error = (
+                    "error",
+                    exc.status_code,
+                    exc.message,
                 )
-                delta_len, delta_text = _extract_delta_text_len(resp_data)
-                stream_chars += delta_len
-                if preview_limit > 0 and delta_text:
-                    preview_parts.append(delta_text[:preview_limit])
-                    preview_len += len(preview_parts[-1])
-                yielded_any = True
-                saw_done = True
-                yield (
-                    f"data: {json.dumps(resp_data, ensure_ascii=False)}\n\n".encode(
-                        "utf-8"
+                raise
+
+            target_url = f"{base_url.rstrip('/')}/chat/completions"
+            out_headers = _sanitize_request_headers(
+                upstream_api_key=upstream_api_key, accept="text/event-stream"
+            )
+            attempt_outbound = dict(outbound)
+            attempt_outbound["model"] = upstream_model_name
+
+            try:
+                client = httpx.AsyncClient(
+                    follow_redirects=False, trust_env=False, timeout=req_timeout
+                )
+                stream_cm = client.stream(
+                    "POST", target_url, json=attempt_outbound, headers=out_headers
+                )
+                response = await stream_cm.__aenter__()
+                _ = _filter_response_headers(response.headers)
+
+                if response.status_code < 200 or response.status_code >= 300:
+                    raw_err = await response.aread()
+                    err = _map_upstream_http_error(
+                        response.status_code,
+                        raw_err[:_MAX_UPSTREAM_ERR_BYTES],
+                        base_url=base_url,
+                        upstream_api_key=upstream_api_key,
+                        upstream_model_name=upstream_model_name,
+                        model_alias=alias_id,
                     )
-                )
-                yield b"data: [DONE]\n\n"
-        else:
-            lines_iter = response.aiter_lines()
-            while True:
-                is_cancelled, line = await _next_line_or_cancel(
-                    lines_iter, cancel_event
-                )
-                if is_cancelled:
+                    if response.status_code in _FAILOVER_HTTP_STATUSES:
+                        registry.mark_upstream_unhealthy(upstream_id, err.message)
+                        if not yielded_any and failover_from is None:
+                            backup = _pick_and_resolve_failover_target(
+                                upstream_id, model_type="chat"
+                            )
+                            if backup is not None:
+                                old_id = upstream_id
+                                orig_status = response.status_code
+                                if stream_cm is not None:
+                                    with contextlib.suppress(Exception):
+                                        await stream_cm.__aexit__(None, None, None)
+                                    stream_cm = None
+                                if client is not None:
+                                    with contextlib.suppress(Exception):
+                                        await client.aclose()
+                                    client = None
+                                response = None
+                                if ticket is not None:
+                                    queue.release(ticket)
+                                    ticket = None
+                                b_id, b_row, b_url, b_model = backup
+                                failover_from = old_id
+                                upstream_id = b_id
+                                upstream_row = b_row
+                                base_url = b_url
+                                upstream_model_name = b_model or primary_model_name
+                                upstream_api_key = b_row.get("api_key")
+                                req_timeout = max(
+                                    5.0,
+                                    float(b_row.get("request_timeout_seconds") or 180),
+                                )
+                                queue = registry.queue_for(upstream_id, upstream_row)
+                                user_limits = _resolve_user_queue_limits(
+                                    identity, upstream_row, settings
+                                )
+                                logger.info(
+                                    "Stream chat failover %s -> %s after HTTP %d",
+                                    old_id,
+                                    b_id,
+                                    orig_status,
+                                )
+                                continue
                     final_status, final_http, final_error = (
-                        "cancelled",
-                        499,
-                        "Client disconnected during stream.",
+                        "error",
+                        err.status_code,
+                        err.message,
                     )
-                    break
-                if line is None:
-                    break
-                if not line or line.startswith(":"):
-                    continue
-                if line.startswith("data:"):
-                    raw_data = line[5:].strip()
-                    if raw_data == "[DONE]":
+                    reconcile_tpm(tpm_key, est_tokens, 0)
+                    reconciled = True
+                    _safe_record_usage(
+                        usage_date,
+                        identity.username,
+                        project_key,
+                        alias_id,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        status="error",
+                    )
+                    usage_recorded = True
+                    raise err
+
+                content_type = (response.headers.get("content-type") or "").lower()
+                if content_type.startswith("application/json"):
+                    raw_json = await response.aread()
+                    try:
+                        resp_data = json.loads(
+                            raw_json.decode("utf-8", errors="replace")
+                        )
+                    except ValueError as exc:
+                        final_status, final_http, final_error = (
+                            "error",
+                            502,
+                            "Upstream returned invalid JSON.",
+                        )
+                        raise GatewayError(
+                            502, "upstream_error", "Upstream returned invalid JSON."
+                        ) from exc
+                    if isinstance(resp_data, dict):
+                        resp_data["model"] = alias_id
+                        captured_usage = (
+                            resp_data.get("usage")
+                            if isinstance(resp_data.get("usage"), dict)
+                            else None
+                        )
+                        captured_timings = (
+                            resp_data.get("timings")
+                            if isinstance(resp_data.get("timings"), dict)
+                            else None
+                        )
+                        delta_len, delta_text = _extract_delta_text_len(resp_data)
+                        stream_chars += delta_len
+                        if preview_limit > 0 and delta_text:
+                            preview_parts.append(delta_text[:preview_limit])
+                            preview_len += len(preview_parts[-1])
+                        _record_stream_healthy()
+                        yielded_any = True
                         saw_done = True
+                        yield (
+                            f"data: {json.dumps(resp_data, ensure_ascii=False)}\n\n".encode(
+                                "utf-8"
+                            )
+                        )
+                        yield b"data: [DONE]\n\n"
+                else:
+                    lines_iter = response.aiter_lines()
+                    while True:
+                        is_cancelled, line = await _next_line_or_cancel(
+                            lines_iter, cancel_event
+                        )
+                        if is_cancelled:
+                            final_status, final_http, final_error = (
+                                "cancelled",
+                                499,
+                                "Client disconnected during stream.",
+                            )
+                            break
+                        if line is None:
+                            break
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            raw_data = line[5:].strip()
+                            if raw_data == "[DONE]":
+                                _record_stream_healthy()
+                                saw_done = True
+                                yielded_any = True
+                                yield b"data: [DONE]\n\n"
+                                break
+                            try:
+                                chunk_obj = json.loads(raw_data)
+                            except ValueError:
+                                safe_raw = _scrub_upstream_text(
+                                    raw_data,
+                                    base_url=base_url,
+                                    upstream_api_key=upstream_api_key,
+                                    upstream_model_name=upstream_model_name,
+                                    model_alias=alias_id,
+                                )
+                                _record_stream_healthy()
+                                yielded_any = True
+                                yield f"data: {safe_raw}\n\n".encode("utf-8")
+                                continue
+                            if isinstance(chunk_obj, dict):
+                                chunk_obj["model"] = alias_id
+                                if isinstance(chunk_obj.get("usage"), dict):
+                                    captured_usage = chunk_obj["usage"]
+                                if isinstance(chunk_obj.get("timings"), dict):
+                                    captured_timings = chunk_obj["timings"]
+                                delta_len, delta_text = _extract_delta_text_len(chunk_obj)
+                                stream_chars += delta_len
+                                if (
+                                    preview_limit > 0
+                                    and delta_text
+                                    and preview_len < preview_limit
+                                ):
+                                    piece = delta_text[
+                                        : max(0, preview_limit - preview_len)
+                                    ]
+                                    preview_parts.append(piece)
+                                    preview_len += len(piece)
+                                _record_stream_healthy()
+                                yielded_any = True
+                                yield (
+                                    f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode(
+                                        "utf-8"
+                                    )
+                                )
+                            else:
+                                _record_stream_healthy()
+                                yielded_any = True
+                                yield (
+                                    f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode(
+                                        "utf-8"
+                                    )
+                                )
+                    if final_status == "ok" and not saw_done and not cancel_event.is_set():
+                        _record_stream_healthy()
                         yielded_any = True
                         yield b"data: [DONE]\n\n"
-                        break
-                    try:
-                        chunk_obj = json.loads(raw_data)
-                    except ValueError:
-                        safe_raw = _scrub_upstream_text(
-                            raw_data,
+                break
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                if not yielded_any:
+                    is_timeout = isinstance(exc, httpx.TimeoutException)
+                    safe_msg = (
+                        "Upstream request timed out."
+                        if is_timeout
+                        else _scrub_upstream_text(
+                            str(exc),
                             base_url=base_url,
                             upstream_api_key=upstream_api_key,
                             upstream_model_name=upstream_model_name,
                             model_alias=alias_id,
                         )
-                        yielded_any = True
-                        yield f"data: {safe_raw}\n\n".encode("utf-8")
-                        continue
-                    if isinstance(chunk_obj, dict):
-                        chunk_obj["model"] = alias_id
-                        if isinstance(chunk_obj.get("usage"), dict):
-                            captured_usage = chunk_obj["usage"]
-                        if isinstance(chunk_obj.get("timings"), dict):
-                            captured_timings = chunk_obj["timings"]
-                        delta_len, delta_text = _extract_delta_text_len(chunk_obj)
-                        stream_chars += delta_len
-                        if preview_limit > 0 and delta_text and preview_len < preview_limit:
-                            piece = delta_text[: max(0, preview_limit - preview_len)]
-                            preview_parts.append(piece)
-                            preview_len += len(piece)
-                        yielded_any = True
-                        yield (
-                            f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode(
-                                "utf-8"
-                            )
+                    )
+                    registry.mark_upstream_unhealthy(upstream_id, safe_msg)
+                    if failover_from is None:
+                        backup = _pick_and_resolve_failover_target(
+                            upstream_id, model_type="chat"
                         )
-                    else:
-                        yielded_any = True
-                        yield (
-                            f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode(
-                                "utf-8"
+                        if backup is not None:
+                            old_id = upstream_id
+                            if stream_cm is not None:
+                                with contextlib.suppress(Exception):
+                                    await stream_cm.__aexit__(None, None, None)
+                                stream_cm = None
+                            if client is not None:
+                                with contextlib.suppress(Exception):
+                                    await client.aclose()
+                                client = None
+                            response = None
+                            if ticket is not None:
+                                queue.release(ticket)
+                                ticket = None
+                            b_id, b_row, b_url, b_model = backup
+                            failover_from = old_id
+                            upstream_id = b_id
+                            upstream_row = b_row
+                            base_url = b_url
+                            upstream_model_name = b_model or primary_model_name
+                            upstream_api_key = b_row.get("api_key")
+                            req_timeout = max(
+                                5.0,
+                                float(b_row.get("request_timeout_seconds") or 180),
                             )
-                        )
-            if final_status == "ok" and not saw_done and not cancel_event.is_set():
-                yielded_any = True
-                yield b"data: [DONE]\n\n"
+                            queue = registry.queue_for(upstream_id, upstream_row)
+                            user_limits = _resolve_user_queue_limits(
+                                identity, upstream_row, settings
+                            )
+                            logger.info(
+                                "Stream chat failover %s -> %s after %s",
+                                old_id,
+                                b_id,
+                                type(exc).__name__,
+                            )
+                            continue
+                raise
     except asyncio.CancelledError:
         final_status, final_http, final_error = (
             "cancelled",

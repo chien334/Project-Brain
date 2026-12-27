@@ -451,6 +451,59 @@ function injectCopilotStyles() {
             padding: 0.24rem 0.58rem;
             font-size: 0.75rem;
         }
+        .pcop-qc-stream-preview {
+            display: flex;
+            flex-direction: column;
+            gap: 0.55rem;
+            padding: 0.85rem 0.95rem;
+            border-left: 3px solid var(--brand);
+        }
+        .pcop-qc-stream-preview.is-stopped {
+            border-left-color: var(--amber);
+        }
+        .pcop-qc-stream-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+        }
+        .pcop-qc-stream-badges {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+            flex-wrap: wrap;
+        }
+        .pcop-qc-progress-track {
+            width: 100%;
+            height: 8px;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-subtle);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .pcop-qc-progress-fill {
+            height: 100%;
+            background: var(--brand);
+            border-radius: 999px;
+        }
+        .pcop-qc-progress-fill.is-stopped {
+            background: var(--amber);
+        }
+        .pcop-qc-stream-output {
+            margin: 0;
+            padding: 0.65rem 0.75rem;
+            max-height: 220px;
+            overflow: auto;
+            border: 1px solid var(--border-subtle);
+            border-radius: var(--radius-sm);
+            background: var(--bg-canvas);
+            color: var(--text-primary);
+            font-size: 0.78rem;
+            line-height: 1.45;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
     `;
     document.head.appendChild(style);
 }
@@ -594,6 +647,15 @@ const state = {
         prompt: '',
         includeSourceCode: true,
         useWorkingSet: true,
+        useStreaming: true,
+        streamingOverridden: false,
+        streaming: false,
+        abortController: null,
+        streamText: '',
+        streamPhase: '',
+        streamProgress: 0,
+        streamMeta: null,
+        stoppedByUser: false,
         maxCases: 15,
         loading: false,
         error: '',
@@ -2000,6 +2062,11 @@ async function loadAiSettings() {
             const docStreamCb = rootEl?.querySelector('#pcopDocStream');
             if (docStreamCb) docStreamCb.checked = defaultStream;
         }
+        if (!state.qc.streamingOverridden) {
+            state.qc.useStreaming = defaultStream;
+            const qcStreamCb = rootEl?.querySelector('#pcopQcStream');
+            if (qcStreamCb) qcStreamCb.checked = defaultStream;
+        }
     } catch (_) {
         // Keep previous or default pill
     } finally {
@@ -3023,19 +3090,18 @@ async function runGeneratePmDoc(options = {}) {
     }
 
     const shouldStream = Boolean(state.doc.useStreaming);
-    let controller = null;
+    const controller = new AbortController();
     let throttle = null;
     let accumulatedText = isContinuation ? continueText : '';
     let streamDone = false;
 
     state.doc.loading = true;
     state.doc.streaming = shouldStream;
+    state.doc.abortController = controller;
     state.doc.error = '';
     state.doc.lastPrompt = prompt;
 
     if (shouldStream) {
-        controller = new AbortController();
-        state.doc.abortController = controller;
         state.doc.result = {
             ...(isContinuation && state.doc.result ? state.doc.result : {}),
             document: accumulatedText,
@@ -3096,13 +3162,13 @@ async function runGeneratePmDoc(options = {}) {
             if (sseRes.fallback) {
                 throttle.cancel();
                 state.doc.streaming = false;
-                state.doc.abortController = null;
                 state.doc.result = null;
                 render();
                 const data = await PBWorkbench.apiJson('/pm/generate-doc', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
                 });
                 state.doc.result = data || {};
             } else if (!streamDone) {
@@ -3116,7 +3182,8 @@ async function runGeneratePmDoc(options = {}) {
             const data = await PBWorkbench.apiJson('/pm/generate-doc', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(payload),
+                signal: controller.signal
             });
             state.doc.result = data || {};
         }
@@ -3231,6 +3298,59 @@ async function exportDocViaTemplate() {
     }
 }
 
+function formatQcStreamPhaseLabel(phase, stoppedByUser = false) {
+    if (stoppedByUser) return 'Đã dừng bởi người dùng';
+    const key = String(phase || '').trim().toLowerCase();
+    if (key === 'preparing') return 'Đang chuẩn bị ngữ cảnh...';
+    if (key === 'retrieving') return 'Đang truy xuất tài liệu & thuật ngữ...';
+    if (key === 'rules') return 'Đang áp dụng quy tắc biên & template...';
+    if (key === 'generating') return 'AI đang sinh test case...';
+    if (key === 'validating') return 'Đang kiểm tra 6 quy tắc chất lượng QC...';
+    if (key === 'done') return 'Hoàn tất';
+    return key || 'Đang xử lý...';
+}
+
+function renderQcStreamPreviewInnerHtml(qc) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(qc.streamProgress || 0))));
+    const meta = qc.streamMeta && typeof qc.streamMeta === 'object' ? qc.streamMeta : null;
+    const providerTxt = meta?.provider ? getShortProviderLabel(meta.provider) : '';
+    const modelTxt = meta?.model && meta.model !== 'none' ? String(meta.model) : '';
+    const rulesCount = Number(meta?.boundary_rules_count || 0);
+    const phaseLabel = formatQcStreamPhaseLabel(qc.streamPhase, qc.stoppedByUser && !qc.streaming);
+    const previewBody = qc.streamText || (qc.streaming ? 'Đang kết nối luồng sinh test case...' : 'Chưa có nội dung sinh ra trước khi dừng.');
+
+    return `
+        <div class="pcop-qc-stream-head">
+            <div class="pcop-qc-stream-badges">
+                <span class="status-tag ${qc.stoppedByUser && !qc.streaming ? 'warning' : 'info'}">
+                    <i class="fa-solid ${qc.streaming ? 'fa-spinner fa-spin' : 'fa-circle-pause'}" aria-hidden="true"></i>
+                    ${esc(phaseLabel)}
+                </span>
+                ${providerTxt ? `<span class="status-tag muted">Provider: ${esc(providerTxt)}</span>` : ''}
+                ${modelTxt ? `<span class="status-tag muted code-font">${esc(modelTxt)}</span>` : ''}
+                ${rulesCount > 0 ? `<span class="status-tag info">${esc(rulesCount)} boundary rules</span>` : ''}
+            </div>
+            <span class="description-text mono-num" style="margin:0;font-size:0.78rem;font-weight:600;">${pct}%</span>
+        </div>
+        <div class="pcop-qc-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Tiến trình sinh test case">
+            <div class="pcop-qc-progress-fill${qc.stoppedByUser && !qc.streaming ? ' is-stopped' : ''}" style="width: ${pct}%;"></div>
+        </div>
+        <pre class="pcop-qc-stream-output code-font">${esc(previewBody)}</pre>
+    `;
+}
+
+function patchQcStreamPreviewDom() {
+    if (!rootEl) return;
+    const panelEl = rootEl.querySelector('#pcopQcStreamPreview');
+    if (!panelEl) return;
+    panelEl.classList.toggle('is-stopped', Boolean(state.qc.stoppedByUser && !state.qc.streaming));
+    panelEl.innerHTML = renderQcStreamPreviewInnerHtml(state.qc);
+    if (state.qc.streaming) {
+        const outEl = panelEl.querySelector('.pcop-qc-stream-output');
+        if (outEl) outEl.scrollTop = outEl.scrollHeight;
+    }
+}
+
 async function runGenerateQcTestcases() {
     const qc = state.qc;
     const wbCtx = PBWorkbench.getContext();
@@ -3247,9 +3367,38 @@ async function runGenerateQcTestcases() {
         return;
     }
 
+    const shouldStream = Boolean(qc.useStreaming) && !isDiffMode;
+    const controller = new AbortController();
+    let throttle = null;
+    let streamDone = false;
+
+    qc.abortController = controller;
     qc.loading = true;
+    qc.streaming = shouldStream;
     qc.error = '';
+    qc.stoppedByUser = false;
+    qc.streamText = '';
+    qc.streamPhase = shouldStream ? 'preparing' : '';
+    qc.streamProgress = shouldStream ? 5 : 0;
+    qc.streamMeta = null;
     render();
+
+    const hydrateQcResult = (rawData) => {
+        const resolved = rawData && typeof rawData === 'object' ? rawData : {};
+        const rawList = Array.isArray(resolved.testcases)
+            ? resolved.testcases
+            : (Array.isArray(resolved.cases) ? resolved.cases : (Array.isArray(resolved.items) ? resolved.items : []));
+        qc.result = {
+            ...resolved,
+            testcases: rawList,
+            validation: resolved.validation || null,
+            model_used: resolved.model_used || '',
+            provider_used: resolved.provider_used || '',
+            auto_added_count: Number(resolved.auto_added_count ?? resolved.added_count ?? 0)
+        };
+        qc.testcases = rawList.map(normalizeTestcase).filter(Boolean);
+        qc.selectedIndices = new Set(qc.testcases.map((_, idx) => idx));
+    };
 
     try {
         const effectiveDocKey = qc.docKey.trim() || pinnedKeys[0] || undefined;
@@ -3282,46 +3431,120 @@ async function runGenerateQcTestcases() {
             template_id: qc.templateId || undefined
         };
 
-        let data = null;
-        const res = await PBWorkbench.apiFetch('/qa/generate-testcases', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-
-        if (res.ok) {
-            data = await res.json();
-        } else if (isDiffMode && (res.status === 404 || res.status === 405)) {
-            // Graceful fallback to existing diff-to-testcases route
-            data = await PBWorkbench.apiJson('/qa/suggest-testcases-from-diff', {
+        const runNonStreamingQcRequest = async () => {
+            const res = await PBWorkbench.apiFetch('/qa/generate-testcases', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    project_id: payload.project_id,
-                    branch: payload.branch,
-                    source_id: payload.source_id,
-                    doc_key: payload.doc_key,
-                    from_version: payload.from_version,
-                    to_version: payload.to_version,
-                    max_cases: payload.max_cases,
-                    use_llm: true
-                })
+                body: JSON.stringify(payload),
+                signal: controller.signal
             });
-        } else {
+
+            if (res.ok) {
+                return res.json();
+            }
+            if (isDiffMode && (res.status === 404 || res.status === 405)) {
+                // Graceful fallback to existing diff-to-testcases route
+                return PBWorkbench.apiJson('/qa/suggest-testcases-from-diff', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        project_id: payload.project_id,
+                        branch: payload.branch,
+                        source_id: payload.source_id,
+                        doc_key: payload.doc_key,
+                        from_version: payload.from_version,
+                        to_version: payload.to_version,
+                        max_cases: payload.max_cases,
+                        use_llm: true
+                    }),
+                    signal: controller.signal
+                });
+            }
             throw new Error(await PBWorkbench.extractApiError(res, `Sinh testcase thất bại (${res.status})`));
+        };
+
+        let data = null;
+        if (shouldStream) {
+            throttle = createRenderThrottle(() => {
+                patchQcStreamPreviewDom();
+            }, 120);
+
+            const sseRes = await consumeSsePost('/qa/generate-testcases/stream', payload, {
+                signal: controller.signal,
+                onMeta: (meta) => {
+                    if (!meta || typeof meta !== 'object') return;
+                    qc.streamMeta = {
+                        provider: meta.provider || meta.provider_used || '',
+                        model: meta.model || meta.model_used || '',
+                        boundary_rules_count: Number(meta.boundary_rules_count ?? 0),
+                        doc_key: meta.doc_key || '',
+                        template_id: meta.template_id || null
+                    };
+                    if (meta.phase) qc.streamPhase = String(meta.phase);
+                    patchQcStreamPreviewDom();
+                },
+                onDelta: (delta) => {
+                    if (delta && typeof delta === 'object') {
+                        if (delta.phase) qc.streamPhase = String(delta.phase);
+                        if (delta.progress !== undefined && delta.progress !== null) {
+                            const nextPct = Number(delta.progress);
+                            if (Number.isFinite(nextPct)) {
+                                qc.streamProgress = Math.max(qc.streamProgress, Math.min(100, nextPct));
+                            }
+                        }
+                        if (typeof delta.text === 'string' && delta.text) {
+                            qc.streamText += delta.text;
+                        }
+                    } else if (typeof delta === 'string' && delta) {
+                        qc.streamText += delta;
+                    }
+                    throttle.trigger();
+                },
+                onDone: (done) => {
+                    streamDone = true;
+                    throttle?.cancel();
+                    qc.streamPhase = 'done';
+                    qc.streamProgress = 100;
+                    data = done && typeof done === 'object' ? done : {};
+                    hydrateQcResult(data);
+                },
+                onError: () => {
+                    qc.streamPhase = 'error';
+                }
+            });
+
+            if (sseRes.fallback) {
+                throttle.cancel();
+                qc.streaming = false;
+                render();
+                data = await runNonStreamingQcRequest();
+                hydrateQcResult(data);
+            } else if (!streamDone) {
+                throttle.flush();
+                if (sseRes.data) {
+                    hydrateQcResult(sseRes.data);
+                }
+            }
+        } else {
+            data = await runNonStreamingQcRequest();
+            hydrateQcResult(data);
         }
 
-        const rawList = Array.isArray(data?.testcases)
-            ? data.testcases
-            : (Array.isArray(data?.cases) ? data.cases : (Array.isArray(data?.items) ? data.items : []));
-        qc.result = data || {};
-        qc.testcases = rawList.map(normalizeTestcase).filter(Boolean);
-        qc.selectedIndices = new Set(qc.testcases.map((_, idx) => idx));
         PBWorkbench.showToast(`Đã sinh ${qc.testcases.length} testcase cho QC.`, 'success', 3000);
     } catch (err) {
-        qc.error = err?.message || 'Không thể sinh testcase.';
+        throttle?.cancel();
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) {
+            qc.stoppedByUser = true;
+            qc.error = '';
+            PBWorkbench.showToast('Đã dừng sinh test case.', 'info', 2400);
+        } else {
+            qc.error = err?.message || 'Không thể sinh testcase.';
+        }
     } finally {
+        throttle?.cancel();
         qc.loading = false;
+        qc.streaming = false;
+        qc.abortController = null;
         render();
     }
 }
@@ -4980,7 +5203,7 @@ function renderTab2DocHtml() {
                     Tự động kế thừa tài liệu đã ghim, phiên bản cụ thể và quy tắc M8 đã duyệt.
                 </span>
                 <div class="pcop-action-btns">
-                    ${d.streaming ? `
+                    ${(d.streaming || d.loading) ? `
                         <button type="button" id="pcopDocStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng soạn thảo ngay để giải phóng tài nguyên AI">
                             <i class="fa-solid fa-stop" aria-hidden="true"></i> Dừng tạo
                         </button>
@@ -5161,15 +5384,32 @@ function renderTab3QcHtml() {
                         <input type="checkbox" id="pcopQcUseWs" ${qc.useWorkingSet ? 'checked' : ''}>
                         <span>Chỉ dùng phạm vi tài liệu</span>
                     </label>
+                    <label class="pcop-check-label" title="Hiển thị tiến trình và nội dung sinh test case trực tiếp theo từng bước">
+                        <input type="checkbox" id="pcopQcStream" ${qc.useStreaming ? 'checked' : ''} ${qc.loading ? 'disabled' : ''}>
+                        <span>Hiện tiến trình / stream trực tiếp</span>
+                    </label>
                 </div>
-                <button type="button" id="pcopQcGenerateBtn" class="btn btn-primary" ${qc.loading ? 'disabled' : ''}>
-                    <i class="fa-solid ${qc.loading ? 'fa-spinner fa-spin' : 'fa-flask-vial'}" aria-hidden="true"></i>
-                    ${qc.loading ? 'Đang sinh Testcase...' : 'Sinh Testcase cho QC'}
-                </button>
+                <div class="pcop-action-btns">
+                    ${(qc.streaming || qc.loading) ? `
+                        <button type="button" id="pcopQcStopBtn" class="btn btn-secondary pcop-stop-btn" title="Dừng sinh test case ngay để giải phóng tài nguyên AI">
+                            <i class="fa-solid fa-stop" aria-hidden="true"></i> Dừng sinh
+                        </button>
+                    ` : ''}
+                    <button type="button" id="pcopQcGenerateBtn" class="btn btn-primary" ${qc.loading ? 'disabled' : ''}>
+                        <i class="fa-solid ${qc.loading ? 'fa-spinner fa-spin' : 'fa-flask-vial'}" aria-hidden="true"></i>
+                        ${qc.streaming ? 'Đang stream Testcase...' : (qc.loading ? 'Đang sinh Testcase...' : 'Sinh Testcase cho QC')}
+                    </button>
+                </div>
             </div>
 
             ${qc.error ? `<div class="status-tag danger" style="margin-top:0.65rem;">${esc(qc.error)}</div>` : ''}
         </div>
+
+        ${(qc.streaming || (qc.stoppedByUser && (qc.streamText || qc.streamPhase))) ? `
+            <div class="card pcop-qc-stream-preview${qc.stoppedByUser && !qc.streaming ? ' is-stopped' : ''}" id="pcopQcStreamPreview" role="status" aria-live="polite">
+                ${renderQcStreamPreviewInnerHtml(qc)}
+            </div>
+        ` : ''}
 
         ${totalCount > 0 ? `
             <div class="card pcop-qc-results-card">
@@ -6033,6 +6273,11 @@ function bindEvents() {
         });
         rootEl.querySelector('#pcopQcIncludeSource')?.addEventListener('change', (e) => { state.qc.includeSourceCode = e.target.checked; });
         rootEl.querySelector('#pcopQcUseWs')?.addEventListener('change', (e) => { state.qc.useWorkingSet = e.target.checked; });
+        rootEl.querySelector('#pcopQcStream')?.addEventListener('change', (e) => {
+            state.qc.useStreaming = e.target.checked;
+            state.qc.streamingOverridden = true;
+        });
+        rootEl.querySelector('#pcopQcStopBtn')?.addEventListener('click', () => abortStream('qc'));
         rootEl.querySelector('#pcopQcGenerateBtn')?.addEventListener('click', runGenerateQcTestcases);
 
         rootEl.querySelector('#pcopQcSelectAllBtn')?.addEventListener('click', () => {
@@ -6135,6 +6380,7 @@ function ensureSubscribersBound() {
         if (projChanged) {
             abortStream('qa');
             abortStream('doc');
+            abortStream('qc');
             state.search.sourceFilter = nextSrc;
             state.search.branchFilter = nextBr;
             state.pinnedDocs = [];
@@ -6143,6 +6389,11 @@ function ensureSubscribersBound() {
             state.projectTemplates = state.templatesCache.get(nextProj) || [];
             state.doc.templateId = '';
             state.qc.templateId = '';
+            state.qc.stoppedByUser = false;
+            state.qc.streamText = '';
+            state.qc.streamPhase = '';
+            state.qc.streamProgress = 0;
+            state.qc.streamMeta = null;
             state.qc.saveSetOpen = false;
             state.qc.lastSavedSetId = '';
             state.qc.uatCycles = [];
@@ -6166,6 +6417,13 @@ function ensureSubscribersBound() {
         window.addEventListener('pb:locale-changed', () => {
             if (rootEl) render();
         });
+        const abortAllActiveStreams = () => {
+            abortStream('qa');
+            abortStream('doc');
+            abortStream('qc');
+        };
+        window.addEventListener('pagehide', abortAllActiveStreams);
+        window.addEventListener('beforeunload', abortAllActiveStreams);
     }
     if (typeof document !== 'undefined') {
         document.addEventListener('click', (event) => {

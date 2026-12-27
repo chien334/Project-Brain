@@ -17,6 +17,9 @@
 import { PBWorkbench } from './workbench_bridge.js';
 
 const MODAL_ID = 'baWorkspaceActionDialog';
+const EXTRACT_JOB_POLL_INTERVAL_MS = 1200;
+const MAX_DISPLAY_EXTRACT_JOBS = 5;
+const TERMINAL_EXTRACT_JOB_STATUSES = new Set(['completed', 'cancelled', 'failed']);
 const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
 const REQ_TYPES = ['functional', 'non_functional', 'security', 'api_contract', 'ui_ux', 'compliance'];
 const REQ_STATUSES = ['draft', 'in_review', 'approved', 'implemented', 'verified', 'deprecated'];
@@ -38,6 +41,8 @@ let hostContainer = null;
 let initialized = false;
 let contextDirty = false;
 let activeFetchSeq = 0;
+let extractPollInFlight = false;
+let lifecycleCleanupBound = false;
 
 const state = {
     projectId: 'default',
@@ -54,7 +59,10 @@ const state = {
         driftedOnly: false
     },
     extractMode: 'auto',
-    extractBanner: null, // { provider_used, model_used, extraction_mode_used, units_processed, units_total, fallback_reason, extracted_count, doc_key }
+    extractBanner: null, // { provider_used, model_used, extraction_mode_used, units_processed, units_total, fallback_reason, extracted_count, created_count, doc_key }
+    extractJobs: [],
+    dismissedExtractJobIds: new Set(),
+    extractPollTimer: null,
     impactOpen: false,
     impactDocKey: '',
     impactFromVersion: '',
@@ -212,6 +220,7 @@ function renderExtractBannerHtml() {
                     ${b.model_used ? `<span class="status-tag muted">Model: ${esc(b.model_used)}</span>` : ''}
                     ${typeof b.units_processed === 'number' && typeof b.units_total === 'number' ? `<span class="status-tag muted">Units: ${esc(b.units_processed)}/${esc(b.units_total)}</span>` : ''}
                     <span class="status-tag success">Extracted: ${esc(b.extracted_count ?? 0)}</span>
+                    ${typeof b.created_count === 'number' ? `<span class="status-tag info">Created: ${esc(b.created_count)}</span>` : ''}
                 </div>
                 <button type="button" class="btn btn-secondary btn-sm" data-ba-action="dismiss-extract-banner">Dismiss</button>
             </div>
@@ -223,6 +232,146 @@ function renderExtractBannerHtml() {
             ` : ''}
         </div>
     `;
+}
+
+function isHostVisible() {
+    if (!hostContainer || !hostContainer.isConnected) return false;
+    if (hostContainer.classList.contains('tab-content')) {
+        return hostContainer.classList.contains('active');
+    }
+    return !hostContainer.hidden;
+}
+
+function hasInFlightExtractJobs() {
+    return (state.extractJobs || []).some(
+        (j) => j && !TERMINAL_EXTRACT_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+}
+
+function getVisibleExtractJobs() {
+    return (state.extractJobs || [])
+        .filter((j) => j && j.job_id && !state.dismissedExtractJobIds.has(j.job_id))
+        .slice(0, MAX_DISPLAY_EXTRACT_JOBS);
+}
+
+function stopExtractJobPolling() {
+    if (state.extractPollTimer !== null) {
+        clearTimeout(state.extractPollTimer);
+        state.extractPollTimer = null;
+    }
+}
+
+function ensureExtractJobPolling() {
+    if (state.extractPollTimer !== null) return;
+    if (!hasInFlightExtractJobs() || !isHostVisible() || PBWorkbench.isPortalOnly()) return;
+    state.extractPollTimer = setTimeout(pollExtractJobs, EXTRACT_JOB_POLL_INTERVAL_MS);
+}
+
+function bindLifecycleCleanup() {
+    if (lifecycleCleanupBound || typeof window === 'undefined') return;
+    lifecycleCleanupBound = true;
+    window.addEventListener('pagehide', stopExtractJobPolling);
+    window.addEventListener('beforeunload', stopExtractJobPolling);
+}
+
+function upsertExtractJob(jobObj) {
+    if (!jobObj || !jobObj.job_id) return;
+    state.dismissedExtractJobIds.delete(jobObj.job_id);
+    const idx = state.extractJobs.findIndex((j) => j && j.job_id === jobObj.job_id);
+    if (idx >= 0) {
+        state.extractJobs[idx] = { ...state.extractJobs[idx], ...jobObj };
+    } else {
+        state.extractJobs.unshift({ ...jobObj });
+    }
+}
+
+function getExtractJobStatusTone(status) {
+    const s = String(status || 'running').toLowerCase();
+    if (s === 'completed') return 'success';
+    if (s === 'failed') return 'danger';
+    if (s === 'cancelling') return 'warning';
+    if (s === 'cancelled') return 'muted';
+    return 'info';
+}
+
+function renderExtractJobsBarInnerHtml(canWrite) {
+    const jobs = getVisibleExtractJobs();
+    if (!jobs.length) return '';
+    return `
+        <div class="card" style="margin-bottom:1rem;border-left:3px solid var(--info);">
+            <div class="card-title-row" role="status" aria-live="polite" style="margin-bottom:0.55rem;">
+                <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+                    <strong><i class="fa-solid fa-bars-progress" aria-hidden="true"></i> Background Extraction Jobs</strong>
+                    <span class="status-tag muted mono-num">${esc(jobs.length)}</span>
+                </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:0.55rem;">
+                ${jobs.map((job) => {
+                    const status = String(job.status || 'running').toLowerCase();
+                    const isTerminal = TERMINAL_EXTRACT_JOB_STATUSES.has(status);
+                    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? (status === 'completed' ? 100 : 0)))));
+                    const jobLabel = `${job.doc_key || job.job_id}${job.doc_version ? `@${job.doc_version}` : ''}`;
+                    const statusTone = getExtractJobStatusTone(status);
+                    const barColor = status === 'completed'
+                        ? 'var(--success)'
+                        : (status === 'failed' ? 'var(--danger)' : (status === 'cancelled' ? 'var(--text-muted)' : (status === 'cancelling' ? 'var(--amber)' : 'var(--brand)')));
+                    return `
+                        <div data-ba-extract-job-id="${esc(job.job_id)}" style="padding:0.55rem 0.7rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-canvas);display:flex;flex-direction:column;gap:0.35rem;">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+                                <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;min-width:0;">
+                                    <strong class="code-font" style="font-size:0.82rem;">${esc(jobLabel)}</strong>
+                                    <span class="status-tag ${statusTone}">${esc(status)}</span>
+                                    ${job.phase ? `<span class="status-tag muted code-font">${esc(job.phase)}</span>` : ''}
+                                    ${job.extraction_mode ? `<span class="status-tag muted">${esc(job.extraction_mode)}</span>` : ''}
+                                    <span class="field-hint mono-num"><strong>${esc(pct)}%</strong></span>
+                                </div>
+                                <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                                    ${!isTerminal && canWrite ? `
+                                        <button type="button" class="btn btn-danger btn-sm" data-ba-action="cancel-extract-job" data-job-id="${esc(job.job_id)}" ${status === 'cancelling' ? 'disabled' : ''}>
+                                            <i class="fa-solid fa-stop" aria-hidden="true"></i>
+                                            ${esc(status === 'cancelling' ? 'Cancelling...' : 'Cancel')}
+                                        </button>
+                                    ` : ''}
+                                    ${isTerminal ? `
+                                        <button type="button" class="btn btn-secondary btn-sm" data-ba-action="dismiss-extract-job" data-job-id="${esc(job.job_id)}" aria-label="Dismiss job">
+                                            <i class="fa-solid fa-xmark" aria-hidden="true"></i> Dismiss
+                                        </button>
+                                    ` : ''}
+                                </div>
+                            </div>
+                            <div role="progressbar" aria-valuenow="${esc(pct)}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(jobLabel)}" style="height:6px;border-radius:999px;background:var(--bg-elevated);overflow:hidden;border:1px solid var(--border-subtle);">
+                                <div style="height:100%;width:${esc(pct)}%;background:${barColor};"></div>
+                            </div>
+                            ${job.message && status !== 'failed' ? `<div class="field-hint" style="font-size:0.76rem;">${esc(job.message)}</div>` : ''}
+                            ${status === 'failed' && job.error ? `<div style="font-size:0.76rem;color:var(--danger);font-weight:600;">${esc(job.error)}</div>` : ''}
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+        </div>
+    `;
+}
+
+function renderExtractJobsBarHtml() {
+    const visibleJobs = getVisibleExtractJobs();
+    return `
+        <div id="baExtractJobsBar" role="region" aria-label="Background requirement extraction jobs"${visibleJobs.length ? '' : ' hidden'}>
+            ${visibleJobs.length ? renderExtractJobsBarInnerHtml(canWriteReqs()) : ''}
+        </div>
+    `;
+}
+
+function patchExtractJobsBarDom() {
+    const barEl = hostContainer?.querySelector('#baExtractJobsBar');
+    if (!barEl) return;
+    const jobs = getVisibleExtractJobs();
+    if (!jobs.length) {
+        barEl.hidden = true;
+        barEl.innerHTML = '';
+        return;
+    }
+    barEl.hidden = false;
+    barEl.innerHTML = renderExtractJobsBarInnerHtml(canWriteReqs());
 }
 
 function renderImpactDrawerHtml() {
@@ -568,6 +717,7 @@ function renderMainView() {
             </div>
         ` : ''}
 
+        ${renderExtractJobsBarHtml()}
         ${renderExtractBannerHtml()}
         ${renderImpactDrawerHtml()}
 
@@ -663,6 +813,187 @@ async function loadData() {
 
     state.loading = false;
     renderMainView();
+}
+
+async function loadRequirements() {
+    if (PBWorkbench.isPortalOnly()) return;
+    const targetProject = state.projectId || 'default';
+    const targetBranch = effectiveBranch();
+    const reqParams = new URLSearchParams({
+        project_id: targetProject,
+        branch: targetBranch,
+        include_links: 'true'
+    });
+    try {
+        const val = await PBWorkbench.apiJson(`/ba/requirements?${reqParams.toString()}`);
+        if (state.projectId !== targetProject || effectiveBranch() !== targetBranch) return;
+        state.requirements = Array.isArray(val?.requirements)
+            ? val.requirements
+            : (Array.isArray(val?.items) ? val.items : (Array.isArray(val) ? val : []));
+        state.error = '';
+    } catch (err) {
+        if (state.projectId !== targetProject) return;
+        state.error = err?.message || 'Failed to load BA requirements.';
+    }
+    renderMainView();
+}
+
+async function loadExtractJobs() {
+    if (!state.projectId || PBWorkbench.isPortalOnly()) return [];
+    const targetProject = state.projectId || 'default';
+    try {
+        const res = await PBWorkbench.apiJson(`/ba/extract/jobs?project_id=${encodeURIComponent(targetProject)}`);
+        if (state.projectId !== targetProject) return [];
+        const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        state.extractJobs = jobs;
+        patchExtractJobsBarDom();
+        if (hasInFlightExtractJobs()) {
+            ensureExtractJobPolling();
+        } else {
+            stopExtractJobPolling();
+        }
+        return jobs;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function pollExtractJobs() {
+    state.extractPollTimer = null;
+    if (extractPollInFlight) return;
+    if (!isHostVisible() || PBWorkbench.isPortalOnly()) {
+        stopExtractJobPolling();
+        return;
+    }
+    const inFlight = (state.extractJobs || []).filter(
+        (j) => j && !TERMINAL_EXTRACT_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+    if (inFlight.length === 0) return;
+
+    extractPollInFlight = true;
+    const targetProject = state.projectId || 'default';
+    let shouldReloadReqs = false;
+
+    try {
+        const results = await Promise.allSettled(
+            inFlight.map((job) => PBWorkbench.apiJson(
+                `/ba/extract/jobs/${encodeURIComponent(job.job_id)}?project_id=${encodeURIComponent(targetProject)}`
+            ))
+        );
+        if (state.projectId !== targetProject) return;
+
+        results.forEach((outcome, idx) => {
+            const existing = inFlight[idx];
+            if (!existing) return;
+            const prevStatus = String(existing.status || '').toLowerCase();
+            if (outcome.status === 'fulfilled' && outcome.value) {
+                const payload = outcome.value;
+                const nextStatus = String(payload.status || existing.status || 'running').toLowerCase();
+                existing.status = nextStatus;
+                existing.progress = Number.isFinite(Number(payload.progress)) ? Number(payload.progress) : existing.progress;
+                existing.phase = payload.phase || existing.phase;
+                existing.message = payload.message || existing.message;
+                existing.doc_key = payload.doc_key || existing.doc_key;
+                existing.doc_version = payload.doc_version || existing.doc_version;
+                existing.extraction_mode = payload.extraction_mode || existing.extraction_mode;
+                existing.error = payload.error || null;
+                existing.updated_at = payload.updated_at || Date.now();
+                if (payload.result) existing.result = payload.result;
+
+                if (!TERMINAL_EXTRACT_JOB_STATUSES.has(prevStatus) && nextStatus === 'completed') {
+                    const resObj = payload.result && typeof payload.result === 'object' ? payload.result : {};
+                    const extractedList = Array.isArray(resObj.requirements)
+                        ? resObj.requirements
+                        : (Array.isArray(resObj.extracted) ? resObj.extracted : []);
+                    const extractedCount = Number(resObj.extracted_count ?? resObj.count ?? extractedList.length ?? 0);
+                    const createdCount = Number(resObj.created_count ?? extractedCount);
+                    state.extractBanner = {
+                        doc_key: existing.doc_key || '',
+                        provider_used: resObj.provider_used || 'heuristic_local',
+                        model_used: resObj.model_used || '',
+                        extraction_mode_used: resObj.extraction_mode_used || existing.extraction_mode || state.extractMode,
+                        units_processed: typeof resObj.units_processed === 'number' ? resObj.units_processed : undefined,
+                        units_total: typeof resObj.units_total === 'number' ? resObj.units_total : undefined,
+                        fallback_reason: resObj.fallback_reason || '',
+                        extracted_count: extractedCount,
+                        created_count: createdCount
+                    };
+                    PBWorkbench.showToast(
+                        `Extraction completed for ${existing.doc_key || 'document'}: ${extractedCount} extracted (${createdCount} created).`,
+                        'success'
+                    );
+                    shouldReloadReqs = true;
+                } else if (!TERMINAL_EXTRACT_JOB_STATUSES.has(prevStatus) && nextStatus === 'cancelled') {
+                    PBWorkbench.showToast('Background requirement extraction cancelled.', 'info');
+                } else if (!TERMINAL_EXTRACT_JOB_STATUSES.has(prevStatus) && nextStatus === 'failed') {
+                    PBWorkbench.showToast(
+                        existing.error || existing.message || 'Background requirement extraction failed.',
+                        'error'
+                    );
+                }
+            } else if (outcome.status === 'rejected') {
+                const errStatus = Number(outcome.reason?.status || 0);
+                if (errStatus === 404) {
+                    existing.status = 'failed';
+                    existing.phase = 'failed';
+                    existing.error = 'Extraction job no longer exists on server.';
+                }
+            }
+        });
+    } finally {
+        extractPollInFlight = false;
+    }
+
+    if (shouldReloadReqs) {
+        await loadRequirements();
+    } else {
+        patchExtractJobsBarDom();
+    }
+
+    if (hasInFlightExtractJobs() && isHostVisible()) {
+        ensureExtractJobPolling();
+    }
+}
+
+async function cancelExtractJob(jobId) {
+    const jid = String(jobId || '').trim();
+    if (!jid) return;
+    const job = (state.extractJobs || []).find((j) => j && j.job_id === jid);
+    if (job) {
+        job.status = 'cancelling';
+        job.phase = 'cancelling';
+        job.message = 'Cancellation requested...';
+        patchExtractJobsBarDom();
+    }
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/ba/extract/jobs/${encodeURIComponent(jid)}/cancel?project_id=${encodeURIComponent(state.projectId || 'default')}`,
+            { method: 'POST' }
+        );
+        const nextStatus = String(res?.status || 'cancelling').toLowerCase();
+        if (job) {
+            job.status = nextStatus;
+            if (nextStatus === 'cancelled') {
+                job.phase = 'cancelled';
+                job.message = 'Cancelled by user';
+            }
+        }
+        PBWorkbench.showToast(
+            nextStatus === 'cancelled'
+                ? 'Requirement extraction job cancelled.'
+                : 'Stop requested — cancelling extraction job...',
+            'info'
+        );
+        patchExtractJobsBarDom();
+        if (hasInFlightExtractJobs()) ensureExtractJobPolling();
+    } catch (err) {
+        if (job && job.status === 'cancelling') {
+            job.status = 'running';
+            job.phase = 'running';
+        }
+        patchExtractJobsBarDom();
+        PBWorkbench.showToast(err?.message || 'Failed to cancel extraction job.', 'error');
+    }
 }
 
 async function fetchDocVersions(docKey) {
@@ -986,6 +1317,12 @@ async function openExtractModal() {
                     </select>
                 </div>
             </div>
+            <div class="form-group" style="margin-top:0.25rem;">
+                <label style="display:inline-flex;align-items:center;gap:0.45rem;cursor:pointer;font-weight:500;">
+                    <input type="checkbox" id="baExtBackground" checked>
+                    <span>Run in background (non-blocking, cancellable)</span>
+                </label>
+            </div>
             <div class="dialog-actions">
                 <button type="button" class="btn btn-secondary" id="baModalCancelBtn">Cancel</button>
                 <button type="submit" class="btn btn-primary" id="baExtSubmitBtn">
@@ -1034,6 +1371,7 @@ async function openExtractModal() {
         const parsedMaxUnits = Number.parseInt(dialog.querySelector('#baExtMaxUnits')?.value || '25', 10);
         const maxUnits = Number.isFinite(parsedMaxUnits) ? Math.max(1, Math.min(100, parsedMaxUnits)) : 25;
 
+        const backgroundEl = dialog.querySelector('#baExtBackground');
         const payload = {
             project_id: state.projectId || 'default',
             branch: effectiveBranch(),
@@ -1042,7 +1380,8 @@ async function openExtractModal() {
             max_units: maxUnits,
             unit_offset: 0,
             language: dialog.querySelector('#baExtLang')?.value || 'auto',
-            default_priority: dialog.querySelector('#baExtPriority')?.value || 'P1'
+            default_priority: dialog.querySelector('#baExtPriority')?.value || 'P1',
+            background: Boolean(backgroundEl?.checked)
         };
         const ver = verSelect.value.trim();
         if (ver) {
@@ -1057,9 +1396,30 @@ async function openExtractModal() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
+            if (res?.job_id) {
+                dialog.close();
+                upsertExtractJob({
+                    job_id: res.job_id,
+                    project_id: res.project_id || state.projectId || 'default',
+                    branch: effectiveBranch(),
+                    doc_key: res.doc_key || dk,
+                    doc_version: ver || '',
+                    extraction_mode: extractionMode,
+                    status: res.status || 'queued',
+                    progress: Number(res.progress ?? 0),
+                    phase: res.phase || 'queued',
+                    message: res.message || 'Extraction queued in background.',
+                    created_at: Date.now()
+                });
+                PBWorkbench.showToast('Requirement extraction queued in background.', 'info');
+                patchExtractJobsBarDom();
+                ensureExtractJobPolling();
+                return;
+            }
             const extractedList = Array.isArray(res?.requirements)
                 ? res.requirements
                 : (Array.isArray(res?.extracted) ? res.extracted : []);
+            const extractedCount = res?.extracted_count ?? res?.count ?? extractedList.length;
             state.extractBanner = {
                 doc_key: dk,
                 provider_used: res?.provider_used || 'heuristic_local',
@@ -1068,7 +1428,8 @@ async function openExtractModal() {
                 units_processed: typeof res?.units_processed === 'number' ? res.units_processed : undefined,
                 units_total: typeof res?.units_total === 'number' ? res.units_total : undefined,
                 fallback_reason: res?.fallback_reason || '',
-                extracted_count: res?.extracted_count ?? res?.count ?? extractedList.length
+                extracted_count: extractedCount,
+                created_count: typeof res?.created_count === 'number' ? res.created_count : undefined
             };
             dialog.close();
             PBWorkbench.showToast(`Extracted ${state.extractBanner.extracted_count} requirement(s) from ${dk}.`, 'success');
@@ -1368,6 +1729,13 @@ function bindContainerEvents(container) {
         } else if (action === 'dismiss-extract-banner') {
             state.extractBanner = null;
             renderMainView();
+        } else if (action === 'cancel-extract-job') {
+            const jobId = btn.getAttribute('data-job-id');
+            if (jobId) await cancelExtractJob(jobId);
+        } else if (action === 'dismiss-extract-job') {
+            const jobId = btn.getAttribute('data-job-id');
+            if (jobId) state.dismissedExtractJobIds.add(jobId);
+            patchExtractJobsBarDom();
         } else if (action === 'filter-drifted') {
             state.filters.driftedOnly = !state.filters.driftedOnly;
             renderMainView();
@@ -1455,6 +1823,7 @@ function bindContainerEvents(container) {
 }
 
 async function onActivate(payload = {}) {
+    bindLifecycleCleanup();
     if (payload.container && !hostContainer) {
         hostContainer = payload.container;
         bindContainerEvents(hostContainer);
@@ -1473,6 +1842,12 @@ async function onActivate(payload = {}) {
         state.branch !== nextBr
     );
 
+    if (ctxChanged) {
+        stopExtractJobPolling();
+        state.extractJobs = [];
+        state.dismissedExtractJobIds.clear();
+    }
+
     state.projectId = nextProj;
     state.sourceId = nextSrc;
     state.branch = nextBr;
@@ -1483,9 +1858,11 @@ async function onActivate(payload = {}) {
     } else {
         renderMainView();
     }
+    await loadExtractJobs();
 }
 
 export async function init({ container } = {}) {
+    bindLifecycleCleanup();
     if (!initialized) {
         initialized = true;
         hostContainer = container || document.getElementById('baWorkspaceTab');
@@ -1507,14 +1884,17 @@ PBWorkbench.subscribeContext((nextCtx) => {
         return;
     }
 
+    stopExtractJobPolling();
     state.projectId = nextProj;
     state.sourceId = nextSrc;
     state.branch = nextBr;
+    state.extractJobs = [];
+    state.dismissedExtractJobIds.clear();
     state.impactData = null;
     state.impactVersions = [];
 
     if (tabEl && tabEl.classList.contains('active')) {
-        loadData();
+        loadData().then(() => loadExtractJobs());
     } else {
         contextDirty = true;
     }

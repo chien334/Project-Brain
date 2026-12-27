@@ -679,8 +679,13 @@
             </button>
         </div>
 
-        <!-- 3–5. Right: Quick Action Pill, Locale + Theme Toggle, Subtle Bell, Avatar Menu -->
+        <!-- 3–5. Right: Gateway Health Indicator, Quick Action Pill, Locale + Theme Toggle, Subtle Bell, Avatar Menu -->
         <div class="header-right ges-topbar-right">
+            <button type="button" id="gesGatewayHealthPill" class="ges-gateway-health-pill is-checking" aria-label="AI Gateway Status" title="AI Gateway Status">
+                <span class="gw-status-dot" aria-hidden="true"></span>
+                <span class="gw-pill-label" id="gesGatewayHealthLabel">AI Gateway</span>
+            </button>
+
             <a href="/app/onboarding" id="gesQuickConnectBtn" class="ges-quick-connect-btn ges-quick-connect-pill" data-route="/app/onboarding" data-route-link title="Kết nối CodeVista IDE">
                 <i class="fa-solid fa-plug" aria-hidden="true"></i>
                 <span class="ges-quick-connect-label">CodeVista</span>

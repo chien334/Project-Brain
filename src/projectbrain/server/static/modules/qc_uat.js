@@ -35,6 +35,7 @@ const state = {
     },
     loadingCycles: false,
     loadingExecs: false,
+    syncingRtmLinks: false,
     error: ''
 };
 
@@ -603,6 +604,8 @@ function renderCycleDetail(cycle) {
 
     const qcStatus = String(cycle.status || 'planned');
     const clientStatus = cycle.client_signoff_status || 'pending';
+    const totalExecCount = state.executions.length;
+    const linkedReqCount = state.executions.filter((ex) => String(ex?.requirement_id || '').trim() !== '').length;
 
     return `
         <div style="display:flex;flex-direction:column;gap:1rem;">
@@ -614,6 +617,7 @@ function renderCycleDetail(cycle) {
                             <span class="uat-pill">${esc(cycle.cycle_type || 'uat')}</span>
                             ${cycle.release_tag ? `<span class="uat-pill code-font">${esc(cycle.release_tag)}</span>` : ''}
                             ${cycle.parent_cycle_id ? `<span class="uat-pill uat-pill-warn">Cloned from ${esc(cycle.parent_cycle_id)}</span>` : ''}
+                            <span class="uat-pill ${linkedReqCount > 0 ? 'uat-pill-ok' : 'uat-pill-warn'}">Linked REQ: ${esc(linkedReqCount)}/${esc(totalExecCount)}</span>
                             ${metrics.retestAll > 0 ? `<span class="uat-pill uat-pill-info">${metrics.retestAll} Retest Ready</span>` : ''}
                         </div>
                         <h3 style="margin:0;">${esc(cycle.title || cycle.name || '')}</h3>
@@ -621,6 +625,9 @@ function renderCycleDetail(cycle) {
                     <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
                         <button type="button" class="btn btn-secondary btn-sm" id="uatAddExecBtn">
                             <i class="fa-solid fa-plus" aria-hidden="true"></i> Add Execution
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="uatSyncRtmBtn" ${state.syncingRtmLinks ? 'disabled' : ''}>
+                            <i class="fa-solid ${state.syncingRtmLinks ? 'fa-spinner fa-spin' : 'fa-link'}" aria-hidden="true"></i> ${state.syncingRtmLinks ? 'Syncing RTM...' : 'Sync RTM Links'}
                         </button>
                         <button type="button" class="btn btn-secondary btn-sm" id="uatCloneBtn">
                             <i class="fa-solid fa-clone" aria-hidden="true"></i> Clone Regression Loop
@@ -768,6 +775,36 @@ function renderCycleDetail(cycle) {
     `;
 }
 
+async function syncCycleRtmLinks(cycle) {
+    if (!cycle || state.syncingRtmLinks || PBWorkbench.isPortalOnly()) return;
+    state.syncingRtmLinks = true;
+    renderTab();
+    try {
+        const rawBranch = cycle.branch || state.branch || 'main';
+        const branch = rawBranch === '%' ? 'main' : rawBranch;
+        const res = await PBWorkbench.apiJson(`/qa/uat/cycles/${encodeURIComponent(cycle.id)}/sync-rtm-links`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId,
+                branch
+            })
+        });
+        const totalSynced = Number(res?.total_links_synced ?? 0);
+        const covBefore = Number(res?.requirements_covered_before ?? 0);
+        const covAfter = Number(res?.requirements_covered_after ?? 0);
+        PBWorkbench.showToast(
+            `Synced ${totalSynced} RTM link(s) — Coverage: ${covBefore} -> ${covAfter} requirement(s).`,
+            totalSynced > 0 || covAfter > covBefore ? 'success' : 'info'
+        );
+    } catch (err) {
+        PBWorkbench.showToast(err?.message || 'Failed to sync RTM links.', 'error');
+    } finally {
+        state.syncingRtmLinks = false;
+        renderTab();
+    }
+}
+
 function bindEvents() {
     if (!hostContainer) return;
     hostContainer.querySelector('#uatNewCycleBtn')?.addEventListener('click', openCreateCycleModal);
@@ -783,6 +820,7 @@ function bindEvents() {
 
     const activeCycle = state.cycles.find(c => c.id === state.selectedCycleId) || null;
     hostContainer.querySelector('#uatAddExecBtn')?.addEventListener('click', () => openAddExecutionModal(activeCycle));
+    hostContainer.querySelector('#uatSyncRtmBtn')?.addEventListener('click', () => syncCycleRtmLinks(activeCycle));
     hostContainer.querySelector('#uatCloneBtn')?.addEventListener('click', () => openCloneCycleModal(activeCycle));
     hostContainer.querySelector('#uatQcSignoffBtn')?.addEventListener('click', () => {
         const m = computePriorityMetrics(state.executions);

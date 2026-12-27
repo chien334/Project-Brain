@@ -4,14 +4,16 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ...ai.gemini import GeminiAdapter  # Kept for backward compatibility
@@ -54,6 +56,113 @@ from . import auth
 router = APIRouter(tags=["pm"])
 mem = Memory()
 logger = logging.getLogger("server")
+
+_SPEC_JOBS_MAX = 200
+_SPEC_JOBS_LOCK = threading.Lock()
+_SPEC_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_SPEC_JOB_TASKS: Set[asyncio.Task[Any]] = set()
+_SPEC_TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+
+def _prune_spec_jobs_locked() -> None:
+    while len(_SPEC_JOBS) > _SPEC_JOBS_MAX:
+        evict_key: Optional[str] = None
+        for k, v in _SPEC_JOBS.items():
+            if v.get("status") in _SPEC_TERMINAL_JOB_STATUSES:
+                evict_key = k
+                break
+        if evict_key is None:
+            evict_key = next(iter(_SPEC_JOBS))
+        _SPEC_JOBS.pop(evict_key, None)
+
+
+def _serialize_spec_job(
+    job: Dict[str, Any],
+    *,
+    include_result: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "job_id": job["job_id"],
+        "project_id": job["project_id"],
+        "branch": job["branch"],
+        "source_id": job["source_id"],
+        "doc_type": job["doc_type"],
+        "template_key": job["template_key"],
+        "save_as_doc": bool(job["save_as_doc"]),
+        "status": job["status"],
+        "progress": job["progress"],
+        "phase": job["phase"],
+        "message": job["message"],
+        "created_by": job["created_by"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "error": job["error"],
+    }
+    if include_result and job["status"] == "completed":
+        out["result"] = job.get("result")
+    return out
+
+
+def _create_spec_job(
+    *,
+    project_id: str,
+    branch: str,
+    source_id: Optional[str],
+    doc_type: str,
+    template_key: str,
+    save_as_doc: bool,
+    created_by: str,
+    acl_doc_keys: Optional[Sequence[str]] = None,
+    acl_doc_sources: Optional[Dict[str, Tuple[Optional[str], str]]] = None,
+) -> Dict[str, Any]:
+    job_id = f"specj_{uuid.uuid4().hex}"
+    now_ms = int(time.time() * 1000)
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "branch": branch,
+        "source_id": source_id,
+        "doc_type": doc_type,
+        "template_key": template_key,
+        "save_as_doc": bool(save_as_doc),
+        "status": "queued",
+        "progress": 0,
+        "phase": "queued",
+        "message": "Document generation queued in background.",
+        "created_by": created_by,
+        "acl_doc_keys": list(acl_doc_keys or []),
+        "acl_doc_sources": dict(acl_doc_sources or {}),
+        "created_at": now_ms,
+        "updated_at": now_ms,
+        "result": None,
+        "error": None,
+        "cancel_event": threading.Event(),
+    }
+    with _SPEC_JOBS_LOCK:
+        _SPEC_JOBS[job_id] = job
+        _SPEC_JOBS.move_to_end(job_id)
+        _prune_spec_jobs_locked()
+    return job
+
+
+def _update_spec_job(job_id: str, **updates: Any) -> None:
+    now_ms = int(time.time() * 1000)
+    with _SPEC_JOBS_LOCK:
+        job = _SPEC_JOBS.get(job_id)
+        if job is None:
+            return
+        cur_status = str(job.get("status") or "")
+        next_status = updates.get("status")
+        if cur_status in _SPEC_TERMINAL_JOB_STATUSES:
+            return
+        if cur_status in ("cancelling", "cancelled") and next_status in ("queued", "running"):
+            updates.pop("status", None)
+        if cur_status == "cancelling" and next_status is None:
+            updates.pop("phase", None)
+            updates.pop("message", None)
+        job.update(updates)
+        job["updated_at"] = now_ms
+        _SPEC_JOBS.move_to_end(job_id)
 
 SUPPORTED_PM_DOC_TYPES: Tuple[str, ...] = (
     "status_report",
@@ -162,6 +271,7 @@ class PMDocRequest(BaseModel):
     language: str = "en"
     change_summary: str = ""
     continue_from_text: Optional[str] = None
+    background: bool = False
 
 
 class CopilotUnifiedSearchRequest(BaseModel):
@@ -2801,9 +2911,131 @@ async def pm_search_stream(req: PMSearchRequest, request: Request = None):
     return StreamingResponse(_event_generator(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
-@router.post("/generate-doc")
-async def pm_generate_doc(req: PMDocRequest, request: Request = None):
-    ctx = await _prepare_pm_doc_context(req, request)
+def _can_access_spec_job(job: Dict[str, Any], account: Optional[Dict[str, Any]]) -> bool:
+    """Enforce owner/admin isolation for background `specj_*` jobs."""
+    if not account:
+        return not auth._is_rest_auth_required()
+    role = str(account.get("role") or "").strip().lower()
+    if role == "admin":
+        return True
+    caller = str(account.get("username") or "").strip()
+    created_by = str(job.get("created_by") or "").strip()
+    return bool(caller and created_by and caller == created_by)
+
+
+def _collect_spec_job_acl_metadata(
+    *,
+    pinned_docs_meta: Optional[Sequence[Dict[str, Any]]],
+    source_documents: Optional[Sequence[Dict[str, Any]]],
+    req_doc_keys: Optional[Sequence[str]],
+    default_source_id: Optional[str],
+    default_branch: str,
+) -> Tuple[List[str], Dict[str, Tuple[Optional[str], str]]]:
+    """Collect unique ACL doc keys and per-doc `(source_id, branch)` hints for a `specj_*` job."""
+    eff_default_src = (
+        str(default_source_id).strip() or None if default_source_id is not None else None
+    )
+    eff_default_br = (default_branch or "main").strip() or "main"
+    acl_doc_keys: List[str] = []
+    seen: Set[str] = set()
+    acl_doc_sources: Dict[str, Tuple[Optional[str], str]] = {}
+
+    def _add(
+        raw_dk: Any,
+        raw_sid: Any = None,
+        raw_br: Any = None,
+        *,
+        override_meta: bool = False,
+    ) -> None:
+        dk = str(raw_dk or "").strip()
+        if not dk:
+            return
+        sid = (str(raw_sid).strip() or None) if raw_sid is not None else eff_default_src
+        if sid is None:
+            sid = eff_default_src
+        br = (str(raw_br).strip() or eff_default_br) if raw_br is not None else eff_default_br
+        if dk not in seen:
+            seen.add(dk)
+            acl_doc_keys.append(dk)
+            acl_doc_sources[dk] = (sid, br)
+        elif override_meta:
+            acl_doc_sources[dk] = (sid, br)
+
+    for p_meta in (pinned_docs_meta or []):
+        if isinstance(p_meta, dict):
+            _add(
+                p_meta.get("doc_key"),
+                p_meta.get("source_id"),
+                p_meta.get("branch"),
+                override_meta=True,
+            )
+    for s_doc in (source_documents or []):
+        if isinstance(s_doc, dict):
+            _add(
+                s_doc.get("doc_key"),
+                s_doc.get("source_id"),
+                s_doc.get("branch"),
+            )
+    for raw_dk in (req_doc_keys or []):
+        _add(raw_dk, eff_default_src, eff_default_br)
+
+    return acl_doc_keys, acl_doc_sources
+
+
+def _is_spec_job_acl_allowed(
+    project_id: str,
+    acl_doc_keys: Optional[Sequence[str]],
+    account: Optional[Dict[str, Any]],
+    *,
+    branch: str = "main",
+    source_id: Optional[str] = None,
+    acl_doc_sources: Optional[Dict[str, Tuple[Optional[str], str]]] = None,
+) -> bool:
+    """Re-verify M9 document ACL outside `_SPEC_JOBS_LOCK` for non-admin callers."""
+    if account is not None and str(account.get("role") or "").strip().lower() == "admin":
+        return True
+    if not acl_doc_keys:
+        return True
+    from . import sources
+
+    approved_only = _is_approved_only_account(account)
+    src_map = acl_doc_sources or {}
+    default_br = (branch or "main").strip() or "main"
+    for raw_dk in acl_doc_keys:
+        dk = str(raw_dk or "").strip()
+        if not dk:
+            continue
+        doc_sid, doc_br = src_map.get(dk, (source_id, default_br))
+        try:
+            sources._enforce_doc_access(
+                project_id,
+                dk,
+                account=account,
+                branch=(doc_br or default_br),
+                source_id=doc_sid,
+                approved_only=approved_only,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                return False
+            raise
+    return True
+
+
+def _resolve_spec_job_project_id(project_id: Optional[str]) -> str:
+    _, base_proj, _ = _resolve_project_and_branch(project_id, None, "main")
+    if not base_proj:
+        raise HTTPException(status_code=400, detail="project_id is required")
+    return base_proj
+
+
+async def _finalize_pm_doc_payload(
+    req: PMDocRequest,
+    ctx: Dict[str, Any],
+    doc_res: Dict[str, Any],
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     base_proj = ctx["base_proj"]
     eff_key = ctx["eff_key"]
     eff_persona = ctx["eff_persona"]
@@ -2820,6 +3052,256 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
     graph_nodes = ctx["graph_nodes"]
     cross_source_relations = ctx["cross_source_relations"]
     silent_rag = ctx["silent_rag"]
+
+    applied_rules = doc_res.get("applied_learned_rules")
+    if applied_rules is None:
+        applied_rules = await _retrieve_applied_learned_rules(
+            project_id=base_proj,
+            query=req.prompt,
+            source_id=req.source_id,
+            doc_key=req.doc_key,
+            persona=eff_persona,
+            visibility_filter=eff_visibility,
+            source_surface="copilot",
+            actor_username=actor_username,
+        )
+
+    has_rendered_template = _has_local_rag_template(tpl_row, template_schema)
+    generated_document = doc_res["document"]
+    if (
+        doc_res.get("provider_used") == "local_rag"
+        and eff_key not in _CORE_LOCAL_RAG_DOC_TYPES
+        and not has_rendered_template
+    ):
+        generated_document = _render_extended_local_pm_doc(
+            req.prompt,
+            eff_key,
+            tpl_row,
+            list(mems or []),
+            list(graph_nodes or []),
+            list(cross_source_relations or []),
+            list(applied_rules or []),
+        )
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("Document generation cancelled")
+
+    saved_doc = await _save_generated_pm_doc(req, ctx, generated_document)
+
+    return {
+        "document": generated_document,
+        "doc_type": eff_key,
+        "template_key": eff_key,
+        "doc_role": effective_doc_role,
+        "template_loaded": tpl_row is not None,
+        "template_applied": template_applied,
+        "source_memories": [] if silent_rag else mems,
+        "source_documents": source_documents,
+        "graph_matches": graph_nodes,
+        "pinned_documents": pinned_docs_meta,
+        "cross_source_relations": cross_source_relations,
+        "applied_learned_rules": applied_rules,
+        "active_scope": scope,
+        "saved_doc": saved_doc,
+        "provider_used": doc_res["provider_used"],
+        "model_used": doc_res["model_used"],
+        "provider_label": doc_res["provider_label"],
+        "fallback_reason": doc_res["fallback_reason"],
+        "continuations_used": int(doc_res.get("continuations_used") or 0),
+        "truncated": bool(doc_res.get("truncated", False)),
+        "done_reason": str(doc_res.get("done_reason") or ""),
+        "silent_rag": silent_rag,
+    }
+
+
+@router.post("/generate-doc")
+async def pm_generate_doc(
+    req: PMDocRequest,
+    request: Request = None,
+    background: bool = Query(default=False),
+):
+    eff_background = bool(req.background or background)
+    if eff_background:
+        _, pre_proj, _ = _resolve_project_and_branch(req.project_id, req.user_id, req.branch)
+        _authorize_pm(
+            request,
+            min_role="collaborator" if req.save_as_doc else "reader",
+            capability="copilot:ask",
+            project_id=(pre_proj or "default") if req.save_as_doc else pre_proj,
+            source_id=req.source_id,
+        )
+
+    ctx = await _prepare_pm_doc_context(req, request)
+    base_proj = ctx["base_proj"]
+    eff_key = ctx["eff_key"]
+    eff_persona = ctx["eff_persona"]
+    eff_visibility = ctx["eff_visibility"]
+    tpl_row = ctx["tpl_row"]
+    template_schema = ctx.get("template_schema")
+    mems = ctx["mems"]
+    graph_nodes = ctx["graph_nodes"]
+    cross_source_relations = ctx["cross_source_relations"]
+
+    if eff_background:
+        job_proj = base_proj or "default"
+        acl_doc_keys, acl_doc_sources = _collect_spec_job_acl_metadata(
+            pinned_docs_meta=ctx.get("pinned_docs_meta"),
+            source_documents=ctx.get("source_documents"),
+            req_doc_keys=req.doc_keys,
+            default_source_id=req.source_id,
+            default_branch=ctx["eff_branch"],
+        )
+        job = _create_spec_job(
+            project_id=job_proj,
+            branch=ctx["eff_branch"],
+            source_id=req.source_id,
+            doc_type=eff_key,
+            template_key=eff_key,
+            save_as_doc=req.save_as_doc,
+            created_by=ctx["actor_username"],
+            acl_doc_keys=acl_doc_keys,
+            acl_doc_sources=acl_doc_sources,
+        )
+        job_id = job["job_id"]
+        cancel_event: threading.Event = job["cancel_event"]
+
+        async def _run_spec_job() -> None:
+            try:
+                if cancel_event.is_set():
+                    _update_spec_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user.",
+                    )
+                    return
+                _update_spec_job(
+                    job_id,
+                    status="running",
+                    progress=15,
+                    phase="generating",
+                    message=f"Generating {eff_key} document...",
+                )
+                doc_kwargs = _filter_supported_kwargs(
+                    run_pm_doc_generation,
+                    {
+                        "source_id": req.source_id,
+                        "include_shared_docs": req.include_shared_docs,
+                        "relation_depth": req.relation_depth,
+                        "relation_types": req.relation_types,
+                        "cross_source_relations": cross_source_relations,
+                        "project_id": base_proj,
+                        "persona": eff_persona,
+                        "visibility_filter": eff_visibility,
+                        "template_markdown": (tpl_row or {}).get("markdown_template"),
+                        "template_schema": template_schema,
+                        "continue_from_text": req.continue_from_text,
+                        "cancel_event": cancel_event,
+                    },
+                )
+                doc_res = await run_pm_doc_generation(
+                    req.prompt,
+                    eff_key,
+                    mems,
+                    graph_nodes,
+                    **doc_kwargs,
+                )
+                if cancel_event.is_set():
+                    _update_spec_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user.",
+                    )
+                    return
+                if req.save_as_doc:
+                    _update_spec_job(
+                        job_id,
+                        progress=85,
+                        phase="saving",
+                        message="Saving generated document...",
+                    )
+                result_payload = await _finalize_pm_doc_payload(
+                    req,
+                    ctx,
+                    doc_res,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event.is_set():
+                    _update_spec_job(
+                        job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user.",
+                    )
+                    return
+                _update_spec_job(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    phase="done",
+                    message="Document generation completed.",
+                    result=result_payload,
+                )
+            except asyncio.CancelledError:
+                _update_spec_job(
+                    job_id,
+                    status="cancelled",
+                    phase="cancelled",
+                    message="Cancelled by user.",
+                )
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling():
+                    raise
+            except (
+                doc_governance.GovernancePermissionError,
+                doc_governance.NotFoundError,
+                doc_governance.ValidationError,
+                doc_versioning.ConflictError,
+                ValueError,
+            ) as exc:
+                _update_spec_job(
+                    job_id,
+                    status="failed",
+                    phase="failed",
+                    message="Document generation failed.",
+                    error=sanitize_secret(exc)[:300],
+                )
+            except HTTPException as exc:
+                _update_spec_job(
+                    job_id,
+                    status="failed",
+                    phase="failed",
+                    message="Document generation failed.",
+                    error=sanitize_secret(str(exc.detail))[:300],
+                )
+            except Exception as exc:
+                logger.exception("Background PM generate-doc job '%s' failed", job_id)
+                _update_spec_job(
+                    job_id,
+                    status="failed",
+                    phase="failed",
+                    message="Document generation failed.",
+                    error=sanitize_secret(exc)[:400],
+                )
+
+        task = asyncio.create_task(_run_spec_job())
+        _SPEC_JOB_TASKS.add(task)
+        task.add_done_callback(_SPEC_JOB_TASKS.discard)
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "project_id": job_proj,
+                "doc_type": eff_key,
+                "template_key": eff_key,
+                "status": "queued",
+                "progress": 0,
+                "phase": "queued",
+                "message": "Document generation queued in background.",
+            },
+        )
 
     try:
         doc_kwargs = _filter_supported_kwargs(
@@ -2845,63 +3327,7 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
             graph_nodes,
             **doc_kwargs,
         )
-
-        applied_rules = doc_res.get("applied_learned_rules")
-        if applied_rules is None:
-            applied_rules = await _retrieve_applied_learned_rules(
-                project_id=base_proj,
-                query=req.prompt,
-                source_id=req.source_id,
-                doc_key=req.doc_key,
-                persona=eff_persona,
-                visibility_filter=eff_visibility,
-                source_surface="copilot",
-                actor_username=actor_username,
-            )
-
-        has_rendered_template = _has_local_rag_template(tpl_row, template_schema)
-        generated_document = doc_res["document"]
-        if (
-            doc_res.get("provider_used") == "local_rag"
-            and eff_key not in _CORE_LOCAL_RAG_DOC_TYPES
-            and not has_rendered_template
-        ):
-            generated_document = _render_extended_local_pm_doc(
-                req.prompt,
-                eff_key,
-                tpl_row,
-                list(mems or []),
-                list(graph_nodes or []),
-                list(cross_source_relations or []),
-                list(applied_rules or []),
-            )
-
-        saved_doc = await _save_generated_pm_doc(req, ctx, generated_document)
-
-        return {
-            "document": generated_document,
-            "doc_type": eff_key,
-            "template_key": eff_key,
-            "doc_role": effective_doc_role,
-            "template_loaded": tpl_row is not None,
-            "template_applied": template_applied,
-            "source_memories": [] if silent_rag else mems,
-            "source_documents": source_documents,
-            "graph_matches": graph_nodes,
-            "pinned_documents": pinned_docs_meta,
-            "cross_source_relations": cross_source_relations,
-            "applied_learned_rules": applied_rules,
-            "active_scope": scope,
-            "saved_doc": saved_doc,
-            "provider_used": doc_res["provider_used"],
-            "model_used": doc_res["model_used"],
-            "provider_label": doc_res["provider_label"],
-            "fallback_reason": doc_res["fallback_reason"],
-            "continuations_used": int(doc_res.get("continuations_used") or 0),
-            "truncated": bool(doc_res.get("truncated", False)),
-            "done_reason": str(doc_res.get("done_reason") or ""),
-            "silent_rag": silent_rag,
-        }
+        return await _finalize_pm_doc_payload(req, ctx, doc_res)
     except doc_governance.GovernancePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except doc_governance.NotFoundError as exc:
@@ -2916,6 +3342,168 @@ async def pm_generate_doc(req: PMDocRequest, request: Request = None):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as e:
         raise HTTPException(status_code=500, detail=sanitize_secret(e))
+
+
+@router.get("/generate-doc/jobs")
+async def list_pm_generate_doc_jobs(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """List active and recent background document generation jobs scoped to `project_id`."""
+    base_proj = _resolve_spec_job_project_id(project_id)
+    account = _authorize_pm(
+        request,
+        min_role="reader",
+        capability="copilot:ask",
+        project_id=base_proj,
+    )
+    with _SPEC_JOBS_LOCK:
+        candidates = [
+            (
+                _serialize_spec_job(job, include_result=False),
+                list(job.get("acl_doc_keys") or []),
+                dict(job.get("acl_doc_sources") or {}),
+                job.get("source_id"),
+                str(job.get("branch") or "main"),
+            )
+            for job in _SPEC_JOBS.values()
+            if job.get("project_id") == base_proj and _can_access_spec_job(job, account)
+        ]
+    jobs = [
+        payload
+        for payload, acl_doc_keys, acl_doc_sources, job_source_id, job_branch in candidates
+        if _is_spec_job_acl_allowed(
+            base_proj,
+            acl_doc_keys,
+            account,
+            branch=job_branch,
+            source_id=job_source_id,
+            acl_doc_sources=acl_doc_sources,
+        )
+    ]
+    jobs.sort(key=lambda j: (int(j.get("created_at") or 0), j.get("job_id") or ""), reverse=True)
+    return {"project_id": base_proj, "total": len(jobs), "jobs": jobs}
+
+
+@router.get("/generate-doc/jobs/{job_id}")
+async def get_pm_generate_doc_job_detail(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch status, progress, and completed document payload for a background generation job."""
+    base_proj = _resolve_spec_job_project_id(project_id)
+    account = _authorize_pm(
+        request,
+        min_role="reader",
+        capability="copilot:ask",
+        project_id=base_proj,
+    )
+    with _SPEC_JOBS_LOCK:
+        job = _SPEC_JOBS.get(job_id)
+        if (
+            job is None
+            or job.get("project_id") != base_proj
+            or not _can_access_spec_job(job, account)
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Document generation job '{job_id}' not found in project '{base_proj}'.",
+            )
+        acl_doc_keys = list(job.get("acl_doc_keys") or [])
+        acl_doc_sources = dict(job.get("acl_doc_sources") or {})
+        job_source_id = job.get("source_id")
+        job_branch = str(job.get("branch") or "main")
+        payload = _serialize_spec_job(job, include_result=True)
+    if not _is_spec_job_acl_allowed(
+        base_proj,
+        acl_doc_keys,
+        account,
+        branch=job_branch,
+        source_id=job_source_id,
+        acl_doc_sources=acl_doc_sources,
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document generation job '{job_id}' not found in project '{base_proj}'.",
+        )
+    return payload
+
+
+@router.post("/generate-doc/jobs/{job_id}/cancel")
+async def cancel_pm_generate_doc_job(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Request cancellation of a queued or running background document generation job."""
+    base_proj = _resolve_spec_job_project_id(project_id)
+    account = _authorize_pm(
+        request,
+        min_role="reader",
+        capability="copilot:ask",
+        project_id=base_proj,
+    )
+    with _SPEC_JOBS_LOCK:
+        job = _SPEC_JOBS.get(job_id)
+        if (
+            job is None
+            or job.get("project_id") != base_proj
+            or not _can_access_spec_job(job, account)
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Document generation job '{job_id}' not found in project '{base_proj}'.",
+            )
+        save_as_doc = bool(job.get("save_as_doc"))
+        job_source_id = job.get("source_id")
+        job_branch = str(job.get("branch") or "main")
+        acl_doc_keys = list(job.get("acl_doc_keys") or [])
+        acl_doc_sources = dict(job.get("acl_doc_sources") or {})
+    if not _is_spec_job_acl_allowed(
+        base_proj,
+        acl_doc_keys,
+        account,
+        branch=job_branch,
+        source_id=job_source_id,
+        acl_doc_sources=acl_doc_sources,
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document generation job '{job_id}' not found in project '{base_proj}'.",
+        )
+    if save_as_doc:
+        _authorize_pm(
+            request,
+            min_role="collaborator",
+            capability="doc:write",
+            project_id=base_proj,
+            source_id=job_source_id,
+        )
+        _check_read_only()
+    with _SPEC_JOBS_LOCK:
+        job = _SPEC_JOBS.get(job_id)
+        if (
+            job is None
+            or job.get("project_id") != base_proj
+            or not _can_access_spec_job(job, account)
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Document generation job '{job_id}' not found in project '{base_proj}'.",
+            )
+        cur_status = str(job.get("status") or "")
+        if cur_status in _SPEC_TERMINAL_JOB_STATUSES:
+            return {"job_id": job_id, "status": cur_status}
+        cancel_ev: Optional[threading.Event] = job.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        job["status"] = "cancelling"
+        job["phase"] = "cancelling"
+        job["message"] = "Cancellation requested."
+        job["updated_at"] = int(time.time() * 1000)
+        _SPEC_JOBS.move_to_end(job_id)
+        return {"job_id": job_id, "status": "cancelling"}
 
 
 @router.post("/generate-doc/stream")

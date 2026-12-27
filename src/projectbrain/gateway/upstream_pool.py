@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import os
 import secrets
 import threading
 import time
@@ -23,6 +24,7 @@ import httpx
 
 from ..server.security_guards import decrypt_secret
 from .db_tx import fetchall
+from .dlp import redact_error_message
 from .validators import revalidate_upstream_before_connect
 
 logger = logging.getLogger("gateway.upstream_pool")
@@ -563,6 +565,28 @@ def _mask_api_key(api_key: Optional[str]) -> Optional[str]:
     return "••••••••"
 
 
+def _get_failover_cooldown_seconds() -> float:
+    raw = os.getenv("PB_GATEWAY_FAILOVER_COOLDOWN_SECONDS")
+    if raw is None or not raw.strip():
+        return 60.0
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return 60.0
+    if not math.isfinite(val):
+        return 60.0
+    return max(0.0, min(3600.0, val))
+
+
+def _scrub_circuit_error(error_msg: Optional[str]) -> Optional[str]:
+    if error_msg is None:
+        return None
+    text = str(error_msg).strip()
+    if not text:
+        return None
+    return redact_error_message(text)[:500]
+
+
 class UpstreamRegistry:
     """In-memory cache of ``gateway_upstreams`` rows with per-upstream queues."""
 
@@ -571,6 +595,8 @@ class UpstreamRegistry:
         self._upstreams: Dict[str, Dict[str, Any]] = {}
         self._queues: Dict[str, FairConcurrencyQueue] = {}
         self._queue_signatures: Dict[str, Tuple[int, int, float, int, int, int]] = {}
+        self._circuits: Dict[str, Dict[str, Any]] = {}
+        self._discovered_models: Dict[str, List[str]] = {}
 
     def reload_from_db(self) -> int:
         """Reload all upstream rows from the Master DB; returns row count."""
@@ -601,9 +627,458 @@ class UpstreamRegistry:
                 if stale_id not in new_upstreams:
                     self._queues.pop(stale_id, None)
                     self._queue_signatures.pop(stale_id, None)
+            for stale_id in list(self._circuits.keys()):
+                if stale_id not in new_upstreams:
+                    self._circuits.pop(stale_id, None)
+            for stale_id in list(self._discovered_models.keys()):
+                if stale_id not in new_upstreams:
+                    self._discovered_models.pop(stale_id, None)
 
         logger.debug("Loaded %d gateway upstream(s)", len(new_upstreams))
         return len(new_upstreams)
+
+    def record_discovered_models(
+        self, upstream_id: str, models: List[str]
+    ) -> None:
+        """Cache discovered model IDs from upstream health probes."""
+        uid = str(upstream_id or "").strip()
+        if not uid:
+            return
+        deduped: List[str] = []
+        seen: Set[str] = set()
+        for raw in models or []:
+            if not isinstance(raw, str):
+                continue
+            mid = raw.strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                deduped.append(mid)
+                if len(deduped) >= 100:
+                    break
+        with self._lock:
+            self._discovered_models[uid] = deduped
+
+    def _build_circuit_state(
+        self, uid: str, raw: Optional[Dict[str, Any]], now: float
+    ) -> Dict[str, Any]:
+        state = raw or {}
+        unhealthy_until = float(state.get("unhealthy_until") or 0.0)
+        in_cooldown = unhealthy_until > now
+        cooldown_remaining = (
+            round(max(0.0, unhealthy_until - now), 2) if in_cooldown else 0.0
+        )
+        return {
+            "upstream_id": uid,
+            "state": "open" if in_cooldown else "closed",
+            "in_cooldown": in_cooldown,
+            "consecutive_failures": max(
+                0, _to_int(state.get("consecutive_failures"), 0)
+            ),
+            "unhealthy_until": unhealthy_until if in_cooldown else 0.0,
+            "cooldown_remaining_seconds": cooldown_remaining,
+            "last_error": state.get("last_error"),
+            "last_success_at": state.get("last_success_at"),
+            "last_failure_at": state.get("last_failure_at"),
+        }
+
+    def mark_upstream_unhealthy(
+        self, upstream_id: str, error_msg: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Trip/extend the circuit breaker cooldown for ``upstream_id``."""
+        uid = str(upstream_id or "").strip()
+        if not uid:
+            return self._build_circuit_state("", None, time.time())
+        now = time.time()
+        cooldown = _get_failover_cooldown_seconds()
+        cleaned_error = _scrub_circuit_error(error_msg)
+        with self._lock:
+            entry = self._circuits.get(uid)
+            if entry is None:
+                entry = {
+                    "consecutive_failures": 0,
+                    "unhealthy_until": 0.0,
+                    "last_error": None,
+                    "last_success_at": None,
+                    "last_failure_at": None,
+                }
+                self._circuits[uid] = entry
+            entry["consecutive_failures"] = int(entry["consecutive_failures"]) + 1
+            entry["unhealthy_until"] = now + cooldown
+            entry["last_error"] = cleaned_error
+            entry["last_failure_at"] = now
+            return self._build_circuit_state(uid, entry, now)
+
+    def mark_upstream_healthy(self, upstream_id: str) -> Dict[str, Any]:
+        """Close the circuit breaker for ``upstream_id`` after a successful call/probe."""
+        uid = str(upstream_id or "").strip()
+        if not uid:
+            return self._build_circuit_state("", None, time.time())
+        now = time.time()
+        with self._lock:
+            entry = self._circuits.get(uid)
+            if entry is None:
+                entry = {
+                    "consecutive_failures": 0,
+                    "unhealthy_until": 0.0,
+                    "last_error": None,
+                    "last_success_at": None,
+                    "last_failure_at": None,
+                }
+                self._circuits[uid] = entry
+            entry["consecutive_failures"] = 0
+            entry["unhealthy_until"] = 0.0
+            entry["last_error"] = None
+            entry["last_success_at"] = now
+            return self._build_circuit_state(uid, entry, now)
+
+    def is_upstream_in_cooldown(self, upstream_id: str) -> bool:
+        """Return True when ``upstream_id`` is currently within unhealthy cooldown."""
+        uid = str(upstream_id or "").strip()
+        if not uid:
+            return False
+        now = time.time()
+        with self._lock:
+            entry = self._circuits.get(uid)
+            return bool(entry and float(entry.get("unhealthy_until") or 0.0) > now)
+
+    def get_circuit_state(self, upstream_id: str) -> Dict[str, Any]:
+        """Return a thread-safe snapshot of circuit-breaker state for ``upstream_id``."""
+        uid = str(upstream_id or "").strip()
+        now = time.time()
+        with self._lock:
+            entry = self._circuits.get(uid)
+            return self._build_circuit_state(uid, entry, now)
+
+    def reset_circuit_breakers(self) -> None:
+        """Clear all in-memory circuit-breaker states."""
+        with self._lock:
+            self._circuits.clear()
+
+    def _load_enabled_gateway_models(self) -> List[Dict[str, Any]]:
+        try:
+            rows = fetchall(
+                "SELECT alias_id, upstream_id, upstream_model_name, model_type, is_enabled "
+                "FROM gateway_models WHERE is_enabled = 1 ORDER BY alias_id ASC"
+            )
+        except Exception:
+            return []
+        result: List[Dict[str, Any]] = []
+        for row in rows or []:
+            if isinstance(row, dict):
+                result.append(dict(row))
+            else:
+                with contextlib.suppress(Exception):
+                    result.append(dict(row))
+        return result
+
+    def _resolve_backup_model(
+        self,
+        uid: str,
+        provider_type: str,
+        target_type: str,
+        models_by_upstream: Dict[str, Dict[str, Any]],
+        discovered_by_upstream: Dict[str, List[str]],
+        env_failover_model: str,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        mapped = models_by_upstream.get(uid)
+        if mapped and mapped.get("upstream_model_name"):
+            return (
+                str(mapped["upstream_model_name"]),
+                str(mapped.get("alias_id") or "") or None,
+                "gateway_models",
+            )
+        discovered = discovered_by_upstream.get(uid) or []
+        if discovered:
+            return discovered[0], None, "discovered"
+        if env_failover_model:
+            return env_failover_model, None, "env_failover_model"
+        if provider_type == "ollama" and target_type == "chat":
+            return "qwen2.5:3b", None, "ollama_default"
+        return None, None, None
+
+    def list_failover_candidates(
+        self, primary_upstream_id: str, *, model_type: str = "chat"
+    ) -> List[Dict[str, Any]]:
+        """Return enabled backup upstreams ordered by cooldown state, priority, and ID.
+
+        Never includes decrypted API keys or ``api_key_enc``.
+        """
+        primary_id = str(primary_upstream_id or "").strip()
+        target_type = str(model_type or "chat").strip().lower()
+        with self._lock:
+            has_rows = bool(self._upstreams)
+        if not has_rows:
+            self.reload_from_db()
+
+        now = time.time()
+        with self._lock:
+            rows = [dict(r) for r in self._upstreams.values()]
+            discovered_copy = {
+                k: list(v) for k, v in self._discovered_models.items()
+            }
+            circuits_copy = {
+                uid: self._build_circuit_state(uid, self._circuits.get(uid), now)
+                for uid in self._upstreams.keys()
+            }
+
+        enabled_models = self._load_enabled_gateway_models()
+        models_by_upstream: Dict[str, Dict[str, Any]] = {}
+        for mrow in enabled_models:
+            m_uid = str(mrow.get("upstream_id") or "").strip()
+            m_type = str(mrow.get("model_type") or "chat").strip().lower()
+            if not m_uid or m_type != target_type:
+                continue
+            if m_uid not in models_by_upstream:
+                models_by_upstream[m_uid] = mrow
+
+        env_failover_model = (os.getenv("PB_GATEWAY_FAILOVER_MODEL") or "").strip()
+        candidates: List[Dict[str, Any]] = []
+        for row in rows:
+            uid = str(row.get("upstream_id") or "").strip()
+            if not uid or uid == primary_id:
+                continue
+            if not bool(row.get("is_enabled", 1)):
+                continue
+            provider_type = str(row.get("provider_type") or "").strip().lower()
+            health_status = str(row.get("health_status") or "unknown").strip().lower()
+            circuit = circuits_copy.get(
+                uid, self._build_circuit_state(uid, None, now)
+            )
+            model_name, model_alias, model_source = self._resolve_backup_model(
+                uid,
+                provider_type,
+                target_type,
+                models_by_upstream,
+                discovered_copy,
+                env_failover_model,
+            )
+            candidates.append(
+                {
+                    "upstream_id": uid,
+                    "display_name": str(row.get("display_name") or uid),
+                    "provider_type": provider_type,
+                    "base_url": str(row.get("base_url") or ""),
+                    "priority": _to_int(row.get("priority"), 100),
+                    "in_cooldown": bool(circuit["in_cooldown"]),
+                    "health_status": health_status,
+                    "model_name": model_name,
+                    "model_alias": model_alias,
+                    "model_source": model_source,
+                    "circuit": circuit,
+                }
+            )
+
+        candidates.sort(
+            key=lambda c: (
+                1 if c["in_cooldown"] else 0,
+                1 if c["health_status"] == "unhealthy" else 0,
+                int(c["priority"]),
+                str(c["upstream_id"]),
+            )
+        )
+        return candidates
+
+    def get_gateway_health_summary(
+        self, *, include_admin_details: bool = False
+    ) -> Dict[str, Any]:
+        """Build a safe gateway health summary with optional admin circuit details.
+
+        Never decrypts or returns API keys.
+        """
+        with self._lock:
+            has_rows = bool(self._upstreams)
+        if not has_rows:
+            self.reload_from_db()
+
+        now = time.time()
+        with self._lock:
+            rows = [dict(r) for r in self._upstreams.values()]
+            discovered_copy = {
+                k: list(v) for k, v in self._discovered_models.items()
+            }
+            circuits_copy = {
+                str(r.get("upstream_id") or ""): self._build_circuit_state(
+                    str(r.get("upstream_id") or ""),
+                    self._circuits.get(str(r.get("upstream_id") or "")),
+                    now,
+                )
+                for r in rows
+            }
+
+        rows.sort(
+            key=lambda r: (
+                _to_int(r.get("priority"), 100),
+                str(r.get("upstream_id") or ""),
+            )
+        )
+        enabled_rows = [r for r in rows if bool(r.get("is_enabled", 1))]
+        configured_upstreams = len(rows)
+        total_upstreams = len(enabled_rows)
+
+        in_cooldown_upstreams = 0
+        healthy_upstreams = 0
+        for row in enabled_rows:
+            uid = str(row.get("upstream_id") or "")
+            circuit = circuits_copy.get(
+                uid, self._build_circuit_state(uid, None, now)
+            )
+            health_status = str(row.get("health_status") or "unknown").strip().lower()
+            if circuit["in_cooldown"]:
+                in_cooldown_upstreams += 1
+            elif health_status != "unhealthy":
+                healthy_upstreams += 1
+
+        enabled_models = self._load_enabled_gateway_models()
+        chat_models = [
+            m
+            for m in enabled_models
+            if str(m.get("model_type") or "chat").strip().lower() == "chat"
+        ]
+        env_alias = (
+            os.getenv("PB_GATEWAY_INTERNAL_MODEL")
+            or os.getenv("PB_GATEWAY_MODEL")
+            or ""
+        ).strip()
+        active_model_row: Optional[Dict[str, Any]] = None
+        if env_alias:
+            for m in chat_models:
+                if str(m.get("alias_id") or "") == env_alias:
+                    active_model_row = m
+                    break
+        if active_model_row is None and chat_models:
+            active_model_row = chat_models[0]
+
+        primary_upstream_id: Optional[str] = None
+        active_alias: Optional[str] = None
+        active_upstream_id: Optional[str] = None
+        active_upstream_name: Optional[str] = None
+        active_model_name: Optional[str] = None
+
+        rows_by_id = {str(r.get("upstream_id") or ""): r for r in rows}
+        if active_model_row is not None:
+            active_alias = str(active_model_row.get("alias_id") or "") or None
+            primary_upstream_id = (
+                str(active_model_row.get("upstream_id") or "").strip() or None
+            )
+            active_upstream_id = primary_upstream_id
+            active_model_name = (
+                str(active_model_row.get("upstream_model_name") or "").strip() or None
+            )
+            p_row = rows_by_id.get(primary_upstream_id or "")
+            if p_row is not None:
+                active_upstream_name = str(
+                    p_row.get("display_name") or primary_upstream_id
+                )
+            else:
+                active_upstream_name = primary_upstream_id
+        elif enabled_rows:
+            active_alias = env_alias or None
+            preferred = sorted(
+                enabled_rows,
+                key=lambda r: (
+                    1
+                    if circuits_copy.get(
+                        str(r.get("upstream_id") or ""), {}
+                    ).get("in_cooldown")
+                    else 0,
+                    1
+                    if str(r.get("health_status") or "unknown").strip().lower()
+                    == "unhealthy"
+                    else 0,
+                    _to_int(r.get("priority"), 100),
+                    str(r.get("upstream_id") or ""),
+                ),
+            )[0]
+            primary_upstream_id = str(preferred.get("upstream_id") or "").strip() or None
+            active_upstream_id = primary_upstream_id
+            active_upstream_name = str(
+                preferred.get("display_name") or primary_upstream_id or ""
+            ) or None
+            disc = discovered_copy.get(primary_upstream_id or "") or []
+            if disc:
+                active_model_name = disc[0]
+            else:
+                env_fo = (os.getenv("PB_GATEWAY_FAILOVER_MODEL") or "").strip()
+                if env_fo:
+                    active_model_name = env_fo
+                elif str(preferred.get("provider_type") or "").strip().lower() == "ollama":
+                    active_model_name = "qwen2.5:3b"
+
+        failover_active = False
+        if primary_upstream_id:
+            primary_circuit = circuits_copy.get(
+                primary_upstream_id,
+                self._build_circuit_state(primary_upstream_id, None, now),
+            )
+            if primary_circuit["in_cooldown"]:
+                healthy_backups = [
+                    c
+                    for c in self.list_failover_candidates(
+                        primary_upstream_id, model_type="chat"
+                    )
+                    if not c["in_cooldown"] and c.get("health_status") != "unhealthy"
+                ]
+                if healthy_backups:
+                    failover_active = True
+                    backup = healthy_backups[0]
+                    active_upstream_id = backup["upstream_id"]
+                    active_upstream_name = backup["display_name"]
+                    if backup.get("model_name"):
+                        active_model_name = backup["model_name"]
+
+        if configured_upstreams == 0:
+            status = "unconfigured"
+        elif total_upstreams == 0 or healthy_upstreams == 0:
+            status = "offline"
+        elif (
+            in_cooldown_upstreams > 0
+            or healthy_upstreams < total_upstreams
+            or failover_active
+        ):
+            status = "degraded"
+        else:
+            status = "online"
+
+        summary: Dict[str, Any] = {
+            "status": status,
+            "total_upstreams": total_upstreams,
+            "healthy_upstreams": healthy_upstreams,
+            "in_cooldown_upstreams": in_cooldown_upstreams,
+            "active_alias": active_alias,
+            "active_upstream_id": active_upstream_id,
+            "active_upstream_name": active_upstream_name,
+            "active_model_name": active_model_name,
+            "failover_active": failover_active,
+        }
+
+        if include_admin_details:
+            admin_upstreams: List[Dict[str, Any]] = []
+            for row in rows:
+                uid = str(row.get("upstream_id") or "")
+                admin_upstreams.append(
+                    {
+                        "upstream_id": uid,
+                        "display_name": str(row.get("display_name") or uid),
+                        "provider_type": str(row.get("provider_type") or ""),
+                        "base_url": str(row.get("base_url") or ""),
+                        "priority": _to_int(row.get("priority"), 100),
+                        "is_enabled": bool(row.get("is_enabled", 1)),
+                        "health_status": str(row.get("health_status") or "unknown").lower(),
+                        "last_probe_at": row.get("last_probe_at"),
+                        "last_probe_error": row.get("last_probe_error"),
+                        "has_api_key": bool(row.get("api_key_enc") or row.get("api_key")),
+                        "discovered_models": list(discovered_copy.get(uid) or []),
+                        "circuit": circuits_copy.get(
+                            uid, self._build_circuit_state(uid, None, now)
+                        ),
+                    }
+                )
+            summary["configured_upstreams"] = configured_upstreams
+            summary["cooldown_seconds"] = _get_failover_cooldown_seconds()
+            summary["primary_upstream_id"] = primary_upstream_id
+            summary["upstreams"] = admin_upstreams
+
+        return summary
 
     def get(self, upstream_id: str) -> Optional[Dict[str, Any]]:
         """Return a copy of the upstream row with decrypted in-memory api_key."""

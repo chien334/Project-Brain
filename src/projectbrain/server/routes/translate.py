@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import io
 import logging
 import os
+import threading
+import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -30,6 +33,7 @@ from ..security_guards import (
     resolve_project_jailed_path,
     sanitize_download_filename,
     validate_doc_key,
+    validate_upload_bytes,
 )
 from . import auth, sources
 from .pm import _SSE_HEADERS, _format_sse_event
@@ -47,6 +51,227 @@ _MAX_GLOSSARY_IMPORT_BYTES = 10 * 1024 * 1024
 _DEFAULT_TEXT_RATE_LIMIT = 30
 _DEFAULT_FILE_RATE_LIMIT = 15
 _DEFAULT_RATE_WINDOW_SECONDS = 60.0
+
+# In-memory LRU active background translation job registry (matches qa_uat.py).
+_TR_ACTIVE_JOBS_MAX = 200
+_TR_ACTIVE_JOBS_LOCK = threading.Lock()
+_TR_ACTIVE_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_TR_ACTIVE_JOB_TASKS: Set[asyncio.Task[Any]] = set()
+_TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+
+def _prune_active_jobs_locked() -> None:
+    while len(_TR_ACTIVE_JOBS) > _TR_ACTIVE_JOBS_MAX:
+        evict_key: Optional[str] = None
+        for k, v in _TR_ACTIVE_JOBS.items():
+            if v.get("status") in _TERMINAL_JOB_STATUSES:
+                evict_key = k
+                break
+        if evict_key is None:
+            evict_key = next(iter(_TR_ACTIVE_JOBS))
+        _TR_ACTIVE_JOBS.pop(evict_key, None)
+
+
+def _sanitize_active_job_result(res: Any) -> Any:
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+    out.pop("output_bytes", None)
+    artifact_key = out.pop("output_artifact_key", None)
+    if artifact_key is not None or "has_artifact" in out or "download_url" in out:
+        out["has_artifact"] = bool(
+            out.get("has_artifact") or out.get("download_url") or artifact_key
+        )
+    return out
+
+
+def _serialize_active_job(
+    job: Dict[str, Any],
+    *,
+    include_result: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "job_id": job["job_id"],
+        "bg_job_id": job["job_id"],
+        "project_id": job["project_id"],
+        "branch": job["branch"],
+        "source_id": job["source_id"],
+        "input_type": job["input_type"],
+        "filename": job.get("filename") or "",
+        "status": job["status"],
+        "progress": job["progress"],
+        "phase": job["phase"],
+        "message": job["message"],
+        "created_by": job["created_by"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "result_job_id": job.get("result_job_id"),
+        "error": job.get("error"),
+    }
+    if include_result and job["status"] == "completed":
+        out["result"] = _sanitize_active_job_result(job.get("result"))
+    return out
+
+
+def _create_active_job(
+    *,
+    project_id: str,
+    branch: str,
+    source_id: str,
+    input_type: str,
+    phase: str,
+    message: str,
+    created_by: str,
+    filename: str = "",
+    acl_doc_keys: Optional[Tuple[Tuple[str, Optional[str], str], ...]] = None,
+) -> Dict[str, Any]:
+    job_id = f"trbg_{uuid.uuid4().hex}"
+    now_ms = int(time.time() * 1000)
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "bg_job_id": job_id,
+        "project_id": project_id,
+        "branch": branch,
+        "source_id": source_id,
+        "input_type": input_type,
+        "filename": filename,
+        "status": "running",
+        "progress": 5,
+        "phase": phase,
+        "message": message,
+        "created_by": created_by,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+        "result": None,
+        "result_job_id": None,
+        "error": None,
+        "cancel_event": threading.Event(),
+        "acl_doc_keys": acl_doc_keys,
+    }
+    with _TR_ACTIVE_JOBS_LOCK:
+        _TR_ACTIVE_JOBS[job_id] = job
+        _TR_ACTIVE_JOBS.move_to_end(job_id)
+        _prune_active_jobs_locked()
+    return job
+
+
+def _update_active_job(job_id: str, **updates: Any) -> None:
+    now_ms = int(time.time() * 1000)
+    with _TR_ACTIVE_JOBS_LOCK:
+        job = _TR_ACTIVE_JOBS.get(job_id)
+        if job is None:
+            return
+        cur_status = job.get("status")
+        next_status = updates.get("status")
+        if cur_status in ("cancelling", "cancelled") and next_status == "running":
+            updates.pop("status", None)
+        if cur_status == "cancelling" and next_status is None:
+            updates.pop("phase", None)
+            updates.pop("message", None)
+        if cur_status in _TERMINAL_JOB_STATUSES and next_status not in _TERMINAL_JOB_STATUSES:
+            return
+        job.update(updates)
+        job["updated_at"] = now_ms
+        _TR_ACTIVE_JOBS.move_to_end(job_id)
+
+
+def _make_progress_callback(job_id: str) -> Callable[[int, str, str], None]:
+    def _progress_cb(pct: int, phase: str, message: str) -> None:
+        try:
+            pct_int = max(0, min(100, int(pct)))
+        except (TypeError, ValueError):
+            pct_int = 0
+        eff_pct = min(pct_int, 99)
+        eff_phase = "saving" if pct_int >= 100 else str(phase or "translating")
+        eff_msg = (
+            "Finalizing translation results..."
+            if pct_int >= 100
+            else str(message or "")[:300]
+        )
+        _update_active_job(
+            job_id,
+            progress=eff_pct,
+            phase=eff_phase,
+            message=eff_msg,
+        )
+
+    return _progress_cb
+
+
+def _register_bg_task(task: asyncio.Task[Any]) -> None:
+    _TR_ACTIVE_JOB_TASKS.add(task)
+    task.add_done_callback(_TR_ACTIVE_JOB_TASKS.discard)
+
+
+def _accepted_bg_response(job: Dict[str, Any]) -> JSONResponse:
+    return JSONResponse(
+        status_code=202,
+        content={
+            "bg_job_id": job["job_id"],
+            "job_id": job["job_id"],
+            "project_id": job["project_id"],
+            "input_type": job["input_type"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "phase": job["phase"],
+            "message": job["message"],
+        },
+    )
+
+
+def _format_bg_failure(exc: Exception, job_id: str) -> Tuple[str, str]:
+    if isinstance(
+        exc,
+        (
+            translator.TranslatorError,
+            doc_governance.GovernancePermissionError,
+            doc_governance.ValidationError,
+            doc_governance.NotFoundError,
+            doc_governance.ConflictError,
+            doc_versioning.ConflictError,
+            PermissionError,
+            KeyError,
+            LookupError,
+            ValueError,
+        ),
+    ):
+        msg = str(exc)[:400]
+        return msg[:300] or "Translation failed.", msg
+    correlation_id = uuid.uuid4().hex[:12]
+    logger.exception(
+        "Background translation job '%s' failed [correlation_id=%s]",
+        job_id,
+        correlation_id,
+    )
+    return (
+        "Translation failed.",
+        f"Internal server error (correlation_id={correlation_id}).",
+    )
+
+
+def _is_active_job_acl_allowed(
+    proj: str,
+    acl_doc_keys: Optional[Tuple[Tuple[str, Optional[str], str], ...]],
+    account: Optional[Dict[str, Any]],
+) -> bool:
+    if not acl_doc_keys:
+        return True
+    is_trainee = _is_trainee_account(account)
+    for dk, sid, br in acl_doc_keys:
+        try:
+            sources._enforce_doc_access(
+                proj,
+                dk,
+                account=account,
+                branch=br,
+                source_id=sid,
+                approved_only=is_trainee,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                return False
+            raise
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +312,20 @@ class TranslateDmsDocRequest(BaseModel):
     target_doc_key: Optional[str] = None
     target_title: Optional[str] = None
     target_folder_path: Optional[str] = None
+    background: bool = False
+
+
+class DeltaRetranslateDmsDocRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str = Field(..., min_length=1)
+    translated_doc_key: str = Field(..., min_length=1)
+    source_id: Optional[str] = None
+    branch: str = "main"
+    tone_preset: str = "technical_spec"
+    use_glossary: bool = True
+    preserve_markdown: bool = True
+    background: bool = False
 
 
 class GlossaryTermRequest(BaseModel):
@@ -745,6 +984,7 @@ async def post_translate_file(
     translate_headers: bool = Form(default=True),
     strict: bool = Form(default=False),
     save_job: bool = Form(default=True),
+    background: bool = Form(default=False),
     file: UploadFile = File(...),
 ):
     """Translate an uploaded Office/Markdown/Text/CSV/PDF/PPTX file preserving format."""
@@ -775,6 +1015,104 @@ async def post_translate_file(
         if not data:
             raise translator.TranslatorValidationError("Uploaded file is empty")
 
+        eff_branch = branch or "main"
+        eff_source_id = source_id or "__default__"
+
+        if background:
+            # Synchronously validate language, tone, mode, macros, and upload bytes BEFORE enqueueing.
+            translator.validate_lang_code(source_lang, allow_auto=True)
+            translator.validate_lang_code(target_lang, allow_auto=False)
+            translator._validate_tone_preset(tone_preset)
+            translator._validate_output_mode(output_mode)
+            translator._assert_no_office_macros(filename, data)
+            ext = validate_upload_bytes(filename, data)
+            if ext not in translator.ALLOWED_TRANSLATE_EXTENSIONS:
+                raise translator.TranslatorValidationError(
+                    f"Extension '{ext}' is not supported for translation. "
+                    f"Allowed: {', '.join(sorted(translator.ALLOWED_TRANSLATE_EXTENSIONS))}"
+                )
+
+            actor = _actor_username(account)
+            sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
+                username=actor,
+                project_id=proj,
+            )
+            bg_job = _create_active_job(
+                project_id=proj,
+                branch=eff_branch,
+                source_id=eff_source_id,
+                input_type="file",
+                phase="preparing",
+                message="File translation started in background.",
+                created_by=actor,
+                filename=sanitize_download_filename(filename),
+            )
+            bg_job_id = bg_job["job_id"]
+            cancel_event: threading.Event = bg_job["cancel_event"]
+            progress_cb = _make_progress_callback(bg_job_id)
+
+            async def _run_file_job() -> None:
+                try:
+                    raw_res = await asyncio.to_thread(
+                        translator.translate_file_bytes,
+                        proj,
+                        filename,
+                        data,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        tone_preset=tone_preset,
+                        output_mode=output_mode,
+                        use_glossary=use_glossary,
+                        translate_headers=translate_headers,
+                        strict=strict,
+                        llm_caller=sync_caller,
+                        provider_used=prov_used,
+                        model_used=model_used,
+                        branch=eff_branch,
+                        source_id=eff_source_id,
+                        created_by=actor,
+                        save_job=bool(save_job),
+                        cancel_event=cancel_event,
+                        progress_callback=progress_cb,
+                    )
+                    if cancel_event.is_set():
+                        _update_active_job(
+                            bg_job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+                    clean_res = _strip_file_result(raw_res)
+                    _update_active_job(
+                        bg_job_id,
+                        status="completed",
+                        progress=100,
+                        phase="done",
+                        message="File translation completed.",
+                        result=clean_res,
+                        result_job_id=clean_res.get("job_id"),
+                    )
+                except translator.TranslationCancelledError:
+                    _update_active_job(
+                        bg_job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                except Exception as exc:
+                    msg, err = _format_bg_failure(exc, bg_job_id)
+                    _update_active_job(
+                        bg_job_id,
+                        status="failed",
+                        phase="failed",
+                        message=msg,
+                        error=err,
+                    )
+
+            _register_bg_task(asyncio.create_task(_run_file_job()))
+            return _accepted_bg_response(bg_job)
+
         actor = _actor_username(account)
         sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
             username=actor,
@@ -795,8 +1133,8 @@ async def post_translate_file(
             llm_caller=sync_caller,
             provider_used=prov_used,
             model_used=model_used,
-            branch=branch or "main",
-            source_id=source_id or "__default__",
+            branch=eff_branch,
+            source_id=eff_source_id,
             created_by=actor,
             save_job=bool(save_job),
         )
@@ -817,6 +1155,7 @@ async def post_translate_batch(
     output_mode: str = Form(default="replace"),
     use_glossary: bool = Form(default=True),
     translate_headers: bool = Form(default=True),
+    background: bool = Form(default=False),
     files: List[UploadFile] = File(...),
 ):
     """Batch-translate 1..N files or a single `.zip` archive into a jailed downloadable `.zip`."""
@@ -863,6 +1202,108 @@ async def post_translate_batch(
             total_read += len(data)
             files_list.append((fname, data))
 
+        eff_branch = branch or "main"
+        eff_source_id = source_id or "__default__"
+
+        if background:
+            # Synchronously validate params, zip archive, macros, and every inner upload BEFORE enqueueing.
+            translator.validate_lang_code(source_lang, allow_auto=True)
+            translator.validate_lang_code(target_lang, allow_auto=False)
+            translator._validate_tone_preset(tone_preset)
+            translator._validate_output_mode(output_mode)
+            entries, _, source_label = translator._collect_batch_entries(
+                files_list,
+                max_files=max_files,
+                max_total_bytes=max_total,
+            )
+            for rel_path, raw in entries:
+                translator._assert_no_office_macros(rel_path, raw)
+                if raw:
+                    try:
+                        validate_upload_bytes(rel_path, raw)
+                    except HTTPException as exc:
+                        raise translator._convert_security_http_exc(
+                            exc, default_code="invalid_upload"
+                        ) from exc
+
+            actor = _actor_username(account)
+            sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
+                username=actor,
+                project_id=proj,
+            )
+            bg_job = _create_active_job(
+                project_id=proj,
+                branch=eff_branch,
+                source_id=eff_source_id,
+                input_type="batch",
+                phase="preparing",
+                message="Batch translation started in background.",
+                created_by=actor,
+                filename=source_label,
+            )
+            bg_job_id = bg_job["job_id"]
+            cancel_event: threading.Event = bg_job["cancel_event"]
+            progress_cb = _make_progress_callback(bg_job_id)
+
+            async def _run_batch_job() -> None:
+                try:
+                    raw_res = await asyncio.to_thread(
+                        translator.translate_batch_files,
+                        proj,
+                        files_list,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        tone_preset=tone_preset,
+                        output_mode=output_mode,
+                        use_glossary=use_glossary,
+                        translate_headers=translate_headers,
+                        llm_caller=sync_caller,
+                        provider_used=prov_used,
+                        model_used=model_used,
+                        actor_username=actor,
+                        branch=eff_branch,
+                        source_id=eff_source_id,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_cb,
+                    )
+                    if cancel_event.is_set():
+                        _update_active_job(
+                            bg_job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+                    clean_res = _sanitize_job_response(raw_res)
+                    _update_active_job(
+                        bg_job_id,
+                        status="completed",
+                        progress=100,
+                        phase="done",
+                        message="Batch translation completed.",
+                        result=clean_res,
+                        result_job_id=clean_res.get("job_id"),
+                    )
+                except translator.TranslationCancelledError:
+                    _update_active_job(
+                        bg_job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                except Exception as exc:
+                    msg, err = _format_bg_failure(exc, bg_job_id)
+                    _update_active_job(
+                        bg_job_id,
+                        status="failed",
+                        phase="failed",
+                        message=msg,
+                        error=err,
+                    )
+
+            _register_bg_task(asyncio.create_task(_run_batch_job()))
+            return _accepted_bg_response(bg_job)
+
         actor = _actor_username(account)
         sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
             username=actor,
@@ -882,8 +1323,8 @@ async def post_translate_batch(
             provider_used=prov_used,
             model_used=model_used,
             actor_username=actor,
-            branch=branch or "main",
-            source_id=source_id or "__default__",
+            branch=eff_branch,
+            source_id=eff_source_id,
         )
         return _sanitize_job_response(result)
     except Exception as exc:
@@ -901,9 +1342,109 @@ async def post_translate_batch(
 # ---------------------------------------------------------------------------
 
 
+def _persist_dms_translation_result(
+    proj: str,
+    *,
+    eff_branch: str,
+    eff_src: str,
+    eff_doc_key: str,
+    resolved_ver: str,
+    source_lang: str,
+    eff_tgt: str,
+    tone_preset: str,
+    markdown_src: str,
+    translated_md: str,
+    translation_source_ref: str,
+    saved_doc_key: Optional[str],
+    saved_doc_version: Optional[str],
+    tr_result: Dict[str, Any],
+    actor: str,
+    persist_job: bool,
+) -> Dict[str, Any]:
+    job_id: Optional[str] = None
+    download_url: Optional[str] = None
+    if persist_job:
+        out_bytes = translated_md.encode("utf-8")
+        artifact_key = f"{uuid.uuid4().hex}.md"
+        dest_path = resolve_project_jailed_path(
+            translator.get_translation_artifacts_root(),
+            proj,
+            artifact_key,
+            allow_subdirs=False,
+        )
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(out_bytes)
+
+        job = translator.create_translation_job(
+            proj,
+            branch=eff_branch,
+            source_id=eff_src,
+            input_type="dms_doc",
+            source_lang=source_lang,
+            detected_source_lang=tr_result.get("detected_source_lang"),
+            target_lang=eff_tgt,
+            tone_preset=tone_preset,
+            glossary_terms_applied=int(tr_result.get("glossary_terms_applied") or 0),
+            source_filename=f"{eff_doc_key}.md",
+            source_doc_key=eff_doc_key,
+            source_doc_version=resolved_ver,
+            saved_doc_key=saved_doc_key,
+            saved_doc_version=saved_doc_version,
+            output_mode="replace",
+            output_format="md",
+            output_artifact_key=artifact_key,
+            output_sha256=hashlib.sha256(out_bytes).hexdigest(),
+            output_size_bytes=len(out_bytes),
+            source_char_count=len(markdown_src),
+            translated_char_count=len(translated_md),
+            chunk_count=int(tr_result.get("chunk_count") or 1),
+            continuations_used=int(tr_result.get("continuations_used") or 0),
+            provider_used=str(tr_result.get("provider_used") or ""),
+            model_used=str(tr_result.get("model_used") or ""),
+            fallback_reason=tr_result.get("fallback_reason"),
+            is_partial_offline=bool(tr_result.get("is_partial_offline")),
+            status=str(tr_result.get("status") or "completed"),
+            source_preview=markdown_src[:500],
+            translated_preview=translated_md[:500],
+            warnings=tr_result.get("warnings") or [],
+            created_by=actor,
+        )
+        job_id = job["id"]
+        download_url = f"/translate/jobs/{job_id}/download"
+
+    return {
+        "job_id": job_id,
+        "translated_markdown": translated_md,
+        "translation_source_ref": translation_source_ref,
+        "source_doc_key": eff_doc_key,
+        "source_doc_version": resolved_ver,
+        "saved_doc_key": saved_doc_key,
+        "saved_doc_version": saved_doc_version,
+        "has_artifact": bool(download_url),
+        "download_url": download_url,
+        "detected_source_lang": tr_result.get("detected_source_lang"),
+        "target_lang": eff_tgt,
+        "tone_preset": tr_result.get("tone_preset"),
+        "glossary_terms_applied": tr_result.get("glossary_terms_applied", 0),
+        "chunk_count": tr_result.get("chunk_count", 1),
+        "continuations_used": tr_result.get("continuations_used", 0),
+        "provider_used": tr_result.get("provider_used", ""),
+        "model_used": tr_result.get("model_used", ""),
+        "fallback_reason": tr_result.get("fallback_reason"),
+        "is_partial_offline": bool(tr_result.get("is_partial_offline")),
+        "status": tr_result.get("status", "completed"),
+        "warnings": tr_result.get("warnings") or [],
+    }
+
+
 @router.post("/dms-doc")
-async def post_translate_dms_doc(req: TranslateDmsDocRequest, request: Request):
+async def post_translate_dms_doc(
+    req: TranslateDmsDocRequest,
+    request: Request,
+    background: bool = Query(default=False),
+):
     """Translate an ACL-checked DMS document and optionally save as a linked translated version."""
+    run_in_background = bool(req.background or background)
     eff_branch = str(req.branch or "main").strip() or "main"
     eff_doc_key = str(req.doc_key or "").strip()
     if not eff_doc_key:
@@ -938,6 +1479,7 @@ async def post_translate_dms_doc(req: TranslateDmsDocRequest, request: Request):
 
     _enforce_rate_limit(request, account, "translate_text")
     is_trainee = _is_trainee_account(account)
+    is_restricted = _is_restricted_role(account)
 
     # INV-SEC-06: Enforce document ACL BEFORE reading any version metadata or content.
     sources._enforce_doc_access(
@@ -989,10 +1531,164 @@ async def post_translate_dms_doc(req: TranslateDmsDocRequest, request: Request):
         doc_role = str(doc_meta.get("doc_role") or "general")
 
         actor = _actor_username(account)
+        actor_role = str(
+            (account or {}).get("effective_project_role")
+            or (account or {}).get("role")
+            or "collaborator"
+        )
+        actor_persona = str((account or {}).get("primary_persona") or "developer")
+        auth_method = str((account or {}).get("auth_method") or "internal")
+        target_dk = (
+            validated_target_doc_key
+            or validate_doc_key(
+                f"{eff_doc_key}_{eff_tgt.lower().replace('-', '_')}"[:128].rstrip("-_")
+            )
+        )
+        target_title = str(req.target_title or "").strip() or f"{doc_title} ({eff_tgt})"
+        target_folder = str(req.target_folder_path or "").strip() or doc_folder
+
         sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
             username=actor,
             project_id=proj,
         )
+
+        if run_in_background:
+            bg_job = _create_active_job(
+                project_id=proj,
+                branch=eff_branch,
+                source_id=eff_src,
+                input_type="dms_doc",
+                phase="translating",
+                message="DMS document translation started in background.",
+                created_by=actor,
+                filename=eff_doc_key,
+                acl_doc_keys=((eff_doc_key, eff_src, eff_branch),),
+            )
+            bg_job_id = bg_job["job_id"]
+            cancel_event: threading.Event = bg_job["cancel_event"]
+            progress_cb = _make_progress_callback(bg_job_id)
+
+            async def _run_dms_job() -> None:
+                try:
+                    tr_result = await asyncio.to_thread(
+                        translator.translate_text,
+                        proj,
+                        markdown_src,
+                        source_lang=req.source_lang,
+                        target_lang=eff_tgt,
+                        tone_preset=req.tone_preset,
+                        use_glossary=req.use_glossary,
+                        preserve_markdown=True,
+                        domain_role=req.domain_role,
+                        llm_caller=sync_caller,
+                        provider_used=prov_used,
+                        model_used=model_used,
+                        branch=eff_branch,
+                        source_id=eff_src,
+                        created_by=actor,
+                        save_job=False,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_cb,
+                    )
+                    if cancel_event.is_set():
+                        _update_active_job(
+                            bg_job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+
+                    translated_md = str(tr_result.get("translated_text") or "")
+                    saved_doc_key: Optional[str] = None
+                    saved_doc_version: Optional[str] = None
+
+                    if req.save_as_doc:
+                        _update_active_job(
+                            bg_job_id,
+                            progress=92,
+                            phase="saving",
+                            message="Saving translated DMS document version...",
+                        )
+                        ingested = await doc_versioning.ingest_document_versioned(
+                            filename=f"{target_dk}.md",
+                            markdown_content=translated_md,
+                            project_id=proj,
+                            branch=eff_branch,
+                            source_id=eff_src,
+                            doc_key=target_dk,
+                            doc_role=doc_role,
+                            title=target_title,
+                            folder_path=target_folder,
+                            language=eff_tgt,
+                            translation_source_ref=translation_source_ref,
+                            created_by_username=actor,
+                            author=actor,
+                            actor_role=actor_role,
+                            actor_persona=actor_persona,
+                            auth_method=auth_method,
+                            change_summary=f"Translated from {translation_source_ref} to {eff_tgt}",
+                        )
+                        saved_doc_key = str(ingested.get("doc_key") or target_dk)
+                        saved_doc_version = str(ingested.get("doc_version") or "")
+
+                    if cancel_event.is_set():
+                        _update_active_job(
+                            bg_job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+
+                    payload = await asyncio.to_thread(
+                        _persist_dms_translation_result,
+                        proj,
+                        eff_branch=eff_branch,
+                        eff_src=eff_src,
+                        eff_doc_key=eff_doc_key,
+                        resolved_ver=resolved_ver,
+                        source_lang=req.source_lang,
+                        eff_tgt=eff_tgt,
+                        tone_preset=req.tone_preset,
+                        markdown_src=markdown_src,
+                        translated_md=translated_md,
+                        translation_source_ref=translation_source_ref,
+                        saved_doc_key=saved_doc_key,
+                        saved_doc_version=saved_doc_version,
+                        tr_result=tr_result,
+                        actor=actor,
+                        persist_job=not is_restricted,
+                    )
+                    _update_active_job(
+                        bg_job_id,
+                        status="completed",
+                        progress=100,
+                        phase="done",
+                        message="DMS document translation completed.",
+                        result=payload,
+                        result_job_id=payload.get("job_id"),
+                    )
+                except translator.TranslationCancelledError:
+                    _update_active_job(
+                        bg_job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                except Exception as exc:
+                    msg, err = _format_bg_failure(exc, bg_job_id)
+                    _update_active_job(
+                        bg_job_id,
+                        status="failed",
+                        phase="failed",
+                        message=msg,
+                        error=err,
+                    )
+
+            _register_bg_task(asyncio.create_task(_run_dms_job()))
+            return _accepted_bg_response(bg_job)
+
         tr_result = await asyncio.to_thread(
             translator.translate_text,
             proj,
@@ -1017,18 +1713,6 @@ async def post_translate_dms_doc(req: TranslateDmsDocRequest, request: Request):
         saved_doc_version: Optional[str] = None
 
         if req.save_as_doc:
-            target_dk = (
-                validated_target_doc_key
-                or validate_doc_key(
-                    f"{eff_doc_key}_{eff_tgt.lower().replace('-', '_')}"[:128].rstrip("-_")
-                )
-            )
-            target_title = str(req.target_title or "").strip() or f"{doc_title} ({eff_tgt})"
-            target_folder = str(req.target_folder_path or "").strip() or doc_folder
-            actor_role = str((account or {}).get("effective_project_role") or (account or {}).get("role") or "collaborator")
-            actor_persona = str((account or {}).get("primary_persona") or "developer")
-            auth_method = str((account or {}).get("auth_method") or "internal")
-
             ingested = await doc_versioning.ingest_document_versioned(
                 filename=f"{target_dk}.md",
                 markdown_content=translated_md,
@@ -1051,82 +1735,441 @@ async def post_translate_dms_doc(req: TranslateDmsDocRequest, request: Request):
             saved_doc_key = str(ingested.get("doc_key") or target_dk)
             saved_doc_version = str(ingested.get("doc_version") or "")
 
-        job_id: Optional[str] = None
-        download_url: Optional[str] = None
-        if not _is_restricted_role(account):
-            out_bytes = translated_md.encode("utf-8")
-            artifact_key = f"{uuid.uuid4().hex}.md"
-            dest_path = resolve_project_jailed_path(
-                translator.get_translation_artifacts_root(),
-                proj,
-                artifact_key,
-                allow_subdirs=False,
-            )
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(out_bytes)
-
-            job = translator.create_translation_job(
-                proj,
-                branch=eff_branch,
-                source_id=eff_src,
-                input_type="dms_doc",
-                source_lang=req.source_lang,
-                detected_source_lang=tr_result.get("detected_source_lang"),
-                target_lang=eff_tgt,
-                tone_preset=req.tone_preset,
-                glossary_terms_applied=int(tr_result.get("glossary_terms_applied") or 0),
-                source_filename=f"{eff_doc_key}.md",
-                source_doc_key=eff_doc_key,
-                source_doc_version=resolved_ver,
-                saved_doc_key=saved_doc_key,
-                saved_doc_version=saved_doc_version,
-                output_mode="replace",
-                output_format="md",
-                output_artifact_key=artifact_key,
-                output_sha256=hashlib.sha256(out_bytes).hexdigest(),
-                output_size_bytes=len(out_bytes),
-                source_char_count=len(markdown_src),
-                translated_char_count=len(translated_md),
-                chunk_count=int(tr_result.get("chunk_count") or 1),
-                continuations_used=int(tr_result.get("continuations_used") or 0),
-                provider_used=str(tr_result.get("provider_used") or ""),
-                model_used=str(tr_result.get("model_used") or ""),
-                fallback_reason=tr_result.get("fallback_reason"),
-                is_partial_offline=bool(tr_result.get("is_partial_offline")),
-                status=str(tr_result.get("status") or "completed"),
-                source_preview=markdown_src[:500],
-                translated_preview=translated_md[:500],
-                warnings=tr_result.get("warnings") or [],
-                created_by=actor,
-            )
-            job_id = job["id"]
-            download_url = f"/translate/jobs/{job_id}/download"
-
-        return {
-            "job_id": job_id,
-            "translated_markdown": translated_md,
-            "translation_source_ref": translation_source_ref,
-            "source_doc_key": eff_doc_key,
-            "source_doc_version": resolved_ver,
-            "saved_doc_key": saved_doc_key,
-            "saved_doc_version": saved_doc_version,
-            "has_artifact": bool(download_url),
-            "download_url": download_url,
-            "detected_source_lang": tr_result.get("detected_source_lang"),
-            "target_lang": eff_tgt,
-            "tone_preset": tr_result.get("tone_preset"),
-            "glossary_terms_applied": tr_result.get("glossary_terms_applied", 0),
-            "chunk_count": tr_result.get("chunk_count", 1),
-            "continuations_used": tr_result.get("continuations_used", 0),
-            "provider_used": tr_result.get("provider_used", ""),
-            "model_used": tr_result.get("model_used", ""),
-            "fallback_reason": tr_result.get("fallback_reason"),
-            "is_partial_offline": bool(tr_result.get("is_partial_offline")),
-            "status": tr_result.get("status", "completed"),
-            "warnings": tr_result.get("warnings") or [],
-        }
+        return _persist_dms_translation_result(
+            proj,
+            eff_branch=eff_branch,
+            eff_src=eff_src,
+            eff_doc_key=eff_doc_key,
+            resolved_ver=resolved_ver,
+            source_lang=req.source_lang,
+            eff_tgt=eff_tgt,
+            tone_preset=req.tone_preset,
+            markdown_src=markdown_src,
+            translated_md=translated_md,
+            translation_source_ref=translation_source_ref,
+            saved_doc_key=saved_doc_key,
+            saved_doc_version=saved_doc_version,
+            tr_result=tr_result,
+            actor=actor,
+            persist_job=not is_restricted,
+        )
     except Exception as exc:
         return _handle_domain_error(exc, "post_translate_dms_doc")
+
+
+# ---------------------------------------------------------------------------
+# Smart Delta Re-Translation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/stale-docs")
+async def get_stale_translations(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+    branch: str = Query(default="main"),
+    source_id: Optional[str] = Query(default=None),
+):
+    """List ACL-filtered translated DMS documents whose linked source version has advanced."""
+    eff_branch = str(branch or "main").strip() or "main"
+    eff_source_id = str(source_id).strip() or None if source_id is not None else None
+    proj, account = _authorize_translate(
+        request,
+        min_role="reader",
+        capability="copilot:ask",
+        project_id=project_id,
+        source_id=eff_source_id,
+    )
+
+    try:
+        stale_items = await asyncio.to_thread(
+            translator.list_stale_translations,
+            proj,
+            branch=eff_branch,
+            source_id=eff_source_id,
+        )
+        filtered_docs: List[Dict[str, Any]] = []
+        for item in stale_items:
+            t_dk = str(item.get("doc_key") or "").strip()
+            t_sid = str(item.get("source_id") or eff_source_id or "__default__").strip() or "__default__"
+            s_dk = str(item.get("source_doc_key") or "").strip()
+            s_sid = str(item.get("source_doc_source_id") or t_sid).strip() or t_sid
+            item_branch = str(item.get("branch") or eff_branch).strip() or eff_branch
+            if not t_dk or not s_dk:
+                continue
+            # INV-SEC-06: Require M9 ACL access on BOTH translated doc and linked source doc.
+            if not _is_active_job_acl_allowed(
+                proj,
+                ((t_dk, t_sid, item_branch), (s_dk, s_sid, item_branch)),
+                account,
+            ):
+                continue
+            filtered_docs.append(item)
+
+        return {
+            "status": "ok",
+            "project_id": proj,
+            "stale_docs": filtered_docs,
+            "count": len(filtered_docs),
+        }
+    except Exception as exc:
+        return _handle_domain_error(exc, "get_stale_translations")
+
+
+@router.post("/dms-doc/delta-retranslate")
+async def post_translate_dms_doc_delta_retranslate(
+    req: DeltaRetranslateDmsDocRequest,
+    request: Request,
+    background: bool = Query(default=False),
+):
+    """Incrementally re-translate only changed/added DMS units (strict doc:write + M9 ACL on both docs)."""
+    _check_read_only()
+    proj, account = _authorize_translate(
+        request,
+        min_role="collaborator",
+        capability="doc:write",
+        project_id=req.project_id,
+        source_id=req.source_id,
+    )
+    if _is_restricted_role(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Restricted or read-only accounts cannot delta re-translate DMS documents.",
+        )
+    _enforce_rate_limit(request, account, "translate_text")
+
+    eff_branch = str(req.branch or "main").strip() or "main"
+    raw_t_dk = str(req.translated_doc_key or "").strip()
+    if not raw_t_dk:
+        raise HTTPException(status_code=400, detail="translated_doc_key is required")
+    t_doc_key = validate_doc_key(raw_t_dk)
+    is_trainee = _is_trainee_account(account)
+    run_in_background = bool(req.background or background)
+
+    # INV-SEC-06: Enforce M9 ACL on translated_doc_key BEFORE reading any metadata/versions.
+    sources._enforce_doc_access(
+        proj,
+        t_doc_key,
+        account=account,
+        branch=eff_branch,
+        source_id=req.source_id,
+        approved_only=is_trainee,
+    )
+
+    try:
+        translator._validate_tone_preset(req.tone_preset)
+
+        t_versions = doc_versioning.list_document_versions(
+            proj,
+            t_doc_key,
+            branch=eff_branch,
+            source_id=req.source_id,
+            approved_only=is_trainee,
+        )
+        if not t_versions:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Translated document '{t_doc_key}' not found on branch '{eff_branch}'",
+            )
+        t_active = next(
+            (v for v in t_versions if str(v.get("status") or "").strip().lower() == "active"),
+            t_versions[0],
+        )
+        t_cur_ver = str(t_active.get("version") or "").strip()
+        t_eff_src = str(t_active.get("source_id") or req.source_id or "__default__").strip() or "__default__"
+
+        if req.source_id is None:
+            sources._enforce_doc_access(
+                proj,
+                t_doc_key,
+                account=account,
+                branch=eff_branch,
+                source_id=t_eff_src,
+                approved_only=is_trainee,
+            )
+
+        t_meta = doc_versioning.get_document_content(
+            proj,
+            t_doc_key,
+            version=t_cur_ver,
+            branch=eff_branch,
+            source_id=t_eff_src,
+            unit_offset=0,
+            unit_limit=1,
+            format="markdown",
+            approved_only=is_trainee,
+        )
+        trans_ref = str(t_meta.get("translation_source_ref") or "").strip()
+        if not trans_ref:
+            raise translator.TranslatorValidationError(
+                f"Document '{t_doc_key}' has no translation_source_ref; cannot run delta re-translation",
+                error_code="missing_translation_source_ref",
+            )
+
+        src_doc_key_raw, src_source_id, old_ver = translator._parse_translation_source_ref(
+            trans_ref, default_source_id=t_eff_src
+        )
+        if not src_doc_key_raw or not old_ver:
+            raise translator.TranslatorValidationError(
+                f"Invalid translation_source_ref '{trans_ref}' on '{t_doc_key}'; "
+                "expected 'doc_key:version' or 'doc_key@source:version'",
+                error_code="invalid_translation_source_ref",
+            )
+        src_doc_key = validate_doc_key(src_doc_key_raw)
+
+        if src_source_id and src_source_id != t_eff_src and src_source_id not in ("__default__", "__shared__"):
+            auth._require_capability(
+                request,
+                min_role="reader",
+                capability="copilot:ask",
+                project_id=proj,
+                source_id=src_source_id,
+            )
+
+        # INV-SEC-06: Enforce M9 ACL on referenced source_doc_key BEFORE running or enqueueing.
+        sources._enforce_doc_access(
+            proj,
+            src_doc_key,
+            account=account,
+            branch=eff_branch,
+            source_id=src_source_id,
+            approved_only=is_trainee,
+        )
+
+        actor = _actor_username(account)
+        sync_caller, _, prov_used, model_used = await _resolve_translation_llm_caller(
+            username=actor,
+            project_id=proj,
+        )
+
+        if run_in_background:
+            bg_job = _create_active_job(
+                project_id=proj,
+                branch=eff_branch,
+                source_id=t_eff_src,
+                input_type="dms_delta",
+                phase="loading",
+                message="Delta re-translation started in background.",
+                created_by=actor,
+                filename=t_doc_key,
+                acl_doc_keys=(
+                    (t_doc_key, t_eff_src, eff_branch),
+                    (src_doc_key, src_source_id, eff_branch),
+                ),
+            )
+            bg_job_id = bg_job["job_id"]
+            cancel_event: threading.Event = bg_job["cancel_event"]
+            progress_cb = _make_progress_callback(bg_job_id)
+
+            async def _run_delta_job() -> None:
+                try:
+                    raw_res = await asyncio.to_thread(
+                        translator.retranslate_dms_delta,
+                        proj,
+                        t_doc_key,
+                        source_id=t_eff_src,
+                        branch=eff_branch,
+                        tone_preset=req.tone_preset,
+                        use_glossary=req.use_glossary,
+                        preserve_markdown=req.preserve_markdown,
+                        llm_caller=sync_caller,
+                        provider_used=prov_used,
+                        model_used=model_used,
+                        created_by=actor,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_cb,
+                    )
+                    if cancel_event.is_set():
+                        _update_active_job(
+                            bg_job_id,
+                            status="cancelled",
+                            phase="cancelled",
+                            message="Cancelled by user",
+                        )
+                        return
+                    clean_res = _sanitize_active_job_result(raw_res)
+                    _update_active_job(
+                        bg_job_id,
+                        status="completed",
+                        progress=100,
+                        phase="done",
+                        message="Delta re-translation completed.",
+                        result=clean_res,
+                        result_job_id=clean_res.get("job_id") if isinstance(clean_res, dict) else None,
+                    )
+                except translator.TranslationCancelledError:
+                    _update_active_job(
+                        bg_job_id,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Cancelled by user",
+                    )
+                except Exception as exc:
+                    msg, err = _format_bg_failure(exc, bg_job_id)
+                    _update_active_job(
+                        bg_job_id,
+                        status="failed",
+                        phase="failed",
+                        message=msg,
+                        error=err,
+                    )
+
+            _register_bg_task(asyncio.create_task(_run_delta_job()))
+            return _accepted_bg_response(bg_job)
+
+        return await asyncio.to_thread(
+            translator.retranslate_dms_delta,
+            proj,
+            t_doc_key,
+            source_id=t_eff_src,
+            branch=eff_branch,
+            tone_preset=req.tone_preset,
+            use_glossary=req.use_glossary,
+            preserve_markdown=req.preserve_markdown,
+            llm_caller=sync_caller,
+            provider_used=prov_used,
+            model_used=model_used,
+            created_by=actor,
+        )
+    except Exception as exc:
+        return _handle_domain_error(exc, "post_translate_dms_doc_delta_retranslate")
+
+
+# ---------------------------------------------------------------------------
+# Active Background Translation Jobs Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/active-jobs")
+async def get_active_translation_jobs(
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """List active and recent background translation jobs scoped to `project_id`."""
+    proj, account = _authorize_translate(
+        request,
+        min_role="reader",
+        project_id=project_id,
+    )
+    scoped_creator = _scoped_job_creator(account)
+    with _TR_ACTIVE_JOBS_LOCK:
+        candidates = [
+            (
+                _serialize_active_job(job, include_result=False),
+                job.get("acl_doc_keys"),
+            )
+            for job in _TR_ACTIVE_JOBS.values()
+            if job.get("project_id") == proj
+            and (scoped_creator is None or job.get("created_by") == scoped_creator)
+        ]
+
+    jobs = [
+        payload
+        for payload, acl_doc_keys in candidates
+        if _is_active_job_acl_allowed(proj, acl_doc_keys, account)
+    ]
+    jobs.sort(key=lambda j: (int(j.get("created_at") or 0), j.get("job_id") or ""), reverse=True)
+    return {"project_id": proj, "total": len(jobs), "jobs": jobs}
+
+
+@router.get("/active-jobs/{job_id}")
+async def get_active_translation_job_detail(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Fetch status, progress, and completed payload for a background translation job."""
+    proj, account = _authorize_translate(
+        request,
+        min_role="reader",
+        project_id=project_id,
+    )
+    scoped_creator = _scoped_job_creator(account)
+    with _TR_ACTIVE_JOBS_LOCK:
+        job = _TR_ACTIVE_JOBS.get(job_id)
+        if (
+            job is None
+            or job.get("project_id") != proj
+            or (scoped_creator is not None and job.get("created_by") != scoped_creator)
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Active translation job '{job_id}' not found in project '{proj}'.",
+            )
+        acl_doc_keys = job.get("acl_doc_keys")
+        payload = _serialize_active_job(job, include_result=True)
+
+    if not _is_active_job_acl_allowed(proj, acl_doc_keys, account):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Active translation job '{job_id}' not found in project '{proj}'.",
+        )
+    return payload
+
+
+@router.post("/active-jobs/{job_id}/cancel")
+async def cancel_active_translation_job(
+    job_id: str,
+    request: Request,
+    project_id: str = Query(..., min_length=1),
+):
+    """Request cancellation of a running background translation job."""
+    _check_read_only()
+    proj, account = _authorize_translate(
+        request,
+        min_role="collaborator",
+        capability="copilot:ask",
+        project_id=project_id,
+    )
+    if _is_restricted_role(account):
+        raise HTTPException(
+            status_code=403,
+            detail="Permission denied: Restricted or read-only accounts cannot cancel translation jobs.",
+        )
+
+    with _TR_ACTIVE_JOBS_LOCK:
+        job = _TR_ACTIVE_JOBS.get(job_id)
+        if job is None or job.get("project_id") != proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Active translation job '{job_id}' not found in project '{proj}'.",
+            )
+        acl_doc_keys = job.get("acl_doc_keys")
+
+    if not _is_active_job_acl_allowed(proj, acl_doc_keys, account):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Active translation job '{job_id}' not found in project '{proj}'.",
+        )
+
+    with _TR_ACTIVE_JOBS_LOCK:
+        job = _TR_ACTIVE_JOBS.get(job_id)
+        if job is None or job.get("project_id") != proj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Active translation job '{job_id}' not found in project '{proj}'.",
+            )
+        cur_status = str(job.get("status") or "")
+        if cur_status in _TERMINAL_JOB_STATUSES:
+            return {
+                "job_id": job_id,
+                "bg_job_id": job_id,
+                "project_id": proj,
+                "status": cur_status,
+            }
+        cancel_ev: Optional[threading.Event] = job.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        job["status"] = "cancelling"
+        job["phase"] = "cancelling"
+        job["message"] = "Cancellation requested."
+        job["updated_at"] = int(time.time() * 1000)
+        _TR_ACTIVE_JOBS.move_to_end(job_id)
+        return {
+            "job_id": job_id,
+            "bg_job_id": job_id,
+            "project_id": proj,
+            "status": "cancelling",
+        }
 
 
 # ---------------------------------------------------------------------------

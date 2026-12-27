@@ -30,6 +30,38 @@ const FALLBACK_TEMPLATES = [
 ];
 
 const esc = (v) => PBWorkbench.escapeHTML(v);
+const SS_STYLE_ID = 'pbSpecStudioJobsStyles';
+const JOB_POLL_INTERVAL_MS = 1200;
+const MAX_DISPLAY_JOBS = 5;
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function injectSpecStudioStyles() {
+    if (typeof document === 'undefined' || document.getElementById(SS_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = SS_STYLE_ID;
+    style.textContent = `
+        .ss-jobs-bar { display: flex; flex-direction: column; gap: 0.55rem; margin-bottom: 1rem; padding: 0.75rem 0.9rem; background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+        .ss-jobs-bar[hidden] { display: none; }
+        .ss-jobs-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .ss-jobs-title { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); display: inline-flex; align-items: center; gap: 0.4rem; }
+        .ss-job-card { display: flex; flex-direction: column; gap: 0.42rem; padding: 0.65rem 0.8rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+        .ss-job-card.is-queued, .ss-job-card.is-running { border-left: 3px solid var(--brand); }
+        .ss-job-card.is-cancelling { border-left: 3px solid var(--amber); }
+        .ss-job-card.is-completed { border-left: 3px solid var(--success); }
+        .ss-job-card.is-failed { border-left: 3px solid var(--danger); }
+        .ss-job-card.is-cancelled { border-left: 3px solid var(--text-muted); }
+        .ss-job-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .ss-job-meta { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; min-width: 0; }
+        .ss-job-actions { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+        .ss-progress-track { width: 100%; height: 8px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 999px; overflow: hidden; }
+        .ss-progress-fill { height: 100%; background: var(--brand); border-radius: 999px; }
+        .ss-progress-fill.is-cancelling { background: var(--amber); }
+        .ss-progress-fill.is-completed { background: var(--success); }
+        .ss-progress-fill.is-failed { background: var(--danger); }
+        .ss-progress-fill.is-cancelled { background: var(--text-muted); }
+    `;
+    document.head.appendChild(style);
+}
 
 async function safeCopyText(text, containerEl = null) {
     if (typeof window.PBWorkbench?.copyText === 'function') {
@@ -71,6 +103,8 @@ let hostContainer = null;
 let initialized = false;
 let contextDirty = false;
 let activeFetchSeq = 0;
+let jobPollInFlight = false;
+let lifecycleCleanupBound = false;
 
 const state = {
     projectId: 'default',
@@ -79,6 +113,10 @@ const state = {
     templates: [...FALLBACK_TEMPLATES],
     sources: [],
     selectedTemplateKey: 'srs',
+    backgroundMode: true,
+    activeJobs: [],
+    dismissedJobIds: new Set(),
+    pollTimer: null,
     form: {
         prompt: '',
         sourceId: '',
@@ -201,6 +239,341 @@ function syncFormFromDom() {
     state.form.scope = val('ssDocScope') || 'project_shared';
     state.form.language = val('ssDocLanguage') || 'en';
     state.form.changeSummary = val('ssChangeSummary').trim();
+    state.backgroundMode = checked('ssBackgroundMode', state.backgroundMode);
+}
+
+// =========================================================================
+// Background Jobs (Visibility-Aware Polling, Cancel & Auto-Hydration)
+// =========================================================================
+
+function isHostVisible() {
+    if (!hostContainer || !hostContainer.isConnected) return false;
+    if (typeof document !== 'undefined' && document.hidden) return false;
+    if (hostContainer.classList.contains('tab-content')) {
+        return hostContainer.classList.contains('active');
+    }
+    const tabEl = hostContainer.closest?.('.tab-content');
+    if (tabEl) return tabEl.classList.contains('active');
+    return !hostContainer.hidden;
+}
+
+function isUserTypingInHost() {
+    if (!hostContainer || typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!active || !hostContainer.contains(active)) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function hasInFlightJobs() {
+    return state.activeJobs.some((j) => j && !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+}
+
+function stopJobPolling() {
+    if (state.pollTimer !== null) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+    }
+}
+
+function ensureJobPolling() {
+    if (state.pollTimer !== null) return;
+    if (!hasInFlightJobs() || !isHostVisible() || PBWorkbench.isPortalOnly()) return;
+    state.pollTimer = setTimeout(pollActiveJobs, JOB_POLL_INTERVAL_MS);
+}
+
+function bindLifecycleCleanup() {
+    if (lifecycleCleanupBound || typeof window === 'undefined') return;
+    lifecycleCleanupBound = true;
+    window.addEventListener('pagehide', stopJobPolling);
+    window.addEventListener('beforeunload', stopJobPolling);
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                stopJobPolling();
+            } else if (hasInFlightJobs() && isHostVisible()) {
+                ensureJobPolling();
+            }
+        });
+    }
+}
+
+function getVisibleJobs() {
+    const visible = (state.activeJobs || []).filter((j) => j && !state.dismissedJobIds.has(j.job_id));
+    const running = visible.filter((j) => !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    const done = visible.filter((j) => TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    return [...running, ...done].slice(0, MAX_DISPLAY_JOBS);
+}
+
+function formatSpecJobPhaseLabel(phase) {
+    const p = String(phase || '').trim().toLowerCase();
+    if (p === 'queued') return 'queued · Đang chờ';
+    if (p === 'generating') return 'generating · Đang tạo Spec';
+    if (p === 'saving') return 'saving · Đang lưu Document Hub';
+    if (p === 'cancelling') return 'cancelling · Đang hủy';
+    if (p === 'cancelled') return 'cancelled · Đã hủy';
+    if (p === 'done') return 'done · Hoàn tất';
+    if (p === 'failed') return 'failed · Lỗi';
+    return p || 'running';
+}
+
+function renderJobsBarInnerHtml() {
+    const jobs = getVisibleJobs();
+    if (!jobs.length) return '';
+    return `
+        <div class="ss-jobs-head" role="status" aria-live="polite">
+            <span class="ss-jobs-title">
+                <i class="fa-solid fa-bars-progress" aria-hidden="true"></i>
+                Tác vụ tạo Spec chạy nền
+                <span class="status-tag muted dh-tag-xs">${jobs.length}</span>
+            </span>
+        </div>
+        ${jobs.map((job) => {
+            const status = String(job.status || 'running').toLowerCase();
+            const isTerminal = TERMINAL_JOB_STATUSES.has(status);
+            const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? (status === 'completed' ? 100 : 0)))));
+            const docLabel = String(job.template_key || job.doc_type || 'SPEC').toUpperCase();
+            const jobTitle = `${docLabel} · ${job.job_id}`;
+            const statusCls = status === 'completed'
+                ? 'success'
+                : (status === 'failed' ? 'danger' : (status === 'cancelling' ? 'warning' : (status === 'cancelled' ? 'muted' : 'info')));
+            return `
+                <div class="ss-job-card is-${esc(status)}" data-ss-job-id="${esc(job.job_id)}">
+                    <div class="ss-job-head">
+                        <div class="ss-job-meta">
+                            <strong style="font-size:0.82rem;color:var(--text-primary);">${esc(jobTitle)}</strong>
+                            <span class="status-tag ${statusCls} dh-tag-xs">${esc(status)}</span>
+                            <span class="status-tag muted dh-tag-xs code-font">${esc(formatSpecJobPhaseLabel(job.phase))}</span>
+                            <span class="field-hint"><strong>${pct}%</strong></span>
+                        </div>
+                        <div class="ss-job-actions">
+                            ${!isTerminal ? `
+                                <button type="button" class="btn btn-danger btn-sm" data-ss-action="cancel-job" data-job-id="${esc(job.job_id)}" ${status === 'cancelling' ? 'disabled' : ''}>
+                                    <i class="fa-solid fa-stop" aria-hidden="true"></i>
+                                    ${esc(status === 'cancelling' ? 'Đang hủy...' : 'Hủy tác vụ')}
+                                </button>
+                            ` : ''}
+                            ${status === 'completed' ? `
+                                <button type="button" class="btn btn-primary btn-sm" data-ss-action="open-job-result" data-job-id="${esc(job.job_id)}">
+                                    <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+                                    Mở kết quả
+                                </button>
+                            ` : ''}
+                            ${isTerminal ? `
+                                <button type="button" class="btn btn-secondary btn-sm" data-ss-action="dismiss-job" data-job-id="${esc(job.job_id)}" aria-label="Ẩn tác vụ">
+                                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                                </button>
+                            ` : ''}
+                        </div>
+                    </div>
+                    <div class="ss-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(jobTitle)}">
+                        <div class="ss-progress-fill is-${esc(status)}" style="width:${pct}%;"></div>
+                    </div>
+                    ${job.message && status !== 'failed' ? `<div class="field-hint" style="font-size:0.74rem;">${esc(job.message)}</div>` : ''}
+                    ${status === 'failed' && job.error ? `<div style="font-size:0.75rem;color:var(--danger);font-weight:600;">${esc(job.error)}</div>` : ''}
+                </div>
+            `;
+        }).join('')}
+    `;
+}
+
+function patchJobsBarDom() {
+    const barEl = hostContainer?.querySelector('#ssJobsBar');
+    if (!barEl) return;
+    const jobs = getVisibleJobs();
+    if (!jobs.length) {
+        barEl.hidden = true;
+        barEl.innerHTML = '';
+        return;
+    }
+    barEl.hidden = false;
+    barEl.innerHTML = renderJobsBarInnerHtml();
+}
+
+async function loadActiveJobs() {
+    if (!state.projectId || PBWorkbench.isPortalOnly()) return [];
+    const targetProject = state.projectId;
+    try {
+        const res = await PBWorkbench.apiJson(`/pm/generate-doc/jobs?project_id=${encodeURIComponent(targetProject)}`);
+        if (state.projectId !== targetProject) return [];
+        const cachedResults = new Map(
+            (state.activeJobs || [])
+                .filter((j) => j && j.job_id && j.result)
+                .map((j) => [j.job_id, j.result])
+        );
+        const jobs = (Array.isArray(res?.jobs) ? res.jobs : []).map((j) => ({
+            ...j,
+            result: j.result || cachedResults.get(j.job_id) || null
+        }));
+        state.activeJobs = jobs;
+        patchJobsBarDom();
+        if (hasInFlightJobs()) {
+            ensureJobPolling();
+        } else {
+            stopJobPolling();
+        }
+        return jobs;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function openJobResult(jobId) {
+    const jid = String(jobId || '').trim();
+    if (!jid) return;
+    const targetProject = state.projectId || 'default';
+    let job = state.activeJobs.find((j) => j && j.job_id === jid);
+    let resultPayload = job?.result || null;
+
+    if (!resultPayload) {
+        try {
+            const detail = await PBWorkbench.apiJson(
+                `/pm/generate-doc/jobs/${encodeURIComponent(jid)}?project_id=${encodeURIComponent(targetProject)}`
+            );
+            if (state.projectId !== targetProject) return;
+            resultPayload = detail?.result || null;
+            if (job && detail) {
+                job.status = detail.status || job.status;
+                job.progress = detail.progress ?? job.progress;
+                job.phase = detail.phase || job.phase;
+                job.message = detail.message || job.message;
+                job.result = resultPayload;
+            }
+        } catch (err) {
+            PBWorkbench.showToast(err?.message || 'Không thể tải kết quả tác vụ.', 'error');
+            return;
+        }
+    }
+
+    if (!resultPayload) {
+        PBWorkbench.showToast('Tác vụ chưa có kết quả để hiển thị.', 'warning');
+        return;
+    }
+
+    state.lastResult = resultPayload;
+    state.error = '';
+    renderMainView();
+    PBWorkbench.showToast('Đã mở kết quả Specification.', 'success', 2400);
+}
+
+async function pollActiveJobs() {
+    state.pollTimer = null;
+    if (jobPollInFlight) return;
+    if (!isHostVisible() || PBWorkbench.isPortalOnly()) {
+        stopJobPolling();
+        return;
+    }
+    const inFlight = state.activeJobs.filter(
+        (j) => j && !TERMINAL_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+    if (inFlight.length === 0) return;
+
+    jobPollInFlight = true;
+    const targetProject = state.projectId || 'default';
+    let shouldRenderFull = false;
+
+    try {
+        const results = await Promise.allSettled(
+            inFlight.map((job) => PBWorkbench.apiJson(
+                `/pm/generate-doc/jobs/${encodeURIComponent(job.job_id)}?project_id=${encodeURIComponent(targetProject)}`
+            ))
+        );
+        if (state.projectId !== targetProject) return;
+
+        results.forEach((outcome, idx) => {
+            const existing = inFlight[idx];
+            if (!existing) return;
+            const prevStatus = String(existing.status || '').toLowerCase();
+            if (outcome.status === 'fulfilled' && outcome.value) {
+                const payload = outcome.value;
+                const nextStatus = String(payload.status || existing.status || 'running').toLowerCase();
+                existing.status = nextStatus;
+                existing.progress = Number.isFinite(Number(payload.progress)) ? Number(payload.progress) : existing.progress;
+                existing.phase = payload.phase || existing.phase;
+                existing.message = payload.message || existing.message;
+                existing.error = payload.error || null;
+                existing.updated_at = payload.updated_at || Date.now();
+                if (payload.result) {
+                    existing.result = payload.result;
+                }
+
+                if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'completed') {
+                    if (!isUserTypingInHost() && payload.result) {
+                        state.lastResult = payload.result;
+                        state.error = '';
+                        shouldRenderFull = true;
+                        PBWorkbench.showToast('Tạo Spec chạy nền đã hoàn tất — đã mở kết quả.', 'success');
+                    } else {
+                        PBWorkbench.showToast('Tạo Spec chạy nền đã hoàn tất! Bấm "Mở kết quả" để xem.', 'success');
+                    }
+                } else if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'cancelled') {
+                    PBWorkbench.showToast('Đã hủy tác vụ tạo Spec chạy nền.', 'info');
+                } else if (!TERMINAL_JOB_STATUSES.has(prevStatus) && nextStatus === 'failed') {
+                    PBWorkbench.showToast(existing.error || existing.message || 'Tác vụ tạo Spec chạy nền thất bại.', 'error');
+                }
+            } else if (outcome.status === 'rejected') {
+                const errStatus = Number(outcome.reason?.status || 0);
+                if (errStatus === 404) {
+                    existing.status = 'failed';
+                    existing.phase = 'failed';
+                    existing.error = 'Tác vụ không còn tồn tại trên máy chủ.';
+                }
+            }
+        });
+    } finally {
+        jobPollInFlight = false;
+    }
+
+    if (shouldRenderFull) {
+        renderMainView();
+    } else {
+        patchJobsBarDom();
+    }
+
+    if (hasInFlightJobs() && isHostVisible()) {
+        ensureJobPolling();
+    }
+}
+
+async function cancelBackgroundJob(jobId) {
+    const jid = String(jobId || '').trim();
+    if (!jid) return;
+    const job = state.activeJobs.find((j) => j && j.job_id === jid);
+    if (job) {
+        job.status = 'cancelling';
+        job.phase = 'cancelling';
+        job.message = 'Đang gửi yêu cầu hủy...';
+        patchJobsBarDom();
+    }
+    try {
+        const res = await PBWorkbench.apiJson(
+            `/pm/generate-doc/jobs/${encodeURIComponent(jid)}/cancel?project_id=${encodeURIComponent(state.projectId || 'default')}`,
+            { method: 'POST' }
+        );
+        const nextStatus = String(res?.status || 'cancelling').toLowerCase();
+        if (job) {
+            job.status = nextStatus;
+            if (nextStatus === 'cancelled') {
+                job.phase = 'cancelled';
+                job.message = 'Đã hủy theo yêu cầu.';
+            }
+        }
+        PBWorkbench.showToast(
+            nextStatus === 'cancelled'
+                ? 'Đã hủy tác vụ tạo Spec.'
+                : 'Đã gửi lệnh hủy — đang dừng tác vụ...',
+            'info'
+        );
+        patchJobsBarDom();
+        if (hasInFlightJobs()) ensureJobPolling();
+    } catch (err) {
+        if (job && job.status === 'cancelling') {
+            job.status = 'running';
+            job.phase = 'generating';
+        }
+        patchJobsBarDom();
+        PBWorkbench.showToast(err?.message || 'Không hủy được tác vụ.', 'error');
+    }
 }
 
 function renderTemplateCardsHtml() {
@@ -396,6 +769,7 @@ function renderMainView() {
     ].join('');
 
     const variablesList = Array.isArray(activeTpl?.variables) ? activeTpl.variables : [];
+    const visibleJobs = getVisibleJobs();
 
     hostContainer.innerHTML = `
         <div class="view-header dh-view-header">
@@ -463,6 +837,11 @@ function renderMainView() {
                 <span>Include <code class="code-font">__shared__</code> specifications, ADRs, and OpenAPI contracts</span>
             </label>
 
+            <label class="checkbox-row" for="ssBackgroundMode">
+                <input type="checkbox" id="ssBackgroundMode" ${state.backgroundMode ? 'checked' : ''}>
+                <span>Chạy nền (có thể hủy &amp; chuyển tab)</span>
+            </label>
+
             ${canPublish ? `
                 <div style="border-top:1px solid var(--border-subtle);padding-top:0.75rem;display:flex;flex-direction:column;gap:0.65rem;">
                     <label class="checkbox-row" for="ssSaveAsDoc">
@@ -523,6 +902,10 @@ function renderMainView() {
                 </button>
             </div>
         </form>
+
+        <div id="ssJobsBar" class="ss-jobs-bar" ${visibleJobs.length ? '' : 'hidden'}>
+            ${visibleJobs.length ? renderJobsBarInnerHtml() : ''}
+        </div>
 
         ${renderResultPanelHtml()}
     `;
@@ -637,6 +1020,9 @@ async function generateSpecification() {
         relation_depth: Number(state.form.relationDepth || 1),
         save_as_doc: saveAsDoc
     };
+    if (state.backgroundMode) {
+        payload.background = true;
+    }
     if (activeTpl?.id) payload.template_id = activeTpl.id;
     if (state.form.sourceId) payload.source_id = state.form.sourceId;
     if (saveAsDoc) {
@@ -650,18 +1036,54 @@ async function generateSpecification() {
     }
 
     try {
-        state.lastResult = await PBWorkbench.apiJson('/pm/generate-doc', {
+        const res = await PBWorkbench.apiFetch('/pm/generate-doc', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        PBWorkbench.showToast('Specification generated.', 'success');
+        if (!res.ok) {
+            const message = await PBWorkbench.extractApiError(res, `HTTP ${res.status}`);
+            const err = new Error(message);
+            err.status = res.status;
+            throw err;
+        }
+        const data = await res.json();
+        if (res.status === 202 && data?.job_id) {
+            const newJob = {
+                job_id: String(data.job_id),
+                project_id: data.project_id || state.projectId || 'default',
+                doc_type: data.doc_type || activeTpl.template_key,
+                template_key: data.template_key || activeTpl.template_key,
+                save_as_doc: saveAsDoc,
+                status: String(data.status || 'queued').toLowerCase(),
+                progress: Number(data.progress ?? 0),
+                phase: data.phase || 'queued',
+                message: data.message || 'Document generation queued in background.',
+                created_at: Date.now(),
+                updated_at: Date.now(),
+                error: null,
+                result: null
+            };
+            state.dismissedJobIds.delete(newJob.job_id);
+            state.activeJobs = [
+                newJob,
+                ...state.activeJobs.filter((j) => j && j.job_id !== newJob.job_id)
+            ];
+            PBWorkbench.showToast('Đã đẩy tác vụ tạo Spec chạy nền.', 'info');
+            ensureJobPolling();
+        } else {
+            state.lastResult = data;
+            PBWorkbench.showToast('Specification generated.', 'success');
+        }
     } catch (err) {
         state.error = err?.message || 'Failed to generate specification.';
         PBWorkbench.showToast(state.error, 'error');
     } finally {
         state.generating = false;
         renderMainView();
+        if (hasInFlightJobs()) {
+            ensureJobPolling();
+        }
     }
 }
 
@@ -808,6 +1230,14 @@ function bindContainerEvents(container) {
             if (dk) p.set('doc_key', dk);
             if (ver) p.set('version', ver);
             PBWorkbench.navigateTo(`/app/docs?${p.toString()}`);
+        } else if (action === 'cancel-job') {
+            await cancelBackgroundJob(btn.getAttribute('data-job-id'));
+        } else if (action === 'open-job-result') {
+            await openJobResult(btn.getAttribute('data-job-id'));
+        } else if (action === 'dismiss-job') {
+            const jid = btn.getAttribute('data-job-id');
+            if (jid) state.dismissedJobIds.add(jid);
+            patchJobsBarDom();
         }
     });
 
@@ -816,6 +1246,8 @@ function bindContainerEvents(container) {
             state.form.saveAsDoc = Boolean(e.target.checked);
             const wrap = container.querySelector('#ssSaveFieldsWrap');
             if (wrap) wrap.hidden = !state.form.saveAsDoc;
+        } else if (e.target.id === 'ssBackgroundMode') {
+            state.backgroundMode = Boolean(e.target.checked);
         }
     });
 
@@ -828,6 +1260,8 @@ function bindContainerEvents(container) {
 }
 
 async function onActivate(payload = {}) {
+    injectSpecStudioStyles();
+    bindLifecycleCleanup();
     if (payload.container && !hostContainer) {
         hostContainer = payload.container;
         bindContainerEvents(hostContainer);
@@ -840,11 +1274,18 @@ async function onActivate(payload = {}) {
     const nextProj = ctx.projectId || 'default';
     const nextSrc = ctx.sourceId || '';
     const nextBr = ctx.branch || 'main';
+    const projChanged = state.projectId !== nextProj;
     const ctxChanged = (
-        state.projectId !== nextProj ||
+        projChanged ||
         state.sourceId !== nextSrc ||
         state.branch !== nextBr
     );
+
+    if (projChanged) {
+        stopJobPolling();
+        state.activeJobs = [];
+        state.dismissedJobIds.clear();
+    }
 
     state.projectId = nextProj;
     state.sourceId = nextSrc;
@@ -859,9 +1300,12 @@ async function onActivate(payload = {}) {
     } else {
         renderMainView();
     }
+    await loadActiveJobs();
 }
 
 export async function init({ container } = {}) {
+    injectSpecStudioStyles();
+    bindLifecycleCleanup();
     if (!initialized) {
         initialized = true;
         hostContainer = container || document.getElementById('baSpecStudioTab');
@@ -883,6 +1327,13 @@ PBWorkbench.subscribeContext((nextCtx) => {
         return;
     }
 
+    const projChanged = nextProj !== state.projectId;
+    if (projChanged) {
+        stopJobPolling();
+        state.activeJobs = [];
+        state.dismissedJobIds.clear();
+    }
+
     state.projectId = nextProj;
     state.sourceId = nextSrc;
     state.branch = nextBr;
@@ -890,6 +1341,7 @@ PBWorkbench.subscribeContext((nextCtx) => {
 
     if (tabEl && tabEl.classList.contains('active')) {
         loadTemplatesAndSources();
+        loadActiveJobs();
     } else {
         contextDirty = true;
     }

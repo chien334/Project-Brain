@@ -447,6 +447,7 @@ const state = {
     activeError: '',
     specCoverageExpanded: true,
     specCoverageFilter: 'all', // all | uncovered | covered
+    syncingRtmLinks: false,
     filterTab: 'all', // all | conflict | unique | consensus | duplicate
     searchQuery: '',
     // Draft conflict resolutions keyed by cluster_id
@@ -2400,7 +2401,7 @@ function getSpecCoverage(comp) {
     return sc;
 }
 
-function renderSpecCoveragePanel(specCov) {
+function renderSpecCoveragePanel(specCov, canWrite = canMutateQc()) {
     if (!specCov) return '';
     const rawReqs = Array.isArray(specCov.requirements) && specCov.requirements.length
         ? specCov.requirements
@@ -2442,9 +2443,17 @@ function renderSpecCoveragePanel(specCov) {
                         </span>
                     `}
                 </div>
-                <button type="button" class="btn btn-secondary btn-sm" data-qcc-action="toggle-spec-coverage" aria-expanded="${state.specCoverageExpanded ? 'true' : 'false'}">
-                    ${esc(state.specCoverageExpanded ? t('Thu gọn', 'Collapse', '折りたたむ') : t('Mở rộng', 'Expand', '展開'))}
-                </button>
+                <div class="qcc-btn-row">
+                    ${canWrite ? `
+                        <button type="button" class="btn btn-primary btn-sm" data-qcc-action="sync-rtm-links" ${state.syncingRtmLinks ? 'disabled' : ''}>
+                            <i class="fa-solid ${state.syncingRtmLinks ? 'fa-spinner fa-spin' : 'fa-link'}" aria-hidden="true"></i>
+                            ${esc(state.syncingRtmLinks ? t('Đang đồng bộ...', 'Syncing...', '同期中...') : t('Đồng bộ BA RTM', 'Sync to BA RTM', 'BA RTMに同期'))}
+                        </button>
+                    ` : ''}
+                    <button type="button" class="btn btn-secondary btn-sm" data-qcc-action="toggle-spec-coverage" aria-expanded="${state.specCoverageExpanded ? 'true' : 'false'}">
+                        ${esc(state.specCoverageExpanded ? t('Thu gọn', 'Collapse', '折りたたむ') : t('Mở rộng', 'Expand', '展開'))}
+                    </button>
+                </div>
             </div>
 
             ${state.specCoverageExpanded ? `
@@ -2619,7 +2628,7 @@ function renderResultsDashboard(comp, canWrite) {
                 ` : ''}
             </div>
 
-            ${specCov ? renderSpecCoveragePanel(specCov) : ''}
+            ${specCov ? renderSpecCoveragePanel(specCov, canWrite) : ''}
 
             ${renderOverlapAndCoverage(comp)}
 
@@ -2798,6 +2807,42 @@ function render() {
     `;
 
     bindEvents();
+}
+
+async function syncToBaRtmLinks() {
+    if (PBWorkbench.isPortalOnly() || !canMutateQc() || state.syncingRtmLinks) return;
+    state.syncingRtmLinks = true;
+    render();
+    try {
+        const branch = state.branch && state.branch !== '%' ? state.branch : 'main';
+        const res = await PBWorkbench.apiJson('/ba/rtm/auto-link', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId,
+                branch
+            })
+        });
+        const totalSynced = Number(res?.total_links_synced ?? 0);
+        const covBefore = Number(res?.requirements_covered_before ?? 0);
+        const covAfter = Number(res?.requirements_covered_after ?? 0);
+        PBWorkbench.showToast(
+            t(
+                `Đã đồng bộ ${totalSynced} liên kết vào BA RTM — Độ phủ: ${covBefore} -> ${covAfter} yêu cầu.`,
+                `Synced ${totalSynced} link(s) to BA RTM — Coverage: ${covBefore} -> ${covAfter} requirement(s).`,
+                `BA RTMに${totalSynced}件のリンクを同期しました — カバレッジ: ${covBefore} -> ${covAfter}件。`
+            ),
+            totalSynced > 0 || covAfter > covBefore ? 'success' : 'info'
+        );
+    } catch (err) {
+        PBWorkbench.showToast(
+            err?.message || t('Đồng bộ BA RTM thất bại.', 'Failed to sync links to BA RTM.'),
+            'error'
+        );
+    } finally {
+        state.syncingRtmLinks = false;
+        render();
+    }
 }
 
 function bindEvents() {
@@ -2990,6 +3035,9 @@ function bindEvents() {
     hostContainer.querySelector('#qccRunCompareBtn')?.addEventListener('click', runComparison);
 
     // Spec / RTM coverage panel controls
+    hostContainer.querySelector('[data-qcc-action="sync-rtm-links"]')?.addEventListener('click', () => {
+        syncToBaRtmLinks();
+    });
     hostContainer.querySelector('[data-qcc-action="toggle-spec-coverage"]')?.addEventListener('click', () => {
         state.specCoverageExpanded = !state.specCoverageExpanded;
         render();

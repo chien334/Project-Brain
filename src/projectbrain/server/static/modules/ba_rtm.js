@@ -52,6 +52,7 @@ const state = {
     selectedTemplateId: '',
     loading: false,
     exporting: false,
+    syncingAutoLinks: false,
     error: ''
 };
 
@@ -64,6 +65,16 @@ function canEditLinks() {
     if (!account || PBWorkbench.isPortalOnly()) return false;
     if (PBWorkbench.hasCapability('req:write') || PBWorkbench.hasCapability('doc:write')) return true;
     return account.role === 'collaborator' || account.role === 'admin';
+}
+
+function canAutoLinkRtm() {
+    if (PBWorkbench.isPortalOnly()) return false;
+    if (canEditLinks()) return true;
+    return (
+        PBWorkbench.hasCapability('uat:write') ||
+        PBWorkbench.hasCapability('release:gate') ||
+        PBWorkbench.hasCapability('uat:signoff')
+    );
 }
 
 function normalizeCoverageStatus(row) {
@@ -361,6 +372,7 @@ function renderMainView() {
     }
 
     const kpi = computeSummaryFromRows(state.rows);
+    const canSyncLinks = canAutoLinkRtm();
 
     hostContainer.innerHTML = `
         <div class="view-header dh-view-header">
@@ -382,6 +394,11 @@ function renderMainView() {
                         return `<option value="${esc(tplId)}"${state.selectedTemplateId === tplId ? ' selected' : ''}>${esc(labelParts.join(' '))}</option>`;
                     }).join('')}
                 </select>
+                ${canSyncLinks ? `
+                    <button type="button" class="btn btn-secondary btn-sm" data-rtm-action="auto-link-sync" ${state.syncingAutoLinks ? 'disabled' : ''} title="Đồng bộ Liên kết UAT/QC — Auto-link UAT executions &amp; QC test sets">
+                        <i class="fa-solid ${state.syncingAutoLinks ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}" aria-hidden="true"></i> ${state.syncingAutoLinks ? 'Syncing Links...' : 'Auto-Link UAT &amp; QC'}
+                    </button>
+                ` : ''}
                 <button type="button" class="btn btn-primary btn-sm" data-rtm-action="export-xlsx" ${state.exporting ? 'disabled' : ''}>
                     <i class="fa-solid ${state.exporting ? 'fa-spinner fa-spin' : 'fa-file-excel'}" aria-hidden="true"></i> ${state.exporting ? 'Exporting...' : 'Export RTM (.xlsx)'}
                 </button>
@@ -421,8 +438,15 @@ function renderMainView() {
             <div class="alert-banner alert-info" style="margin-bottom:1rem;">
                 <div class="alert-banner-body">
                     <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                    <div>All ${esc(kpi.total)} requirements are currently <strong>Orphan</strong> (unlinked). Click <strong>Link</strong> on any row to bind CodeGraph AST symbols or UAT/Test intents for coverage tracking.</div>
+                    <div>All ${esc(kpi.total)} requirements are currently <strong>Orphan</strong> (unlinked). Click <strong>Auto-Link UAT &amp; QC</strong> or <strong>Link</strong> on any row to bind CodeGraph AST symbols or UAT/Test intents for coverage tracking.</div>
                 </div>
+                ${canSyncLinks ? `
+                    <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-primary btn-sm" data-rtm-action="auto-link-sync" ${state.syncingAutoLinks ? 'disabled' : ''}>
+                            <i class="fa-solid ${state.syncingAutoLinks ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}" aria-hidden="true"></i> ${state.syncingAutoLinks ? 'Syncing Links...' : 'Đồng bộ Liên kết UAT/QC'}
+                        </button>
+                    </div>
+                ` : ''}
             </div>
         ` : ''}
 
@@ -589,6 +613,36 @@ async function exportRtmXlsx() {
     }
 }
 
+async function autoLinkRtmSync() {
+    if (PBWorkbench.isPortalOnly() || state.syncingAutoLinks) return;
+    state.syncingAutoLinks = true;
+    renderMainView();
+
+    try {
+        const res = await PBWorkbench.apiJson('/ba/rtm/auto-link', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: state.projectId || 'default',
+                branch: effectiveBranch()
+            })
+        });
+        const totalSynced = Number(res?.total_links_synced ?? 0);
+        const covBefore = Number(res?.requirements_covered_before ?? 0);
+        const covAfter = Number(res?.requirements_covered_after ?? 0);
+        PBWorkbench.showToast(
+            `Auto-linked ${totalSynced} UAT/QC link(s) — Coverage: ${covBefore} -> ${covAfter} requirement(s).`,
+            totalSynced > 0 || covAfter > covBefore ? 'success' : 'info'
+        );
+        state.syncingAutoLinks = false;
+        await loadRtmData();
+    } catch (err) {
+        state.syncingAutoLinks = false;
+        PBWorkbench.showToast(err?.message || 'Failed to auto-link UAT & QC records.', 'error');
+        renderMainView();
+    }
+}
+
 // =========================================================================
 // Inline "Link Symbol/Test" Modal
 // =========================================================================
@@ -746,6 +800,8 @@ function bindContainerEvents(container) {
 
         if (action === 'refresh') {
             await loadRtmData();
+        } else if (action === 'auto-link-sync') {
+            await autoLinkRtmSync();
         } else if (action === 'export-xlsx') {
             await exportRtmXlsx();
         } else if (action === 'goto-workspace') {

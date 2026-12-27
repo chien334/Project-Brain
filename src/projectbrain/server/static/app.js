@@ -341,6 +341,8 @@ function bootWorkbenchApp() {
     const branchSelectorContainer = document.getElementById('branchSelectorContainer');
     const btnAddProject = document.getElementById('btnAddProject');
     const btnOpenCommandPalette = document.getElementById('btnOpenCommandPalette');
+    const gesGatewayHealthPill = document.getElementById('gesGatewayHealthPill');
+    const gesGatewayHealthLabel = document.getElementById('gesGatewayHealthLabel');
 
     // User profile header widget & avatar dropdown
     const userProfileWidget = document.getElementById('userProfileWidget');
@@ -2253,6 +2255,8 @@ function bootWorkbenchApp() {
     }
 
     function showLoginGate({ preserveAuthUrl = false, pushHistory = false } = {}) {
+        stopTopbarGatewayHealthPolling();
+        lastGatewayHealthData = null;
         clearLoginFeedback();
         if (loginResetPanel) loginResetPanel.hidden = true;
         if (loginHeader) loginHeader.hidden = false;
@@ -3455,6 +3459,8 @@ function bootWorkbenchApp() {
             document.documentElement.removeAttribute('data-pb-role');
             isInitialized = false;
             pendingNextUrl = '';
+            stopTopbarGatewayHealthPolling();
+            lastGatewayHealthData = null;
             updateGesSeedTokenBanner(null);
             PBWorkbench.notifyAccountChanged(null);
             closeAvatarMenu();
@@ -4477,8 +4483,207 @@ function bootWorkbenchApp() {
     }
 
     // =========================================================================
-    // 10. Workbench Initialization & Event Binding
+    // 10. Topbar Live AI Gateway Health Indicator & Workbench Initialization
     // =========================================================================
+    const GATEWAY_HEALTH_POLL_MS = 30000;
+    const GATEWAY_HEALTH_STATE_CLASSES = [
+        'is-online',
+        'is-degraded',
+        'is-offline',
+        'is-unconfigured',
+        'is-checking'
+    ];
+    let gatewayHealthPollTimer = null;
+    let gatewayHealthInFlight = null;
+    let lastGatewayHealthData = null;
+    let gatewayHealthLifecycleBound = false;
+
+    function isAdminUserForGateway() {
+        return userRole === 'admin'
+            || document.documentElement.getAttribute('data-pb-role') === 'admin'
+            || window.__PB_CURRENT_USER__?.role === 'admin';
+    }
+
+    function applyTopbarGatewayHealthState(data, { checking = false } = {}) {
+        if (!gesGatewayHealthPill) return;
+
+        let visualState = 'offline';
+        if (checking) {
+            visualState = 'checking';
+        } else {
+            const rawStatus = String(data?.status || 'offline').trim().toLowerCase();
+            if (rawStatus === 'unconfigured') {
+                visualState = 'unconfigured';
+            } else if (rawStatus === 'offline') {
+                visualState = 'offline';
+            } else if (rawStatus === 'degraded' || Boolean(data?.failover_active)) {
+                visualState = 'degraded';
+            } else if (rawStatus === 'online') {
+                visualState = 'online';
+            } else {
+                visualState = 'offline';
+            }
+        }
+
+        GATEWAY_HEALTH_STATE_CLASSES.forEach(cls => gesGatewayHealthPill.classList.remove(cls));
+        gesGatewayHealthPill.classList.add(`is-${visualState}`);
+
+        let labelText = 'AI Gateway';
+        if (visualState === 'online') {
+            labelText = data?.active_model_name || data?.active_alias || 'Gateway';
+        } else if (visualState === 'degraded') {
+            const target = data?.active_upstream_name || data?.active_model_name || data?.active_alias || 'Degraded';
+            labelText = `Failover: ${target}`;
+        } else if (visualState === 'offline') {
+            labelText = 'AI Offline';
+        } else if (visualState === 'unconfigured') {
+            labelText = 'No AI';
+        }
+
+        if (gesGatewayHealthLabel) {
+            gesGatewayHealthLabel.textContent = labelText;
+        }
+
+        if (checking) {
+            gesGatewayHealthPill.title = 'Status: checking · AI Gateway';
+            gesGatewayHealthPill.setAttribute('aria-label', 'AI Gateway Status: checking');
+            return;
+        }
+
+        const tooltipParts = [`Status: ${visualState}`];
+        if (data?.active_alias) {
+            tooltipParts.push(`Alias: ${data.active_alias}`);
+        }
+        if (data?.active_upstream_name) {
+            const upstreamDesc = data?.active_model_name
+                ? `${data.active_upstream_name} (${data.active_model_name})`
+                : data.active_upstream_name;
+            tooltipParts.push(`Upstream: ${upstreamDesc}`);
+        }
+        if (data?.active_model_name) {
+            tooltipParts.push(`Model: ${data.active_model_name}`);
+        }
+        if (data && (data.healthy_upstreams !== undefined || data.total_upstreams !== undefined)) {
+            const healthyCount = Number(data.healthy_upstreams || 0);
+            const totalCount = Number(data.total_upstreams || 0);
+            tooltipParts.push(`Healthy: ${healthyCount}/${totalCount}`);
+        }
+        if (data?.failover_active) {
+            tooltipParts.push('Failover: active');
+        }
+        const tooltip = tooltipParts.join(' · ');
+        gesGatewayHealthPill.title = tooltip;
+        gesGatewayHealthPill.setAttribute('aria-label', `AI Gateway Status — ${tooltip}`);
+    }
+
+    function stopTopbarGatewayHealthPolling() {
+        if (gatewayHealthPollTimer !== null) {
+            window.clearInterval(gatewayHealthPollTimer);
+            gatewayHealthPollTimer = null;
+        }
+    }
+
+    async function refreshTopbarGatewayHealth({ showChecking = false } = {}) {
+        if (!gesGatewayHealthPill) return null;
+        if (PBWorkbench.isPortalOnly()) {
+            gesGatewayHealthPill.hidden = true;
+            stopTopbarGatewayHealthPolling();
+            return null;
+        }
+        gesGatewayHealthPill.hidden = false;
+
+        if (gatewayHealthInFlight) {
+            return gatewayHealthInFlight;
+        }
+
+        if (showChecking && !lastGatewayHealthData) {
+            applyTopbarGatewayHealthState(null, { checking: true });
+        }
+
+        gatewayHealthInFlight = (async () => {
+            try {
+                const res = await fetch('/health/gateway', {
+                    method: 'GET',
+                    cache: 'no-store',
+                    headers: { Accept: 'application/json' }
+                });
+                if (!res.ok) {
+                    const fallback = {
+                        status: 'offline',
+                        active_alias: null,
+                        active_upstream_name: null,
+                        active_model_name: null,
+                        healthy_upstreams: 0,
+                        total_upstreams: 0,
+                        failover_active: false
+                    };
+                    lastGatewayHealthData = fallback;
+                    applyTopbarGatewayHealthState(fallback);
+                    return fallback;
+                }
+                const payload = await res.json();
+                lastGatewayHealthData = payload;
+                applyTopbarGatewayHealthState(payload);
+                return payload;
+            } catch (_) {
+                const fallback = {
+                    status: 'offline',
+                    active_alias: null,
+                    active_upstream_name: null,
+                    active_model_name: null,
+                    healthy_upstreams: 0,
+                    total_upstreams: 0,
+                    failover_active: false
+                };
+                lastGatewayHealthData = fallback;
+                applyTopbarGatewayHealthState(fallback);
+                return fallback;
+            } finally {
+                gatewayHealthInFlight = null;
+            }
+        })();
+
+        return gatewayHealthInFlight;
+    }
+
+    function bindGatewayHealthLifecycleListeners() {
+        if (gatewayHealthLifecycleBound) return;
+        gatewayHealthLifecycleBound = true;
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                stopTopbarGatewayHealthPolling();
+            } else if (isInitialized && currentAccount && !PBWorkbench.isPortalOnly()) {
+                startTopbarGatewayHealthPolling({ immediate: true });
+            }
+        });
+
+        window.addEventListener('pagehide', () => {
+            stopTopbarGatewayHealthPolling();
+        });
+    }
+
+    function startTopbarGatewayHealthPolling({ immediate = true } = {}) {
+        stopTopbarGatewayHealthPolling();
+        if (!gesGatewayHealthPill) return;
+        if (PBWorkbench.isPortalOnly()) {
+            gesGatewayHealthPill.hidden = true;
+            return;
+        }
+        gesGatewayHealthPill.hidden = false;
+        bindGatewayHealthLifecycleListeners();
+
+        if (document.hidden) return;
+        if (immediate) {
+            refreshTopbarGatewayHealth({ showChecking: !lastGatewayHealthData });
+        }
+        gatewayHealthPollTimer = window.setInterval(() => {
+            if (!document.hidden && currentAccount && !PBWorkbench.isPortalOnly()) {
+                refreshTopbarGatewayHealth();
+            }
+        }, GATEWAY_HEALTH_POLL_MS);
+    }
+
     async function initWorkbench() {
         if (!listenersBound) {
             listenersBound = true;
@@ -4505,6 +4710,10 @@ function bootWorkbenchApp() {
             }
 
             syncActiveProjectOnServer();
+            startTopbarGatewayHealthPolling({ immediate: true });
+        } else {
+            stopTopbarGatewayHealthPolling();
+            if (gesGatewayHealthPill) gesGatewayHealthPill.hidden = true;
         }
     }
 
@@ -4521,9 +4730,12 @@ function bootWorkbenchApp() {
         syncCurrentRouteUrl({ replace: true });
         PBWorkbench.notifyContextChanged();
         if (PBWorkbench.isPortalOnly()) {
+            stopTopbarGatewayHealthPolling();
+            if (gesGatewayHealthPill) gesGatewayHealthPill.hidden = true;
             return;
         }
         syncActiveProjectOnServer();
+        refreshTopbarGatewayHealth();
         loadStats();
         renderGesHomePanel();
         loadGesHomeSummary();
@@ -4591,6 +4803,26 @@ function bootWorkbenchApp() {
         }
 
         if (btnCompareVersions) btnCompareVersions.addEventListener('click', () => compareVersions());
+        if (gesGatewayHealthPill) {
+            gesGatewayHealthPill.addEventListener('click', async () => {
+                if (isAdminUserForGateway()) {
+                    navigateTo(buildContextualHref('/app/admin/gateway'));
+                    return;
+                }
+                const data = await refreshTopbarGatewayHealth({ showChecking: false });
+                const summary = gesGatewayHealthPill.title || 'AI Gateway status refreshed.';
+                const rawStatus = String(data?.status || 'offline').trim().toLowerCase();
+                let toastType = 'error';
+                if (rawStatus === 'online' && !data?.failover_active) {
+                    toastType = 'success';
+                } else if (rawStatus === 'degraded' || data?.failover_active) {
+                    toastType = 'warning';
+                } else if (rawStatus === 'unconfigured') {
+                    toastType = 'info';
+                }
+                PBWorkbench.showToast(`AI Gateway · ${summary}`, toastType, 4000);
+            });
+        }
         if (diffBaseProject) diffBaseProject.addEventListener('change', () => syncCurrentRouteUrl({ replace: true }));
         if (diffTargetProject) diffTargetProject.addEventListener('change', () => syncCurrentRouteUrl({ replace: true }));
         if (btnSaveMemory) btnSaveMemory.addEventListener('click', saveMemory);
@@ -9654,6 +9886,8 @@ function bootWorkbenchApp() {
         registerTabHooks: registerTabHooksInternal,
         navigateTo,
         onUnauthorized: () => {
+            stopTopbarGatewayHealthPolling();
+            lastGatewayHealthData = null;
             if (currentAccount) {
                 setStoredToken('');
                 currentAccount = null;
@@ -9670,7 +9904,8 @@ function bootWorkbenchApp() {
         ...(window.PBApp || {}),
         getActiveProjectMembershipRole: (projectId = '') => getActiveProjectMembershipRole(projectId),
         getActiveProjectId: () => getActiveProjectIdOrFallback(),
-        isAdminAccount: () => userRole === 'admin'
+        isAdminAccount: () => userRole === 'admin',
+        refreshTopbarGatewayHealth
     };
 
     window.PBGraphExplorer = {

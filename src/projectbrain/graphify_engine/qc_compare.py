@@ -3264,6 +3264,173 @@ def _build_merged_cases(
     return merged
 
 
+_QC_REQ_TOKEN_RE = re.compile(
+    r"\b((?:REQ|FR|NFR|AC|US)-[A-Za-z0-9][A-Za-z0-9_-]*)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_case_requirement_refs(tc: Dict[str, Any]) -> List[str]:
+    """Extract requirement IDs/codes from `requirement_id`, `linked_requirements`, or text fields."""
+    refs: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if not s:
+            return
+        k = s.upper()
+        if k not in seen:
+            seen.add(k)
+            refs.append(s)
+
+    if tc.get("requirement_id"):
+        _add(tc.get("requirement_id"))
+    linked = tc.get("linked_requirements")
+    if isinstance(linked, list):
+        for entry in linked:
+            _add(entry)
+    elif isinstance(linked, str) and linked.strip():
+        _add(linked)
+
+    if not refs:
+        for field in ("title", "case_id", "intent_id", "doc_ref", "notes"):
+            txt = str(tc.get(field) or "")
+            if not txt:
+                continue
+            for m in _QC_REQ_TOKEN_RE.finditer(txt):
+                _add(m.group(1))
+    return refs
+
+
+def _sync_golden_suite_ba_links(
+    *,
+    project_id: str,
+    comparison_id: str,
+    merged_set_id: str,
+    comp_branch: str,
+    comp_source_id: str,
+    golden_case_links: Sequence[Tuple[str, str, List[str]]],
+    pushed_cycle_id: Optional[str],
+    cycle_branch: str,
+    cycle_source_id: str,
+    pushed_exec_links: Sequence[Tuple[str, str, List[str]]],
+    actor_username: str = "system",
+) -> None:
+    """Best-effort BA RTM link sync for merged Golden Suite cases and pushed UAT executions."""
+    if not golden_case_links and not pushed_exec_links:
+        return
+    try:
+        from . import ba_rtm
+
+        branches_needed: Set[str] = set()
+        if golden_case_links:
+            branches_needed.add(comp_branch or "main")
+        if pushed_exec_links:
+            branches_needed.add(cycle_branch or "main")
+
+        with tenant_context(project_id, _effective_root_branch()):
+            maps_by_branch: Dict[str, Tuple[Dict[str, str], Dict[str, str]]] = {}
+            for br in branches_needed:
+                rows = db.fetchall(
+                    "SELECT id, req_code FROM requirements WHERE project_id = ? AND branch = ? "
+                    "AND LOWER(COALESCE(status, 'draft')) != 'deprecated'",
+                    (project_id, br),
+                )
+                by_id: Dict[str, str] = {}
+                by_code: Dict[str, str] = {}
+                for r in rows or []:
+                    rid = str(r.get("id") or "").strip()
+                    rcode = str(r.get("req_code") or "").strip()
+                    if not rid:
+                        continue
+                    by_id[rid.lower()] = rid
+                    if rcode:
+                        by_code[rcode.upper()] = rid
+                maps_by_branch[br] = (by_id, by_code)
+
+            if not any(b_id or b_code for b_id, b_code in maps_by_branch.values()):
+                return
+
+            def _resolve_ids(refs: Sequence[str], branch: str) -> List[str]:
+                by_id, by_code = maps_by_branch.get(branch, ({}, {}))
+                if not by_id and not by_code:
+                    return []
+                out: List[str] = []
+                seen_ids: Set[str] = set()
+                for raw_ref in refs:
+                    tok = str(raw_ref or "").strip()
+                    if not tok:
+                        continue
+                    hit = by_id.get(tok.lower()) or by_code.get(tok.upper())
+                    if hit:
+                        if hit not in seen_ids:
+                            seen_ids.add(hit)
+                            out.append(hit)
+                        continue
+                    for m in _QC_REQ_TOKEN_RE.finditer(tok):
+                        sub = m.group(1)
+                        sub_hit = by_code.get(sub.upper()) or by_id.get(sub.lower())
+                        if sub_hit and sub_hit not in seen_ids:
+                            seen_ids.add(sub_hit)
+                            out.append(sub_hit)
+                return out
+
+            eff_comp_br = comp_branch or "main"
+            eff_comp_src = comp_source_id or "__default__"
+            for case_ref, tc_title, refs in golden_case_links:
+                target_ref = f"{merged_set_id}:{case_ref}"
+                t_label = (tc_title or case_ref)[:200]
+                for req_id in _resolve_ids(refs, eff_comp_br):
+                    ba_rtm.link_requirement(
+                        project_id,
+                        req_id,
+                        target_type="test_intent",
+                        target_ref=target_ref,
+                        target_source_id=eff_comp_src,
+                        target_branch=eff_comp_br,
+                        link_confidence=1.0,
+                        target_label=t_label,
+                        link_origin="auto_qc_sync",
+                        verification_status="unverified",
+                        metadata={
+                            "set_id": merged_set_id,
+                            "comparison_id": comparison_id,
+                            "case_id": case_ref,
+                            "source_type": "merged_golden",
+                        },
+                        actor_username=str(actor_username or "system"),
+                        actor_persona="qc",
+                    )
+
+            eff_cyc_br = cycle_branch or "main"
+            eff_cyc_src = cycle_source_id or "__default__"
+            for exec_id, tc_title, refs in pushed_exec_links:
+                t_label = (tc_title or exec_id)[:200]
+                for req_id in _resolve_ids(refs, eff_cyc_br):
+                    ba_rtm.link_requirement(
+                        project_id,
+                        req_id,
+                        target_type="uat_execution",
+                        target_ref=exec_id,
+                        target_source_id=eff_cyc_src,
+                        target_branch=eff_cyc_br,
+                        link_confidence=1.0,
+                        target_label=t_label,
+                        link_origin="auto_uat_sync",
+                        verification_status="unverified",
+                        metadata={
+                            "cycle_id": pushed_cycle_id,
+                            "comparison_id": comparison_id,
+                            "set_id": merged_set_id,
+                        },
+                        actor_username=str(actor_username or "system"),
+                        actor_persona="qc",
+                    )
+    except Exception as exc:  # pragma: no cover - defensive isolation
+        logger.debug("BA requirement link sync skipped for comparison %s: %s", comparison_id, exc)
+
+
 def merge_comparison_golden_suite(
     project_id: str,
     comparison_id: str,
@@ -3292,6 +3459,8 @@ def merge_comparison_golden_suite(
     # Verify comparison and target UAT cycle exist BEFORE mutating anything.
     _ = get_comparison(proj, cid)
     eff_cycle_id = str(push_to_cycle_id or "").strip() or None
+    cycle_branch = "main"
+    cycle_source_id = "__default__"
     if eff_cycle_id is not None:
         from . import qc_uat
 
@@ -3300,6 +3469,8 @@ def merge_comparison_golden_suite(
             raise QcCompareNotFoundError(
                 f"Target UAT cycle '{eff_cycle_id}' not found in project '{proj}'."
             )
+        cycle_branch = str(cycle.get("branch") or "main").strip() or "main"
+        cycle_source_id = str(cycle.get("source_id") or "__default__").strip() or "__default__"
 
     now_ms = int(time.time() * 1000)
     metadata_json = json.dumps(
@@ -3315,6 +3486,10 @@ def merge_comparison_golden_suite(
     final_status = "merged"
     added_executions = 0
     skipped_executions = 0
+    comp_branch = "main"
+    comp_source_id = "__default__"
+    golden_case_links: List[Tuple[str, str, List[str]]] = []
+    pushed_exec_links: List[Tuple[str, str, List[str]]] = []
 
     with _project_root_txn(proj):
         row_sql = "SELECT * FROM qc_testcase_comparisons WHERE id = ? AND project_id = ?"
@@ -3324,12 +3499,22 @@ def merge_comparison_golden_suite(
         if comp_row is None:
             raise QcCompareNotFoundError(f"Comparison '{cid}' not found in project '{proj}'.")
         comp = _format_comparison_row(comp_row, include_clusters=True)
+        comp_branch = str(comp.get("branch") or "main").strip() or "main"
+        comp_source_id = str(comp.get("source_id") or "__default__").strip() or "__default__"
         merged_cases = _build_merged_cases(
             comp,
             include_unanimous=include_unanimous,
             include_unique=include_unique,
             default_conflict_strategy=eff_strategy,
         )
+        case_refs_list: List[List[str]] = []
+        for idx, tc in enumerate(merged_cases, start=1):
+            c_refs = _extract_case_requirement_refs(tc)
+            case_refs_list.append(c_refs)
+            if c_refs:
+                c_id = str(tc.get("case_id") or tc.get("intent_id") or f"TC-{idx:03d}").strip()
+                c_title = str(tc.get("title") or "Untitled Test Case").strip() or "Untitled Test Case"
+                golden_case_links.append((c_id, c_title, c_refs))
         eff_title = (
             str(merged_title or "").strip()
             or f"{comp.get('title') or 'Comparison'} - Golden Suite"
@@ -3426,7 +3611,7 @@ def merge_comparison_golden_suite(
                 for ex in (existing_exec_rows or [])
                 if isinstance(ex, dict)
             }
-            for tc in merged_cases:
+            for tc, c_refs in zip(merged_cases, case_refs_list):
                 intent_id = str(tc.get("case_id") or "").strip() or None
                 tc_title = (
                     str(tc.get("title") or "Untitled Test Case").strip()
@@ -3442,7 +3627,7 @@ def merge_comparison_golden_suite(
 
                 eff_prio = _normalize_priority(tc.get("priority") or "P2")
                 eff_sev = _normalize_severity(tc.get("severity") or "medium")
-                req_id = str(tc.get("requirement_id") or "").strip() or None
+                req_id = str(tc.get("requirement_id") or "").strip() or (c_refs[0] if c_refs else None)
                 steps_list = list(tc.get("steps") or [])
                 expected_res = str(tc.get("expected_result") or "")
                 notes_val = str(tc.get("notes") or "")
@@ -3486,6 +3671,8 @@ def merge_comparison_golden_suite(
                 )
                 existing_keys.add(dedup_key)
                 added_executions += 1
+                if c_refs:
+                    pushed_exec_links.append((exec_id, tc_title, c_refs))
 
             final_status = "pushed_uat"
             db.execute(
@@ -3499,6 +3686,20 @@ def merge_comparison_golden_suite(
                 "WHERE id = ? AND project_id = ?",
                 (merged_set_id, "merged", now_ms, cid, proj),
             )
+
+    _sync_golden_suite_ba_links(
+        project_id=proj,
+        comparison_id=cid,
+        merged_set_id=merged_set_id,
+        comp_branch=comp_branch,
+        comp_source_id=comp_source_id,
+        golden_case_links=golden_case_links,
+        pushed_cycle_id=eff_cycle_id,
+        cycle_branch=cycle_branch,
+        cycle_source_id=cycle_source_id,
+        pushed_exec_links=pushed_exec_links,
+        actor_username=actor_username,
+    )
 
     result: Dict[str, Any] = {
         "comparison_id": cid,

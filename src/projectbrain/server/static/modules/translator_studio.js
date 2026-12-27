@@ -57,6 +57,11 @@ const OUTPUT_MODE_OPTIONS = [
 const ALLOWED_FILE_EXTENSIONS = ['.docx', '.xlsx', '.md', '.txt', '.csv', '.pdf', '.pptx'];
 const ALLOWED_FILE_INPUT_EXTENSIONS = [...ALLOWED_FILE_EXTENSIONS, '.zip'];
 const VALID_SUB_TABS = new Set(['text', 'file', 'dms', 'glossary']);
+const BG_JOB_POLL_INTERVAL_MS = 1200;
+const MAX_DISPLAY_BG_JOBS = 6;
+const TERMINAL_BG_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+const FILE_BG_INPUT_TYPES = new Set(['file', 'batch']);
+const DMS_BG_INPUT_TYPES = new Set(['dms_doc', 'dms_delta']);
 
 function fallbackEscapeHTML(val) {
     if (val === null || val === undefined) return '';
@@ -158,6 +163,19 @@ async function apiJson(url, options = {}) {
     }
     if (res.status === 204) return null;
     return res.json();
+}
+
+async function apiJsonWithStatus(url, options = {}) {
+    const res = await apiFetch(url, options);
+    if (!res.ok) {
+        const message = await extractErrorMessage(res, `HTTP ${res.status}`);
+        const err = new Error(message);
+        err.status = res.status;
+        err.response = res;
+        throw err;
+    }
+    const data = res.status === 204 ? null : await res.json();
+    return { status: res.status, data };
 }
 
 function isWriteRestricted() {
@@ -572,6 +590,34 @@ function injectStyles() {
         .trs-extract-ctx { max-width: 260px; font-size: 0.77rem; color: var(--text-muted); word-break: break-word; }
         .trs-inline-input { width: 100%; min-width: 145px; padding: 0.3rem 0.45rem; font-size: 0.8rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-canvas); color: var(--text-primary); }
         .trs-row-err { font-size: 0.74rem; color: var(--danger); margin-top: 0.25rem; }
+        .trs-jobs-bar { display: flex; flex-direction: column; gap: 0.55rem; padding: 0.7rem 0.85rem; background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: var(--radius-md, 8px); }
+        .trs-jobs-bar[hidden] { display: none; }
+        .trs-job-card { display: flex; flex-direction: column; gap: 0.4rem; padding: 0.6rem 0.75rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm, 6px); }
+        .trs-job-card.is-running { border-left: 3px solid var(--brand); }
+        .trs-job-card.is-cancelling { border-left: 3px solid var(--amber); }
+        .trs-job-card.is-completed { border-left: 3px solid var(--success); }
+        .trs-job-card.is-failed { border-left: 3px solid var(--danger); }
+        .trs-job-card.is-cancelled { border-left: 3px solid var(--text-muted); }
+        .trs-job-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+        .trs-job-msg { font-size: 0.75rem; color: var(--text-muted); }
+        .trs-job-err { font-size: 0.76rem; color: var(--danger); font-weight: 600; }
+        .trs-progress-track { width: 100%; height: 8px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 999px; overflow: hidden; }
+        .trs-progress-fill { height: 100%; background: var(--brand); border-radius: 999px; }
+        .trs-progress-fill.is-cancelling { background: var(--amber); }
+        .trs-progress-fill.is-completed { background: var(--success); }
+        .trs-progress-fill.is-failed { background: var(--danger); }
+        .trs-progress-fill.is-cancelled { background: var(--text-muted); }
+        .trs-stale-banner { display: flex; flex-direction: column; gap: 0.65rem; padding: 0.85rem 1rem; border-radius: var(--radius-md, 8px); border: 1px solid var(--amber); border-left: 4px solid var(--amber); background: var(--amber-tint); }
+        .trs-stale-list { display: flex; flex-direction: column; gap: 0.45rem; }
+        .trs-stale-item { display: flex; align-items: center; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; padding: 0.5rem 0.7rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-surface); font-size: 0.82rem; }
+        .trs-stale-item.is-selected { border-color: var(--brand); background: var(--brand-tint); }
+        .trs-stale-lineage { font-size: 0.76rem; color: var(--text-muted); }
+        .trs-delta-card { display: flex; flex-direction: column; gap: 0.75rem; padding: 0.9rem 1rem; border-radius: var(--radius-md, 8px); border: 1px solid var(--success); border-left: 4px solid var(--success); background: var(--success-tint); }
+        .trs-delta-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.6rem; }
+        .trs-delta-kpi { padding: 0.55rem 0.75rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-surface); }
+        .trs-delta-kpi-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); font-weight: 600; }
+        .trs-delta-kpi-val { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); margin-top: 0.15rem; }
+        .trs-delta-kpi-sub { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.1rem; }
         @media (max-width: 960px) {
             .trs-split-grid, .trs-form-grid { grid-template-columns: 1fr; }
             .trs-field-span-2 { grid-column: auto; }
@@ -588,12 +634,19 @@ let hostContainer = null;
 let initialized = false;
 let contextDirty = false;
 let localeListenerBound = false;
+let bgPollInFlight = false;
+let lifecycleCleanupBound = false;
 
 const state = {
     projectId: 'default',
     sourceId: '',
     branch: 'main',
     activeSubTab: 'text', // text | file | dms | glossary
+
+    // Background translation jobs (`trbg_*`)
+    activeBgJobs: [],
+    dismissedBgJobIds: new Set(),
+    bgPollTimer: null,
 
     // Sub-tab 1: Text Translation (SSE Streaming)
     text: {
@@ -627,6 +680,7 @@ const state = {
         useGlossary: true,
         translateHeaders: true,
         saveJob: true,
+        background: true,
         loading: false,
         downloading: false,
         error: '',
@@ -638,6 +692,9 @@ const state = {
         docs: [],
         docsLoading: false,
         docsError: '',
+        staleDocs: [],
+        staleDocMap: new Map(),
+        staleLoading: false,
         docFilter: '',
         docKey: '',
         versions: [],
@@ -648,12 +705,15 @@ const state = {
         tonePreset: 'technical_spec',
         useGlossary: true,
         saveAsDoc: false,
+        background: true,
         targetDocKey: '',
         targetTitle: '',
         targetFolderPath: '',
         viewMode: 'rendered', // rendered | raw
         loading: false,
         downloading: false,
+        deltaRunningDocKey: '',
+        deltaResult: null,
         error: '',
         errorStatus: 0,
         result: null
@@ -737,6 +797,624 @@ function getHost() {
 function isTabActive() {
     const el = getHost();
     return Boolean(el && el.classList.contains('active'));
+}
+
+function isHostVisible() {
+    const el = getHost();
+    if (!el || !el.isConnected || !el.classList.contains('active')) return false;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    return true;
+}
+
+function isUserTypingInHost() {
+    const host = getHost();
+    if (!host || typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!active || !host.contains(active)) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+// =========================================================================
+// Background Translation Jobs Manager (`trbg_*` — Visibility-Aware Polling)
+// =========================================================================
+
+function getBgJobId(job) {
+    return String(job?.bg_job_id || job?.job_id || '').trim();
+}
+
+function isBgAcceptedResponse(status, data) {
+    if (status === 202) return true;
+    if (!data || typeof data !== 'object') return false;
+    const rawId = String(data.bg_job_id || data.job_id || '');
+    return Boolean(data.bg_job_id) || rawId.startsWith('trbg_');
+}
+
+function hasInFlightBgJobs() {
+    return (state.activeBgJobs || []).some(
+        (j) => j && !TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+}
+
+function hasInFlightBgJobsForScope(scope) {
+    const types = scope === 'dms' ? DMS_BG_INPUT_TYPES : FILE_BG_INPUT_TYPES;
+    return (state.activeBgJobs || []).some(
+        (j) => j && types.has(String(j.input_type || '').toLowerCase())
+            && !TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+}
+
+function isDeltaBgRunningForDoc(docKey) {
+    const dk = String(docKey || '').trim();
+    if (!dk) return false;
+    return (state.activeBgJobs || []).some(
+        (j) => j
+            && String(j.input_type || '').toLowerCase() === 'dms_delta'
+            && String(j.filename || '').trim() === dk
+            && !TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+}
+
+function stopBgJobPolling() {
+    if (state.bgPollTimer !== null) {
+        clearTimeout(state.bgPollTimer);
+        state.bgPollTimer = null;
+    }
+}
+
+function ensureBgJobPolling() {
+    if (state.bgPollTimer !== null) return;
+    if (!hasInFlightBgJobs() || !isHostVisible()) return;
+    state.bgPollTimer = setTimeout(pollActiveBgJobs, BG_JOB_POLL_INTERVAL_MS);
+}
+
+function bindLifecycleCleanup() {
+    if (lifecycleCleanupBound || typeof window === 'undefined') return;
+    lifecycleCleanupBound = true;
+    window.addEventListener('pagehide', stopBgJobPolling);
+    window.addEventListener('beforeunload', stopBgJobPolling);
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+                stopBgJobPolling();
+            } else if (isHostVisible() && hasInFlightBgJobs()) {
+                ensureBgJobPolling();
+            }
+        });
+    }
+}
+
+function upsertActiveBgJob(rawJob, { undismiss = false } = {}) {
+    if (!rawJob || typeof rawJob !== 'object') return null;
+    const jid = getBgJobId(rawJob);
+    if (!jid) return null;
+    if (undismiss) {
+        state.dismissedBgJobIds.delete(jid);
+    }
+    const existing = state.activeBgJobs.find((j) => getBgJobId(j) === jid);
+    const normalized = {
+        ...(existing || {}),
+        ...rawJob,
+        job_id: jid,
+        bg_job_id: jid,
+        input_type: String(rawJob.input_type || existing?.input_type || 'file').toLowerCase(),
+        filename: String(rawJob.filename || existing?.filename || ''),
+        status: String(rawJob.status || existing?.status || 'running').toLowerCase(),
+        progress: Number.isFinite(Number(rawJob.progress))
+            ? Number(rawJob.progress)
+            : Number(existing?.progress ?? 0),
+        phase: String(rawJob.phase || existing?.phase || 'running'),
+        message: String(rawJob.message || existing?.message || ''),
+        result_job_id: rawJob.result_job_id || existing?.result_job_id || null,
+        result: rawJob.result !== undefined ? rawJob.result : (existing?.result || null),
+        error: rawJob.error !== undefined ? rawJob.error : (existing?.error || null),
+        updated_at: rawJob.updated_at || Date.now()
+    };
+    if (existing) {
+        Object.assign(existing, normalized);
+        return existing;
+    }
+    state.activeBgJobs.unshift(normalized);
+    return normalized;
+}
+
+function normalizeDeltaToDmsResult(deltaData) {
+    if (!deltaData || typeof deltaData !== 'object') return null;
+    return {
+        ...deltaData,
+        _isDelta: true,
+        source_doc_key: deltaData.source_doc_key || '',
+        source_doc_version: deltaData.to_source_version || '',
+        saved_doc_key: deltaData.translated_doc_key || '',
+        saved_doc_version: deltaData.saved_doc_version || '',
+        translation_source_ref: deltaData.translation_source_ref || '',
+        translated_markdown: typeof deltaData.translated_markdown === 'string' ? deltaData.translated_markdown : '',
+        target_lang: deltaData.target_lang || state.dms.targetLang || 'vi',
+        detected_source_lang: deltaData.detected_source_lang || 'auto',
+        chunk_count: Number(deltaData.retranslated_units ?? deltaData.chunk_count ?? 0),
+        glossary_terms_applied: Number(deltaData.glossary_terms_applied ?? 0),
+        provider_used: deltaData.provider_used || 'local',
+        model_used: deltaData.model_used || '',
+        warnings: Array.isArray(deltaData.warnings) ? deltaData.warnings : [],
+        status: deltaData.status || 'completed',
+        job_id: deltaData.job_id || null
+    };
+}
+
+function hydrateCompletedBgJobResult(job, resultPayload, { announce = true } = {}) {
+    if (!resultPayload || typeof resultPayload !== 'object') return;
+    const inputType = String(job?.input_type || '').toLowerCase();
+    const isBatch = inputType === 'batch'
+        || resultPayload.input_type === 'batch'
+        || Array.isArray(resultPayload.file_results);
+
+    if (inputType === 'file' || isBatch) {
+        state.file.error = '';
+        state.file.result = isBatch ? { ...resultPayload, _isBatch: true } : { ...resultPayload };
+        if (announce) {
+            if (isBatch) {
+                const okCount = Number(resultPayload.succeeded_files ?? 0);
+                const totalCount = Number(resultPayload.total_files ?? 0);
+                showToast(
+                    t(
+                        `Dịch hàng loạt nền hoàn tất: ${okCount}/${totalCount} tệp thành công.`,
+                        `Background batch translation completed: ${okCount}/${totalCount} files succeeded.`
+                    ),
+                    Number(resultPayload.failed_files || 0) > 0 ? 'warning' : 'success',
+                    4000
+                );
+            } else {
+                showToast(
+                    t(
+                        `Dịch tệp nền hoàn tất: ${resultPayload.output_filename || job?.filename || ''}`,
+                        `Background file translation completed: ${resultPayload.output_filename || job?.filename || ''}`
+                    ),
+                    'success',
+                    3500
+                );
+            }
+        }
+        return;
+    }
+
+    if (inputType === 'dms_delta') {
+        state.dms.error = '';
+        state.dms.errorStatus = 0;
+        state.dms.deltaResult = { ...resultPayload };
+        state.dms.result = normalizeDeltaToDmsResult(resultPayload);
+        if (announce) {
+            const reused = Number(resultPayload.reused_units ?? 0);
+            const retr = Number(resultPayload.retranslated_units ?? 0);
+            const pct = Number(resultPayload.llm_savings_pct ?? 0);
+            const ver = resultPayload.saved_doc_version || '';
+            showToast(
+                t(
+                    `Dịch bù Delta hoàn tất (${ver || 'v mới'}): tái sử dụng ${reused}, dịch mới ${retr}, tiết kiệm ${pct}% LLM.`,
+                    `Delta re-translation completed (${ver || 'new ver'}): reused ${reused}, re-translated ${retr}, saved ${pct}% LLM.`
+                ),
+                'success',
+                4500
+            );
+        }
+        return;
+    }
+
+    // Default: dms_doc
+    state.dms.error = '';
+    state.dms.errorStatus = 0;
+    state.dms.result = { ...resultPayload };
+    if (announce) {
+        if (resultPayload.saved_doc_key) {
+            showToast(
+                t(
+                    `Dịch DMS nền hoàn tất & đã lưu: ${resultPayload.saved_doc_key} (${resultPayload.saved_doc_version || 'v1'})`,
+                    `Background DMS translation saved: ${resultPayload.saved_doc_key} (${resultPayload.saved_doc_version || 'v1'})`
+                ),
+                'success',
+                4200
+            );
+        } else {
+            showToast(
+                t('Dịch tài liệu DMS nền hoàn tất.', 'Background DMS document translation completed.'),
+                'success',
+                3500
+            );
+        }
+    }
+}
+
+async function loadActiveBgJobs() {
+    if (!state.projectId) return [];
+    const targetProject = state.projectId;
+    try {
+        const res = await apiJson(`/translate/active-jobs?project_id=${encodeURIComponent(targetProject)}`);
+        if (state.projectId !== targetProject) return [];
+        const incoming = Array.isArray(res?.jobs) ? res.jobs : [];
+        const prevById = new Map((state.activeBgJobs || []).map((j) => [getBgJobId(j), j]));
+        state.activeBgJobs = incoming.map((item) => {
+            const jid = getBgJobId(item);
+            const prev = prevById.get(jid);
+            return {
+                ...item,
+                job_id: jid,
+                bg_job_id: jid,
+                result: item.result !== undefined ? item.result : (prev?.result || null)
+            };
+        });
+        patchBgJobsBarsDom();
+        if (hasInFlightBgJobs()) {
+            ensureBgJobPolling();
+        } else {
+            stopBgJobPolling();
+        }
+        return state.activeBgJobs;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function pollActiveBgJobs() {
+    state.bgPollTimer = null;
+    if (bgPollInFlight) return;
+    if (!isHostVisible()) {
+        stopBgJobPolling();
+        return;
+    }
+
+    const inFlight = (state.activeBgJobs || []).filter(
+        (j) => j && !TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase())
+    );
+    if (!inFlight.length) return;
+
+    bgPollInFlight = true;
+    const targetProject = state.projectId;
+    let shouldRenderFull = false;
+    let shouldRefreshHistory = false;
+    let shouldRefreshDms = false;
+
+    try {
+        const results = await Promise.allSettled(
+            inFlight.map((job) => apiJson(
+                `/translate/active-jobs/${encodeURIComponent(getBgJobId(job))}?project_id=${encodeURIComponent(targetProject)}`
+            ))
+        );
+        if (state.projectId !== targetProject) return;
+
+        results.forEach((outcome, idx) => {
+            const existing = inFlight[idx];
+            if (!existing) return;
+            const prevStatus = String(existing.status || '').toLowerCase();
+
+            if (outcome.status === 'fulfilled' && outcome.value) {
+                const payload = outcome.value;
+                const nextStatus = String(payload.status || existing.status || 'running').toLowerCase();
+                existing.status = nextStatus;
+                existing.progress = Number.isFinite(Number(payload.progress)) ? Number(payload.progress) : existing.progress;
+                existing.phase = String(payload.phase || existing.phase || 'running');
+                existing.message = String(payload.message || existing.message || '');
+                existing.filename = String(payload.filename || existing.filename || '');
+                existing.result_job_id = payload.result_job_id || existing.result_job_id || null;
+                existing.error = payload.error || null;
+                existing.updated_at = payload.updated_at || Date.now();
+                if (payload.result !== undefined) {
+                    existing.result = payload.result;
+                }
+
+                if (!TERMINAL_BG_JOB_STATUSES.has(prevStatus) && nextStatus === 'completed') {
+                    shouldRefreshHistory = true;
+                    const inputType = String(existing.input_type || '').toLowerCase();
+                    if (DMS_BG_INPUT_TYPES.has(inputType)) {
+                        shouldRefreshDms = true;
+                    }
+                    if (payload.result && typeof payload.result === 'object') {
+                        hydrateCompletedBgJobResult(existing, payload.result, { announce: true });
+                    } else {
+                        showToast(
+                            t(
+                                `Tác vụ dịch nền đã hoàn tất: ${existing.filename || getBgJobId(existing)}`,
+                                `Background translation completed: ${existing.filename || getBgJobId(existing)}`
+                            ),
+                            'success',
+                            3500
+                        );
+                    }
+                    if (!isUserTypingInHost()) {
+                        shouldRenderFull = true;
+                    }
+                } else if (!TERMINAL_BG_JOB_STATUSES.has(prevStatus) && nextStatus === 'cancelled') {
+                    showToast(
+                        t('Đã dừng tác vụ dịch nền theo yêu cầu.', 'Background translation cancelled.'),
+                        'info',
+                        3000
+                    );
+                    if (!isUserTypingInHost() && state.activeSubTab === 'dms') {
+                        shouldRenderFull = true;
+                    }
+                } else if (!TERMINAL_BG_JOB_STATUSES.has(prevStatus) && nextStatus === 'failed') {
+                    showToast(
+                        existing.error || existing.message || t('Tác vụ dịch nền thất bại.', 'Background translation failed.'),
+                        'error',
+                        4500
+                    );
+                    if (!isUserTypingInHost() && state.activeSubTab === 'dms') {
+                        shouldRenderFull = true;
+                    }
+                }
+            } else if (outcome.status === 'rejected') {
+                const errStatus = Number(outcome.reason?.status || 0);
+                if (errStatus === 404) {
+                    existing.status = 'failed';
+                    existing.phase = 'failed';
+                    existing.error = t('Tác vụ không còn tồn tại trên máy chủ.', 'Job no longer exists on server.');
+                }
+            }
+        });
+    } finally {
+        bgPollInFlight = false;
+    }
+
+    if (shouldRenderFull) {
+        render();
+    } else {
+        patchBgJobsBarsDom();
+    }
+
+    if (shouldRefreshDms) {
+        loadDmsDocuments().catch(() => {});
+    }
+    if (shouldRefreshHistory) {
+        refreshHistory().catch(() => {});
+    }
+    if (hasInFlightBgJobs() && isHostVisible()) {
+        ensureBgJobPolling();
+    }
+}
+
+async function cancelActiveBgJob(bgJobId) {
+    const jid = String(bgJobId || '').trim();
+    if (!jid) return;
+    const job = state.activeBgJobs.find((j) => getBgJobId(j) === jid);
+    const prevStatus = job ? job.status : 'running';
+    const prevPhase = job ? job.phase : 'running';
+    if (job) {
+        job.status = 'cancelling';
+        job.phase = 'cancelling';
+        job.message = t('Đang gửi yêu cầu dừng...', 'Cancellation requested...');
+        patchBgJobsBarsDom();
+    }
+    try {
+        const res = await apiJson(
+            `/translate/active-jobs/${encodeURIComponent(jid)}/cancel?project_id=${encodeURIComponent(state.projectId)}`,
+            { method: 'POST' }
+        );
+        const nextStatus = String(res?.status || 'cancelling').toLowerCase();
+        if (job) {
+            job.status = nextStatus;
+            if (nextStatus === 'cancelled') {
+                job.phase = 'cancelled';
+                job.message = t('Đã dừng theo yêu cầu.', 'Cancelled by user');
+            }
+        }
+        showToast(
+            nextStatus === 'cancelled'
+                ? t('Đã dừng tác vụ dịch nền.', 'Background translation cancelled.')
+                : t('Đã gửi lệnh dừng — đang dừng tác vụ...', 'Stop requested — cancelling translation...'),
+            'info',
+            3000
+        );
+        patchBgJobsBarsDom();
+        if (hasInFlightBgJobs()) ensureBgJobPolling();
+    } catch (err) {
+        if (job && job.status === 'cancelling') {
+            job.status = prevStatus;
+            job.phase = prevPhase;
+        }
+        patchBgJobsBarsDom();
+        showToast(err?.message || t('Không thể dừng tác vụ dịch nền.', 'Failed to cancel background job.'), 'error');
+    }
+}
+
+async function openCompletedBgJobResult(bgJobId) {
+    const jid = String(bgJobId || '').trim();
+    if (!jid) return;
+    let job = state.activeBgJobs.find((j) => getBgJobId(j) === jid);
+    if (!job || !job.result) {
+        try {
+            const detail = await apiJson(
+                `/translate/active-jobs/${encodeURIComponent(jid)}?project_id=${encodeURIComponent(state.projectId)}`
+            );
+            job = upsertActiveBgJob(detail) || detail;
+        } catch (err) {
+            showToast(err?.message || t('Không tải được kết quả tác vụ.', 'Failed to load job result.'), 'error');
+            return;
+        }
+    }
+    if (job?.result && typeof job.result === 'object') {
+        hydrateCompletedBgJobResult(job, job.result, { announce: false });
+        const inputType = String(job.input_type || '').toLowerCase();
+        if (FILE_BG_INPUT_TYPES.has(inputType)) {
+            state.activeSubTab = 'file';
+        } else if (DMS_BG_INPUT_TYPES.has(inputType)) {
+            state.activeSubTab = 'dms';
+        }
+        render();
+    }
+}
+
+function getVisibleBgJobs(scope) {
+    const allowedTypes = scope === 'dms' ? DMS_BG_INPUT_TYPES : FILE_BG_INPUT_TYPES;
+    const visible = (state.activeBgJobs || []).filter(
+        (j) => j
+            && allowedTypes.has(String(j.input_type || '').toLowerCase())
+            && !state.dismissedBgJobIds.has(getBgJobId(j))
+    );
+    const running = visible.filter((j) => !TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    const done = visible.filter((j) => TERMINAL_BG_JOB_STATUSES.has(String(j.status || '').toLowerCase()));
+    return [...running, ...done].slice(0, MAX_DISPLAY_BG_JOBS);
+}
+
+function bgJobTypeLabel(inputType) {
+    const tKey = String(inputType || '').toLowerCase();
+    if (tKey === 'batch') return 'Batch ZIP';
+    if (tKey === 'dms_delta') return t('Delta DMS', 'DMS Delta');
+    if (tKey === 'dms_doc') return 'DMS Doc';
+    return 'File';
+}
+
+function bgJobPhaseLabel(phase) {
+    const p = String(phase || '').toLowerCase();
+    if (p === 'preparing' || p === 'loading') return t(`${p} · Đang chuẩn bị`, p);
+    if (p === 'diffing') return t('diffing · So sánh thay đổi', 'diffing');
+    if (p === 'translating') return t('translating · Đang dịch', 'translating');
+    if (p === 'translating_delta') return t('translating_delta · Dịch phần thay đổi', 'translating_delta');
+    if (p === 'saving' || p === 'ingesting') return t(`${p} · Đang lưu`, p);
+    if (p === 'cancelling') return t('cancelling · Đang dừng', 'cancelling');
+    if (p === 'cancelled') return t('cancelled · Đã dừng', 'cancelled');
+    if (p === 'done' || p === 'completed') return t('done · Hoàn tất', 'done');
+    if (p === 'failed') return t('failed · Lỗi', 'failed');
+    return p || 'running';
+}
+
+function renderBgJobsBarInnerHtml(scope) {
+    const jobs = getVisibleBgJobs(scope);
+    if (!jobs.length) return '';
+    const canCancel = !isJobSaveRestricted();
+    const heading = scope === 'dms'
+        ? t('Tác vụ dịch DMS / Delta chạy nền', 'Background DMS / Delta Translation Jobs')
+        : t('Tác vụ dịch Tệp / Batch chạy nền', 'Background File / Batch Translation Jobs');
+
+    return `
+        <div class="trs-pane-head" role="status" aria-live="polite">
+            <span class="trs-pane-title">
+                <i class="fa-solid fa-bars-progress" aria-hidden="true"></i>
+                ${esc(heading)}
+                <span class="trs-badge">${esc(String(jobs.length))}</span>
+            </span>
+        </div>
+        ${jobs.map((job) => {
+            const jid = getBgJobId(job);
+            const status = String(job.status || 'running').toLowerCase();
+            const isTerminal = TERMINAL_BG_JOB_STATUSES.has(status);
+            const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? (status === 'completed' ? 100 : 0)))));
+            const title = job.filename || jid;
+            const resultJobId = job.result_job_id || job.result?.job_id || '';
+            const outputFilename = job.result?.output_filename || job.filename || `translated_${resultJobId}`;
+            const statusBadgeCls = status === 'completed'
+                ? 'trs-badge-ok'
+                : (status === 'failed'
+                    ? 'trs-badge-danger'
+                    : (status === 'cancelling'
+                        ? 'trs-badge-warn'
+                        : (status === 'cancelled' ? '' : 'trs-badge-brand')));
+
+            return `
+                <div class="trs-job-card is-${esc(status)}" data-trs-bg-job-id="${esc(jid)}">
+                    <div class="trs-job-head">
+                        <div class="trs-meta-strip">
+                            <span class="trs-badge trs-badge-info">${esc(bgJobTypeLabel(job.input_type))}</span>
+                            <strong style="font-size:0.82rem;">${esc(title)}</strong>
+                            <span class="trs-badge ${statusBadgeCls}">${esc(status)}</span>
+                            <span class="trs-badge">${esc(bgJobPhaseLabel(job.phase))}</span>
+                            <span style="font-size:0.78rem;font-weight:700;">${esc(String(pct))}%</span>
+                        </div>
+                        <div class="trs-actions-row">
+                            ${!isTerminal && canCancel ? `
+                                <button type="button" class="btn btn-danger btn-sm" data-trs-bg-cancel="${esc(jid)}" ${status === 'cancelling' ? 'disabled' : ''}>
+                                    <i class="fa-solid fa-stop" aria-hidden="true"></i>
+                                    ${esc(status === 'cancelling' ? t('Đang dừng...', 'Stopping...') : t('Dừng', 'Cancel'))}
+                                </button>
+                            ` : ''}
+                            ${status === 'completed' && resultJobId && FILE_BG_INPUT_TYPES.has(String(job.input_type || '').toLowerCase()) ? `
+                                <button type="button" class="btn btn-primary btn-sm" data-trs-bg-download="${esc(resultJobId)}" data-trs-bg-filename="${esc(outputFilename)}">
+                                    <i class="fa-solid fa-download" aria-hidden="true"></i>
+                                    ${esc(t('Tải xuống', 'Download'))}
+                                </button>
+                            ` : ''}
+                            ${status === 'completed' ? `
+                                <button type="button" class="btn btn-secondary btn-sm" data-trs-bg-open="${esc(jid)}">
+                                    <i class="fa-solid fa-eye" aria-hidden="true"></i>
+                                    ${esc(t('Xem kết quả', 'View Result'))}
+                                </button>
+                            ` : ''}
+                            ${isTerminal ? `
+                                <button type="button" class="btn btn-secondary btn-sm" data-trs-bg-dismiss="${esc(jid)}" aria-label="${esc(t('Ẩn tác vụ', 'Dismiss job'))}">
+                                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                                </button>
+                            ` : ''}
+                        </div>
+                    </div>
+                    <div class="trs-progress-track" role="progressbar" aria-valuenow="${esc(String(pct))}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(title)}">
+                        <div class="trs-progress-fill is-${esc(status)}" style="width:${esc(String(pct))}%;"></div>
+                    </div>
+                    ${job.message && status !== 'failed' ? `<div class="trs-job-msg">${esc(job.message)}</div>` : ''}
+                    ${status === 'failed' && job.error ? `<div class="trs-job-err">${esc(job.error)}</div>` : ''}
+                </div>
+            `;
+        }).join('')}
+    `;
+}
+
+function renderBgJobsBarContainer(barId, scope) {
+    const inner = renderBgJobsBarInnerHtml(scope);
+    return `<div class="trs-jobs-bar" id="${esc(barId)}"${inner ? '' : ' hidden'}>${inner}</div>`;
+}
+
+function bindBgJobsBarEvents(barEl) {
+    if (!barEl) return;
+    barEl.querySelectorAll('[data-trs-bg-cancel]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const jid = btn.getAttribute('data-trs-bg-cancel');
+            if (jid) cancelActiveBgJob(jid);
+        });
+    });
+    barEl.querySelectorAll('[data-trs-bg-open]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const jid = btn.getAttribute('data-trs-bg-open');
+            if (jid) openCompletedBgJobResult(jid);
+        });
+    });
+    barEl.querySelectorAll('[data-trs-bg-download]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+            const resultJobId = btn.getAttribute('data-trs-bg-download');
+            const fname = btn.getAttribute('data-trs-bg-filename') || undefined;
+            if (!resultJobId) return;
+            btn.disabled = true;
+            try {
+                await downloadJobArtifact(resultJobId, fname);
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    });
+    barEl.querySelectorAll('[data-trs-bg-dismiss]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const jid = btn.getAttribute('data-trs-bg-dismiss');
+            if (jid) state.dismissedBgJobIds.add(jid);
+            patchBgJobsBarsDom();
+        });
+    });
+}
+
+function patchBgJobsBarsDom() {
+    const host = getHost();
+    if (!host) return;
+    const targets = [
+        { id: '#trsFileJobsBar', scope: 'file' },
+        { id: '#trsDmsJobsBar', scope: 'dms' }
+    ];
+    targets.forEach(({ id, scope }) => {
+        const barEl = host.querySelector(id);
+        if (!barEl) return;
+        const inner = renderBgJobsBarInnerHtml(scope);
+        if (!inner) {
+            barEl.hidden = true;
+            barEl.innerHTML = '';
+            return;
+        }
+        barEl.hidden = false;
+        barEl.innerHTML = inner;
+        bindBgJobsBarEvents(barEl);
+    });
 }
 
 // =========================================================================
@@ -1084,14 +1762,42 @@ async function runFileTranslation() {
         fd.append('use_glossary', String(Boolean(fState.useGlossary)));
         fd.append('translate_headers', String(Boolean(fState.translateHeaders)));
 
+        const runInBg = Boolean(fState.background);
+        if (runInBg) {
+            fd.append('background', 'true');
+        }
+
         if (batchMode) {
             for (const file of files) {
                 fd.append('files', file);
             }
-            const data = await apiJson('/translate/batch', {
+            const { status, data } = await apiJsonWithStatus('/translate/batch', {
                 method: 'POST',
                 body: fd
             });
+            if (isBgAcceptedResponse(status, data)) {
+                const batchLabel = files.length === 1
+                    ? files[0].name
+                    : `${files.length} files (${files[0].name}...)`;
+                upsertActiveBgJob(
+                    {
+                        ...(data || {}),
+                        input_type: data?.input_type || 'batch',
+                        filename: data?.filename || batchLabel
+                    },
+                    { undismiss: true }
+                );
+                showToast(
+                    t(
+                        'Đã khởi chạy dịch hàng loạt chạy nền — bạn có thể tiếp tục làm việc hoặc dừng bất cứ lúc nào.',
+                        'Started background batch translation — you can keep working or cancel anytime.'
+                    ),
+                    'info',
+                    3500
+                );
+                ensureBgJobPolling();
+                return;
+            }
             fState.result = { ...(data || {}), _isBatch: true };
             const okCount = Number(fState.result.succeeded_files ?? 0);
             const totalCount = Number(fState.result.total_files ?? files.length);
@@ -1107,15 +1813,35 @@ async function runFileTranslation() {
             fd.append('save_job', String(Boolean(fState.saveJob) && !isJobSaveRestricted()));
             fd.append('file', files[0]);
 
-            const data = await apiJson('/translate/file', {
+            const { status, data } = await apiJsonWithStatus('/translate/file', {
                 method: 'POST',
                 body: fd
             });
+            if (isBgAcceptedResponse(status, data)) {
+                upsertActiveBgJob(
+                    {
+                        ...(data || {}),
+                        input_type: data?.input_type || 'file',
+                        filename: data?.filename || files[0].name
+                    },
+                    { undismiss: true }
+                );
+                showToast(
+                    t(
+                        `Đã khởi chạy dịch tệp chạy nền: ${files[0].name}`,
+                        `Started background file translation: ${files[0].name}`
+                    ),
+                    'info',
+                    3500
+                );
+                ensureBgJobPolling();
+                return;
+            }
             fState.result = data || {};
             showToast(t('Dịch tệp hoàn tất.', 'File translation completed.'), 'success', 3000);
         }
 
-        if (fState.result.job_id) {
+        if (fState.result?.job_id) {
             refreshHistory().catch(() => {});
         }
     } catch (err) {
@@ -1144,21 +1870,65 @@ async function downloadJobArtifact(jobId, fallbackFilename) {
 // Sub-Tab 3 Actions: DMS Document Translation
 // =========================================================================
 
+function rebuildStaleDocMap(list) {
+    const map = new Map();
+    (Array.isArray(list) ? list : []).forEach((item) => {
+        const dk = String(item?.doc_key || '').trim();
+        if (dk) map.set(dk, item);
+    });
+    state.dms.staleDocMap = map;
+}
+
+async function loadStaleDmsDocs({ skipRender = false } = {}) {
+    const dms = state.dms;
+    const targetProject = state.projectId;
+    const targetBranch = state.branch || 'main';
+    dms.staleLoading = true;
+    try {
+        const params = new URLSearchParams({
+            project_id: targetProject,
+            branch: targetBranch
+        });
+        if (state.sourceId) params.set('source_id', state.sourceId);
+
+        const data = await apiJson(`/translate/stale-docs?${params.toString()}`);
+        if (state.projectId !== targetProject || (state.branch || 'main') !== targetBranch) return [];
+        const list = Array.isArray(data?.stale_docs) ? data.stale_docs : [];
+        dms.staleDocs = list;
+        rebuildStaleDocMap(list);
+        return list;
+    } catch (_) {
+        if (state.projectId === targetProject) {
+            dms.staleDocs = [];
+            rebuildStaleDocMap([]);
+        }
+        return [];
+    } finally {
+        dms.staleLoading = false;
+        if (!skipRender && isTabActive()) render();
+    }
+}
+
 async function loadDmsDocuments() {
     const dms = state.dms;
+    const targetProject = state.projectId;
     dms.docsLoading = true;
     dms.docsError = '';
     render();
 
     try {
         const params = new URLSearchParams({
-            project_id: state.projectId,
+            project_id: targetProject,
             status: 'all'
         });
         if (state.branch) params.set('branch', state.branch);
         if (state.sourceId) params.set('source_id', state.sourceId);
 
-        const data = await apiJson(`/sources/documents?${params.toString()}`);
+        const [data] = await Promise.all([
+            apiJson(`/sources/documents?${params.toString()}`),
+            loadStaleDmsDocs({ skipRender: true })
+        ]);
+        if (state.projectId !== targetProject) return;
         const list = Array.isArray(data?.documents) ? data.documents : (Array.isArray(data) ? data : []);
         dms.docs = list;
 
@@ -1242,7 +2012,8 @@ async function runDmsTranslation() {
         tone_preset: dms.tonePreset || 'technical_spec',
         use_glossary: Boolean(dms.useGlossary),
         domain_role: dms.tonePreset === 'natural_general' ? 'general' : dms.tonePreset,
-        save_as_doc: canSaveDoc
+        save_as_doc: canSaveDoc,
+        background: Boolean(dms.background)
     };
     if (canSaveDoc) {
         if (dms.targetDocKey.trim()) payload.target_doc_key = dms.targetDocKey.trim();
@@ -1251,11 +2022,32 @@ async function runDmsTranslation() {
     }
 
     try {
-        const data = await apiJson('/translate/dms-doc', {
+        const { status, data } = await apiJsonWithStatus('/translate/dms-doc', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
+        if (isBgAcceptedResponse(status, data)) {
+            upsertActiveBgJob(
+                {
+                    ...(data || {}),
+                    input_type: data?.input_type || 'dms_doc',
+                    filename: data?.filename || dk
+                },
+                { undismiss: true }
+            );
+            showToast(
+                t(
+                    `Đã khởi chạy dịch tài liệu DMS chạy nền: ${dk}`,
+                    `Started background DMS translation: ${dk}`
+                ),
+                'info',
+                3500
+            );
+            ensureBgJobPolling();
+            return;
+        }
+        dms.deltaResult = null;
         dms.result = data || {};
         if (dms.result.saved_doc_key) {
             showToast(
@@ -1285,6 +2077,104 @@ async function runDmsTranslation() {
         }
     } finally {
         dms.loading = false;
+        render();
+    }
+}
+
+async function runDmsDeltaRetranslate(translatedDocKey, { switchToDms = false } = {}) {
+    const dms = state.dms;
+    const dk = String(translatedDocKey || '').trim();
+    if (!dk) return;
+    if (isWriteRestricted()) {
+        showToast(
+            t('Cần quyền doc:write để thực hiện dịch bù Delta.', 'Requires doc:write permission to run Delta re-translation.'),
+            'warning',
+            3500
+        );
+        return;
+    }
+    if (dms.deltaRunningDocKey || isDeltaBgRunningForDoc(dk)) return;
+
+    if (switchToDms && state.activeSubTab !== 'dms') {
+        state.activeSubTab = 'dms';
+    }
+
+    const staleItem = dms.staleDocMap.get(dk);
+    dms.deltaRunningDocKey = dk;
+    dms.error = '';
+    dms.errorStatus = 0;
+    render();
+
+    const payload = {
+        project_id: state.projectId,
+        translated_doc_key: dk,
+        branch: staleItem?.branch || state.branch || 'main',
+        tone_preset: dms.tonePreset || 'technical_spec',
+        use_glossary: Boolean(dms.useGlossary),
+        preserve_markdown: true,
+        background: Boolean(dms.background)
+    };
+    const effSourceId = staleItem?.source_id || state.sourceId || '';
+    if (effSourceId) {
+        payload.source_id = effSourceId;
+    }
+
+    try {
+        const { status, data } = await apiJsonWithStatus('/translate/dms-doc/delta-retranslate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (isBgAcceptedResponse(status, data)) {
+            upsertActiveBgJob(
+                {
+                    ...(data || {}),
+                    input_type: 'dms_delta',
+                    filename: data?.filename || dk
+                },
+                { undismiss: true }
+            );
+            showToast(
+                t(
+                    `Đã khởi chạy dịch bù Delta nền cho "${dk}" — bạn có thể dừng bất cứ lúc nào.`,
+                    `Started background Delta re-translation for "${dk}" — cancellable anytime.`
+                ),
+                'info',
+                3800
+            );
+            ensureBgJobPolling();
+            return;
+        }
+
+        dms.deltaResult = data || {};
+        dms.result = normalizeDeltaToDmsResult(dms.deltaResult);
+        const reused = Number(dms.deltaResult.reused_units ?? 0);
+        const retr = Number(dms.deltaResult.retranslated_units ?? 0);
+        const pct = Number(dms.deltaResult.llm_savings_pct ?? 0);
+        const newVer = dms.deltaResult.saved_doc_version || '';
+        showToast(
+            t(
+                `Dịch bù Delta hoàn tất (${newVer || 'v mới'}): tái sử dụng ${reused}, dịch mới ${retr}, tiết kiệm ${pct}% LLM.`,
+                `Delta re-translation completed (${newVer || 'new ver'}): reused ${reused}, re-translated ${retr}, saved ${pct}% LLM.`
+            ),
+            'success',
+            4500
+        );
+        loadDmsDocuments().catch(() => {});
+        refreshHistory().catch(() => {});
+    } catch (err) {
+        dms.errorStatus = Number(err?.status || 0);
+        if (dms.errorStatus === 403) {
+            dms.error = t(
+                `Không có quyền dịch bù Delta tài liệu DMS (ACL 403): ${err.message}`,
+                `DMS ACL / Permission denied for Delta re-translation (HTTP 403): ${err.message}`
+            );
+        } else {
+            dms.error = err?.message || t('Dịch bù Delta thất bại.', 'Delta re-translation failed.');
+        }
+        showToast(dms.error, 'error', 4500);
+    } finally {
+        dms.deltaRunningDocKey = '';
         render();
     }
 }
@@ -2236,6 +3126,10 @@ function renderFileSubTab() {
                         <input type="checkbox" id="trsFileTranslateHeaders" ${f.translateHeaders ? 'checked' : ''} ${f.loading ? 'disabled' : ''}>
                         ${esc(t('Dịch tiêu đề cột (.xlsx / .csv)', 'Translate Headers (.xlsx / .csv)'))}
                     </label>
+                    <label class="trs-toggle-label">
+                        <input type="checkbox" id="trsFileBackgroundCheck" ${f.background ? 'checked' : ''} ${f.loading ? 'disabled' : ''}>
+                        ${esc(t('Chạy nền (không khóa màn hình, có thể dừng)', 'Run in background (non-blocking, cancellable)'))}
+                    </label>
                     ${!batchMode ? `
                         <label class="trs-toggle-label" title="${esc(jobSaveLocked ? t('Vai trò chỉ đọc không thể lưu tệp kết quả trên máy chủ', 'Read-only role cannot persist file artifacts') : '')}">
                             <input type="checkbox" id="trsFileSaveJob" ${f.saveJob && !jobSaveLocked ? 'checked' : ''} ${f.loading || jobSaveLocked ? 'disabled' : ''}>
@@ -2252,6 +3146,8 @@ function renderFileSubTab() {
                     `}
                 </div>
             </div>
+
+            ${renderBgJobsBarContainer('trsFileJobsBar', 'file')}
 
             ${f.error ? `
                 <div class="trs-banner trs-banner-danger" role="alert">
@@ -2382,6 +3278,148 @@ function renderFileSubTab() {
     `;
 }
 
+function isDmsDocStale(doc) {
+    const dk = String(doc?.doc_key || '').trim();
+    if (!dk) return false;
+    return state.dms.staleDocMap.has(dk) || Boolean(doc?.is_translation_stale);
+}
+
+function formatDmsDocOptionLabel(d) {
+    const dk = String(d?.doc_key || '');
+    const title = String(d?.title || dk);
+    const ver = d?.active_version || d?.latest_version || '';
+    const base = ver ? `${title} (${dk} · ${ver})` : `${title} (${dk})`;
+    if (isDmsDocStale(d)) {
+        return `${base} ${t('[CẦN CẬP NHẬT]', '[STALE]')}`;
+    }
+    return base;
+}
+
+function renderDmsStaleBanner(writeLocked) {
+    const dms = state.dms;
+    const staleList = Array.isArray(dms.staleDocs) ? [...dms.staleDocs] : [];
+    const selectedDocObj = dms.docs.find((d) => String(d?.doc_key || '') === dms.docKey);
+    if (selectedDocObj && selectedDocObj.is_translation_stale && !dms.staleDocMap.has(dms.docKey)) {
+        staleList.unshift({
+            doc_key: String(selectedDocObj.doc_key || ''),
+            title: String(selectedDocObj.title || selectedDocObj.doc_key || ''),
+            version: String(selectedDocObj.active_version || selectedDocObj.latest_version || ''),
+            language: String(selectedDocObj.language || ''),
+            translation_source_ref: String(selectedDocObj.translation_source_ref || ''),
+            source_doc_key: String(selectedDocObj.translation_source_ref || '').split(':')[0] || '',
+            source_old_version: String(selectedDocObj.translation_source_ref || '').split(':').slice(1).join(':') || '',
+            source_latest_version: 'latest'
+        });
+    }
+    if (!staleList.length) return '';
+
+    return `
+        <div class="trs-stale-banner" id="trsDmsStaleBanner" role="region" aria-label="${esc(t('Cảnh báo bản dịch liên kết lỗi thời', 'Stale Linked Translations Warning'))}">
+            <div class="trs-pane-head">
+                <div class="trs-meta-strip">
+                    <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                    <strong>${esc(t('Phát hiện bản dịch liên kết đã lỗi thời (Stale Linked Translations)', 'Stale Linked Translations Detected'))}</strong>
+                    <span class="trs-badge trs-badge-warn">${esc(String(staleList.length))}</span>
+                </div>
+                <span style="font-size:0.77rem;color:var(--text-primary);">
+                    ${esc(t('Tài liệu gốc đã cập nhật phiên bản mới — dịch bù Delta chỉ dịch lại các phần thay đổi (0 LLM cho phần không đổi).', 'Source document has a newer version — Smart Delta Re-Translation reuses unchanged sections verbatim with 0 LLM calls.'))}
+                </span>
+            </div>
+            <div class="trs-stale-list">
+                ${staleList.map((item) => {
+                    const dk = String(item.doc_key || '');
+                    const srcDk = String(item.source_doc_key || '');
+                    const oldVer = String(item.source_old_version || '?');
+                    const latestVer = String(item.source_latest_version || 'latest');
+                    const isSelected = dk === dms.docKey;
+                    const isSyncRunning = dms.deltaRunningDocKey === dk;
+                    const isBgRunning = isDeltaBgRunningForDoc(dk);
+                    const isBusy = isSyncRunning || isBgRunning || Boolean(dms.deltaRunningDocKey);
+                    return `
+                        <div class="trs-stale-item${isSelected ? ' is-selected' : ''}">
+                            <div style="display:flex;flex-direction:column;gap:0.2rem;min-width:0;">
+                                <div class="trs-meta-strip">
+                                    <code>${esc(dk)}</code>
+                                    ${item.version ? `<span class="trs-badge">${esc(item.version)}</span>` : ''}
+                                    ${item.language ? `<span class="trs-badge trs-badge-info">${esc(String(item.language).toUpperCase())}</span>` : ''}
+                                    <span class="trs-badge trs-badge-warn">${esc(t('[CẦN CẬP NHẬT]', '[STALE]'))}</span>
+                                </div>
+                                <div class="trs-stale-lineage">
+                                    &larr; <code>${esc(srcDk)}</code>: <strong>${esc(oldVer)}</strong> &rarr; <strong>${esc(latestVer)}</strong>
+                                </div>
+                            </div>
+                            <button type="button"
+                                class="btn btn-primary btn-sm"
+                                data-trs-delta-doc="${esc(dk)}"
+                                title="${esc(writeLocked ? t('Cần quyền doc:write để dịch bù Delta', 'Requires doc:write to run Delta re-translation') : t('Dịch bù chỉ phần thay đổi từ tài liệu gốc', 'Incrementally re-translate only changed units'))}"
+                                ${writeLocked || isBusy ? 'disabled' : ''}>
+                                <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+                                ${esc(isSyncRunning || isBgRunning
+                                    ? t('Đang dịch bù Delta...', 'Running Delta...')
+                                    : t('Dịch bù phần thay đổi (Delta)', 'Delta Re-Translate')
+                                )}
+                            </button>
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+        </div>
+    `;
+}
+
+function renderDeltaSavingsSummaryCard() {
+    const delta = state.dms.deltaResult;
+    if (!delta || typeof delta !== 'object') return '';
+    const reused = Number(delta.reused_units ?? 0);
+    const retranslated = Number(delta.retranslated_units ?? 0);
+    const totalUnits = Number(delta.total_units ?? (reused + retranslated));
+    const savingsPct = Number(delta.llm_savings_pct ?? 0);
+    const newVer = String(delta.saved_doc_version || '—');
+    const tDocKey = String(delta.translated_doc_key || delta.saved_doc_key || '');
+    const srcDocKey = String(delta.source_doc_key || '');
+    const fromVer = String(delta.from_source_version || '');
+    const toVer = String(delta.to_source_version || '');
+    const removedUnits = Number(delta.removed_units ?? 0);
+
+    return `
+        <div class="trs-delta-card" id="trsDmsDeltaSummaryCard" role="status">
+            <div class="trs-pane-head">
+                <div class="trs-meta-strip">
+                    <i class="fa-solid fa-circle-check" aria-hidden="true"></i>
+                    <strong>${esc(t('Tóm tắt Tiết kiệm Dịch bù Delta (Delta Savings Summary)', 'Smart Delta Re-Translation Savings Summary'))}</strong>
+                    ${tDocKey ? `<code>${esc(tDocKey)}</code>` : ''}
+                    ${srcDocKey ? `<span class="trs-badge">${esc(srcDocKey)}: ${esc(fromVer || '?')} &rarr; ${esc(toVer || 'latest')}</span>` : ''}
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="trsDmsDeltaSummaryCloseBtn" aria-label="${esc(t('Đóng tóm tắt', 'Close summary'))}">
+                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+            <div class="trs-delta-kpis">
+                <div class="trs-delta-kpi">
+                    <div class="trs-delta-kpi-label">${esc(t('Tái sử dụng nguyên bản', 'Reused Verbatim'))}</div>
+                    <div class="trs-delta-kpi-val">${esc(String(reused))}</div>
+                    <div class="trs-delta-kpi-sub">${esc(t('đoạn (0 lượt gọi LLM)', 'units (0 LLM calls)'))}</div>
+                </div>
+                <div class="trs-delta-kpi">
+                    <div class="trs-delta-kpi-label">${esc(t('Dịch lại phần thay đổi', 'Re-Translated Units'))}</div>
+                    <div class="trs-delta-kpi-val">${esc(String(retranslated))}</div>
+                    <div class="trs-delta-kpi-sub">${esc(t(`trên tổng ${totalUnits} đoạn`, `of ${totalUnits} total units`))}${removedUnits > 0 ? ` · ${esc(String(removedUnits))} ${esc(t('đã xóa', 'removed'))}` : ''}</div>
+                </div>
+                <div class="trs-delta-kpi">
+                    <div class="trs-delta-kpi-label">${esc(t('Tiết kiệm token LLM', 'LLM Tokens Saved'))}</div>
+                    <div class="trs-delta-kpi-val">${esc(String(savingsPct))}%</div>
+                    <div class="trs-delta-kpi-sub">${esc(t('so với dịch lại toàn bộ', 'vs full re-translation'))}</div>
+                </div>
+                <div class="trs-delta-kpi">
+                    <div class="trs-delta-kpi-label">${esc(t('Phiên bản DMS mới', 'New Saved Version'))}</div>
+                    <div class="trs-delta-kpi-val">${esc(newVer)}</div>
+                    <div class="trs-delta-kpi-sub">${esc(delta.translation_source_ref || '')}</div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
 function renderDmsSubTab() {
     const dms = state.dms;
     const res = dms.result;
@@ -2397,9 +3435,7 @@ function renderDmsSubTab() {
     const docOptions = filteredDocs.length
         ? filteredDocs.map((d) => {
             const dk = String(d.doc_key || '');
-            const title = String(d.title || dk);
-            const ver = d.active_version || d.latest_version || '';
-            const label = ver ? `${title} (${dk} · ${ver})` : `${title} (${dk})`;
+            const label = formatDmsDocOptionLabel(d);
             return `<option value="${esc(dk)}"${dk === dms.docKey ? ' selected' : ''}>${esc(label)}</option>`;
         }).join('')
         : `<option value="">${esc(dms.docsLoading ? t('Đang tải tài liệu...', 'Loading documents...') : t('Chưa có tài liệu DMS nào', 'No DMS documents available'))}</option>`;
@@ -2426,6 +3462,8 @@ function renderDmsSubTab() {
 
     return `
         <div class="trs-section-stack">
+            ${renderDmsStaleBanner(writeLocked)}
+
             <div class="card trs-section-stack">
                 <div class="trs-controls-bar">
                     <div class="trs-field">
@@ -2480,6 +3518,10 @@ function renderDmsSubTab() {
                         <input type="checkbox" id="trsDmsUseGlossary" ${dms.useGlossary ? 'checked' : ''} ${dms.loading ? 'disabled' : ''}>
                         ${esc(t('Áp dụng Project Glossary', 'Apply Project Glossary'))}
                     </label>
+                    <label class="trs-toggle-label">
+                        <input type="checkbox" id="trsDmsBackgroundCheck" ${dms.background ? 'checked' : ''} ${dms.loading ? 'disabled' : ''}>
+                        ${esc(t('Chạy nền (không khóa màn hình, có thể dừng)', 'Run in background (non-blocking, cancellable)'))}
+                    </label>
                     <label class="trs-toggle-label" title="${esc(writeLocked ? t('Cần quyền doc:write để lưu tài liệu dịch vào DMS', 'Requires doc:write capability to save translated document') : '')}">
                         <input type="checkbox" id="trsDmsSaveAsDoc" ${dms.saveAsDoc && !writeLocked ? 'checked' : ''} ${dms.loading || writeLocked ? 'disabled' : ''}>
                         ${esc(t('Lưu thành tài liệu DMS liên kết (theo dõi staleness)', 'Save as Linked DMS Document (tracks staleness)'))}
@@ -2503,6 +3545,9 @@ function renderDmsSubTab() {
                     </div>
                 ` : ''}
             </div>
+
+            ${renderBgJobsBarContainer('trsDmsJobsBar', 'dms')}
+            ${renderDeltaSavingsSummaryCard()}
 
             ${dms.docsError ? `
                 <div class="trs-banner trs-banner-warn" role="status">
@@ -3011,6 +4056,7 @@ function renderGlossaryAndHistorySubTab() {
                             <option value="file"${h.filterInputType === 'file' ? ' selected' : ''}>File</option>
                             <option value="batch"${h.filterInputType === 'batch' ? ' selected' : ''}>Batch ZIP</option>
                             <option value="dms_doc"${h.filterInputType === 'dms_doc' ? ' selected' : ''}>DMS Doc</option>
+                            <option value="dms_delta"${h.filterInputType === 'dms_delta' ? ' selected' : ''}>DMS Delta</option>
                         </select>
                         <select id="trsHistLangFilter" aria-label="${esc(t('Lọc ngôn ngữ đích', 'Filter by target language'))}">
                             <option value="">${esc(t('Mọi ngôn ngữ', 'All languages'))}</option>
@@ -3052,13 +4098,32 @@ function renderGlossaryAndHistorySubTab() {
                                 const langSrc = job.detected_source_lang || job.source_lang || 'auto';
                                 const hasArtifact = Boolean(job.download_url || job.output_artifact_key);
                                 const isExpanded = h.expandedJobId === jid;
+                                const savedDk = String(job.saved_doc_key || '').trim();
+                                const staleMatch = savedDk ? state.dms.staleDocMap.get(savedDk) : null;
+                                const deltaBusy = Boolean(
+                                    staleMatch
+                                    && (state.dms.deltaRunningDocKey === savedDk || isDeltaBgRunningForDoc(savedDk))
+                                );
                                 return `
                                     <tr>
                                         <td>${esc(formatTimestamp(job.created_at))}</td>
                                         <td>
                                             <span class="trs-badge">${esc(job.input_type || 'text')}</span>
                                             <span style="margin-left:0.35rem;font-weight:600;">${esc(srcLabel)}</span>
-                                            ${job.saved_doc_key ? `<div style="font-size:0.74rem;color:var(--text-muted);">${esc(t('Đã lưu DMS', 'Saved DMS'))}: <code>${esc(job.saved_doc_key)}</code></div>` : ''}
+                                            ${savedDk ? `
+                                                <div style="font-size:0.74rem;color:var(--text-muted);display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;margin-top:0.2rem;">
+                                                    <span>${esc(t('Đã lưu DMS', 'Saved DMS'))}: <code>${esc(savedDk)}</code></span>
+                                                    ${staleMatch ? `
+                                                        <span class="trs-badge trs-badge-warn" title="${esc(`${staleMatch.source_doc_key || ''}: ${staleMatch.source_old_version || '?'} -> ${staleMatch.source_latest_version || 'latest'}`)}">[Stale]</span>
+                                                        ${!writeLocked ? `
+                                                            <button type="button" class="btn btn-secondary btn-sm" data-trs-delta-doc="${esc(savedDk)}" ${deltaBusy ? 'disabled' : ''}>
+                                                                <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+                                                                ${esc(deltaBusy ? t('Đang dịch...', 'Running...') : 'Delta')}
+                                                            </button>
+                                                        ` : ''}
+                                                    ` : ''}
+                                                </div>
+                                            ` : ''}
                                         </td>
                                         <td><span class="trs-badge">${esc(String(langSrc).toUpperCase())} &rarr; ${esc(String(job.target_lang || '').toUpperCase())}</span></td>
                                         <td>
@@ -3159,6 +4224,9 @@ function render() {
                         data-trs-subtab="${esc(tab.key)}">
                         <i class="fa-solid ${esc(tab.icon)}" aria-hidden="true"></i>
                         ${esc(t(tab.vi, tab.en))}
+                        ${tab.key === 'file' && hasInFlightBgJobsForScope('file') ? `<span class="trs-badge trs-badge-brand">${esc(t('Đang chạy', 'Running'))}</span>` : ''}
+                        ${tab.key === 'dms' && hasInFlightBgJobsForScope('dms') ? `<span class="trs-badge trs-badge-brand">${esc(t('Đang chạy', 'Running'))}</span>` : ''}
+                        ${tab.key === 'dms' && state.dms.staleDocs.length ? `<span class="trs-badge trs-badge-warn">${esc(String(state.dms.staleDocs.length))} ${esc(t('cũ', 'stale'))}</span>` : ''}
                         ${tab.key === 'glossary' && state.glossary.terms.length ? `<span class="trs-badge">${esc(String(state.glossary.terms.length))}</span>` : ''}
                     </button>
                 `).join('')}
@@ -3339,10 +4407,14 @@ function bindFileEvents(host) {
     host.querySelector('#trsFileTranslateHeaders')?.addEventListener('change', (e) => {
         f.translateHeaders = Boolean(e.target.checked);
     });
+    host.querySelector('#trsFileBackgroundCheck')?.addEventListener('change', (e) => {
+        f.background = Boolean(e.target.checked);
+    });
     host.querySelector('#trsFileSaveJob')?.addEventListener('change', (e) => {
         f.saveJob = Boolean(e.target.checked);
     });
     host.querySelector('#trsFileRunBtn')?.addEventListener('click', () => runFileTranslation());
+    bindBgJobsBarEvents(host.querySelector('#trsFileJobsBar'));
 
     host.querySelector('#trsFileDownloadBtn')?.addEventListener('click', async () => {
         if (!f.result?.job_id || f.downloading) return;
@@ -3374,9 +4446,7 @@ function bindDmsEvents(host) {
             select.innerHTML = list.length
                 ? list.map((d) => {
                     const dk = String(d.doc_key || '');
-                    const title = String(d.title || dk);
-                    const ver = d.active_version || d.latest_version || '';
-                    const label = ver ? `${title} (${dk} · ${ver})` : `${title} (${dk})`;
+                    const label = formatDmsDocOptionLabel(d);
                     return `<option value="${esc(dk)}"${dk === dms.docKey ? ' selected' : ''}>${esc(label)}</option>`;
                 }).join('')
                 : `<option value="">${esc(t('Không tìm thấy tài liệu khớp', 'No matching documents'))}</option>`;
@@ -3404,6 +4474,9 @@ function bindDmsEvents(host) {
     host.querySelector('#trsDmsUseGlossary')?.addEventListener('change', (e) => {
         dms.useGlossary = Boolean(e.target.checked);
     });
+    host.querySelector('#trsDmsBackgroundCheck')?.addEventListener('change', (e) => {
+        dms.background = Boolean(e.target.checked);
+    });
     host.querySelector('#trsDmsSaveAsDoc')?.addEventListener('change', (e) => {
         dms.saveAsDoc = Boolean(e.target.checked);
         render();
@@ -3418,6 +4491,17 @@ function bindDmsEvents(host) {
         dms.targetFolderPath = e.target.value;
     });
     host.querySelector('#trsDmsRunBtn')?.addEventListener('click', () => runDmsTranslation());
+    bindBgJobsBarEvents(host.querySelector('#trsDmsJobsBar'));
+    host.querySelectorAll('[data-trs-delta-doc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const dk = btn.getAttribute('data-trs-delta-doc');
+            if (dk) runDmsDeltaRetranslate(dk, { switchToDms: false });
+        });
+    });
+    host.querySelector('#trsDmsDeltaSummaryCloseBtn')?.addEventListener('click', () => {
+        dms.deltaResult = null;
+        render();
+    });
     host.querySelector('#trsDmsToggleViewBtn')?.addEventListener('click', () => {
         dms.viewMode = dms.viewMode === 'rendered' ? 'raw' : 'rendered';
         render();
@@ -3678,11 +4762,35 @@ function bindGlossaryAndHistoryEvents(host) {
             render();
         });
     });
+    host.querySelectorAll('[data-trs-delta-doc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const dk = btn.getAttribute('data-trs-delta-doc');
+            if (dk) runDmsDeltaRetranslate(dk, { switchToDms: true });
+        });
+    });
 }
 
 // =========================================================================
 // Public Lifecycle & Tab Switching API
 // =========================================================================
+
+function resetProjectScopedState() {
+    stopBgJobPolling();
+    state.activeBgJobs = [];
+    state.dismissedBgJobIds.clear();
+    state.dms.docs = [];
+    state.dms.staleDocs = [];
+    state.dms.staleDocMap = new Map();
+    state.dms.versions = [];
+    state.dms.docKey = '';
+    state.dms.deltaRunningDocKey = '';
+    state.dms.deltaResult = null;
+    state.dms.result = null;
+    state.glossary.terms = [];
+    state.glossary.importSummary = null;
+    resetAutoExtractState();
+    state.history.jobs = [];
+}
 
 export async function switchSubTab(subTabKey) {
     const key = String(subTabKey || '').trim().toLowerCase();
@@ -3693,11 +4801,13 @@ export async function switchSubTab(subTabKey) {
     if (key === 'dms' && !state.dms.docs.length && !state.dms.docsLoading) {
         await loadDmsDocuments();
     } else if (key === 'glossary') {
-        await Promise.all([loadGlossary(), refreshHistory()]);
+        await Promise.all([loadGlossary(), refreshHistory(), loadStaleDmsDocs({ skipRender: true })]);
+        if (isTabActive()) render();
     }
 }
 
 export async function onActivate(payload = {}) {
+    bindLifecycleCleanup();
     if (payload && payload.container) {
         hostContainer = payload.container;
     } else if (!hostContainer && typeof document !== 'undefined') {
@@ -3715,14 +4825,7 @@ export async function onActivate(payload = {}) {
     state.branch = nextBr;
 
     if (projectChanged || contextDirty) {
-        state.dms.docs = [];
-        state.dms.versions = [];
-        state.dms.docKey = '';
-        state.dms.result = null;
-        state.glossary.terms = [];
-        state.glossary.importSummary = null;
-        resetAutoExtractState();
-        state.history.jobs = [];
+        resetProjectScopedState();
     }
 
     const sp = payload?.searchParams || (typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null);
@@ -3734,14 +4837,20 @@ export async function onActivate(payload = {}) {
     contextDirty = false;
     render();
 
+    const tasks = [loadActiveBgJobs()];
     if (state.activeSubTab === 'dms') {
-        await loadDmsDocuments();
+        tasks.push(loadDmsDocuments());
     } else if (state.activeSubTab === 'glossary') {
-        await Promise.all([loadGlossary(), refreshHistory()]);
+        tasks.push(loadGlossary(), refreshHistory(), loadStaleDmsDocs({ skipRender: true }));
+    }
+    await Promise.all(tasks);
+    if (state.activeSubTab === 'glossary' && isTabActive()) {
+        render();
     }
 }
 
 export async function init({ container } = {}) {
+    bindLifecycleCleanup();
     if (!initialized) {
         initialized = true;
         hostContainer = container || (typeof document !== 'undefined' ? document.getElementById(HOST_ID) : null);
@@ -3768,19 +4877,17 @@ if (PBWorkbench && typeof PBWorkbench.subscribeContext === 'function') {
         state.projectId = nextProj;
         state.sourceId = nextSrc;
         state.branch = nextBr;
-        state.dms.docs = [];
-        state.dms.versions = [];
-        state.dms.docKey = '';
-        state.dms.result = null;
-        state.glossary.terms = [];
-        state.glossary.importSummary = null;
-        resetAutoExtractState();
-        state.history.jobs = [];
+        resetProjectScopedState();
 
         if (isTabActive()) {
             render();
-            if (state.activeSubTab === 'dms') loadDmsDocuments();
-            else if (state.activeSubTab === 'glossary') Promise.all([loadGlossary(), refreshHistory()]);
+            loadActiveBgJobs();
+            if (state.activeSubTab === 'dms') {
+                loadDmsDocuments();
+            } else if (state.activeSubTab === 'glossary') {
+                Promise.all([loadGlossary(), refreshHistory(), loadStaleDmsDocs({ skipRender: true })])
+                    .then(() => { if (isTabActive()) render(); });
+            }
         } else {
             contextDirty = true;
         }
@@ -3792,7 +4899,8 @@ const PBTranslatorStudio = {
     onActivate,
     translateText,
     switchSubTab,
-    refreshHistory
+    refreshHistory,
+    stopPolling: stopBgJobPolling
 };
 
 if (typeof window !== 'undefined') {

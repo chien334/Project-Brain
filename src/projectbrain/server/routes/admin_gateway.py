@@ -1434,6 +1434,7 @@ async def test_upstream(upstream_id: str, request: Request) -> Dict[str, Any]:
         _record_probe_outcome(
             clean_id, health_status="unhealthy", probe_error=err, now=now
         )
+        upstream_registry.mark_upstream_unhealthy(clean_id, err)
         _log_audit(
             "gateway_upstream_tested",
             "error",
@@ -1459,6 +1460,11 @@ async def test_upstream(upstream_id: str, request: Request) -> Dict[str, Any]:
     _record_probe_outcome(
         clean_id, health_status=health_status, probe_error=probe_error, now=now
     )
+    if probe.healthy:
+        upstream_registry.mark_upstream_healthy(clean_id)
+        upstream_registry.record_discovered_models(clean_id, probe.models)
+    else:
+        upstream_registry.mark_upstream_unhealthy(clean_id, probe_error)
     _log_audit(
         "gateway_upstream_tested",
         "success" if probe.healthy else "warning",
@@ -1509,6 +1515,7 @@ async def sync_upstream_models(upstream_id: str, request: Request) -> Dict[str, 
         _record_probe_outcome(
             clean_id, health_status="unhealthy", probe_error=err, now=now
         )
+        upstream_registry.mark_upstream_unhealthy(clean_id, err)
         raise HTTPException(
             status_code=502,
             detail=f"Failed to sync models from upstream '{clean_id}': {err}",
@@ -1520,6 +1527,11 @@ async def sync_upstream_models(upstream_id: str, request: Request) -> Dict[str, 
     _record_probe_outcome(
         clean_id, health_status=health_status, probe_error=probe_error, now=now
     )
+    if probe.healthy:
+        upstream_registry.mark_upstream_healthy(clean_id)
+        upstream_registry.record_discovered_models(clean_id, probe.models)
+    else:
+        upstream_registry.mark_upstream_unhealthy(clean_id, probe_error)
 
     if not probe.healthy:
         _log_audit(
@@ -2050,6 +2062,54 @@ async def put_project_policy(
 # ---------------------------------------------------------------------------
 # Admin Gateway: Runtime Status, Audit Logs, Purge & Settings
 # ---------------------------------------------------------------------------
+
+
+@router.get("/health")
+async def gateway_admin_health(
+    request: Request,
+    probe: bool = Query(default=False),
+) -> JSONResponse:
+    """Return full gateway health and per-upstream circuit-breaker states (admin only)."""
+    _require_gateway_admin(request)
+    upstream_registry.reload_from_db()
+
+    if probe:
+        enabled_rows = fetchall(
+            "SELECT * FROM gateway_upstreams "
+            "WHERE is_enabled = 1 ORDER BY priority ASC, upstream_id ASC"
+        )
+        now = int(time.time())
+        for row in enabled_rows:
+            uid = str(row.get("upstream_id") or "").strip()
+            if not uid:
+                continue
+            api_key, ok = _decrypt_upstream_key_strict(row.get("api_key_enc"))
+            if not ok:
+                err = "api_key_decryption_failed"
+                _record_probe_outcome(
+                    uid, health_status="unhealthy", probe_error=err, now=now
+                )
+                upstream_registry.mark_upstream_unhealthy(uid, err)
+                continue
+            result = await probe_upstream(
+                str(row.get("base_url") or ""), api_key=api_key, timeout=5.0
+            )
+            health_status = "healthy" if result.healthy else "unhealthy"
+            probe_error = (
+                _scrub_error(result.error, api_key) if not result.healthy else None
+            )
+            _record_probe_outcome(
+                uid, health_status=health_status, probe_error=probe_error, now=now
+            )
+            if result.healthy:
+                upstream_registry.mark_upstream_healthy(uid)
+                upstream_registry.record_discovered_models(uid, result.models)
+            else:
+                upstream_registry.mark_upstream_unhealthy(uid, probe_error)
+
+    summary = upstream_registry.get_gateway_health_summary(include_admin_details=True)
+    summary["probed"] = bool(probe)
+    return JSONResponse(content=summary, headers=_NO_STORE_HEADERS)
 
 
 @router.get("/queue-status")
