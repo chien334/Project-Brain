@@ -2304,3 +2304,115 @@ def test_regression_p1_3_pm_generate_doc_template_not_found_and_local_rag_stream
             assert "".join(deltas) == done_doc, (
                 f"Concatenated delta chunks did not match done.document for {ext_doc_type}"
             )
+
+
+# ---------------------------------------------------------------------------
+# 7. Migration 023 & Built-in Release Notes Template Rendering Regression
+# ---------------------------------------------------------------------------
+
+
+def test_builtin_templates_have_real_newlines_and_defensive_normalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Migration 023 fixes all 14 builtin templates to real newlines; template_hub defensively normalizes legacy rows."""
+    make_ges_env(monkeypatch, tmp_path)
+    db.run_migrations()
+
+    builtins = db.fetchall(
+        "SELECT id, template_key, markdown_template, is_builtin "
+        "FROM document_templates WHERE project_id = '__global__' AND is_builtin = 1"
+    )
+    assert len(builtins) == 14
+    for row in builtins:
+        body = str(row["markdown_template"] or "")
+        assert "\n" in body, f"Builtin template {row['id']} missing real newlines"
+        assert "\\n" not in body, f"Builtin template {row['id']} still contains literal \\n"
+
+    # Built-in release_notes template renders with real newlines (no literal \n)
+    rn_tpl = template_hub.get_hub_template("tpl_global_release_notes")
+    assert "\n" in rn_tpl["markdown_template"]
+    assert "\\n" not in rn_tpl["markdown_template"]
+    rendered_bytes, _media, _fname = template_hub.render_template_export(
+        rn_tpl,
+        title="Release Notes v2.0.0",
+        variables={
+            "release_tag": "v2.0.0",
+            "highlights": "- Zero downtime upgrade",
+            "features": "- New audit dashboard",
+            "fixes": "- Fixed newline escaping",
+            "upgrade_notes": "- No breaking changes",
+        },
+        output_format="markdown",
+    )
+    rendered_text = rendered_bytes.decode("utf-8")
+    assert "\n## Highlights\n" in rendered_text
+    assert "\\n" not in rendered_text
+    assert "{{" not in rendered_text
+
+    # Defensive normalization: simulate a pre-existing DB row with literal \n
+    legacy_escaped = "# Release Notes: {{release_tag}}\\n\\n## Highlights\\n{{highlights}}\\n"
+    db.execute(
+        "UPDATE document_templates SET markdown_template = ? WHERE id = ?",
+        (legacy_escaped, "tpl_global_release_notes"),
+    )
+
+    fetched_legacy = template_hub.get_hub_template("tpl_global_release_notes")
+    assert "\\n" not in fetched_legacy["markdown_template"]
+    assert "\n## Highlights\n" in fetched_legacy["markdown_template"]
+
+    raw_bytes, _, _ = template_hub.read_template_bytes({"id": "tpl_global_release_notes"})
+    assert "\\n" not in raw_bytes.decode("utf-8")
+    assert "\n## Highlights\n" in raw_bytes.decode("utf-8")
+
+    exp_bytes, _, _ = template_hub.render_template_export(
+        {"id": "tpl_global_release_notes"},
+        variables={"release_tag": "v2.0.1", "highlights": "- Clean export"},
+        output_format="markdown",
+    )
+    exp_text = exp_bytes.decode("utf-8")
+    assert "\\n" not in exp_text
+    assert "# Release Notes: v2.0.1\n\n## Highlights\n- Clean export\n" in exp_text
+
+
+def test_generate_release_notes_with_builtin_release_notes_template_substitutes_all_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """generate_release_notes(..., template_id='tpl_global_release_notes') has zero literal \\n and zero raw {{...}}."""
+    import asyncio
+    from projectbrain.graphify_engine import pm_release
+
+    make_ges_env(monkeypatch, tmp_path)
+    proj = "proj_rn_builtin_tpl"
+
+    res = asyncio.run(
+        pm_release.generate_release_notes(
+            proj,
+            from_ref="v1.0.0",
+            to_ref="v1.1.0",
+            release_tag="v1.1.0",
+            template_id="tpl_global_release_notes",
+            actor_username="pm_alice",
+        )
+    )
+
+    assert res["template_applied"] is not None
+    assert res["template_applied"]["id"] == "tpl_global_release_notes"
+    tech_md = str(res["technical_markdown"] or "")
+
+    assert "# Release Notes: v1.1.0\n" in tech_md
+    assert "## Highlights\n" in tech_md
+    assert "## New Features\n" in tech_md
+    assert "## Bug Fixes & Quality Improvements\n" in tech_md
+    assert "## Breaking Changes & Upgrade Notes\n" in tech_md
+    assert "\\n" not in tech_md
+    for raw_token in (
+        "{{release_tag}}",
+        "{{highlights}}",
+        "{{features}}",
+        "{{fixes}}",
+        "{{upgrade_notes}}",
+        "{{",
+        "}}",
+    ):
+        assert raw_token not in tech_md, f"Unsubstituted placeholder {raw_token!r} in:\n{tech_md}"
+

@@ -1400,52 +1400,6 @@ async def generate_release_notes(
     default_technical_markdown = "\n".join(tech_lines).strip() + "\n"
     technical_markdown = default_technical_markdown
 
-    template_applied: Optional[Dict[str, Any]] = None
-    if tpl is not None:
-        template_applied = {
-            "id": tpl.get("id"),
-            "template_key": tpl.get("template_key"),
-            "title": tpl.get("title"),
-            "format_type": tpl.get("format_type") or "markdown",
-            "version": int(tpl.get("version") or 1),
-        }
-        sections_map: Dict[str, str] = {
-            "approved_documents": "\n".join(approved_docs_lines),
-            "verified_requirements": "\n".join(verified_reqs_lines),
-            "passed_uat": "\n".join(passed_uat_lines),
-            "resolved_rca": "\n".join(resolved_rca_lines),
-        }
-        if baseline_diff_lines:
-            sections_map["baseline_changes"] = "\n".join(baseline_diff_lines)
-        if cs_rels_lines:
-            sections_map["cross_source_contracts"] = "\n".join(cs_rels_lines)
-        if internal_rules_lines:
-            sections_map["applied_domain_knowledge"] = "\n".join(internal_rules_lines)
-
-        date_str = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000.0))
-        technical_markdown = template_hub.render_markdown_template(
-            str(tpl.get("markdown_template") or ""),
-            title=f"Technical Release Notes: {eff_tag}",
-            variables={
-                "project_name": proj,
-                "release_tag": eff_tag,
-                "from_ref": clean_from,
-                "to_ref": clean_to,
-                "date": date_str,
-                "owner": actor_username,
-                "author": actor_username,
-                "approved_docs_count": len(approved_docs),
-                "verified_requirements_count": len(verified_reqs),
-                "uat_pass_count": len(passed_uat),
-                "resolved_rca_count": len(resolved_rca),
-            },
-            sections=sections_map,
-            markdown_content=default_technical_markdown,
-            schema=tpl.get("schema_json") if isinstance(tpl.get("schema_json"), dict) else None,
-        )
-        if not technical_markdown.endswith("\n"):
-            technical_markdown += "\n"
-
     # 9. Build Client Summary (strictly client-safe, NO internal rules/comments/stacktraces)
     client_lines: List[str] = [
         f"# Release Summary: {eff_tag}",
@@ -1493,6 +1447,118 @@ async def generate_release_notes(
         client_lines.append("")
 
     client_summary = "\n".join(client_lines).strip() + "\n"
+
+    template_applied: Optional[Dict[str, Any]] = None
+    if tpl is not None:
+        template_applied = {
+            "id": tpl.get("id"),
+            "template_key": tpl.get("template_key"),
+            "title": tpl.get("title"),
+            "format_type": tpl.get("format_type") or "markdown",
+            "version": int(tpl.get("version") or 1),
+        }
+
+        highlights_lines: List[str] = [
+            f"- **Release Scope**: `{clean_from}` -> `{clean_to}` (branch `{eff_branch}`)",
+            f"- **Approved Documentation**: {len(approved_docs)} document(s)",
+            f"- **Verified Requirements**: {len(verified_reqs)} requirement(s)",
+            f"- **Passed UAT Verifications**: {len(passed_uat)} test(s) passed",
+            f"- **Resolved RCA Incidents**: {len(resolved_rca)} incident(s) resolved",
+        ]
+        if baseline_diff is not None:
+            b_sum_hl = baseline_diff.get("summary") or {}
+            highlights_lines.append(
+                f"- **Baseline Delta**: +{int(b_sum_hl.get('added_count') or 0)} added, "
+                f"~{int(b_sum_hl.get('changed_count') or 0)} updated, "
+                f"-{int(b_sum_hl.get('removed_count') or 0)} removed"
+            )
+
+        feature_lines: List[str] = []
+        if verified_reqs:
+            feature_lines.extend(verified_reqs_lines)
+        if approved_docs:
+            feature_lines.extend(approved_docs_lines)
+        if not feature_lines:
+            feature_lines.append("- No new features or approved deliverables recorded in this release.")
+
+        fix_lines: List[str] = []
+        if resolved_rca:
+            fix_lines.extend(resolved_rca_lines)
+        if passed_uat:
+            fix_lines.extend(passed_uat_lines)
+        if not fix_lines:
+            fix_lines.append("- No bug fixes or quality verifications recorded in this release.")
+
+        upgrade_notes_lines: List[str] = []
+        if baseline_diff is not None:
+            for item in baseline_diff.get("removed_docs", []):
+                upgrade_notes_lines.append(
+                    f"- [REMOVED] `{item['doc_key']}` ({item['version']}) — review dependent consumers."
+                )
+            for item in baseline_diff.get("changed_docs", []):
+                upgrade_notes_lines.append(
+                    f"- [UPDATED] `{item['doc_key']}` ({item['from_version']} -> {item['to_version']})"
+                )
+        if cs_rels_lines:
+            upgrade_notes_lines.extend(cs_rels_lines)
+        if internal_rules_lines:
+            upgrade_notes_lines.extend(internal_rules_lines)
+        if not upgrade_notes_lines:
+            upgrade_notes_lines.append("- No breaking changes or special upgrade steps required.")
+
+        highlights_md = "\n".join(highlights_lines)
+        features_md = "\n".join(feature_lines)
+        fixes_md = "\n".join(fix_lines)
+        upgrade_notes_md = "\n".join(upgrade_notes_lines)
+
+        sections_map: Dict[str, str] = {
+            "highlights": highlights_md,
+            "features": features_md,
+            "fixes": fixes_md,
+            "upgrade_notes": upgrade_notes_md,
+            "approved_documents": "\n".join(approved_docs_lines),
+            "verified_requirements": "\n".join(verified_reqs_lines),
+            "passed_uat": "\n".join(passed_uat_lines),
+            "resolved_rca": "\n".join(resolved_rca_lines),
+        }
+        if baseline_diff_lines:
+            sections_map["baseline_changes"] = "\n".join(baseline_diff_lines)
+        if cs_rels_lines:
+            sections_map["cross_source_contracts"] = "\n".join(cs_rels_lines)
+        if internal_rules_lines:
+            sections_map["applied_domain_knowledge"] = "\n".join(internal_rules_lines)
+
+        date_str = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000.0))
+        technical_markdown = template_hub.render_markdown_template(
+            str(tpl.get("markdown_template") or ""),
+            title=f"Technical Release Notes: {eff_tag}",
+            variables={
+                "project_name": proj,
+                "branch": eff_branch,
+                "release_tag": eff_tag,
+                "from_ref": clean_from,
+                "to_ref": clean_to,
+                "date": date_str,
+                "owner": actor_username,
+                "author": actor_username,
+                "approved_docs_count": len(approved_docs),
+                "verified_requirements_count": len(verified_reqs),
+                "uat_pass_count": len(passed_uat),
+                "resolved_rca_count": len(resolved_rca),
+                "highlights": highlights_md,
+                "features": features_md,
+                "fixes": fixes_md,
+                "upgrade_notes": upgrade_notes_md,
+                "client_summary": client_summary.strip(),
+                "technical_notes": default_technical_markdown.strip(),
+            },
+            sections=sections_map,
+            markdown_content=default_technical_markdown,
+            schema=tpl.get("schema_json") if isinstance(tpl.get("schema_json"), dict) else None,
+            is_builtin=bool(tpl.get("is_builtin")),
+        )
+        if not technical_markdown.endswith("\n"):
+            technical_markdown += "\n"
 
     # 10. Optional Save as Governed Versioned Document (doc_role='release_notes')
     saved_doc: Optional[Dict[str, Any]] = None

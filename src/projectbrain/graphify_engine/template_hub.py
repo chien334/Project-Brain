@@ -639,6 +639,14 @@ def _summarize_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalize_builtin_markdown(body: Any, *, is_builtin: bool = False) -> str:
+    """Defensively convert legacy literal ``\\n`` sequences in built-in Markdown templates."""
+    text = str(body or "")
+    if is_builtin and "\n" not in text and "\\n" in text:
+        return text.replace("\\n", "\n")
+    return text
+
+
 def format_template_record(row: Dict[str, Any], *, include_body: bool = False) -> Dict[str, Any]:
     """Format a `document_templates` DB row into an API-safe dict without raw OS paths."""
     schema = _safe_json_loads(row.get("schema_json"), {})
@@ -683,7 +691,10 @@ def format_template_record(row: Dict[str, Any], *, include_body: bool = False) -
         "updated_at": int(row.get("updated_at") or 0),
     }
     if include_body:
-        record["markdown_template"] = str(row.get("markdown_template") or "")
+        record["markdown_template"] = _normalize_builtin_markdown(
+            row.get("markdown_template"),
+            is_builtin=record["is_builtin"],
+        )
         record["schema_json"] = schema
         record["sample_preview_md"] = str(row.get("sample_preview_md") or "")
     return record
@@ -2014,9 +2025,10 @@ def render_markdown_template(
     rows: Optional[List[Dict[str, Any]]] = None,
     sections: Optional[Dict[str, str]] = None,
     schema: Optional[Dict[str, Any]] = None,
+    is_builtin: bool = False,
 ) -> str:
     """Render a Markdown/text template substituting variables, sections, and table rows."""
-    rendered = str(template_markdown or "")
+    rendered = _normalize_builtin_markdown(template_markdown, is_builtin=is_builtin)
     eff_vars: Dict[str, Any] = dict(variables or {})
     if title and "title" not in eff_vars:
         eff_vars["title"] = title
@@ -2245,7 +2257,10 @@ def read_template_bytes(template: Dict[str, Any]) -> Tuple[bytes, str, str]:
         media = MEDIA_TYPE_BY_FORMAT.get(fmt, "application/octet-stream")
         return content, media, fname
 
-    md_text = str(raw_row.get("markdown_template") or "")
+    md_text = _normalize_builtin_markdown(
+        raw_row.get("markdown_template"),
+        is_builtin=bool(int(raw_row.get("is_builtin") or 0)),
+    )
     ext = EXT_BY_FORMAT.get(fmt, ".md")
     fname = security_guards.sanitize_download_filename(orig_name or f"{tkey}{ext}")
     media = MEDIA_TYPE_BY_FORMAT.get(fmt, "text/markdown; charset=utf-8")
@@ -2319,7 +2334,10 @@ def render_template_export(
             )
             return out_bytes, media_type, dl_name
         md_rendered = render_markdown_template(
-            str(raw_row.get("markdown_template") or ""),
+            _normalize_builtin_markdown(
+                raw_row.get("markdown_template"),
+                is_builtin=bool(int(raw_row.get("is_builtin") or 0)),
+            ),
             title=title,
             variables=variables,
             markdown_content=markdown_content,
@@ -2362,7 +2380,10 @@ def render_template_export(
 
     # markdown / txt
     rendered_md = render_markdown_template(
-        str(raw_row.get("markdown_template") or ""),
+        _normalize_builtin_markdown(
+            raw_row.get("markdown_template"),
+            is_builtin=bool(int(raw_row.get("is_builtin") or 0)),
+        ),
         title=title,
         variables=variables,
         markdown_content=markdown_content,
@@ -3197,7 +3218,10 @@ def clone_template(
                     str(src.get("target_persona") or "ba"),
                     str(src.get("doc_role") or "spec"),
                     str(src.get("description") or ""),
-                    str(src.get("markdown_template") or ""),
+                    _normalize_builtin_markdown(
+                        src.get("markdown_template"),
+                        is_builtin=bool(int(src.get("is_builtin") or 0)),
+                    ),
                     str(src.get("variables_json") or "[]"),
                     0,
                     str(src.get("format_type") or "markdown"),
