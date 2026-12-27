@@ -143,6 +143,57 @@ def _normalize_persona_alias(persona: str) -> str:
     return canonical if canonical in PERSONA_CAPABILITIES else key
 
 _auth_rate_limiter = SlidingWindowRateLimiter()
+_RESET_CONFIRM_RATE_LIMIT = 5
+_RESET_CONFIRM_WINDOW_SECONDS = 900.0
+_RESET_CONFIRM_MAX_KEYS = 10_000
+_reset_confirm_rate_lock = threading.Lock()
+_reset_confirm_rate_buckets: Dict[str, List[float]] = {}
+
+
+def reset_password_recovery_rate_limits() -> None:
+    """Clear password-recovery confirmation rate-limit buckets (for test isolation)."""
+    with _reset_confirm_rate_lock:
+        _reset_confirm_rate_buckets.clear()
+
+
+def _check_reset_confirm_rate_limit(client_ip: str, identifier: str) -> Tuple[bool, int]:
+    """Sliding-window rate limit keyed by client IP + lowercased identifier (5 per 900s)."""
+    now = time.monotonic()
+    cutoff = now - _RESET_CONFIRM_WINDOW_SECONDS
+    key = f"{(client_ip or 'unknown').strip().lower()}|{(identifier or '').strip().lower()}"
+    with _reset_confirm_rate_lock:
+        if len(_reset_confirm_rate_buckets) >= _RESET_CONFIRM_MAX_KEYS and key not in _reset_confirm_rate_buckets:
+            stale_keys = [
+                k
+                for k, ts_list in _reset_confirm_rate_buckets.items()
+                if not ts_list or ts_list[-1] <= cutoff
+            ]
+            for k in stale_keys:
+                _reset_confirm_rate_buckets.pop(k, None)
+            if len(_reset_confirm_rate_buckets) >= _RESET_CONFIRM_MAX_KEYS:
+                oldest_key = next(iter(_reset_confirm_rate_buckets))
+                _reset_confirm_rate_buckets.pop(oldest_key, None)
+
+        timestamps = [t for t in _reset_confirm_rate_buckets.get(key, []) if t > cutoff]
+        if len(timestamps) >= _RESET_CONFIRM_RATE_LIMIT:
+            retry_after = max(1, int(_RESET_CONFIRM_WINDOW_SECONDS - (now - timestamps[0])) + 1)
+            _reset_confirm_rate_buckets[key] = timestamps
+            return False, retry_after
+        timestamps.append(now)
+        _reset_confirm_rate_buckets[key] = timestamps
+        return True, 0
+
+
+def _check_read_only() -> None:
+    """Raise 403 Forbidden if server is running in Read-Only mode."""
+    if (
+        os.getenv("PB_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+        or os.getenv("OM_READ_ONLY", "false").strip().lower() in ("true", "1", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Operation not permitted: Server is running in Read-Only mode.",
+        )
 
 request_username_ctx: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "pb_request_username", default=None
@@ -711,6 +762,7 @@ def init_default_admin() -> None:
 def init_auth_system() -> None:
     """Initialize auth schema, default admin account, and persisted settings."""
     _auth_rate_limiter.reset()
+    reset_password_recovery_rate_limits()
     ensure_auth_schema()
     init_default_admin()
     sync_auth_settings_on_startup()
@@ -1607,6 +1659,16 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
 
 
+class ConfirmPasswordResetRequest(BaseModel):
+    identifier: str
+    recovery_code: str
+    new_password: str
+
+
+class IssueRecoveryCodeRequest(BaseModel):
+    ttl_minutes: int = 15
+
+
 class AuthSettingsUpdateRequest(BaseModel):
     allow_registration: Optional[bool] = None
     default_signup_role: Optional[str] = None
@@ -2009,6 +2071,75 @@ async def logout(request: Request, response: Response):
         request=request,
     )
     return {"status": "success"}
+
+
+@router.post("/reset-password/confirm")
+async def confirm_password_reset(req: ConfirmPasswordResetRequest, request: Request):
+    """Consume a single-use recovery code to reset password (public, rate-limited, anti-enumeration)."""
+    _check_read_only()
+    client_ip = _client_ip(request) or "unknown"
+    identifier = (req.identifier or "").strip()
+
+    allowed, retry_after = _check_reset_confirm_rate_limit(client_ip, identifier)
+    if not allowed:
+        _log_audit(
+            "password_reset_via_recovery_code",
+            "rate_limited",
+            actor_username=identifier or None,
+            target_username=identifier or None,
+            request=request,
+            details={"retry_after": retry_after},
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many password reset attempts. Retry in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    from ..password_recovery import (
+        InvalidRecoveryCodeError,
+        confirm_recovery_code_reset,
+    )
+
+    try:
+        canonical_username = confirm_recovery_code_reset(
+            identifier, req.recovery_code, req.new_password
+        )
+    except InvalidRecoveryCodeError:
+        _log_audit(
+            "password_reset_via_recovery_code",
+            "failed",
+            actor_username=identifier or None,
+            target_username=identifier or None,
+            request=request,
+            details={"reason": "invalid_or_expired_code"},
+        )
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired recovery code.",
+        )
+    except ValueError as exc:
+        _log_audit(
+            "password_reset_via_recovery_code",
+            "failed",
+            actor_username=identifier or None,
+            target_username=identifier or None,
+            request=request,
+            details={"reason": "password_policy"},
+        )
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _log_audit(
+        "password_reset_via_recovery_code",
+        "success",
+        actor_username=canonical_username,
+        target_username=canonical_username,
+        request=request,
+    )
+    return {
+        "status": "success",
+        "message": "Password has been reset successfully. Please sign in with your new password.",
+    }
 
 
 @router.get("/verify")
@@ -3346,6 +3477,52 @@ async def rotate_account_token(username: str, request: Request = None):
         request=request,
     )
     return {"status": "success", "username": username, "token": new_tok}
+
+
+@router.post("/accounts/{username}/recovery-code")
+async def issue_account_recovery_code(
+    username: str,
+    request: Request,
+    req: Optional[IssueRecoveryCodeRequest] = None,
+):
+    """Admin-only issuance of a single-use password recovery code (plaintext returned once)."""
+    _check_read_only()
+    actor = _enforce_rest_auth_if_configured(request)
+    ttl_minutes = req.ttl_minutes if req is not None else 15
+    actor_username = (actor or {}).get("username")
+
+    from ..password_recovery import issue_recovery_code
+
+    try:
+        result = issue_recovery_code(
+            username,
+            created_by=actor_username or "system",
+            ttl_minutes=ttl_minutes,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _log_audit(
+        "recovery_code_issued",
+        "success",
+        actor_username=actor_username,
+        target_username=result["username"],
+        request=request,
+        details={
+            "ttl_minutes": result["ttl_minutes"],
+            "token_id": result["token_id"],
+            "expires_at": result["expires_at"],
+        },
+    )
+    return {
+        "status": "success",
+        "username": result["username"],
+        "recovery_code": result["recovery_code"],
+        "expires_at": result["expires_at"],
+        "ttl_minutes": result["ttl_minutes"],
+    }
 
 
 @router.post("/accounts/{username}/reset-password")

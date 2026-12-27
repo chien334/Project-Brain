@@ -357,6 +357,8 @@ function bootWorkbenchApp() {
 
     // Auth Gate Elements
     const loginScreen = document.getElementById('loginScreen');
+    const loginHeader = document.getElementById('loginHeader');
+    const authModeTabsContainer = document.getElementById('authModeTabs');
     const tabAuthPassword = document.getElementById('tabAuthPassword');
     const tabAuthToken = document.getElementById('tabAuthToken');
     const tabAuthRegister = document.getElementById('tabAuthRegister');
@@ -365,12 +367,25 @@ function bootWorkbenchApp() {
     const authModeRegisterPane = document.getElementById('authModeRegisterPane');
     const loginError = document.getElementById('loginError');
     const loginErrorMsg = document.getElementById('loginErrorMsg');
+    const loginSuccess = document.getElementById('loginSuccess');
+    const loginSuccessMsg = document.getElementById('loginSuccessMsg');
 
     const passwordLoginForm = document.getElementById('passwordLoginForm');
     const loginIdentifier = document.getElementById('loginIdentifier');
     const loginPassword = document.getElementById('loginPassword');
     const loginRememberMe = document.getElementById('loginRememberMe');
+    const loginForgotPasswordBtn = document.getElementById('loginForgotPasswordBtn');
     const btnPasswordLoginSubmit = document.getElementById('btnPasswordLoginSubmit');
+
+    const loginResetPanel = document.getElementById('loginResetPanel');
+    const loginResetForm = document.getElementById('loginResetForm');
+    const loginResetIdentifier = document.getElementById('loginResetIdentifier');
+    const loginResetCode = document.getElementById('loginResetCode');
+    const loginResetNewPassword = document.getElementById('loginResetNewPassword');
+    const loginResetConfirmPassword = document.getElementById('loginResetConfirmPassword');
+    const loginResetTogglePw = document.getElementById('loginResetTogglePw');
+    const loginResetSubmitBtn = document.getElementById('loginResetSubmitBtn');
+    const loginResetBackBtn = document.getElementById('loginResetBackBtn');
 
     const loginForm = document.getElementById('loginForm');
     const loginToken = document.getElementById('loginToken');
@@ -1849,13 +1864,205 @@ function bootWorkbenchApp() {
         tabAuthRegister: authModeRegisterPane
     };
 
+    function setAppShellInert(isInert) {
+        const flag = Boolean(isInert);
+        const shellNodes = document.querySelectorAll('.topbar, .app-header, .sidebar, .dashboard-container, .app-footer');
+        shellNodes.forEach((el) => {
+            if (!el) return;
+            el.inert = flag;
+            if (flag) {
+                el.setAttribute('inert', '');
+                el.setAttribute('aria-hidden', 'true');
+            } else {
+                el.removeAttribute('inert');
+                el.removeAttribute('aria-hidden');
+            }
+        });
+        if (flag && document.activeElement && loginScreen && !loginScreen.contains(document.activeElement)) {
+            if (typeof document.activeElement.blur === 'function') {
+                document.activeElement.blur();
+            }
+        }
+    }
+
+    function getResetPasswordCopy() {
+        if (isEnglishLocale()) {
+            return {
+                forgotPassword: 'Forgot password?',
+                resetTitle: 'Reset Password',
+                resetSubtitle: 'Enter the one-time recovery code issued by your Administrator or server.',
+                resetIdentifierLabel: 'Username or Email',
+                resetIdentifierPlaceholder: 'e.g. admin or name@company.com',
+                resetCodeLabel: 'One-Time Recovery Code',
+                resetNewPasswordLabel: 'New Password (min 8 characters)',
+                resetNewPasswordPlaceholder: 'Enter new password',
+                resetConfirmPasswordLabel: 'Confirm New Password',
+                resetConfirmPasswordPlaceholder: 'Re-enter new password',
+                resetSubmit: 'Reset Password',
+                resetSubmitting: 'Resetting password...',
+                resetBack: '← Back to sign in',
+                resetHelpSummary: 'How to obtain a recovery code in an air-gapped ODC',
+                resetHelpMemberLabel: 'Team members:',
+                resetHelpMemberBody: ' contact your Admin or PM to receive a one-time recovery code.',
+                resetHelpAdminLabel: 'Server Admin:',
+                resetHelpAdminBody: ' run the following command on the ODC server:',
+                errIdentifierRequired: 'Please enter your username or email.',
+                errCodeRequired: 'Please enter your one-time recovery code.',
+                errPasswordMin: 'New password must be at least 8 characters long.',
+                errPasswordMismatch: 'Password confirmation does not match.',
+                errResetFailed: 'Invalid account or recovery code. Please check and try again.',
+                errResetForbidden: 'Password reset is not permitted for this account.',
+                errResetRateLimited: 'Too many password reset attempts.',
+                retryAfterSuffix: (sec) => ` Please try again in ${sec}s.`,
+                resetSuccess: 'Password reset successful. Please sign in with your new password.'
+            };
+        }
+        return {
+            forgotPassword: 'Quên mật khẩu?',
+            resetTitle: 'Đặt lại mật khẩu',
+            resetSubtitle: 'Nhập mã khôi phục một lần do Quản trị viên hoặc máy chủ cấp.',
+            resetIdentifierLabel: 'Tên đăng nhập hoặc Email',
+            resetIdentifierPlaceholder: 'vd: admin hoặc ten@congty.com',
+            resetCodeLabel: 'Mã khôi phục một lần',
+            resetNewPasswordLabel: 'Mật khẩu mới (tối thiểu 8 ký tự)',
+            resetNewPasswordPlaceholder: 'Nhập mật khẩu mới',
+            resetConfirmPasswordLabel: 'Xác nhận mật khẩu mới',
+            resetConfirmPasswordPlaceholder: 'Nhập lại mật khẩu mới',
+            resetSubmit: 'Đặt lại mật khẩu',
+            resetSubmitting: 'Đang đặt lại mật khẩu...',
+            resetBack: '← Quay lại đăng nhập',
+            resetHelpSummary: 'Cách lấy mã khôi phục trong môi trường ODC nội bộ',
+            resetHelpMemberLabel: 'Thành viên:',
+            resetHelpMemberBody: ' liên hệ Quản trị viên (Admin) hoặc PM để được cấp mã khôi phục một lần.',
+            resetHelpAdminLabel: 'Admin máy chủ:',
+            resetHelpAdminBody: ' chạy lệnh sau trên máy chủ ODC:',
+            errIdentifierRequired: 'Vui lòng nhập tên đăng nhập hoặc email.',
+            errCodeRequired: 'Vui lòng nhập mã khôi phục một lần.',
+            errPasswordMin: 'Mật khẩu mới phải có tối thiểu 8 ký tự.',
+            errPasswordMismatch: 'Xác nhận mật khẩu mới không khớp.',
+            errResetFailed: 'Tài khoản hoặc mã khôi phục không hợp lệ. Vui lòng kiểm tra và thử lại.',
+            errResetForbidden: 'Tài khoản này không được phép đặt lại mật khẩu.',
+            errResetRateLimited: 'Bạn đã thử đặt lại mật khẩu quá nhiều lần.',
+            retryAfterSuffix: (sec) => ` Vui lòng thử lại sau ${sec} giây.`,
+            resetSuccess: 'Đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới.'
+        };
+    }
+
+    function applyLoginRecoveryLocale() {
+        if (!loginScreen) return;
+        const copy = getResetPasswordCopy();
+        const textMap = {
+            'auth.forgotPassword': copy.forgotPassword,
+            'auth.resetTitle': copy.resetTitle,
+            'auth.resetSubtitle': copy.resetSubtitle,
+            'auth.resetIdentifierLabel': copy.resetIdentifierLabel,
+            'auth.resetCodeLabel': copy.resetCodeLabel,
+            'auth.resetNewPasswordLabel': copy.resetNewPasswordLabel,
+            'auth.resetConfirmPasswordLabel': copy.resetConfirmPasswordLabel,
+            'auth.resetSubmit': copy.resetSubmit,
+            'auth.resetBack': copy.resetBack,
+            'auth.resetHelpSummary': copy.resetHelpSummary
+        };
+        Object.entries(textMap).forEach(([key, val]) => {
+            const el = loginScreen.querySelector(`[data-i18n="${key}"]`);
+            if (el) el.textContent = val;
+        });
+        if (loginResetIdentifier) loginResetIdentifier.placeholder = copy.resetIdentifierPlaceholder;
+        if (loginResetNewPassword) loginResetNewPassword.placeholder = copy.resetNewPasswordPlaceholder;
+        if (loginResetConfirmPassword) loginResetConfirmPassword.placeholder = copy.resetConfirmPasswordPlaceholder;
+
+        const memberHelpEl = loginScreen.querySelector('[data-i18n="auth.resetHelpMember"]');
+        if (memberHelpEl) {
+            memberHelpEl.textContent = '';
+            const strong = document.createElement('strong');
+            strong.textContent = copy.resetHelpMemberLabel;
+            memberHelpEl.appendChild(strong);
+            memberHelpEl.appendChild(document.createTextNode(copy.resetHelpMemberBody));
+        }
+        const adminHelpEl = loginScreen.querySelector('[data-i18n="auth.resetHelpAdmin"]');
+        if (adminHelpEl) {
+            adminHelpEl.textContent = '';
+            const strong = document.createElement('strong');
+            strong.textContent = copy.resetHelpAdminLabel;
+            adminHelpEl.appendChild(strong);
+            adminHelpEl.appendChild(document.createTextNode(copy.resetHelpAdminBody));
+            const codeEl = document.createElement('code');
+            codeEl.className = 'login-recovery-cli';
+            codeEl.textContent = 'projectbrain reset-password --username admin --generate-recovery-code --env-file .env.ges';
+            adminHelpEl.appendChild(codeEl);
+        }
+    }
+
     function clearLoginError() {
-        if (loginError) loginError.style.display = 'none';
+        if (loginError) {
+            loginError.hidden = true;
+            loginError.style.display = 'none';
+        }
+        if (loginErrorMsg) loginErrorMsg.textContent = '';
+    }
+
+    function clearLoginSuccess() {
+        if (loginSuccess) {
+            loginSuccess.hidden = true;
+            loginSuccess.style.display = 'none';
+        }
+        if (loginSuccessMsg) loginSuccessMsg.textContent = '';
+    }
+
+    function clearLoginFeedback() {
+        clearLoginError();
+        clearLoginSuccess();
     }
 
     function showLoginError(msg) {
+        clearLoginSuccess();
         if (loginErrorMsg) loginErrorMsg.textContent = msg;
-        if (loginError) loginError.style.display = 'flex';
+        if (loginError) {
+            loginError.hidden = false;
+            loginError.style.display = 'flex';
+        }
+    }
+
+    function showLoginSuccess(msg) {
+        clearLoginError();
+        if (loginSuccessMsg) loginSuccessMsg.textContent = msg;
+        if (loginSuccess) {
+            loginSuccess.hidden = false;
+            loginSuccess.style.display = 'flex';
+        }
+    }
+
+    function openResetPasswordPanel() {
+        clearLoginFeedback();
+        if (loginHeader) loginHeader.hidden = true;
+        if (authModeTabsContainer) authModeTabsContainer.hidden = true;
+        Object.values(authModePanes).forEach((pane) => {
+            if (pane) pane.hidden = true;
+        });
+        if (loginResetPanel) loginResetPanel.hidden = false;
+
+        const typedIdentifier = (loginIdentifier?.value || '').trim();
+        if (loginResetIdentifier && typedIdentifier) {
+            loginResetIdentifier.value = typedIdentifier;
+        }
+        document.title = `${getResetPasswordCopy().resetTitle} — ProjectBrain`;
+        requestAnimationFrame(() => {
+            if (loginResetIdentifier && !loginResetIdentifier.value.trim()) {
+                loginResetIdentifier.focus();
+            } else if (loginResetCode) {
+                loginResetCode.focus();
+            }
+        });
+    }
+
+    function closeResetPasswordPanel({ focusIdentifier = false } = {}) {
+        if (loginResetPanel) loginResetPanel.hidden = true;
+        if (loginHeader) loginHeader.hidden = false;
+        if (authModeTabsContainer) authModeTabsContainer.hidden = false;
+        switchAuthMode(tabAuthPassword, { updateHistory: false });
+        if (focusIdentifier && loginIdentifier) {
+            requestAnimationFrame(() => loginIdentifier.focus());
+        }
     }
 
     function getPendingNextFromUrl() {
@@ -1886,7 +2093,10 @@ function bootWorkbenchApp() {
 
     function switchAuthMode(tabEl, { updateHistory = false, replaceHistory = false } = {}) {
         if (!tabEl || tabEl.hidden) return;
-        clearLoginError();
+        if (loginResetPanel) loginResetPanel.hidden = true;
+        if (loginHeader) loginHeader.hidden = false;
+        if (authModeTabsContainer) authModeTabsContainer.hidden = false;
+        clearLoginFeedback();
         authModeTabs.forEach(t => {
             const isSelected = t === tabEl;
             t.setAttribute('aria-selected', isSelected ? 'true' : 'false');
@@ -1959,7 +2169,11 @@ function bootWorkbenchApp() {
             input.type = isHidden ? 'text' : 'password';
             btn.setAttribute('aria-pressed', isHidden ? 'true' : 'false');
             const baseLabel = btn.getAttribute('aria-label') || 'password';
-            btn.setAttribute('aria-label', isHidden ? baseLabel.replace(/^Show/i, 'Hide') : baseLabel.replace(/^Hide/i, 'Show'));
+            if (/^(Hiện|Ẩn)\b/i.test(baseLabel)) {
+                btn.setAttribute('aria-label', isHidden ? baseLabel.replace(/^Hiện/i, 'Ẩn') : baseLabel.replace(/^Ẩn/i, 'Hiện'));
+            } else {
+                btn.setAttribute('aria-label', isHidden ? baseLabel.replace(/^Show/i, 'Hide') : baseLabel.replace(/^Hide/i, 'Show'));
+            }
             const icon = btn.querySelector('i');
             if (icon) {
                 icon.className = isHidden ? 'fa-regular fa-eye-slash' : 'fa-regular fa-eye';
@@ -1970,6 +2184,7 @@ function bootWorkbenchApp() {
     wirePasswordToggle('btnToggleLoginPassword', 'loginPassword');
     wirePasswordToggle('btnToggleTokenInput', 'loginToken');
     wirePasswordToggle('btnToggleRegPassword', 'regPassword');
+    wirePasswordToggle('loginResetTogglePw', 'loginResetNewPassword');
     wirePasswordToggle('btnToggleCurrentPassword', 'currentPasswordInput');
     wirePasswordToggle('btnToggleNewPassword', 'newPasswordInput');
     wirePasswordToggle('btnToggleAiGeminiKey', 'aiGeminiKey');
@@ -1978,6 +2193,23 @@ function bootWorkbenchApp() {
     wirePasswordToggle('btnToggleAiPageGeminiKey', 'aiPageGeminiKey');
     wirePasswordToggle('btnToggleAiPageOpenaiKey', 'aiPageOpenaiKey');
     wirePasswordToggle('btnToggleAiPageLocalAiKey', 'aiPageLocalAiKey');
+
+    if (loginForgotPasswordBtn) {
+        loginForgotPasswordBtn.addEventListener('click', () => {
+            openResetPasswordPanel();
+        });
+    }
+
+    if (loginResetBackBtn) {
+        loginResetBackBtn.addEventListener('click', () => {
+            closeResetPasswordPanel({ focusIdentifier: true });
+        });
+    }
+
+    applyLoginRecoveryLocale();
+    if (loginScreen && window.getComputedStyle(loginScreen).display !== 'none') {
+        setAppShellInert(true);
+    }
 
     async function loadAuthConfig() {
         try {
@@ -2021,11 +2253,17 @@ function bootWorkbenchApp() {
     }
 
     function showLoginGate({ preserveAuthUrl = false, pushHistory = false } = {}) {
+        clearLoginFeedback();
+        if (loginResetPanel) loginResetPanel.hidden = true;
+        if (loginHeader) loginHeader.hidden = false;
+        if (authModeTabsContainer) authModeTabsContainer.hidden = false;
         if (dashboardContainer) dashboardContainer.style.display = 'none';
         if (loginScreen) loginScreen.style.display = 'flex';
+        setAppShellInert(true);
         if (userProfileWidget) userProfileWidget.style.display = 'none';
         if (securitySeedBanner) securitySeedBanner.hidden = true;
         updateGesSeedTokenBanner(null);
+        applyLoginRecoveryLocale();
 
         const normPath = normalizePathname(window.location.pathname);
         if (!preserveAuthUrl && normPath.startsWith('/app/')) {
@@ -2839,6 +3077,7 @@ function bootWorkbenchApp() {
         PBWorkbench.notifyAccountChanged(currentAccount);
 
         if (loginScreen) loginScreen.style.display = 'none';
+        setAppShellInert(false);
         if (dashboardContainer) dashboardContainer.style.display = 'grid';
 
         if (!isInitialized) {
@@ -2972,7 +3211,7 @@ function bootWorkbenchApp() {
             const remember_me = Boolean(loginRememberMe?.checked);
             if (!identifier || !password) return;
 
-            clearLoginError();
+            clearLoginFeedback();
             if (btnPasswordLoginSubmit) {
                 btnPasswordLoginSubmit.disabled = true;
                 btnPasswordLoginSubmit.innerHTML = '<span>Đang đăng nhập...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
@@ -3008,7 +3247,7 @@ function bootWorkbenchApp() {
             const token = (loginToken?.value || '').trim();
             if (!token) return;
 
-            clearLoginError();
+            clearLoginFeedback();
             if (btnLoginSubmit) {
                 btnLoginSubmit.disabled = true;
                 btnLoginSubmit.innerHTML = '<span>Đang đăng nhập...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
@@ -3051,7 +3290,7 @@ function bootWorkbenchApp() {
             const email = (regEmail?.value || '').trim() || null;
             const password = regPassword?.value || '';
 
-            clearLoginError();
+            clearLoginFeedback();
             if (btnRegisterSubmit) {
                 btnRegisterSubmit.disabled = true;
                 btnRegisterSubmit.innerHTML = '<span>Đang tạo tài khoản...</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>';
@@ -3076,6 +3315,126 @@ function bootWorkbenchApp() {
                 if (btnRegisterSubmit) {
                     btnRegisterSubmit.disabled = false;
                     btnRegisterSubmit.innerHTML = '<span>Tạo tài khoản</span> <i class="fa-solid fa-user-plus" aria-hidden="true"></i>';
+                }
+            }
+        });
+    }
+
+    if (loginResetForm) {
+        loginResetForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            clearLoginFeedback();
+            const copy = getResetPasswordCopy();
+            const identifier = (loginResetIdentifier?.value || '').trim();
+            const recovery_code = (loginResetCode?.value || '').trim();
+            const new_password = loginResetNewPassword?.value || '';
+            const confirm_password = loginResetConfirmPassword?.value || '';
+
+            if (!identifier) {
+                showLoginError(copy.errIdentifierRequired);
+                if (loginResetIdentifier) loginResetIdentifier.focus();
+                return;
+            }
+            if (!recovery_code) {
+                showLoginError(copy.errCodeRequired);
+                if (loginResetCode) loginResetCode.focus();
+                return;
+            }
+            if (new_password.length < 8) {
+                showLoginError(copy.errPasswordMin);
+                if (loginResetNewPassword) loginResetNewPassword.focus();
+                return;
+            }
+            if (new_password !== confirm_password) {
+                showLoginError(copy.errPasswordMismatch);
+                if (loginResetConfirmPassword) loginResetConfirmPassword.focus();
+                return;
+            }
+
+            if (loginResetSubmitBtn) {
+                loginResetSubmitBtn.disabled = true;
+                loginResetSubmitBtn.innerHTML = `<span>${escapeHTML(copy.resetSubmitting)}</span> <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>`;
+            }
+
+            try {
+                const res = await fetch('/auth/reset-password/confirm', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ identifier, recovery_code, new_password })
+                });
+
+                if (!res.ok) {
+                    let errDetail = '';
+                    let retryAfterSec = null;
+                    const retryHeader = res.headers.get('Retry-After');
+                    if (retryHeader && /^\d+$/.test(retryHeader.trim())) {
+                        retryAfterSec = parseInt(retryHeader.trim(), 10);
+                    }
+                    try {
+                        const errBody = await res.json();
+                        if (errBody && typeof errBody === 'object') {
+                            if (typeof errBody.retry_after === 'number' || (typeof errBody.retry_after === 'string' && /^\d+$/.test(errBody.retry_after))) {
+                                retryAfterSec = parseInt(String(errBody.retry_after), 10);
+                            }
+                            if (Array.isArray(errBody.detail)) {
+                                errDetail = errBody.detail.map(item => item.msg || toDisplayText(item)).join('; ');
+                            } else if (errBody.detail && typeof errBody.detail === 'object') {
+                                if (errBody.detail.retry_after && !retryAfterSec) {
+                                    retryAfterSec = parseInt(String(errBody.detail.retry_after), 10);
+                                }
+                                errDetail = toDisplayText(errBody.detail.message || errBody.detail.error || errBody.detail);
+                            } else if (errBody.detail) {
+                                errDetail = toDisplayText(errBody.detail);
+                            } else if (errBody.message) {
+                                errDetail = toDisplayText(errBody.message);
+                            }
+                        }
+                    } catch (_) {
+                        // Ignore non-JSON error body
+                    }
+
+                    if (!errDetail) {
+                        if (res.status === 429) errDetail = copy.errResetRateLimited;
+                        else if (res.status === 403) errDetail = copy.errResetForbidden;
+                        else errDetail = copy.errResetFailed;
+                    }
+                    if (res.status === 429 && retryAfterSec && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+                        const alreadyMentionsRetry = /(\d+\s*(s|sec|giây|phút|min)|retry|thử lại sau)/i.test(errDetail);
+                        if (!alreadyMentionsRetry) {
+                            errDetail += copy.retryAfterSuffix(retryAfterSec);
+                        }
+                    }
+                    showLoginError(errDetail);
+                    return;
+                }
+
+                const data = await res.json().catch(() => ({}));
+                if (loginResetCode) loginResetCode.value = '';
+                if (loginResetNewPassword) {
+                    loginResetNewPassword.value = '';
+                    loginResetNewPassword.type = 'password';
+                }
+                if (loginResetConfirmPassword) loginResetConfirmPassword.value = '';
+                if (loginResetTogglePw) {
+                    loginResetTogglePw.setAttribute('aria-pressed', 'false');
+                    const toggleIcon = loginResetTogglePw.querySelector('i');
+                    if (toggleIcon) toggleIcon.className = 'fa-regular fa-eye';
+                }
+
+                closeResetPasswordPanel();
+                if (loginIdentifier) loginIdentifier.value = (data?.username || identifier);
+                if (loginPassword) loginPassword.value = '';
+                showLoginSuccess(copy.resetSuccess);
+                if (loginPassword) {
+                    requestAnimationFrame(() => loginPassword.focus());
+                }
+            } catch (err) {
+                showLoginError(err?.message || copy.errResetFailed);
+            } finally {
+                if (loginResetSubmitBtn) {
+                    const freshCopy = getResetPasswordCopy();
+                    loginResetSubmitBtn.disabled = false;
+                    loginResetSubmitBtn.innerHTML = `<span data-i18n="auth.resetSubmit">${escapeHTML(freshCopy.resetSubmit)}</span> <i class="fa-solid fa-key" aria-hidden="true"></i>`;
                 }
             }
         });
@@ -3975,6 +4334,7 @@ function bootWorkbenchApp() {
 
         if (loginScreen && loginScreen.style.display !== 'none') {
             loginScreen.style.display = 'none';
+            setAppShellInert(false);
             if (dashboardContainer) dashboardContainer.style.display = 'grid';
             if (userProfileWidget) userProfileWidget.style.display = 'flex';
         }
@@ -4100,6 +4460,7 @@ function bootWorkbenchApp() {
         }
 
         window.addEventListener('pb:locale-changed', () => {
+            applyLoginRecoveryLocale();
             if (currentAccount) {
                 updateAvatarIdentity(currentAccount);
                 updateGesSeedTokenBanner(currentAccount);

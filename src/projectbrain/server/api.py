@@ -1359,6 +1359,7 @@ def create_app() -> FastAPI:
                 "/auth/register",
                 "/auth/logout",
                 "/auth/verify",
+                "/auth/reset-password/confirm",
                 "/docs",
                 "/docs/oauth2-redirect",
                 "/redoc",

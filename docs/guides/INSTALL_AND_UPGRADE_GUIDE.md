@@ -1048,6 +1048,45 @@ curl -sf http://127.0.0.1:8090/health && echo " -> Rollback thành công!"
 
 ---
 
+### 5.6. Khôi phục mật khẩu Admin khi quên mật khẩu (Air-Gapped ODC)
+
+Vì môi trường GES ODC hoạt động hoàn toàn nội bộ (**air-gapped**, không gửi email/SMS ra ngoài), việc khôi phục mật khẩu tài khoản `admin` (hoặc tài khoản bất kỳ) được thực hiện thông qua lệnh CLI nội bộ `projectbrain reset-password` trên máy chủ Ubuntu.
+
+#### Cách 1 (Khuyến nghị — Dùng mã khôi phục một lần trên màn hình `/login`)
+
+Sinh mã khôi phục tạm thời có thời hạn ngay trên máy chủ (thay `--username` nếu cần khôi phục tài khoản khác):
+
+```bash
+cd /path/to/Project-Brain
+.venv/bin/projectbrain reset-password --username admin --generate-recovery-code --env-file .env.ges
+```
+
+*(Tùy chọn: thêm `--ttl-minutes <5..60>` để điều chỉnh thời hạn hiệu lực của mã; mặc định là `15` phút.)*
+
+Sau đó trên trình duyệt:
+1. Mở trang **`/login`** của Project-Brain.
+2. Bấm liên kết **Quên mật khẩu?**.
+3. Nhập **tên tài khoản**, **mã khôi phục một lần** vừa in ra trên terminal và **mật khẩu mới**, rồi xác nhận để hoàn tất.
+
+#### Cách 2 (Đặt lại trực tiếp trên terminal máy chủ)
+
+Đặt lại mật khẩu trực tiếp qua lời nhắc ẩn trên SSH terminal (không cần mở giao diện `/login`):
+
+```bash
+cd /path/to/Project-Brain
+.venv/bin/projectbrain reset-password --username admin --env-file .env.ges
+```
+
+*(Khi cần tự động hóa không tương tác qua script/vault nội bộ, có thể truyền mật khẩu qua stdin bằng cờ `--password-stdin` thay vì nhập tương tác.)*
+
+#### Cơ chế bảo mật tích hợp
+
+- **Lưu trữ băm SHA-256:** Mã khôi phục **không** lưu dạng văn bản thuần (plaintext) trong cơ sở dữ liệu — chỉ lưu giá trị băm **SHA-256**.
+- **Hiệu lực ngắn & dùng 1 lần:** Mã có hiệu lực mặc định **15 phút** (cho phép cấu hình trong khoảng `5..60` phút) và tự vô hiệu hóa ngay sau lần sử dụng thành công đầu tiên (**single-use**).
+- **Thu hồi phiên & mở khóa tự động:** Ngay khi mật khẩu mới được thiết lập thành công (bằng Cách 1 hoặc Cách 2), hệ thống tự động **hủy toàn bộ session cũ** đang đăng nhập và **mở khóa trạng thái lockout** (nếu tài khoản trước đó bị khóa do nhập sai mật khẩu nhiều lần).
+
+---
+
 ## Tài Liệu Tham Khảo Liên Quan
 
 - [`deploy/ges/README.md`](../../deploy/ges/README.md) — Chi tiết triển khai GES Option A (`:8090`), tinh chỉnh Gateway concurrency & cài đặt CodeVista CLI.

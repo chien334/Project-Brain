@@ -34,6 +34,7 @@ _MASTER_ONLY_TABLES = (
     "mcp_accounts",
     "auth_sessions",
     "auth_api_keys",
+    "auth_password_reset_tokens",
     "auth_audit_logs",
     "auth_settings",
     "account_persona_profiles",

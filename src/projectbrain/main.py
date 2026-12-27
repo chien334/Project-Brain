@@ -2958,6 +2958,8 @@ _CLI_VALUE_FLAGS = frozenset({
     "--access-level",
     "--rule-id",
     "--notes",
+    "--ttl-minutes",
+    "--env-file",
 })
 
 
@@ -3708,6 +3710,43 @@ def cli_main() -> None:
             server_url=_get_flag("--url", None),
             as_json="--json" in sys.argv,
         )
+    elif len(sys.argv) > 1 and sys.argv[1] == "reset-password":
+        import argparse
+
+        parser = argparse.ArgumentParser(
+            prog="projectbrain reset-password",
+            description="Reset an account password or generate a single-use recovery code for /login (air-gapped ODC recovery).",
+        )
+        parser.add_argument(
+            "--username",
+            default="admin",
+            help="Account username to reset (default: admin)",
+        )
+        parser.add_argument(
+            "--generate-recovery-code",
+            action="store_true",
+            help="Generate a single-use time-limited recovery code for the /login UI instead of prompting for a password directly",
+        )
+        parser.add_argument(
+            "--ttl-minutes",
+            type=int,
+            default=15,
+            help="Recovery code validity window in minutes, 5..60 (default: 15)",
+        )
+        parser.add_argument(
+            "--password-stdin",
+            action="store_true",
+            help="Read the new password from stdin for non-interactive automation",
+        )
+        parser.add_argument(
+            "--env-file",
+            default="",
+            help="Path to .env file such as .env.ges containing DATABASE_URL",
+        )
+        args = parser.parse_args(sys.argv[2:])
+        from .server.password_recovery import run_reset_password_cli
+
+        sys.exit(run_reset_password_cli(args))
     else:
         print("ProjectBrain Python SDK / Server")
         print("Usage:")
@@ -3745,6 +3784,7 @@ def cli_main() -> None:
         print("  python -m projectbrain.main doc-discover <project_id> --query <q> [--top-k 10] [--doc-role R] [--folder P] [--user U] [--json]")
         print("  python -m projectbrain.main working-sets <project_id> [--action list|create|activate|deactivate|delete] [--name N] [--id ID] [--doc-keys a,b,c] [--user U] [--json]")
         print("  python -m projectbrain.main doc-acl <project_id> [--action list|grant|revoke] [--subject-type username|persona|role|all] [--subject S] [--target-type doc_key|folder_prefix|doc_role|source_id] [--target T] [--effect allow|deny] [--rule-id ID] [--json]")
+        print("  python -m projectbrain.main reset-password [--username admin] [--generate-recovery-code] [--ttl-minutes 15] [--password-stdin] [--env-file .env.ges]")
 
 
 if __name__ == "__main__":

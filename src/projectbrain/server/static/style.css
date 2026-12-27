@@ -13194,6 +13194,161 @@ header.ges-topbar-clean,
     border-block-end-color: var(--ges-accent) !important;
 }
 
+.login-error[hidden],
+.login-success[hidden],
+.login-reset-panel[hidden],
+.login-header[hidden],
+.auth-mode-tabs[hidden] {
+    display: none !important;
+}
+
+.login-success {
+    display: none;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.7rem 0.9rem;
+    border-radius: var(--radius-sm);
+    background: var(--success-tint);
+    border: 1px solid var(--success);
+    color: var(--success);
+    font-size: 0.85rem;
+    line-height: 1.4;
+}
+
+.login-remember-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.login-forgot-link {
+    background: transparent;
+    border: none;
+    padding: 0.15rem 0.25rem;
+    margin: 0;
+    color: var(--ges-accent);
+    font-family: var(--font-sans);
+    font-size: 0.84rem;
+    font-weight: 500;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    transition: color var(--transition), background-color var(--transition);
+}
+
+.login-forgot-link:hover {
+    text-decoration: underline;
+    background: var(--ges-accent-soft);
+}
+
+.login-forgot-link:focus-visible {
+    outline: 2px solid var(--ges-accent);
+    outline-offset: 2px;
+}
+
+.login-reset-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+}
+
+.login-reset-header h2 {
+    font-size: 1.35rem;
+    margin-bottom: 0.25rem;
+    color: var(--ges-text);
+}
+
+.login-recovery-code-input {
+    font-family: var(--font-mono);
+    letter-spacing: 0.04em;
+    font-size: 0.84rem;
+}
+
+.login-reset-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin-top: 0.15rem;
+}
+
+.login-reset-back-btn {
+    align-self: flex-start;
+    background: transparent;
+    border: none;
+    padding: 0.3rem 0.35rem;
+    color: var(--ges-muted);
+    font-family: var(--font-sans);
+    font-size: 0.84rem;
+    font-weight: 500;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    transition: color var(--transition), background-color var(--transition);
+}
+
+.login-reset-back-btn:hover {
+    color: var(--ges-text);
+    background: var(--ges-subtle);
+}
+
+.login-reset-back-btn:focus-visible {
+    outline: 2px solid var(--ges-accent);
+    outline-offset: 2px;
+}
+
+.login-recovery-help {
+    border: 1px solid var(--ges-border);
+    border-radius: var(--radius-sm);
+    background: var(--ges-subtle);
+    padding: 0.65rem 0.85rem;
+    font-size: 0.8rem;
+    color: var(--ges-muted);
+}
+
+.login-recovery-help summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--ges-text);
+    list-style-position: outside;
+    margin-inline-start: 0.9rem;
+}
+
+.login-recovery-help summary:focus-visible {
+    outline: 2px solid var(--ges-accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.login-recovery-help-list {
+    margin: 0.6rem 0 0;
+    padding-inline-start: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    line-height: 1.45;
+}
+
+.login-recovery-help-list strong {
+    color: var(--ges-text);
+}
+
+.login-recovery-cli {
+    display: block;
+    margin-top: 0.35rem;
+    padding: 0.45rem 0.6rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--ges-border);
+    background: var(--ges-surface);
+    color: var(--ges-text);
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    line-height: 1.45;
+    word-break: break-all;
+    white-space: pre-wrap;
+    user-select: all;
+}
+
 /* --------------------------------------------------------------------------
    8. Responsive fit: keep 900px–1920px single-row, no overflow
    -------------------------------------------------------------------------- */
