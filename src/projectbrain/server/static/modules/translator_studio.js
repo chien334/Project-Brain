@@ -291,6 +291,210 @@ function renderOfflineBannerHtml(res) {
     `;
 }
 
+function getGlossaryCompliance(res) {
+    if (!res || typeof res !== 'object') {
+        return {
+            hasData: false,
+            hasMatched: false,
+            hasApplied: false,
+            matched: 0,
+            applied: 0,
+            repaired: 0,
+            missed: [],
+            details: []
+        };
+    }
+    const missed = Array.isArray(res.glossary_terms_missed)
+        ? res.glossary_terms_missed.filter((item) => item && typeof item === 'object')
+        : [];
+    const details = Array.isArray(res.glossary_applied_details)
+        ? res.glossary_applied_details.filter((item) => item && typeof item === 'object')
+        : [];
+    const hasMatched = res.glossary_terms_matched !== undefined
+        && res.glossary_terms_matched !== null
+        && Number.isFinite(Number(res.glossary_terms_matched));
+    const hasApplied = res.glossary_terms_applied !== undefined
+        && res.glossary_terms_applied !== null
+        && Number.isFinite(Number(res.glossary_terms_applied));
+    const applied = hasApplied ? Math.max(0, Number(res.glossary_terms_applied)) : 0;
+    const repaired = Number.isFinite(Number(res.glossary_terms_repaired))
+        ? Math.max(0, Number(res.glossary_terms_repaired))
+        : 0;
+    let matched = hasMatched ? Math.max(0, Number(res.glossary_terms_matched)) : 0;
+    if (!hasMatched) {
+        if (details.length > 0) {
+            matched = details.length;
+        } else if (missed.length > 0) {
+            matched = applied + missed.length;
+        } else {
+            matched = applied;
+        }
+    }
+    return {
+        hasData: hasMatched || hasApplied || details.length > 0 || missed.length > 0,
+        hasMatched,
+        hasApplied,
+        matched,
+        applied,
+        repaired,
+        missed,
+        details
+    };
+}
+
+function formatGlossaryStatusMeta(rawStatus) {
+    const st = String(rawStatus || '').trim().toLowerCase();
+    if (st === 'dnt' || st === 'do_not_translate' || st === 'locked') {
+        return {
+            key: 'dnt',
+            badgeCls: 'trs-badge-dnt',
+            chipCls: 'is-dnt',
+            label: 'DNT'
+        };
+    }
+    if (st === 'repaired' || st === 'auto_repaired' || st === 'fixed') {
+        return {
+            key: 'repaired',
+            badgeCls: 'trs-badge-info',
+            chipCls: 'is-repaired',
+            label: t('Tự sửa', 'Repaired')
+        };
+    }
+    if (st === 'missed' || st === 'unmatched' || st === 'missing' || st === 'failed') {
+        return {
+            key: 'missed',
+            badgeCls: 'trs-badge-warn',
+            chipCls: 'is-missed',
+            label: t('Chưa khớp', 'Missed')
+        };
+    }
+    if (st === 'applied' || st === 'enforced' || st === 'ok' || st === 'matched') {
+        return {
+            key: 'applied',
+            badgeCls: 'trs-badge-ok',
+            chipCls: 'is-applied',
+            label: t('Đã áp dụng', 'Applied')
+        };
+    }
+    return {
+        key: st || 'applied',
+        badgeCls: '',
+        chipCls: '',
+        label: rawStatus ? String(rawStatus) : t('Đã áp dụng', 'Applied')
+    };
+}
+
+function renderGlossaryComplianceBadgeHtml(res, { streaming = false } = {}) {
+    const c = getGlossaryCompliance(res);
+    if (streaming && !c.hasApplied) {
+        if (c.matched > 0) {
+            return `<span class="trs-badge trs-badge-info" data-trs-glossary-badge="streaming">${esc(t(`Glossary: ${c.matched} khớp`, `Glossary: ${c.matched} matched`))}</span>`;
+        }
+        return `<span class="trs-badge" data-trs-glossary-badge="none">${esc(t('Glossary: 0', 'Glossary: 0'))}</span>`;
+    }
+
+    if (c.matched === 0 && c.applied === 0 && c.missed.length === 0) {
+        return `<span class="trs-badge" data-trs-glossary-badge="none">${esc(t('Glossary: 0', 'Glossary: 0'))}</span>`;
+    }
+
+    const missedCount = c.missed.length > 0
+        ? c.missed.length
+        : (c.hasMatched && c.applied < c.matched ? Math.max(0, c.matched - c.applied) : 0);
+    const denom = Math.max(c.matched, c.applied + missedCount);
+    const repairSuffix = c.repaired > 0
+        ? t(` (+${c.repaired} tự sửa)`, ` (+${c.repaired} repaired)`)
+        : '';
+
+    if (missedCount > 0) {
+        const warnText = t(
+            `Glossary: ${c.applied}/${denom} (${missedCount} chưa khớp)${repairSuffix}`,
+            `Glossary: ${c.applied}/${denom} (${missedCount} missed)${repairSuffix}`
+        );
+        return `
+            <span class="trs-badge trs-badge-warn" data-trs-glossary-badge="warn">
+                <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                ${esc(warnText)}
+            </span>
+        `;
+    }
+
+    if (c.hasMatched || c.details.length > 0) {
+        const okText = t(
+            `Glossary: ${c.applied}/${denom} áp dụng${repairSuffix}`,
+            `Glossary: ${c.applied}/${denom} applied${repairSuffix}`
+        );
+        return `
+            <span class="trs-badge trs-badge-ok" data-trs-glossary-badge="ok">
+                <i class="fa-solid fa-check" aria-hidden="true"></i>
+                ${esc(okText)}
+            </span>
+        `;
+    }
+
+    const legacyText = t(
+        `Glossary: ${c.applied} áp dụng${repairSuffix}`,
+        `Glossary: ${c.applied} applied${repairSuffix}`
+    );
+    return `
+        <span class="trs-badge trs-badge-ok" data-trs-glossary-badge="ok">
+            <i class="fa-solid fa-check" aria-hidden="true"></i>
+            ${esc(legacyText)}
+        </span>
+    `;
+}
+
+function renderGlossaryComplianceDetailsHtml(res) {
+    const c = getGlossaryCompliance(res);
+    const items = c.details.length > 0
+        ? c.details
+        : c.missed.map((m) => ({
+            source_term: m.source_term || '',
+            target_term: m.target_term || '',
+            status: 'missed'
+        }));
+    if (!items.length) return '';
+
+    const missedCount = c.missed.length > 0
+        ? c.missed.length
+        : items.filter((it) => formatGlossaryStatusMeta(it.status).key === 'missed').length;
+    const appliedCount = c.hasApplied
+        ? c.applied
+        : items.filter((it) => formatGlossaryStatusMeta(it.status).key !== 'missed').length;
+    const denom = Math.max(c.matched, items.length, appliedCount + missedCount);
+    const repairedSuffix = c.repaired > 0
+        ? t(`, +${c.repaired} tự sửa`, `, +${c.repaired} repaired`)
+        : '';
+    const missedSuffix = missedCount > 0
+        ? t(`, ${missedCount} chưa khớp`, `, ${missedCount} missed`)
+        : '';
+    const summaryText = t(
+        `Chi tiết tuân thủ Glossary (${appliedCount}/${denom} áp dụng${repairedSuffix}${missedSuffix})`,
+        `Glossary Compliance Details (${appliedCount}/${denom} applied${repairedSuffix}${missedSuffix})`
+    );
+
+    return `
+        <details class="trs-glossary-compliance${missedCount > 0 ? ' has-missed' : ''}">
+            <summary>${esc(summaryText)}</summary>
+            <div class="trs-glossary-compliance-list">
+                ${items.map((item) => {
+                    const meta = formatGlossaryStatusMeta(item.status);
+                    const srcTerm = String(item.source_term || '').trim();
+                    const tgtTerm = String(item.target_term || '').trim();
+                    const pairHtml = meta.key === 'dnt' && (!tgtTerm || tgtTerm === srcTerm)
+                        ? `<strong>${esc(srcTerm)}</strong>`
+                        : `<strong>${esc(srcTerm)}</strong> &rarr; <span>${esc(tgtTerm)}</span>`;
+                    return `
+                        <span class="trs-glossary-chip ${esc(meta.chipCls)}">
+                            <span class="trs-badge ${esc(meta.badgeCls)}">${esc(meta.label)}</span>
+                            <span class="trs-glossary-chip-pair">${pairHtml}</span>
+                        </span>
+                    `;
+                }).join('')}
+            </div>
+        </details>
+    `;
+}
+
 function renderWarningsHtml(warnings) {
     const list = Array.isArray(warnings) ? warnings.filter(Boolean) : [];
     if (!list.length) return '';
@@ -618,6 +822,16 @@ function injectStyles() {
         .trs-delta-kpi-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); font-weight: 600; }
         .trs-delta-kpi-val { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); margin-top: 0.15rem; }
         .trs-delta-kpi-sub { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.1rem; }
+        .trs-glossary-compliance { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm, 6px); background: var(--bg-elevated); padding: 0.45rem 0.7rem; font-size: 0.8rem; }
+        .trs-glossary-compliance.has-missed { border-color: var(--amber); background: var(--amber-tint); }
+        .trs-glossary-compliance summary { cursor: pointer; font-weight: 600; color: var(--text-primary); }
+        .trs-glossary-compliance-list { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; padding-top: 0.45rem; border-top: 1px solid var(--border-subtle); }
+        .trs-glossary-chip { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.22rem 0.5rem; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-subtle); background: var(--bg-surface); font-size: 0.76rem; color: var(--text-primary); max-width: 100%; }
+        .trs-glossary-chip.is-missed { border-color: var(--amber); }
+        .trs-glossary-chip.is-repaired { border-color: var(--info); }
+        .trs-glossary-chip.is-applied { border-color: var(--success); }
+        .trs-glossary-chip.is-dnt { border-color: var(--amber); }
+        .trs-glossary-chip-pair { word-break: break-word; }
         @media (max-width: 960px) {
             .trs-split-grid, .trs-form-grid { grid-template-columns: 1fr; }
             .trs-field-span-2 { grid-column: auto; }
@@ -732,7 +946,7 @@ const state = {
         editingId: null,
         saving: false,
         importing: false,
-        importBidirectional: false,
+        importBidirectional: true,
         importSummary: null,
         quickMultiMode: false,
         autoExtract: {
@@ -769,7 +983,7 @@ const state = {
             context_note: '',
             do_not_translate: false,
             case_sensitive: false,
-            bidirectional: false
+            bidirectional: true
         }
     },
 
@@ -932,7 +1146,11 @@ function normalizeDeltaToDmsResult(deltaData) {
         target_lang: deltaData.target_lang || state.dms.targetLang || 'vi',
         detected_source_lang: deltaData.detected_source_lang || 'auto',
         chunk_count: Number(deltaData.retranslated_units ?? deltaData.chunk_count ?? 0),
+        glossary_terms_matched: deltaData.glossary_terms_matched !== undefined ? Number(deltaData.glossary_terms_matched) : undefined,
         glossary_terms_applied: Number(deltaData.glossary_terms_applied ?? 0),
+        glossary_terms_repaired: Number(deltaData.glossary_terms_repaired ?? 0),
+        glossary_terms_missed: Array.isArray(deltaData.glossary_terms_missed) ? deltaData.glossary_terms_missed : [],
+        glossary_applied_details: Array.isArray(deltaData.glossary_applied_details) ? deltaData.glossary_applied_details : [],
         provider_used: deltaData.provider_used || 'local',
         model_used: deltaData.model_used || '',
         warnings: Array.isArray(deltaData.warnings) ? deltaData.warnings : [],
@@ -2228,7 +2446,7 @@ function resetGlossaryForm() {
         context_note: '',
         do_not_translate: false,
         case_sensitive: false,
-        bidirectional: false
+        bidirectional: true
     };
 }
 
@@ -2264,27 +2482,51 @@ async function saveMultiGlossaryTerms() {
     const contextNote = String(mf.context_note || '').trim();
     const caseSensitive = Boolean(mf.case_sensitive);
 
-    if (!jaTerm) {
-        gl.error = t('Thuật ngữ Tiếng Nhật (JA) là bắt buộc.', 'Japanese (JA) term is required.');
-        render();
-        return;
-    }
-    if (!isDnt && !viTerm && !enTerm) {
+    const filledTerms = [jaTerm, viTerm, enTerm].filter(Boolean);
+    const primaryLabel = jaTerm || enTerm || viTerm;
+
+    if (isDnt) {
+        if (!primaryLabel) {
+            gl.error = t(
+                'Vui lòng nhập thuật ngữ cần khóa không dịch (DNT) ở ít nhất 1 ô ngôn ngữ.',
+                'Enter a term to lock as Do Not Translate (DNT) in at least one language field.'
+            );
+            render();
+            return;
+        }
+    } else if (filledTerms.length < 2) {
         gl.error = t(
-            'Vui lòng nhập ít nhất bản dịch Tiếng Việt (VI) hoặc Tiếng Anh (EN), hoặc bật "Không dịch (DNT)".',
-            'Enter at least a Vietnamese (VI) or English (EN) translation, or enable "Do Not Translate (DNT)".'
+            'Vui lòng nhập ít nhất 2 trong 3 ngôn ngữ (JA, VI, EN), hoặc bật "Không dịch (DNT)".',
+            'Enter at least 2 of the 3 languages (JA, VI, EN), or enable "Do Not Translate (DNT)".'
         );
         render();
         return;
     }
 
     const entries = [];
+    const pushPair = (label, srcTerm, tgtTerm, srcLang, tgtLang) => {
+        entries.push({
+            label,
+            body: {
+                project_id: state.projectId,
+                source_term: srcTerm,
+                target_term: tgtTerm,
+                source_lang: srcLang,
+                target_lang: tgtLang,
+                domain_role: domainRole,
+                do_not_translate: false,
+                case_sensitive: caseSensitive,
+                context_note: contextNote
+            }
+        });
+    };
+
     if (isDnt) {
         entries.push({
             label: 'DNT',
             body: {
                 project_id: state.projectId,
-                source_term: jaTerm,
+                source_term: primaryLabel,
                 target_term: '',
                 source_lang: 'auto',
                 target_lang: 'auto',
@@ -2295,70 +2537,24 @@ async function saveMultiGlossaryTerms() {
             }
         });
     } else {
-        if (viTerm) {
-            entries.push({
-                label: 'JA→VI',
-                body: {
-                    project_id: state.projectId,
-                    source_term: jaTerm,
-                    target_term: viTerm,
-                    source_lang: 'ja',
-                    target_lang: 'vi',
-                    domain_role: domainRole,
-                    do_not_translate: false,
-                    case_sensitive: caseSensitive,
-                    context_note: contextNote
-                }
-            });
+        if (jaTerm && viTerm) {
+            pushPair('JA→VI', jaTerm, viTerm, 'ja', 'vi');
         }
-        if (enTerm) {
-            entries.push({
-                label: 'JA→EN',
-                body: {
-                    project_id: state.projectId,
-                    source_term: jaTerm,
-                    target_term: enTerm,
-                    source_lang: 'ja',
-                    target_lang: 'en',
-                    domain_role: domainRole,
-                    do_not_translate: false,
-                    case_sensitive: caseSensitive,
-                    context_note: contextNote
-                }
-            });
+        if (jaTerm && enTerm) {
+            pushPair('JA→EN', jaTerm, enTerm, 'ja', 'en');
+        }
+        if (enTerm && viTerm) {
+            pushPair('EN→VI', enTerm, viTerm, 'en', 'vi');
         }
         if (isBidir) {
-            if (viTerm) {
-                entries.push({
-                    label: 'VI→JA',
-                    body: {
-                        project_id: state.projectId,
-                        source_term: viTerm,
-                        target_term: jaTerm,
-                        source_lang: 'vi',
-                        target_lang: 'ja',
-                        domain_role: domainRole,
-                        do_not_translate: false,
-                        case_sensitive: caseSensitive,
-                        context_note: contextNote
-                    }
-                });
+            if (jaTerm && viTerm) {
+                pushPair('VI→JA', viTerm, jaTerm, 'vi', 'ja');
             }
-            if (enTerm) {
-                entries.push({
-                    label: 'EN→JA',
-                    body: {
-                        project_id: state.projectId,
-                        source_term: enTerm,
-                        target_term: jaTerm,
-                        source_lang: 'en',
-                        target_lang: 'ja',
-                        domain_role: domainRole,
-                        do_not_translate: false,
-                        case_sensitive: caseSensitive,
-                        context_note: contextNote
-                    }
-                });
+            if (jaTerm && enTerm) {
+                pushPair('EN→JA', enTerm, jaTerm, 'en', 'ja');
+            }
+            if (enTerm && viTerm) {
+                pushPair('VI→EN', viTerm, enTerm, 'vi', 'en');
             }
         }
     }
@@ -2386,10 +2582,10 @@ async function saveMultiGlossaryTerms() {
 
         if (failedMessages.length === 0) {
             const summaryMsg = isDnt
-                ? t(`Đã lưu khóa không dịch (DNT) cho "${jaTerm}".`, `Saved Do Not Translate lock for "${jaTerm}".`)
+                ? t(`Đã lưu khóa không dịch (DNT) cho "${primaryLabel}".`, `Saved Do Not Translate lock for "${primaryLabel}".`)
                 : t(
-                    `Đã lưu ${savedLabels.length} cặp thuật ngữ (${savedLabels.join(', ')}) cho "${jaTerm}".`,
-                    `Saved ${savedLabels.length} glossary pairs (${savedLabels.join(', ')}) for "${jaTerm}".`
+                    `Đã lưu ${savedLabels.length} cặp thuật ngữ (${savedLabels.join(', ')}) cho "${primaryLabel}".`,
+                    `Saved ${savedLabels.length} glossary pairs (${savedLabels.join(', ')}) for "${primaryLabel}".`
                 );
             showToast(summaryMsg, 'success', 3500);
             resetGlossaryForm();
@@ -2884,7 +3080,6 @@ function renderTextSubTab() {
     const detectedSrc = metaOrRes?.detected_source_lang || (tx.sourceLang !== 'auto' ? tx.sourceLang : '');
     const targetLang = metaOrRes?.target_lang || tx.targetLang;
     const chunkCount = metaOrRes?.chunk_count ?? metaOrRes?.chunks_used ?? metaOrRes?.total_chunks ?? 0;
-    const glossaryCount = metaOrRes?.glossary_terms_applied ?? metaOrRes?.glossary_terms_matched ?? 0;
     const providerUsed = metaOrRes?.provider_used || '';
     const modelUsed = metaOrRes?.model_used || '';
 
@@ -2965,9 +3160,10 @@ function renderTextSubTab() {
                     ${detectedSrc ? `<span class="trs-badge trs-badge-brand">${esc(detectedSrc.toUpperCase())} &rarr; ${esc(String(targetLang || '').toUpperCase())}</span>` : ''}
                     ${tx.streaming ? `<span class="trs-badge trs-badge-info" id="trsStreamProgressBadge">${esc(t('Đang dịch đoạn', 'Streaming chunk'))} ${Math.min(tx.chunkIndex + 1, Math.max(1, tx.totalChunks))} / ${Math.max(1, tx.totalChunks)}</span>` : ''}
                     ${chunkCount ? `<span class="trs-badge">${esc(t('Đoạn', 'Chunks'))}: ${esc(String(chunkCount))}</span>` : ''}
-                    <span class="trs-badge">${esc(t('Thuật ngữ Glossary', 'Glossary Terms'))}: ${esc(String(glossaryCount))}</span>
+                    ${renderGlossaryComplianceBadgeHtml(metaOrRes, { streaming: tx.streaming })}
                     ${providerUsed ? `<span class="trs-badge ${isOfflineResult(metaOrRes) ? 'trs-badge-warn' : 'trs-badge-ok'}">${esc(providerUsed)}${modelUsed ? ` · ${esc(modelUsed)}` : ''}</span>` : ''}
                 </div>
+                ${!tx.streaming ? renderGlossaryComplianceDetailsHtml(metaOrRes) : ''}
             ` : ''}
 
             <div class="trs-split-grid">
@@ -3171,7 +3367,7 @@ function renderFileSubTab() {
                                 ${esc(t('Thành công', 'Succeeded'))}: ${esc(String(res.succeeded_files ?? 0))} / ${esc(String(res.total_files ?? (Array.isArray(res.file_results) ? res.file_results.length : 0)))}
                             </span>
                             ${Number(res.failed_files || 0) > 0 ? `<span class="trs-badge trs-badge-danger">${esc(t('Lỗi', 'Failed'))}: ${esc(String(res.failed_files))}</span>` : ''}
-                            <span class="trs-badge">${esc(t('Glossary', 'Glossary'))}: ${esc(String(res.glossary_terms_applied ?? 0))}</span>
+                            ${renderGlossaryComplianceBadgeHtml(res)}
                             <span class="trs-badge">${esc(formatBytes(res.output_size_bytes || 0))}</span>
                             <span class="trs-badge ${isOfflineResult(res) ? 'trs-badge-warn' : 'trs-badge-ok'}">${esc(res.provider_used || 'local')}</span>
                         </div>
@@ -3182,6 +3378,7 @@ function renderFileSubTab() {
                             </button>
                         ` : ''}
                     </div>
+                    ${renderGlossaryComplianceDetailsHtml(res)}
 
                     ${Array.isArray(res.skipped_entries) && res.skipped_entries.length ? `
                         <div class="trs-banner trs-banner-info" role="status">
@@ -3222,7 +3419,10 @@ function renderFileSubTab() {
                                                     ${esc(row.status || 'completed')}
                                                 </span>
                                             </td>
-                                            <td>${esc(String(row.glossary_terms_applied ?? 0))}</td>
+                                            <td>
+                                                ${renderGlossaryComplianceBadgeHtml(row)}
+                                                ${renderGlossaryComplianceDetailsHtml(row)}
+                                            </td>
                                             <td>
                                                 ${notes.length
                                                     ? `<ul class="trs-warnings-list">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>`
@@ -3248,7 +3448,7 @@ function renderFileSubTab() {
                             <span class="trs-badge">${esc(String(res.detected_source_lang || '?').toUpperCase())} &rarr; ${esc(String(res.target_lang || '').toUpperCase())}</span>
                             <span class="trs-badge">${esc(t('Chế độ', 'Mode'))}: ${esc(res.output_mode || 'replace')}</span>
                             <span class="trs-badge">${esc(t('Đoạn', 'Chunks'))}: ${esc(String(res.chunk_count ?? 1))}</span>
-                            <span class="trs-badge">${esc(t('Glossary', 'Glossary'))}: ${esc(String(res.glossary_terms_applied ?? 0))}</span>
+                            ${renderGlossaryComplianceBadgeHtml(res)}
                             <span class="trs-badge">${esc(formatBytes(res.output_size_bytes || 0))}</span>
                             <span class="trs-badge ${isOfflineResult(res) ? 'trs-badge-warn' : 'trs-badge-ok'}">${esc(res.provider_used || 'local')}</span>
                         </div>
@@ -3261,6 +3461,7 @@ function renderFileSubTab() {
                             <span class="trs-badge trs-badge-warn">${esc(t('Chưa lưu artifact (bật Lưu tệp kết quả để tải)', 'Artifact not persisted (enable Persist Artifact to download)'))}</span>
                         `}
                     </div>
+                    ${renderGlossaryComplianceDetailsHtml(res)}
 
                     <div class="trs-split-grid">
                         <div class="trs-pane">
@@ -3585,7 +3786,7 @@ function renderDmsSubTab() {
                             <span class="trs-badge trs-badge-brand">${esc(res.source_doc_key || dms.docKey)}@${esc(res.source_doc_version || dms.version)}</span>
                             <span class="trs-badge">${esc(String(res.detected_source_lang || '?').toUpperCase())} &rarr; ${esc(String(res.target_lang || '').toUpperCase())}</span>
                             <span class="trs-badge">${esc(t('Đoạn', 'Chunks'))}: ${esc(String(res.chunk_count ?? 1))}</span>
-                            <span class="trs-badge">${esc(t('Glossary', 'Glossary'))}: ${esc(String(res.glossary_terms_applied ?? 0))}</span>
+                            ${renderGlossaryComplianceBadgeHtml(res)}
                             <span class="trs-badge ${isOfflineResult(res) ? 'trs-badge-warn' : 'trs-badge-ok'}">${esc(res.provider_used || 'local')}</span>
                         </div>
                         <div class="trs-actions-row">
@@ -3604,6 +3805,7 @@ function renderDmsSubTab() {
                             ` : ''}
                         </div>
                     </div>
+                    ${renderGlossaryComplianceDetailsHtml(res)}
                     <div class="trs-output-box">${dmsOutputHtml || `<span class="trs-output-empty">${esc(t('(Trống)', '(Empty)'))}</span>`}</div>
                 </div>
             ` : ''}
@@ -3786,9 +3988,9 @@ function renderGlossaryAndHistorySubTab() {
                                 ${esc(gl.importing ? t('Đang nhập...', 'Importing...') : t('Nhập Excel/CSV/JSON', 'Import XLSX/CSV/JSON'))}
                             </button>
                             <input type="file" id="trsGlImportInput" class="trs-hidden-input" accept=".xlsx,.csv,.json">
-                            <label class="trs-compact-toggle" title="${esc(t('Tự động tạo thêm cặp ngược chiều khi nhập file đa cột (VI→JA, EN→JA)', 'Automatically generate reverse pairs during multi-column import (VI→JA, EN→JA)'))}">
+                            <label class="trs-compact-toggle" title="${esc(t('Tự động tạo đủ mọi chiều dịch khi nhập file đa cột (JA⇄VI, JA⇄EN, EN⇄VI)', 'Automatically generate all directions during multi-column import (JA⇄VI, JA⇄EN, EN⇄VI)'))}">
                                 <input type="checkbox" id="trsGlImportBidirectional" ${gl.importBidirectional ? 'checked' : ''} ${gl.importing ? 'disabled' : ''}>
-                                <span>${esc(t('Sinh 2 chiều (JA⇄VI/EN)', 'Bidirectional (JA⇄VI/EN)'))}</span>
+                                <span>${esc(t('Sinh đủ mọi chiều (JA⇄VI, JA⇄EN, EN⇄VI)', 'Generate all directions (JA⇄VI, JA⇄EN, EN⇄VI)'))}</span>
                             </label>
                         ` : ''}
                         <button type="button" class="btn btn-secondary btn-sm" id="trsGlAutoExtractBtn" ${ae.loading ? 'disabled' : ''}>
@@ -3838,7 +4040,7 @@ function renderGlossaryAndHistorySubTab() {
                                         </button>
                                         <label class="trs-mode-pill${gl.quickMultiMode ? ' is-active' : ''}">
                                             <input type="checkbox" id="trsGlQuickMultiCheck" ${gl.quickMultiMode ? 'checked' : ''}>
-                                            <span>${esc(t('Đa ngôn ngữ (JA → VI + EN)', 'Multi-Language (JA → VI + EN)'))}</span>
+                                            <span>${esc(t('Đa ngôn ngữ (JA / VI / EN)', 'Multi-Language (JA / VI / EN)'))}</span>
                                         </label>
                                     </div>
                                 ` : ''}
@@ -3848,15 +4050,15 @@ function renderGlossaryAndHistorySubTab() {
                         ${!gl.editingId && gl.quickMultiMode ? `
                             <div class="trs-form-grid">
                                 <div class="trs-field">
-                                    <label for="trsGlMultiJaTerm">${esc(t('Thuật ngữ Tiếng Nhật (JA) *', 'Japanese Term (JA) *'))}</label>
-                                    <input type="text" id="trsGlMultiJaTerm" value="${esc(gl.multiForm.ja_term)}" required placeholder="e.g. 基本設計書">
+                                    <label for="trsGlMultiJaTerm">${esc(gl.multiForm.do_not_translate ? t('Thuật ngữ khóa DNT', 'DNT Term') : t('Thuật ngữ Tiếng Nhật (JA)', 'Japanese Term (JA)'))}</label>
+                                    <input type="text" id="trsGlMultiJaTerm" value="${esc(gl.multiForm.ja_term)}" placeholder="e.g. 基本設計書">
                                 </div>
                                 <div class="trs-field">
-                                    <label for="trsGlMultiViTerm">${esc(t('Dịch Tiếng Việt (VI)', 'Vietnamese Translation (VI)'))}</label>
+                                    <label for="trsGlMultiViTerm">${esc(t('Tiếng Việt (VI)', 'Vietnamese (VI)'))}</label>
                                     <input type="text" id="trsGlMultiViTerm" value="${esc(gl.multiForm.vi_term)}" ${gl.multiForm.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.multiForm.do_not_translate ? t('Đã khóa không dịch', 'Locked (DNT)') : 'e.g. Tài liệu thiết kế cơ bản')}">
                                 </div>
                                 <div class="trs-field">
-                                    <label for="trsGlMultiEnTerm">${esc(t('Dịch Tiếng Anh (EN)', 'English Translation (EN)'))}</label>
+                                    <label for="trsGlMultiEnTerm">${esc(t('Tiếng Anh (EN)', 'English (EN)'))}</label>
                                     <input type="text" id="trsGlMultiEnTerm" value="${esc(gl.multiForm.en_term)}" ${gl.multiForm.do_not_translate ? 'disabled' : ''} placeholder="${esc(gl.multiForm.do_not_translate ? t('Đã khóa không dịch', 'Locked (DNT)') : 'e.g. Basic Design Document')}">
                                 </div>
                                 <div class="trs-field">
@@ -3879,7 +4081,7 @@ function renderGlossaryAndHistorySubTab() {
                                     </label>
                                     <label class="trs-toggle-label">
                                         <input type="checkbox" id="trsGlMultiBidirCheck" ${gl.multiForm.bidirectional && !gl.multiForm.do_not_translate ? 'checked' : ''} ${gl.multiForm.do_not_translate ? 'disabled' : ''}>
-                                        ${esc(t('Sinh 2 chiều (VI→JA / EN→JA)', 'Bidirectional (VI→JA / EN→JA)'))}
+                                        ${esc(t('Sinh đủ mọi chiều (JA⇄VI, JA⇄EN, EN⇄VI)', 'Generate all directions (JA⇄VI, JA⇄EN, EN⇄VI)'))}
                                     </label>
                                     <label class="trs-toggle-label">
                                         <input type="checkbox" id="trsGlMultiCaseCheck" ${gl.multiForm.case_sensitive ? 'checked' : ''}>

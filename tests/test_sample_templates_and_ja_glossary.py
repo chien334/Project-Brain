@@ -43,12 +43,14 @@ Coverage:
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 import re
 import shutil
 import subprocess
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -119,6 +121,28 @@ def _extract_untrusted_payload(user_prompt: str) -> str:
         re.DOTALL,
     )
     return m.group(1) if m else user_prompt
+
+
+def _parse_sse_events(raw_body: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """Parse ``event: ...\\ndata: {...}`` frames from an SSE response body."""
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    cur_event = "message"
+    cur_data_lines: List[str] = []
+    for raw_line in raw_body.splitlines():
+        line = raw_line.strip("\r")
+        if not line:
+            if cur_data_lines:
+                events.append((cur_event, json.loads("\n".join(cur_data_lines))))
+            cur_event = "message"
+            cur_data_lines = []
+            continue
+        if line.startswith("event:"):
+            cur_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            cur_data_lines.append(line.split(":", 1)[1].strip())
+    if cur_data_lines:
+        events.append((cur_event, json.loads("\n".join(cur_data_lines))))
+    return events
 
 
 def _patch_translate_spy_llm(
@@ -379,8 +403,9 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     assert imp_body["bidirectional"] is False
     assert imp_body["skipped_count"] == 0
     assert imp_body["errors"] == []
-    # 5 translatable JA/VI/EN rows -> 5 ja->vi + 5 ja->en = 10 pairs, plus 1 DNT row = 11 total
-    assert imp_body["imported_count"] == 11
+    # 5 translatable JA/VI/EN rows -> full pairwise expansion:
+    # 5 ja->vi + 5 ja->en + 5 en->vi = 15 pairs, plus 1 DNT row = 16 total
+    assert imp_body["imported_count"] == 16
     assert imp_body["updated_count"] == 0
 
     # Step 3: Verify stored entries in GET /translate/glossary
@@ -391,7 +416,7 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     )
     assert r_list.status_code == 200, r_list.text
     terms = r_list.json()["terms"]
-    assert len(terms) == 11
+    assert len(terms) == 16
 
     by_key = {
         (t["source_lang"], t["target_lang"], t["source_term"]): t
@@ -405,6 +430,13 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     assert by_key[("ja", "en", "検収")]["target_term"] == "Acceptance Inspection"
     assert by_key[("ja", "en", "検収")]["do_not_translate"] is False
 
+    # Full pairwise expansion also generates en->vi directly when bidirectional=false
+    assert ("en", "vi", "Acceptance Inspection") in by_key
+    assert by_key[("en", "vi", "Acceptance Inspection")]["target_term"] == "Nghiệm thu"
+    assert by_key[("en", "vi", "Acceptance Inspection")]["do_not_translate"] is False
+    assert ("en", "vi", "Basic Design") in by_key
+    assert by_key[("en", "vi", "Basic Design")]["target_term"] == "Thiết kế cơ bản"
+
     assert ("auto", "auto", "Project-Brain") in by_key
     assert by_key[("auto", "auto", "Project-Brain")]["do_not_translate"] is True
     assert by_key[("auto", "auto", "Project-Brain")]["case_sensitive"] is True
@@ -412,6 +444,7 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     # No reverse pairs yet when bidirectional=false
     assert ("vi", "ja", "Nghiệm thu") not in by_key
     assert ("en", "ja", "Acceptance Inspection") not in by_key
+    assert ("vi", "en", "Nghiệm thu") not in by_key
 
     # Step 4A: Immediate application in POST /translate (OFFLINE fallback mode — JA->VI and JA->EN)
     ja_sentence = "Project-Brain の検収と基本設計を完了しました。"
@@ -532,8 +565,8 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     assert bi_body["bidirectional"] is True
     assert bi_body["skipped_count"] == 0
     assert bi_body["errors"] == []
-    assert bi_body["updated_count"] == 11  # Existing 11 entries updated
-    assert bi_body["imported_count"] == 10  # 5 vi->ja + 5 en->ja newly added
+    assert bi_body["updated_count"] == 16  # Existing 16 entries (ja->vi, ja->en, en->vi, DNT) updated
+    assert bi_body["imported_count"] == 15  # 5 vi->ja + 5 en->ja + 5 vi->en newly added
 
     r_list_bi = client.get(
         "/translate/glossary",
@@ -542,15 +575,19 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     )
     assert r_list_bi.status_code == 200, r_list_bi.text
     bi_terms = r_list_bi.json()["terms"]
-    assert len(bi_terms) == 21
+    assert len(bi_terms) == 31
     bi_by_key = {
         (t["source_lang"], t["target_lang"], t["source_term"]): t
         for t in bi_terms
     }
     assert bi_by_key[("vi", "ja", "Nghiệm thu")]["target_term"] == "検収"
     assert bi_by_key[("en", "ja", "Acceptance Inspection")]["target_term"] == "検収"
+    assert bi_by_key[("en", "vi", "Acceptance Inspection")]["target_term"] == "Nghiệm thu"
+    assert bi_by_key[("vi", "en", "Nghiệm thu")]["target_term"] == "Acceptance Inspection"
     assert bi_by_key[("vi", "ja", "Thiết kế cơ bản")]["target_term"] == "基本設計"
     assert bi_by_key[("en", "ja", "Basic Design")]["target_term"] == "基本設計"
+    assert bi_by_key[("en", "vi", "Basic Design")]["target_term"] == "Thiết kế cơ bản"
+    assert bi_by_key[("vi", "en", "Thiết kế cơ bản")]["target_term"] == "Basic Design"
 
     # Verify reverse pair works immediately in offline fallback (restore offline resolver)
     async def _offline_resolver(*, username: Optional[str] = None, project_id: Optional[str] = None):
@@ -588,6 +625,39 @@ def test_glossary_ja_vi_en_xlsx_full_round_trip_and_translation_application(
     assert "検収" in r_rev_en_ja.json()["translated_text"]
     assert "Project-Brain" in r_rev_en_ja.json()["translated_text"]
 
+    # Verify pairwise en->vi and reverse vi->en work immediately in offline fallback
+    r_pair_en_vi = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": "Complete Acceptance Inspection and Basic Design for Project-Brain.",
+            "source_lang": "en",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_pair_en_vi.status_code == 200, r_pair_en_vi.text
+    assert "Nghiệm thu" in r_pair_en_vi.json()["translated_text"]
+    assert "Thiết kế cơ bản" in r_pair_en_vi.json()["translated_text"]
+    assert "Project-Brain" in r_pair_en_vi.json()["translated_text"]
+
+    r_rev_vi_en = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": "Hoàn thành Nghiệm thu và Thiết kế cơ bản cho Project-Brain.",
+            "source_lang": "vi",
+            "target_lang": "en",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_rev_vi_en.status_code == 200, r_rev_vi_en.text
+    assert "Acceptance Inspection" in r_rev_vi_en.json()["translated_text"]
+    assert "Basic Design" in r_rev_vi_en.json()["translated_text"]
+    assert "Project-Brain" in r_rev_vi_en.json()["translated_text"]
+
 
 def test_glossary_csv_and_json_sample_round_trip(api_env) -> None:
     """Downloaded CSV (multilingual_ja_vi_en) and JSON samples also round-trip cleanly into import."""
@@ -609,8 +679,22 @@ def test_glossary_csv_and_json_sample_round_trip(api_env) -> None:
     )
     assert r_csv_imp.status_code == 200, r_csv_imp.text
     assert r_csv_imp.json()["detected_format"] == "multilingual_matrix"
-    assert r_csv_imp.json()["imported_count"] == 11
+    # 5 translatable JA/VI/EN rows -> 5 ja->vi + 5 ja->en + 5 en->vi = 15 pairs + 1 DNT = 16
+    assert r_csv_imp.json()["imported_count"] == 16
     assert r_csv_imp.json()["skipped_count"] == 0
+    r_csv_list = client.get(
+        "/translate/glossary",
+        params={"project_id": "proj_csv_rt", "limit": 100},
+        headers=headers,
+    )
+    assert r_csv_list.status_code == 200, r_csv_list.text
+    csv_keys = {
+        (t["source_lang"], t["target_lang"], t["source_term"]): t["target_term"]
+        for t in r_csv_list.json()["terms"]
+    }
+    assert csv_keys[("en", "vi", "Acceptance Inspection")] == "Nghiệm thu"
+    assert csv_keys[("ja", "vi", "検収")] == "Nghiệm thu"
+    assert csv_keys[("ja", "en", "検収")] == "Acceptance Inspection"
 
     # JSON pair round-trip
     r_json_dl = client.get(
@@ -1202,3 +1286,763 @@ def test_frontend_sample_modules_pass_node_check(fname: str) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"node --check failed for {fname}:\n{proc.stderr}"
+
+
+# =====================================================================
+# 5. Strict Glossary Enforcement Regression Tests (All 6 Fixes)
+# =====================================================================
+
+
+def test_glossary_non_destructive_domain_role_matching_and_tie_breaking(api_env) -> None:
+    """Fix #1: qa_testcase/business_pm terms still match under technical_spec, while exact domain_role wins ties."""
+    client, env = api_env
+    headers = env["dev_headers"]
+    proj = "proj_glossary_domain_role_fix"
+
+    # Seed non-overlapping domain-specific terms (qa_testcase & business_pm)
+    translator.upsert_glossary_term(
+        proj,
+        source_term="テスト仕様書",
+        target_term="Đặc tả kiểm thử",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="qa_testcase",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収基準",
+        target_term="Tiêu chí nghiệm thu",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="business_pm",
+    )
+
+    # Seed competing definitions for the SAME source_term across two domain_roles
+    translator.upsert_glossary_term(
+        proj,
+        source_term="レビュー",
+        target_term="Đánh giá kỹ thuật",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="technical_spec",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="レビュー",
+        target_term="Rà soát nghiệp vụ",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="business_pm",
+    )
+
+    # Seed general vs unrelated-role tie-breaker: general should beat qa_testcase under technical_spec
+    translator.upsert_glossary_term(
+        proj,
+        source_term="承認",
+        target_term="Phê duyệt chung",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="general",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="承認",
+        target_term="Xác nhận QA",
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="qa_testcase",
+    )
+
+    sample_text = "テスト仕様書と検収基準のレビューおよび承認を実施する。"
+
+    # 1. Direct matcher check under domain_role="technical_spec"
+    _dnt, trans_tech = translator.match_glossary_terms(
+        proj,
+        sample_text,
+        source_lang="ja",
+        target_lang="vi",
+        domain_role="technical_spec",
+    )
+    tech_map = {t["source_term"]: t["target_term"] for t in trans_tech}
+    assert tech_map["テスト仕様書"] == "Đặc tả kiểm thử"
+    assert tech_map["検収基準"] == "Tiêu chí nghiệm thu"
+    assert tech_map["レビュー"] == "Đánh giá kỹ thuật"
+    assert tech_map["承認"] == "Phê duyệt chung"
+
+    # 2. End-to-end POST /translate under tone_preset="technical_spec" & domain_role="technical_spec"
+    r_tech = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": sample_text,
+            "source_lang": "ja",
+            "target_lang": "vi",
+            "tone_preset": "technical_spec",
+            "domain_role": "technical_spec",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_tech.status_code == 200, r_tech.text
+    tech_out = r_tech.json()["translated_text"]
+    assert "Đặc tả kiểm thử" in tech_out
+    assert "Tiêu chí nghiệm thu" in tech_out
+    assert "Đánh giá kỹ thuật" in tech_out
+    assert "Rà soát nghiệp vụ" not in tech_out
+    assert "Phê duyệt chung" in tech_out
+
+    # 3. Switching to business_pm flips the tie-breaker while still preserving qa_testcase term
+    r_pm = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": sample_text,
+            "source_lang": "ja",
+            "target_lang": "vi",
+            "tone_preset": "business_pm",
+            "domain_role": "business_pm",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_pm.status_code == 200, r_pm.text
+    pm_out = r_pm.json()["translated_text"]
+    assert "Đặc tả kiểm thử" in pm_out
+    assert "Tiêu chí nghiệm thu" in pm_out
+    assert "Rà soát nghiệp vụ" in pm_out
+    assert "Đánh giá kỹ thuật" not in pm_out
+
+
+def test_glossary_kanji_only_ja_auto_refines_from_zh_and_matches_ja_vi(
+    api_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #2: Kanji-only JA under source_lang='auto' refines detected_source_lang zh->ja and matches JA->VI."""
+    client, env = api_env
+    headers = env["dev_headers"]
+    proj = "proj_glossary_kanji_auto_ja"
+
+    kanji_only = "基本設計書 検収"
+    # Precondition: script-only detector without Kana classifies pure Kanji as 'zh'
+    assert translator.detect_source_language(kanji_only) == "zh"
+
+    translator.upsert_glossary_term(
+        proj,
+        source_term="基本設計書",
+        target_term="Tài liệu thiết kế cơ bản",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収",
+        target_term="Nghiệm thu",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="結合テスト",
+        target_term="Kiểm thử tích hợp",
+        source_lang="ja",
+        target_lang="vi",
+    )
+
+    # 1. Offline POST /translate with Kanji-only JA under source_lang="auto"
+    r_off = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": kanji_only,
+            "source_lang": "auto",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_off.status_code == 200, r_off.text
+    off_body = r_off.json()
+    assert off_body["detected_source_lang"] == "ja"
+    assert "Tài liệu thiết kế cơ bản" in off_body["translated_text"]
+    assert "Nghiệm thu" in off_body["translated_text"]
+    assert off_body["glossary_terms_matched"] >= 2
+    assert off_body["glossary_terms_applied"] >= 2
+    assert off_body["glossary_terms_missed"] == []
+
+    # Also verify Kanji+Katakana term (結合テスト) works cleanly under source_lang="auto"
+    r_katakana = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": "基本設計書 結合テスト",
+            "source_lang": "auto",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_katakana.status_code == 200, r_katakana.text
+    assert r_katakana.json()["detected_source_lang"] == "ja"
+    assert "Tài liệu thiết kế cơ bản" in r_katakana.json()["translated_text"]
+    assert "Kiểm thử tích hợp" in r_katakana.json()["translated_text"]
+
+    # 2. Spy LLM path: verifies refined source_lang="ja" reaches the translation prompt for pure Kanji
+    captured: List[Tuple[str, str]] = []
+    _patch_translate_spy_llm(
+        monkeypatch,
+        lambda s: s.replace("基本設計書", "Tài liệu thiết kế cơ bản").replace(
+            "検収", "Nghiệm thu"
+        ),
+        captured,
+    )
+    r_llm = client.post(
+        "/translate",
+        json={
+            "project_id": proj,
+            "text": kanji_only,
+            "source_lang": "auto",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_llm.status_code == 200, r_llm.text
+    llm_body = r_llm.json()
+    assert llm_body["detected_source_lang"] == "ja"
+    assert "Tài liệu thiết kế cơ bản" in llm_body["translated_text"]
+    assert "Nghiệm thu" in llm_body["translated_text"]
+    assert len(captured) == 1
+    sys_p, usr_p = captured[0]
+    assert "Japanese" in sys_p or "(ja)" in sys_p
+    assert "基本設計書" in usr_p and "Tài liệu thiết kế cơ bản" in usr_p
+
+    # 3. Batch segment translation path also auto-refines pure Kanji JA ("zh" -> "ja")
+    assert translator.detect_source_language("基本設計書\n検収") == "zh"
+    batch_res = translator._translate_segments_batch(
+        proj,
+        ["基本設計書", "検収"],
+        source_lang="auto",
+        target_lang="vi",
+        tone_preset="technical_spec",
+        use_glossary=True,
+        domain_role="general",
+        llm_caller=None,
+        provider_used="",
+        model_used="",
+    )
+    assert batch_res["detected_source_lang"] == "ja"
+    assert batch_res["translated"] == ["Tài liệu thiết kế cơ bản", "Nghiệm thu"]
+
+    # 4. Guard: if a project explicitly defines a matching ZH term, do NOT mis-refine to 'ja'
+    proj_zh = "proj_glossary_real_zh"
+    translator.upsert_glossary_term(
+        proj_zh,
+        source_term="基本設計書",
+        target_term="Tài liệu thiết kế (ZH)",
+        source_lang="zh",
+        target_lang="vi",
+    )
+    zh_res = translator.translate_text(
+        proj_zh,
+        "基本設計書",
+        source_lang="auto",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=None,
+    )
+    assert zh_res["detected_source_lang"] == "zh"
+    assert "Tài liệu thiết kế (ZH)" in zh_res["translated_text"]
+
+
+def test_glossary_mixed_language_spec_and_unicode_nfkc_nfc_matching(api_env) -> None:
+    """Fix #3: Halfwidth Katakana, NFD Vietnamese diacritics, and embedded EN terms inside JA text all match cleanly."""
+    _client, _env = api_env
+    proj = "proj_glossary_unicode_mixed"
+
+    # Fullwidth Katakana stored in glossary (NFKC equivalent of ﾆﾝｼｮｳﾄｰｸﾝ and ﾄｰｸﾝ)
+    translator.upsert_glossary_term(
+        proj,
+        source_term="ニンショウトークン",
+        target_term="Token xác thực",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="トークン",
+        target_term="Mã định danh",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    # NFC Vietnamese stored in glossary for VI->JA
+    translator.upsert_glossary_term(
+        proj,
+        source_term=unicodedata.normalize("NFC", "Nghiệm thu"),
+        target_term="検収",
+        source_lang="vi",
+        target_lang="ja",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term=unicodedata.normalize("NFC", "Thiết kế cơ bản"),
+        target_term="基本設計",
+        source_lang="vi",
+        target_lang="ja",
+    )
+    # JA->VI + EN->VI for mixed-language JA/EN technical spec
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収",
+        target_term="Nghiệm thu",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="Rate Limiter",
+        target_term="Bộ giới hạn tốc độ",
+        source_lang="en",
+        target_lang="vi",
+    )
+
+    # 1. Halfwidth Katakana (ﾆﾝｼｮｳﾄｰｸﾝ and ﾄｰｸﾝ) must match fullwidth glossary entries via NFKC
+    halfwidth_ja = "ﾆﾝｼｮｳﾄｰｸﾝを発行し、ﾄｰｸﾝを検証する。"
+    _dnt_hw, trans_hw = translator.match_glossary_terms(
+        proj, halfwidth_ja, source_lang="ja", target_lang="vi"
+    )
+    hw_sources = [t["source_term"] for t in trans_hw]
+    assert "ニンショウトークン" in hw_sources
+    assert "トークン" in hw_sources
+
+    res_hw = translator.translate_text(
+        proj,
+        halfwidth_ja,
+        source_lang="ja",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=None,
+    )
+    assert "Token xác thực" in res_hw["translated_text"]
+    assert "Mã định danh" in res_hw["translated_text"]
+    assert "ﾆﾝｼｮｳﾄｰｸﾝ" not in res_hw["translated_text"]
+    assert "ﾄｰｸﾝ" not in res_hw["translated_text"]
+
+    # 2. Decomposed Vietnamese NFD accents must match NFC glossary entries
+    nfd_vi = unicodedata.normalize("NFD", "Hoàn thành Nghiệm thu và Thiết kế cơ bản.")
+    assert nfd_vi != unicodedata.normalize("NFC", nfd_vi)
+    _dnt_nfd, trans_nfd = translator.match_glossary_terms(
+        proj, nfd_vi, source_lang="vi", target_lang="ja"
+    )
+    nfd_sources = {t["source_term"] for t in trans_nfd}
+    assert "Nghiệm thu" in nfd_sources
+    assert "Thiết kế cơ bản" in nfd_sources
+
+    res_nfd = translator.translate_text(
+        proj,
+        nfd_vi,
+        source_lang="vi",
+        target_lang="ja",
+        use_glossary=True,
+        llm_caller=None,
+    )
+    assert "検収" in res_nfd["translated_text"]
+    assert "基本設計" in res_nfd["translated_text"]
+
+    # 3. Embedded English term inside Japanese spec matches en->vi alongside ja->vi
+    mixed_ja_en = "本システムの検収では Rate Limiter の動作確認を行う。"
+    _dnt_mix, trans_mix = translator.match_glossary_terms(
+        proj, mixed_ja_en, source_lang="ja", target_lang="vi"
+    )
+    mix_map = {t["source_term"]: t["target_term"] for t in trans_mix}
+    assert mix_map["検収"] == "Nghiệm thu"
+    assert mix_map["Rate Limiter"] == "Bộ giới hạn tốc độ"
+
+    res_mix = translator.translate_text(
+        proj,
+        mixed_ja_en,
+        source_lang="auto",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=None,
+    )
+    assert res_mix["detected_source_lang"] == "ja"
+    assert "Nghiệm thu" in res_mix["translated_text"]
+    assert "Bộ giới hạn tốc độ" in res_mix["translated_text"]
+    assert res_mix["glossary_terms_matched"] >= 2
+    assert res_mix["glossary_terms_applied"] >= 2
+
+
+def test_glossary_one_shot_surgical_repair_and_honest_telemetry_all_paths(
+    api_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #4: 1-shot surgical repair fixes ignored glossary terms across translate_text, translate_text_stream SSE, and _translate_segments_batch."""
+    client, env = api_env
+    headers = env["dev_headers"]
+    proj = "proj_glossary_surgical_repair"
+
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収",
+        target_term="Nghiệm thu bàn giao",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="基本設計書",
+        target_term="Tài liệu thiết kế cơ bản",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="Project-Brain",
+        target_term="Project-Brain",
+        source_lang="auto",
+        target_lang="auto",
+        do_not_translate=True,
+        case_sensitive=True,
+    )
+
+    source_sentence = "Project-Brain の基本設計書と検収を完了しました。"
+
+    def _make_two_pass_llm(call_log: List[Tuple[str, str]]):
+        def _sync_llm(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+            call_log.append((system_prompt, user_prompt))
+            if "<pb_draft_" in user_prompt:
+                # Pass 2: Surgical glossary repair prompt must name the violated term
+                assert "検収" in user_prompt
+                assert "Nghiệm thu bàn giao" in user_prompt
+                return {
+                    "text": "Đã hoàn thành Tài liệu thiết kế cơ bản và Nghiệm thu bàn giao cho [[PB_DNT_0]].",
+                    "finish_reason": "stop",
+                    "provider_used": "mock_repair_llm",
+                    "model_used": "mock-v1",
+                }
+            # Pass 1: LLM ignores glossary for 検収 and outputs generic internet translation
+            return {
+                "text": "Đã hoàn thành Tài liệu thiết kế cơ bản và kiểm tra nhận hàng cho [[PB_DNT_0]].",
+                "finish_reason": "stop",
+                "provider_used": "mock_repair_llm",
+                "model_used": "mock-v1",
+            }
+
+        async def _async_llm(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+            return _sync_llm(user_prompt, system_prompt=system_prompt)
+
+        return _sync_llm, _async_llm
+
+    # --- Path A: translate_text (direct) ---
+    calls_text: List[Tuple[str, str]] = []
+    sync_llm_a, _ = _make_two_pass_llm(calls_text)
+    res_text = translator.translate_text(
+        proj,
+        source_sentence,
+        source_lang="ja",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=sync_llm_a,
+        provider_used="mock_repair_llm",
+        model_used="mock-v1",
+    )
+    assert len(calls_text) == 2
+    assert "Nghiệm thu bàn giao" in res_text["translated_text"]
+    assert "Tài liệu thiết kế cơ bản" in res_text["translated_text"]
+    assert "Project-Brain" in res_text["translated_text"]
+    assert res_text["glossary_terms_repaired"] == 1
+    assert res_text["glossary_terms_applied"] == res_text["glossary_terms_matched"]
+    assert res_text["glossary_terms_matched"] == 3  # 1 DNT + 1 applied + 1 repaired
+    assert res_text["glossary_terms_missed"] == []
+    assert "glossary_terms_partially_missed" not in res_text["warnings"]
+    details_by_src = {d["source_term"]: d for d in res_text["glossary_applied_details"]}
+    assert details_by_src["検収"]["status"] == "repaired"
+    assert details_by_src["検収"]["target_term"] == "Nghiệm thu bàn giao"
+    assert details_by_src["基本設計書"]["status"] == "applied"
+    assert details_by_src["Project-Brain"]["status"] == "dnt"
+
+    # --- Path B1: translate_text_stream (direct async generator) ---
+    calls_stream_direct: List[Tuple[str, str]] = []
+    _, async_llm_b1 = _make_two_pass_llm(calls_stream_direct)
+
+    async def _collect_stream() -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        async for evt in translator.translate_text_stream(
+            proj,
+            source_sentence,
+            source_lang="ja",
+            target_lang="vi",
+            use_glossary=True,
+            llm_caller=async_llm_b1,
+            provider_used="mock_repair_llm",
+            model_used="mock-v1",
+        ):
+            out.append(evt)
+        return out
+
+    stream_events = asyncio.run(_collect_stream())
+    assert len(calls_stream_direct) == 2
+    done_direct = [e for e in stream_events if e.get("event") == "done"][-1]
+    assert "Nghiệm thu bàn giao" in done_direct["translated_text"]
+    assert "Project-Brain" in done_direct["translated_text"]
+    assert done_direct["glossary_terms_repaired"] == 1
+    assert done_direct["glossary_terms_applied"] == done_direct["glossary_terms_matched"]
+    assert done_direct["glossary_terms_missed"] == []
+    assert any(
+        d["source_term"] == "検収" and d["status"] == "repaired"
+        for d in done_direct["glossary_applied_details"]
+    )
+
+    # --- Path B2: POST /translate/stream HTTP SSE `done` payload ---
+    calls_sse: List[Tuple[str, str]] = []
+    sync_llm_b2, async_llm_b2 = _make_two_pass_llm(calls_sse)
+
+    async def _resolver_b2(*, username: Optional[str] = None, project_id: Optional[str] = None):
+        return sync_llm_b2, async_llm_b2, "mock_repair_llm", "mock-v1"
+
+    monkeypatch.setattr(translate_routes, "_resolve_translation_llm_caller", _resolver_b2)
+    r_sse = client.post(
+        "/translate/stream",
+        json={
+            "project_id": proj,
+            "text": source_sentence,
+            "source_lang": "ja",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_sse.status_code == 200, r_sse.text
+    parsed_sse = _parse_sse_events(r_sse.text)
+    done_payloads = [payload for evt_name, payload in parsed_sse if evt_name == "done"]
+    assert len(done_payloads) == 1
+    done_sse = done_payloads[0]
+    assert "Nghiệm thu bàn giao" in done_sse["translated_text"]
+    assert done_sse["glossary_terms_repaired"] >= 1
+    assert done_sse["glossary_terms_applied"] == done_sse["glossary_terms_matched"]
+    assert done_sse["glossary_terms_missed"] == []
+    assert any(
+        d["source_term"] == "検収" and d["status"] == "repaired"
+        for d in done_sse["glossary_applied_details"]
+    )
+
+    # --- Path C: _translate_segments_batch (multi-segment batch with surgical repair) ---
+    calls_batch: List[Tuple[str, str]] = []
+
+    def _batch_llm(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+        calls_batch.append((system_prompt, user_prompt))
+        if "<pb_draft_" in user_prompt:
+            assert "検収" in user_prompt
+            assert "Nghiệm thu bàn giao" in user_prompt
+            return {
+                "text": "Đã hoàn tất Nghiệm thu bàn giao.",
+                "finish_reason": "stop",
+                "provider_used": "mock_batch_llm",
+                "model_used": "mock-v1",
+            }
+        # Pass 1 framed batch: segment 0 obeys glossary, segment 1 uses generic synonym
+        return {
+            "text": (
+                "<<<PB_SEG_0>>>\n"
+                "Tạo Tài liệu thiết kế cơ bản cho [[PB_DNT_0]].\n"
+                "<<<PB_END_0>>>\n"
+                "<<<PB_SEG_1>>>\n"
+                "Đã hoàn tất kiểm tra nhận hàng.\n"
+                "<<<PB_END_1>>>"
+            ),
+            "finish_reason": "stop",
+            "provider_used": "mock_batch_llm",
+            "model_used": "mock-v1",
+        }
+
+    batch_res = translator._translate_segments_batch(
+        proj,
+        ["Project-Brain の基本設計書を作成する。", "検収を完了しました。"],
+        source_lang="ja",
+        target_lang="vi",
+        tone_preset="technical_spec",
+        use_glossary=True,
+        domain_role="general",
+        llm_caller=_batch_llm,
+        provider_used="mock_batch_llm",
+        model_used="mock-v1",
+    )
+    assert len(calls_batch) == 2
+    assert "Tài liệu thiết kế cơ bản" in batch_res["translated"][0]
+    assert "Project-Brain" in batch_res["translated"][0]
+    assert "Nghiệm thu bàn giao" in batch_res["translated"][1]
+    assert batch_res["glossary_terms_repaired"] == 1
+    assert batch_res["glossary_terms_applied"] == batch_res["glossary_terms_matched"]
+    assert batch_res["glossary_terms_missed"] == []
+    assert "glossary_terms_partially_missed" not in batch_res["warnings"]
+    batch_details = {d["source_term"]: d for d in batch_res["glossary_applied_details"]}
+    assert batch_details["検収"]["status"] == "repaired"
+    assert batch_details["基本設計書"]["status"] == "applied"
+    assert batch_details["Project-Brain"]["status"] == "dnt"
+
+
+def test_glossary_honest_missed_term_reporting_when_llm_ignores_repair(
+    api_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #5: Stubborn LLM ignoring glossary even on repair yields honest missed telemetry and warning."""
+    client, env = api_env
+    headers = env["dev_headers"]
+    proj = "proj_glossary_honest_missed"
+
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収",
+        target_term="Nghiệm thu bàn giao",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="基本設計書",
+        target_term="Tài liệu thiết kế cơ bản",
+        source_lang="ja",
+        target_lang="vi",
+    )
+
+    source_sentence = "基本設計書と検収を完了しました。"
+    calls: List[Tuple[str, str]] = []
+
+    def _stubborn_sync(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+        calls.append((system_prompt, user_prompt))
+        # Always ignores 検収 -> Nghiệm thu bàn giao on both pass 1 and pass 2
+        return {
+            "text": "Đã hoàn thành Tài liệu thiết kế cơ bản và kiểm tra nhận hàng.",
+            "finish_reason": "stop",
+            "provider_used": "stubborn_llm",
+            "model_used": "stubborn-v1",
+        }
+
+    async def _stubborn_async(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+        return _stubborn_sync(user_prompt, system_prompt=system_prompt)
+
+    # 1. translate_text
+    res = translator.translate_text(
+        proj,
+        source_sentence,
+        source_lang="ja",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=_stubborn_sync,
+        provider_used="stubborn_llm",
+        model_used="stubborn-v1",
+    )
+    # Must attempt at most 1 surgical repair (2 total calls), never loop
+    assert len(calls) == 2
+    assert res["glossary_terms_matched"] == 2
+    assert res["glossary_terms_applied"] == 1
+    assert res["glossary_terms_repaired"] == 0
+    assert res["glossary_terms_missed"] == [
+        {"source_term": "検収", "target_term": "Nghiệm thu bàn giao"}
+    ]
+    assert "glossary_terms_partially_missed" in res["warnings"]
+    det = {d["source_term"]: d for d in res["glossary_applied_details"]}
+    assert det["検収"]["status"] == "missed"
+    assert det["基本設計書"]["status"] == "applied"
+
+    # 2. POST /translate/stream SSE `done` payload reports identical honest warning & missed term
+    async def _stubborn_resolver(*, username: Optional[str] = None, project_id: Optional[str] = None):
+        return _stubborn_sync, _stubborn_async, "stubborn_llm", "stubborn-v1"
+
+    monkeypatch.setattr(translate_routes, "_resolve_translation_llm_caller", _stubborn_resolver)
+    r_sse = client.post(
+        "/translate/stream",
+        json={
+            "project_id": proj,
+            "text": source_sentence,
+            "source_lang": "ja",
+            "target_lang": "vi",
+            "use_glossary": True,
+        },
+        headers=headers,
+    )
+    assert r_sse.status_code == 200, r_sse.text
+    done_sse = [p for name, p in _parse_sse_events(r_sse.text) if name == "done"][-1]
+    assert done_sse["glossary_terms_missed"] == [
+        {"source_term": "検収", "target_term": "Nghiệm thu bàn giao"}
+    ]
+    assert "glossary_terms_partially_missed" in done_sse["warnings"]
+    assert done_sse["glossary_terms_applied"] == 1
+    assert done_sse["glossary_terms_matched"] == 2
+    assert done_sse["glossary_terms_repaired"] == 0
+
+
+def test_glossary_residual_untranslated_source_term_deterministic_replacement(api_env) -> None:
+    """Fix #6: Untranslated source_term left verbatim by LLM is deterministically replaced with target_term."""
+    _client, _env = api_env
+    proj = "proj_glossary_residual_fix"
+
+    translator.upsert_glossary_term(
+        proj,
+        source_term="検収",
+        target_term="Nghiệm thu bàn giao",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="結合テスト",
+        target_term="Kiểm thử tích hợp",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="認証トークン",
+        target_term="Token xác thực",
+        source_lang="ja",
+        target_lang="vi",
+    )
+    translator.upsert_glossary_term(
+        proj,
+        source_term="Project-Brain",
+        target_term="Project-Brain",
+        source_lang="auto",
+        target_lang="auto",
+        do_not_translate=True,
+        case_sensitive=True,
+    )
+
+    calls: List[Tuple[str, str]] = []
+
+    def _leaky_llm(user_prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+        calls.append((system_prompt, user_prompt))
+        # Leaves Japanese '検収' verbatim and halfwidth-tail '認証ﾄｰｸﾝ' (NFKC == '認証トークン') untranslated
+        return {
+            "text": "Hoàn thành 検収, Kiểm thử tích hợp và xác minh 認証ﾄｰｸﾝ cho [[PB_DNT_0]].",
+            "finish_reason": "stop",
+            "provider_used": "leaky_llm",
+            "model_used": "leaky-v1",
+        }
+
+    res = translator.translate_text(
+        proj,
+        "Project-Brain の検収、結合テスト、および認証トークンを確認する。",
+        source_lang="ja",
+        target_lang="vi",
+        use_glossary=True,
+        llm_caller=_leaky_llm,
+        provider_used="leaky_llm",
+        model_used="leaky-v1",
+    )
+
+    # Deterministic residual fix resolves all untranslated terms without a 2nd LLM repair call
+    assert len(calls) == 1
+    assert "Nghiệm thu bàn giao" in res["translated_text"]
+    assert "Token xác thực" in res["translated_text"]
+    assert "Kiểm thử tích hợp" in res["translated_text"]
+    assert "Project-Brain" in res["translated_text"]
+    assert "検収" not in res["translated_text"]
+    assert "認証ﾄｰｸﾝ" not in res["translated_text"]
+    assert res["glossary_terms_repaired"] == 2
+    assert res["glossary_terms_applied"] == res["glossary_terms_matched"]
+    assert res["glossary_terms_matched"] == 4  # 1 DNT + 1 applied + 2 deterministically repaired
+    assert res["glossary_terms_missed"] == []
+    assert "glossary_terms_partially_missed" not in res["warnings"]
+    det = {d["source_term"]: d for d in res["glossary_applied_details"]}
+    assert det["検収"]["status"] == "repaired"
+    assert det["認証トークン"]["status"] == "repaired"
+    assert det["結合テスト"]["status"] == "applied"
+    assert det["Project-Brain"]["status"] == "dnt"
