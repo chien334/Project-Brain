@@ -16,15 +16,17 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import concurrent.futures
 import hashlib
 import inspect
 import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from pydantic import BaseModel, Field
 
 from projectbrain.graphify_engine.models import (
@@ -40,12 +42,481 @@ from projectbrain.graphify_engine.doc_pipeline import (
     OFFICE_EXTENSIONS,
     PAPER_EXTENSIONS,
 )
+try:
+    from projectbrain.graphify_engine.doc_pipeline import DOC_TEXT_EXTENSIONS
+except ImportError:
+    DOC_TEXT_EXTENSIONS = {".md", ".markdown", ".txt", ".rst", ".adoc"}
 from projectbrain.memory.hsg import add_hsg_memory
 from projectbrain.core.db import db
 from projectbrain.core.config import env
+from projectbrain.core.tenant_manager import tenant_context
 
 logger = logging.getLogger("kb_linker")
 logger.setLevel(logging.INFO)
+
+
+class KBBuildCancelledError(RuntimeError):
+    """Raised when a unified KB build is cancelled cooperatively."""
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(minimum, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(minimum, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+HEAVY_IGNORED_DIRS: Set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
+    "out",
+    "out-tsc",
+    "target",
+    "bin",
+    "obj",
+    "vendor",
+    "coverage",
+    ".next",
+    ".nuxt",
+    "worktrees",
+    "graphify-out",
+    "wwwroot",
+    ".idea",
+    ".vscode",
+    ".codegraph",
+    ".projectbrain",
+    ".agents",
+    ".agent",
+    ".gemini",
+    "tools",
+    "orchestrator",
+}
+
+DEFAULT_PRUNED_REL_PREFIXES: Tuple[str, ...] = (
+    "docs/kb/wiki",
+    "docs/kb/exports",
+    "docs/kb/GRAPH_REPORT.md",
+)
+
+SOURCE_EXTENSIONS: Set[str] = {
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".cs",
+    ".go",
+    ".java",
+    ".rb",
+}
+
+MULTILANG_SOURCE_EXTENSIONS: Set[str] = SOURCE_EXTENSIONS - {".py"}
+
+DOC_EXTENSIONS: Set[str] = (
+    set(DOC_TEXT_EXTENSIONS)
+    | {".md", ".markdown", ".txt", ".rst", ".adoc"}
+    | set(OFFICE_EXTENSIONS)
+    | set(PAPER_EXTENSIONS)
+)
+
+DEFAULT_MAX_SOURCE_FILES: int = _env_int("PB_KB_MAX_SOURCE_FILES", 5000)
+DEFAULT_MAX_DOC_FILES: int = _env_int("PB_KB_MAX_DOC_FILES", 500)
+DEFAULT_MAX_FILE_BYTES: int = _env_int("PB_KB_MAX_FILE_BYTES", 10 * 1024 * 1024)
+DEFAULT_MAX_WAYPOINTS: int = _env_int("PB_KB_MAX_WAYPOINTS", 5000, minimum=0)
+DEFAULT_MAX_CHUNKS_PER_SYMBOL_WP: int = _env_int("PB_KB_MAX_CHUNKS_PER_SYMBOL_WP", 10, minimum=1)
+DEFAULT_EMBED_TIMEOUT_SECONDS: float = _env_float("PB_KB_EMBED_TIMEOUT_SECONDS", 10.0, minimum=0.1)
+
+_CONTROL_KEYWORDS: Set[str] = {
+    "if", "for", "while", "switch", "catch", "return", "throw", "new",
+    "using", "lock", "foreach", "elif", "else", "try", "finally", "typeof",
+    "sizeof", "nameof", "await", "yield", "super", "this", "function", "class",
+}
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event], phase: str = "") -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        msg = f"KB build cancelled during {phase}" if phase else "KB build cancelled"
+        raise KBBuildCancelledError(msg)
+
+
+def _emit_progress(
+    progress_callback: Optional[Callable[[int, str, str], None]],
+    percent: int,
+    stage: str,
+    message: str,
+) -> None:
+    if progress_callback is None:
+        return
+    try:
+        pct = max(0, min(100, int(percent)))
+        progress_callback(pct, stage, message)
+    except Exception as exc:
+        logger.debug("progress_callback ignored error: %s", exc)
+
+
+def _normalize_rel_path(raw_path: Optional[str]) -> Optional[str]:
+    """Normalize a workspace-relative POSIX path, rejecting absolute or traversal paths."""
+    if raw_path is None:
+        return None
+    val = str(raw_path).replace("\\", "/").strip()
+    if not val or val in (".", "./"):
+        return ""
+    if val.startswith("/") or re.match(r"^[A-Za-z]:/", val):
+        return None
+    parts = [p for p in val.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _matches_prefix(rel_path: str, prefix: str) -> bool:
+    if prefix == "":
+        return True
+    norm = rel_path.replace("\\", "/").strip("/")
+    pref = prefix.replace("\\", "/").strip("/")
+    return norm == pref or norm.startswith(pref + "/")
+
+
+def _is_within_workspace(path: Path, workspace_root: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(workspace_root.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def _entry_to_dict(entry: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(entry, dict):
+        return entry
+    if hasattr(entry, "model_dump"):
+        return entry.model_dump()
+    if hasattr(entry, "dict"):
+        return entry.dict()
+    return None
+
+
+def _parse_kb_layout(
+    kb_layout: Optional[Dict[str, Any]],
+    folder_mapping: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Normalize flexible per-project kb_layout and folder_mapping configurations."""
+    norm_folder_mapping: Dict[str, str] = {}
+    if isinstance(folder_mapping, dict):
+        for k, v in folder_mapping.items():
+            nk = _normalize_rel_path(k)
+            if nk is not None and v is not None and str(v).strip():
+                norm_folder_mapping[nk] = str(v).strip()
+
+    layout_dict = _entry_to_dict(kb_layout) if kb_layout is not None else None
+    raw_entries = (layout_dict or {}).get("entries") if isinstance(layout_dict, dict) else None
+    if isinstance(layout_dict, dict) and isinstance(layout_dict.get("folder_mapping"), dict):
+        for k, v in layout_dict["folder_mapping"].items():
+            nk = _normalize_rel_path(k)
+            if nk is not None and nk not in norm_folder_mapping and v is not None and str(v).strip():
+                norm_folder_mapping[nk] = str(v).strip()
+
+    ignore_prefixes: Set[str] = set()
+    if isinstance(layout_dict, dict) and isinstance(layout_dict.get("ignore"), (list, tuple, set)):
+        for ig in layout_dict["ignore"]:
+            nig = _normalize_rel_path(ig)
+            if nig is not None and nig != "":
+                ignore_prefixes.add(nig)
+
+    source_entries: List[Dict[str, Any]] = []
+    doc_entries: List[Dict[str, Any]] = []
+    has_entries = isinstance(raw_entries, list) and len(raw_entries) > 0
+
+    if has_entries:
+        for raw_e in raw_entries:
+            e = _entry_to_dict(raw_e)
+            if not e:
+                continue
+            raw_p = (
+                e.get("path")
+                if e.get("path") is not None
+                else (
+                    e.get("rel_path")
+                    if e.get("rel_path") is not None
+                    else (
+                        e.get("folder")
+                        if e.get("folder") is not None
+                        else (e.get("directory") if e.get("directory") is not None else e.get("root"))
+                    )
+                )
+            )
+            norm_p = _normalize_rel_path(raw_p)
+            if norm_p is None:
+                continue
+            enabled = e.get("enabled", True)
+            role_raw = str(
+                e.get("role")
+                or e.get("kind")
+                or e.get("type")
+                or e.get("category")
+                or e.get("kb_layer")
+                or e.get("layer")
+                or ""
+            ).strip().lower()
+
+            if enabled is False or role_raw in ("ignore", "ignored", "exclude", "excluded", "skip", "disabled"):
+                if norm_p != "":
+                    ignore_prefixes.add(norm_p)
+                continue
+
+            entry_meta = {
+                "path": norm_p,
+                "role": role_raw or "source",
+                "doc_group": str(e.get("doc_group") or e.get("group") or "").strip(),
+                "custom_label": str(e.get("custom_label") or e.get("label") or "").strip(),
+                "kb_layer": str(e.get("kb_layer") or e.get("layer") or role_raw or "").strip(),
+            }
+            if role_raw in ("source", "code", "src", "backend", "frontend", "tests", "test", "spec"):
+                source_entries.append(entry_meta)
+            elif role_raw in ("docs", "doc", "documentation", "wiki", "specs", "requirements", "adr", "runbook", "runbooks", "api_docs", "knowledge"):
+                doc_entries.append(entry_meta)
+            elif role_raw in ("both", "mixed", "all"):
+                source_entries.append(entry_meta)
+                doc_entries.append(entry_meta)
+
+    return {
+        "has_entries": has_entries,
+        "source_entries": source_entries,
+        "doc_entries": doc_entries,
+        "ignore_prefixes": ignore_prefixes,
+        "folder_mapping": norm_folder_mapping,
+    }
+
+
+def _resolve_doc_layout_meta(rel_file: str, layout_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve doc_group, custom_label, kb_layer, and preserved folder path for a document."""
+    norm_file = rel_file.replace("\\", "/").lstrip("/")
+    rel_folder = "" if "/" not in norm_file else norm_file.rsplit("/", 1)[0]
+
+    best_entry: Optional[Dict[str, Any]] = None
+    best_len = -1
+    for entry in layout_info.get("doc_entries") or []:
+        ep = entry.get("path", "")
+        if _matches_prefix(norm_file, ep) and len(ep) > best_len:
+            best_entry = entry
+            best_len = len(ep)
+
+    mapped_label = ""
+    best_map_len = -1
+    for prefix, label in (layout_info.get("folder_mapping") or {}).items():
+        if _matches_prefix(norm_file, prefix) and len(prefix) > best_map_len:
+            mapped_label = label
+            best_map_len = len(prefix)
+
+    doc_group = (
+        (best_entry.get("doc_group") if best_entry else "")
+        or mapped_label
+        or (rel_folder.split("/")[0] if rel_folder else "root")
+    )
+    custom_label = (best_entry.get("custom_label") if best_entry else "") or mapped_label or ""
+    kb_layer = (best_entry.get("kb_layer") if best_entry else "") or "docs"
+    meta: Dict[str, Any] = {
+        "doc_group": doc_group,
+        "custom_label": custom_label,
+        "kb_layer": kb_layer,
+        "folder_path": rel_folder,
+        "rel_path": norm_file,
+    }
+    if best_entry is not None:
+        meta["entry_path"] = best_entry.get("path", "")
+    return meta
+
+
+def _build_pruned_rel_prefixes(
+    workspace_path: Path,
+    extra_dirs: Optional[List[Path]] = None,
+    layout_ignore: Optional[Set[str]] = None,
+) -> Set[str]:
+    prefixes: Set[str] = set(DEFAULT_PRUNED_REL_PREFIXES)
+    if layout_ignore:
+        prefixes.update(p for p in layout_ignore if p)
+    ws_resolved = workspace_path.resolve(strict=False)
+    for d in extra_dirs or []:
+        try:
+            rel = d.resolve(strict=False).relative_to(ws_resolved)
+            rel_s = str(rel).replace("\\", "/").strip("/")
+            if rel_s and rel_s != ".":
+                prefixes.add(rel_s)
+        except ValueError:
+            continue
+    return prefixes
+
+
+def _walk_pruned_files(
+    workspace_path: Path,
+    entry_paths: Optional[List[str]],
+    extensions: Optional[Set[str]],
+    pruned_rel_prefixes: Set[str],
+    max_files: int,
+    max_file_bytes: int,
+    cancel_event: Optional[threading.Event] = None,
+    phase: str = "scanning",
+) -> Tuple[List[Tuple[Path, str]], Dict[str, Any]]:
+    """
+    Top-down pruned os.walk(followlinks=False) enforcing heavy dir pruning,
+    symlink rejection, workspace jailing, file size caps, max file count caps,
+    and cooperative cancellation.
+    """
+    ws_root = workspace_path.resolve(strict=False)
+    roots: List[str] = [""] if entry_paths is None else entry_paths
+    results: List[Tuple[Path, str]] = []
+    seen_rel: Set[str] = set()
+    skipped_large: List[str] = []
+    skipped_symlinks = 0
+    cap_hit = False
+
+    def _is_ignored_rel(rel_p: str) -> bool:
+        return any(_matches_prefix(rel_p, pref) for pref in pruned_rel_prefixes if pref)
+
+    for entry_rel in roots:
+        _check_cancelled(cancel_event, phase)
+        if len(results) >= max_files:
+            cap_hit = True
+            break
+
+        if entry_rel and _is_ignored_rel(entry_rel):
+            continue
+
+        scan_target = ws_root if entry_rel == "" else (ws_root / entry_rel)
+        if not scan_target.exists() or os.path.islink(scan_target):
+            if os.path.islink(scan_target):
+                skipped_symlinks += 1
+            continue
+        if not _is_within_workspace(scan_target, ws_root):
+            continue
+
+        # Single-file kb_layout entry support
+        if scan_target.is_file():
+            rel_file = str(scan_target.resolve(strict=False).relative_to(ws_root)).replace("\\", "/")
+            if rel_file in seen_rel or _is_ignored_rel(rel_file):
+                continue
+            ext = scan_target.suffix.lower()
+            if extensions is not None and ext not in extensions:
+                continue
+            try:
+                if scan_target.stat().st_size > max_file_bytes:
+                    skipped_large.append(rel_file)
+                    logger.warning("Skipping oversized file (>%d bytes): %s", max_file_bytes, rel_file)
+                    continue
+            except OSError:
+                continue
+            seen_rel.add(rel_file)
+            results.append((scan_target, rel_file))
+            continue
+
+        for root, dirs, files in os.walk(scan_target, followlinks=False):
+            _check_cancelled(cancel_event, phase)
+            if len(results) >= max_files:
+                cap_hit = True
+                dirs[:] = []
+                break
+
+            root_path = Path(root)
+            try:
+                rel_root = str(root_path.relative_to(ws_root)).replace("\\", "/")
+                if rel_root == ".":
+                    rel_root = ""
+            except ValueError:
+                dirs[:] = []
+                continue
+
+            if rel_root and _is_ignored_rel(rel_root):
+                dirs[:] = []
+                continue
+
+            # Prune dirs IN-PLACE top-down before descending
+            pruned_dirs: List[str] = []
+            for d in sorted(dirs):
+                if d.startswith(".") or d in HEAVY_IGNORED_DIRS:
+                    continue
+                child_abs = root_path / d
+                if os.path.islink(child_abs):
+                    skipped_symlinks += 1
+                    continue
+                child_rel = f"{rel_root}/{d}" if rel_root else d
+                if _is_ignored_rel(child_rel):
+                    continue
+                pruned_dirs.append(d)
+            dirs[:] = pruned_dirs
+
+            for f in sorted(files):
+                _check_cancelled(cancel_event, phase)
+                if len(results) >= max_files:
+                    cap_hit = True
+                    break
+
+                abs_file = root_path / f
+                if os.path.islink(abs_file):
+                    skipped_symlinks += 1
+                    continue
+                if not _is_within_workspace(abs_file, ws_root):
+                    continue
+
+                ext = Path(f).suffix.lower()
+                if extensions is not None and ext not in extensions:
+                    continue
+
+                rel_file = f"{rel_root}/{f}" if rel_root else f
+                if rel_file in seen_rel or _is_ignored_rel(rel_file):
+                    continue
+
+                try:
+                    fsize = abs_file.stat().st_size
+                except OSError:
+                    continue
+                if fsize > max_file_bytes:
+                    skipped_large.append(rel_file)
+                    logger.warning("Skipping oversized file (>%d bytes): %s", max_file_bytes, rel_file)
+                    continue
+
+                seen_rel.add(rel_file)
+                results.append((abs_file, rel_file))
+
+    return results, {
+        "scanned": len(results),
+        "cap_hit": cap_hit,
+        "skipped_large_files": skipped_large,
+        "skipped_symlinks": skipped_symlinks,
+    }
+
+
+def _is_blank_or_boilerplate_pdf_text(content: str) -> bool:
+    """Detect PDFs that produced no real text layer (likely scanned/image-only)."""
+    if not content:
+        return True
+    cleaned = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+    cleaned = re.sub(r"^#{1,6}\s*Page\s+\d+\s*$", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", cleaned)
+    cleaned = re.sub(r"!\[\s*Image\s*\]", "", cleaned, flags=re.IGNORECASE)
+    return len(re.sub(r"\s+", "", cleaned)) < 10
 
 # High-frequency generic words excluded from unbackticked heuristic linking
 GENERIC_STOP_WORDS: Set[str] = {
@@ -368,16 +839,22 @@ class CodeDocLinker:
     def build_symbol_index(
         self,
         graph_data: Union[GraphDelta, Dict[str, Any]],
+        kb_layout: Optional[Dict[str, Any]] = None,
+        max_source_files: int = DEFAULT_MAX_SOURCE_FILES,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        cancel_event: Optional[threading.Event] = None,
+        pruned_rel_prefixes: Optional[Set[str]] = None,
     ) -> Dict[str, List[CodeSymbolRef]]:
         """
-        Multi-key index over AST code and test nodes:
+        Multi-key index over AST code and test nodes across Python and multi-language stacks:
         - Exact symbol names
         - Class.method qualified names
         - Snake_case and camelCase normalized keys
         - Relative file paths
-        - FastAPI routes and FastMCP tool names
+        - FastAPI / ASP.NET / NestJS / Express / Go / Spring / Rails routes and FastMCP tool names
         - CLI subcommands
         """
+        _check_cancelled(cancel_event, "symbol_index")
         raw_nodes: List[Dict[str, Any]] = []
         if isinstance(graph_data, GraphDelta):
             for n in graph_data.nodes:
@@ -410,195 +887,200 @@ class CodeDocLinker:
 
         symbols: List[CodeSymbolRef] = []
 
-        # Scan workspace Python files for rich AST signatures, docstrings, routes, and CLI
-        for root, _, files in os.walk(self.workspace_path):
-            rel_root = os.path.relpath(root, self.workspace_path).replace("\\", "/")
-            if any(part.startswith(".") or part in ("venv", ".venv", "node_modules", "__pycache__", "dist", "build", "tools", "orchestrator", ".agents", ".agent") for part in rel_root.split("/")):
+        layout_info = _parse_kb_layout(kb_layout)
+        eff_pruned = set(pruned_rel_prefixes) if pruned_rel_prefixes is not None else _build_pruned_rel_prefixes(
+            self.workspace_path,
+            layout_ignore=layout_info["ignore_prefixes"],
+        )
+        if layout_info["has_entries"]:
+            entry_paths: Optional[List[str]] = [e["path"] for e in layout_info["source_entries"]]
+        else:
+            entry_paths = None
+
+        source_files, scan_stats = _walk_pruned_files(
+            workspace_path=self.workspace_path,
+            entry_paths=entry_paths,
+            extensions=SOURCE_EXTENSIONS,
+            pruned_rel_prefixes=eff_pruned,
+            max_files=max(1, int(max_source_files)),
+            max_file_bytes=max(1, int(max_file_bytes)),
+            cancel_event=cancel_event,
+            phase="symbol_index",
+        )
+        self.last_source_scan_stats = scan_stats
+
+        # Scan workspace Python + multi-language files with pruned traversal & safety caps
+        for abs_file, rel_file in source_files:
+            _check_cancelled(cancel_event, "symbol_index")
+            f = abs_file.name
+            ext = abs_file.suffix.lower()
+
+            try:
+                file_bytes = abs_file.read_bytes()
+                if len(file_bytes) > max_file_bytes:
+                    continue
+                file_sha = hashlib.sha256(file_bytes).hexdigest()
+                file_mtime = abs_file.stat().st_mtime
+                content = file_bytes.decode("utf-8", errors="replace")
+            except Exception as e:
+                logger.debug("Failed reading source file %s: %s", rel_file, e)
                 continue
 
-            for f in files:
-                if not f.endswith(".py"):
-                    continue
+            if ext != ".py":
+                is_ml_test = (
+                    rel_file.startswith(("tests/", "test/", "__tests__/", "spec/"))
+                    or "/tests/" in rel_file
+                    or "/__tests__/" in rel_file
+                    or ".spec." in f
+                    or ".test." in f
+                    or f.endswith(("Tests.cs", "Test.cs", "_test.go", "Tests.java", "Test.java", "_spec.rb", "_test.rb"))
+                )
+                symbols.extend(
+                    self._extract_multilang_symbols(
+                        rel_file=rel_file,
+                        content=content,
+                        ext=ext,
+                        file_mtime=file_mtime,
+                        file_sha=file_sha,
+                        raw_node_ids=raw_node_ids,
+                        node_id_map=node_id_map,
+                        is_test_file=is_ml_test,
+                    )
+                )
+                continue
 
-                abs_file = Path(root) / f
-                rel_file = os.path.relpath(abs_file, self.workspace_path).replace("\\", "/")
-                if any(part in ("tools", "orchestrator", ".agents", ".agent", "node_modules", "venv", ".venv") for part in rel_file.split("/")):
-                    continue
+            try:
+                tree = ast.parse(content, filename=str(abs_file))
+            except Exception as e:
+                logger.debug("AST parsing failed on %s: %s", rel_file, e)
+                continue
 
-                try:
-                    file_bytes = abs_file.read_bytes()
-                    file_sha = hashlib.sha256(file_bytes).hexdigest()
-                    file_mtime = abs_file.stat().st_mtime
-                    content = file_bytes.decode("utf-8", errors="replace")
-                    tree = ast.parse(content, filename=str(abs_file))
-                except Exception as e:
-                    logger.debug("AST parsing failed on %s: %s", rel_file, e)
-                    continue
+            is_test_file = rel_file.startswith("tests/") or f.startswith("test_")
 
-                is_test_file = rel_file.startswith("tests/") or f.startswith("test_")
+            # Extract route prefix if router = APIRouter(prefix=...)
+            file_router_prefix = ""
+            for n_ast in ast.walk(tree):
+                if isinstance(n_ast, ast.Assign):
+                    for target in n_ast.targets:
+                        if isinstance(target, ast.Name) and target.id == "router":
+                            if isinstance(n_ast.value, ast.Call):
+                                for kw in n_ast.value.keywords:
+                                    if kw.arg == "prefix" and isinstance(kw.value, ast.Constant):
+                                        file_router_prefix = str(kw.value.value).rstrip("/")
 
-                # Extract route prefix if router = APIRouter(prefix=...)
-                file_router_prefix = ""
-                for n_ast in ast.walk(tree):
-                    if isinstance(n_ast, ast.Assign):
-                        for target in n_ast.targets:
-                            if isinstance(target, ast.Name) and target.id == "router":
-                                if isinstance(n_ast.value, ast.Call):
-                                    for kw in n_ast.value.keywords:
-                                        if kw.arg == "prefix" and isinstance(kw.value, ast.Constant):
-                                            file_router_prefix = str(kw.value.value).rstrip("/")
+            if not file_router_prefix:
+                if rel_file.endswith("routes/memory.py"):
+                    file_router_prefix = "/memory"
+                elif rel_file.endswith("routes/mcp_registry.py"):
+                    file_router_prefix = "/memory/mcp"
+                elif rel_file.endswith("routes/codegraph.py"):
+                    file_router_prefix = "/codegraph"
+                elif rel_file.endswith("routes/auth.py"):
+                    file_router_prefix = "/auth"
+                elif rel_file.endswith("routes/pm.py"):
+                    file_router_prefix = "/pm"
 
-                if not file_router_prefix:
-                    if rel_file.endswith("routes/memory.py"):
-                        file_router_prefix = "/memory"
-                    elif rel_file.endswith("routes/mcp_registry.py"):
-                        file_router_prefix = "/memory/mcp"
-                    elif rel_file.endswith("routes/codegraph.py"):
-                        file_router_prefix = "/codegraph"
-                    elif rel_file.endswith("routes/auth.py"):
-                        file_router_prefix = "/auth"
-                    elif rel_file.endswith("routes/pm.py"):
-                        file_router_prefix = "/pm"
+            file_slug = Path(rel_file).stem.lower().replace("-", "_")
 
-                file_slug = Path(rel_file).stem.lower().replace("-", "_")
+            # Walk AST to extract classes, functions, methods, routes, MCP tools, and CLI subcommands
+            for node in ast.iter_child_nodes(tree):
+                # Classes
+                if isinstance(node, ast.ClassDef):
+                    cls_name = node.name
+                    cls_slug = cls_name.lower().replace("-", "_")
+                    cls_type = "test" if (is_test_file or cls_name.startswith("Test")) else "class"
+                    exp_cls_id = f"{file_slug}_{cls_slug}"
+                    cls_nid = (
+                        exp_cls_id if exp_cls_id in raw_node_ids
+                        else (node_id_map.get((rel_file, cls_name))
+                        or node_id_map.get(("", cls_name))
+                        or f"cls_{cls_name}")
+                    )
 
-                # Walk AST to extract classes, functions, methods, routes, MCP tools, and CLI subcommands
-                for node in ast.iter_child_nodes(tree):
-                    # Classes
-                    if isinstance(node, ast.ClassDef):
-                        cls_name = node.name
-                        cls_slug = cls_name.lower().replace("-", "_")
-                        cls_type = "test" if (is_test_file or cls_name.startswith("Test")) else "class"
-                        exp_cls_id = f"{file_slug}_{cls_slug}"
-                        cls_nid = (
-                            exp_cls_id if exp_cls_id in raw_node_ids
-                            else (node_id_map.get((rel_file, cls_name))
-                            or node_id_map.get(("", cls_name))
-                            or f"cls_{cls_name}")
+                    symbols.append(
+                        CodeSymbolRef(
+                            node_id=cls_nid,
+                            symbol_name=cls_name,
+                            symbol_type=cls_type,
+                            file_path=rel_file,
+                            start_line=node.lineno,
+                            end_line=getattr(node, "end_lineno", node.lineno),
+                            signature=f"class {cls_name}",
+                            docstring=ast.get_docstring(node),
+                            mtime=file_mtime,
+                            sha256=file_sha,
                         )
+                    )
 
-                        symbols.append(
-                            CodeSymbolRef(
-                                node_id=cls_nid,
-                                symbol_name=cls_name,
-                                symbol_type=cls_type,
-                                file_path=rel_file,
-                                start_line=node.lineno,
-                                end_line=getattr(node, "end_lineno", node.lineno),
-                                signature=f"class {cls_name}",
-                                docstring=ast.get_docstring(node),
-                                mtime=file_mtime,
-                                sha256=file_sha,
+                    # Methods inside class
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            meth_name = item.name
+                            meth_slug = meth_name.lower().replace("-", "_")
+                            qual_name = f"{cls_name}.{meth_name}"
+                            meth_type = "test" if (is_test_file or meth_name.startswith("test_")) else "method"
+                            exp_meth_id = f"{file_slug}_{cls_slug}_{meth_slug}"
+                            meth_nid = (
+                                exp_meth_id if exp_meth_id in raw_node_ids
+                                else (node_id_map.get((rel_file, qual_name))
+                                or node_id_map.get((rel_file, meth_name))
+                                or node_id_map.get((rel_file, f".{meth_name}()"))
+                                or node_id_map.get((rel_file, f"{meth_name}()"))
+                                or node_id_map.get(("", qual_name))
+                                or node_id_map.get(("", meth_name))
+                                or node_id_map.get(("", f".{meth_name}()"))
+                                or f"fn_{cls_name}_{meth_name}")
                             )
-                        )
+                            meth_sig = self._format_ast_signature(item)
 
-                        # Methods inside class
-                        for item in node.body:
-                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                meth_name = item.name
-                                meth_slug = meth_name.lower().replace("-", "_")
-                                qual_name = f"{cls_name}.{meth_name}"
-                                meth_type = "test" if (is_test_file or meth_name.startswith("test_")) else "method"
-                                exp_meth_id = f"{file_slug}_{cls_slug}_{meth_slug}"
-                                meth_nid = (
-                                    exp_meth_id if exp_meth_id in raw_node_ids
-                                    else (node_id_map.get((rel_file, qual_name))
-                                    or node_id_map.get((rel_file, meth_name))
-                                    or node_id_map.get((rel_file, f".{meth_name}()"))
-                                    or node_id_map.get((rel_file, f"{meth_name}()"))
-                                    or node_id_map.get(("", qual_name))
-                                    or node_id_map.get(("", meth_name))
-                                    or node_id_map.get(("", f".{meth_name}()"))
-                                    or f"fn_{cls_name}_{meth_name}")
-                                )
-                                meth_sig = self._format_ast_signature(item)
-
-                                symbols.append(
-                                    CodeSymbolRef(
-                                        node_id=meth_nid,
-                                        symbol_name=qual_name,
-                                        symbol_type=meth_type,
-                                        file_path=rel_file,
-                                        start_line=item.lineno,
-                                        end_line=getattr(item, "end_lineno", item.lineno),
-                                        signature=meth_sig,
-                                        docstring=ast.get_docstring(item),
-                                        mtime=file_mtime,
-                                        sha256=file_sha,
-                                    )
-                                )
-
-                    # Top-level functions
-                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        fn_name = node.name
-                        fn_slug = fn_name.lower().replace("-", "_")
-                        fn_type = "test" if (is_test_file or fn_name.startswith("test_")) else "function"
-                        exp_fn_id = f"{file_slug}_{fn_slug}"
-                        fn_nid = (
-                            exp_fn_id if exp_fn_id in raw_node_ids
-                            else (node_id_map.get((rel_file, fn_name))
-                            or node_id_map.get((rel_file, f"{fn_name}()"))
-                            or node_id_map.get(("", fn_name))
-                            or node_id_map.get(("", f"{fn_name}()"))
-                            or f"fn_{fn_name}")
-                        )
-                        fn_sig = self._format_ast_signature(node)
-
-                        # Check for FastAPI route decorators
-                        route_info = self._extract_route_decorator(node)
-                        if route_info:
-                            route_method, raw_route_path = route_info
-                            full_route_path = f"{file_router_prefix}{raw_route_path}" if file_router_prefix and not raw_route_path.startswith(file_router_prefix) else raw_route_path
-                            if not full_route_path.startswith("/"):
-                                full_route_path = "/" + full_route_path
-                            route_nid = (
-                                node_id_map.get((rel_file, full_route_path))
-                                or node_id_map.get(("", full_route_path))
-                                or f"route_{route_method}_{full_route_path.strip('/').replace('/', '_')}"
-                            )
                             symbols.append(
                                 CodeSymbolRef(
-                                    node_id=route_nid,
-                                    symbol_name=f"{route_method} {full_route_path}",
-                                    symbol_type="route",
+                                    node_id=meth_nid,
+                                    symbol_name=qual_name,
+                                    symbol_type=meth_type,
                                     file_path=rel_file,
-                                    start_line=node.lineno,
-                                    end_line=getattr(node, "end_lineno", node.lineno),
-                                    signature=fn_sig,
-                                    docstring=ast.get_docstring(node),
+                                    start_line=item.lineno,
+                                    end_line=getattr(item, "end_lineno", item.lineno),
+                                    signature=meth_sig,
+                                    docstring=ast.get_docstring(item),
                                     mtime=file_mtime,
                                     sha256=file_sha,
                                 )
                             )
 
-                        # Check for FastMCP tool decorators
-                        mcp_name = self._get_mcp_tool_name(node)
-                        if mcp_name:
-                            mcp_nid = (
-                                node_id_map.get((rel_file, mcp_name))
-                                or node_id_map.get(("", mcp_name))
-                                or f"mcp_{mcp_name}"
-                            )
-                            symbols.append(
-                                CodeSymbolRef(
-                                    node_id=mcp_nid,
-                                    symbol_name=mcp_name,
-                                    symbol_type="mcp_tool",
-                                    file_path=rel_file,
-                                    start_line=node.lineno,
-                                    end_line=getattr(node, "end_lineno", node.lineno),
-                                    signature=fn_sig,
-                                    docstring=ast.get_docstring(node),
-                                    mtime=file_mtime,
-                                    sha256=file_sha,
-                                )
-                            )
+                # Top-level functions
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_name = node.name
+                    fn_slug = fn_name.lower().replace("-", "_")
+                    fn_type = "test" if (is_test_file or fn_name.startswith("test_")) else "function"
+                    exp_fn_id = f"{file_slug}_{fn_slug}"
+                    fn_nid = (
+                        exp_fn_id if exp_fn_id in raw_node_ids
+                        else (node_id_map.get((rel_file, fn_name))
+                        or node_id_map.get((rel_file, f"{fn_name}()"))
+                        or node_id_map.get(("", fn_name))
+                        or node_id_map.get(("", f"{fn_name}()"))
+                        or f"fn_{fn_name}")
+                    )
+                    fn_sig = self._format_ast_signature(node)
 
+                    # Check for FastAPI route decorators
+                    route_info = self._extract_route_decorator(node)
+                    if route_info:
+                        route_method, raw_route_path = route_info
+                        full_route_path = f"{file_router_prefix}{raw_route_path}" if file_router_prefix and not raw_route_path.startswith(file_router_prefix) else raw_route_path
+                        if not full_route_path.startswith("/"):
+                            full_route_path = "/" + full_route_path
+                        route_nid = (
+                            node_id_map.get((rel_file, full_route_path))
+                            or node_id_map.get(("", full_route_path))
+                            or f"route_{route_method}_{full_route_path.strip('/').replace('/', '_')}"
+                        )
                         symbols.append(
                             CodeSymbolRef(
-                                node_id=fn_nid,
-                                symbol_name=fn_name,
-                                symbol_type=fn_type,
+                                node_id=route_nid,
+                                symbol_name=f"{route_method} {full_route_path}",
+                                symbol_type="route",
                                 file_path=rel_file,
                                 start_line=node.lineno,
                                 end_line=getattr(node, "end_lineno", node.lineno),
@@ -609,24 +1091,62 @@ class CodeDocLinker:
                             )
                         )
 
-                    # CLI Command detection (e.g. parser.add_parser("build-kb"))
-                    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                        cli_cmd = self._extract_cli_command(node.value)
-                        if cli_cmd:
-                            symbols.append(
-                                CodeSymbolRef(
-                                    node_id=f"cli_{cli_cmd.replace('-', '_')}",
-                                    symbol_name=cli_cmd,
-                                    symbol_type="cli",
-                                    file_path=rel_file,
-                                    start_line=node.lineno,
-                                    end_line=getattr(node, "end_lineno", node.lineno),
-                                    signature=f"projectbrain {cli_cmd}",
-                                    docstring=f"CLI subcommand: {cli_cmd}",
-                                    mtime=file_mtime,
-                                    sha256=file_sha,
-                                )
+                    # Check for FastMCP tool decorators
+                    mcp_name = self._get_mcp_tool_name(node)
+                    if mcp_name:
+                        mcp_nid = (
+                            node_id_map.get((rel_file, mcp_name))
+                            or node_id_map.get(("", mcp_name))
+                            or f"mcp_{mcp_name}"
+                        )
+                        symbols.append(
+                            CodeSymbolRef(
+                                node_id=mcp_nid,
+                                symbol_name=mcp_name,
+                                symbol_type="mcp_tool",
+                                file_path=rel_file,
+                                start_line=node.lineno,
+                                end_line=getattr(node, "end_lineno", node.lineno),
+                                signature=fn_sig,
+                                docstring=ast.get_docstring(node),
+                                mtime=file_mtime,
+                                sha256=file_sha,
                             )
+                        )
+
+                    symbols.append(
+                        CodeSymbolRef(
+                            node_id=fn_nid,
+                            symbol_name=fn_name,
+                            symbol_type=fn_type,
+                            file_path=rel_file,
+                            start_line=node.lineno,
+                            end_line=getattr(node, "end_lineno", node.lineno),
+                            signature=fn_sig,
+                            docstring=ast.get_docstring(node),
+                            mtime=file_mtime,
+                            sha256=file_sha,
+                        )
+                    )
+
+                # CLI Command detection (e.g. parser.add_parser("build-kb"))
+                elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                    cli_cmd = self._extract_cli_command(node.value)
+                    if cli_cmd:
+                        symbols.append(
+                            CodeSymbolRef(
+                                node_id=f"cli_{cli_cmd.replace('-', '_')}",
+                                symbol_name=cli_cmd,
+                                symbol_type="cli",
+                                file_path=rel_file,
+                                start_line=node.lineno,
+                                end_line=getattr(node, "end_lineno", node.lineno),
+                                signature=f"projectbrain {cli_cmd}",
+                                docstring=f"CLI subcommand: {cli_cmd}",
+                                mtime=file_mtime,
+                                sha256=file_sha,
+                            )
+                        )
 
         # Build multi-key dictionary index
         index: Dict[str, List[CodeSymbolRef]] = {}
@@ -692,11 +1212,14 @@ class CodeDocLinker:
         semantic_engine: Optional[str] = None,
         semantic_top_k: int = 5,
         min_similarity: float = 0.60,
+        cancel_event: Optional[threading.Event] = None,
+        embed_timeout_seconds: float = DEFAULT_EMBED_TIMEOUT_SECONDS,
     ) -> Tuple[List[CrossLinkEdge], List[CodeDocDrift]]:
         """
         Emit EXTRACTED (1.0) and INFERRED (0.60-0.90) edges connecting doc chunks to code symbols.
         Detects drift when source file hash/mtime is newer or symbol signature mismatches.
         """
+        _check_cancelled(cancel_event, "linking")
         edges: List[CrossLinkEdge] = []
         drift_items: List[CodeDocDrift] = []
 
@@ -711,9 +1234,10 @@ class CodeDocLinker:
         # Regex patterns for explicit code references in markdown
         backtick_re = re.compile(r"`([^`\n]+)`")
         func_call_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
-        route_re = re.compile(r"\b(GET|POST|PUT|DELETE|PATCH)\s+([/\w\-]+)")
+        route_re = re.compile(r"\b(GET|POST|PUT|DELETE|PATCH)\s+([/\w\-{}:]+)")
 
         for chunk in chunks:
+            _check_cancelled(cancel_event, "linking")
             # 1. Explicit backtick matches
             backticked_candidates = backtick_re.findall(chunk.content)
             backticked_candidates.extend(backtick_re.findall(chunk.heading_breadcrumb))
@@ -919,8 +1443,8 @@ class CodeDocLinker:
                             )
                         )
 
-            # Direct endpoint path mentions (e.g. `POST /graphify/sync` or `/graphify/sync` in table)
-            for raw_path in re.findall(r"(?:/|`/)((?:graphify|sources|kb|memory|codegraph|auth|pm)[a-zA-Z0-9_\-/]*)", chunk.content):
+            # Direct endpoint path mentions (e.g. `POST /graphify/sync` or `/api/patients` in table)
+            for raw_path in re.findall(r"(?:/|`/)((?:api|v\d+|graphify|sources|kb|memory|codegraph|auth|pm)[a-zA-Z0-9_\-/{}:]*)", chunk.content):
                 r_cand = "/" + raw_path.strip("` \n\t")
                 matched = symbol_index.get(r_cand) or symbol_index.get(r_cand.strip("/"))
                 if matched:
@@ -1005,6 +1529,7 @@ class CodeDocLinker:
                         )
 
         # 4b. GPU / Vectorized BLAS semantic similarity pass for INFERRED conceptually_related_to links
+        _check_cancelled(cancel_event, "semantic_linking")
         eff_device = device if device is not None else self.device
         eff_semantic_engine = (
             semantic_engine
@@ -1020,6 +1545,8 @@ class CodeDocLinker:
             semantic_engine=eff_semantic_engine,
             top_k=semantic_top_k,
             min_similarity=min_similarity,
+            cancel_event=cancel_event,
+            embed_timeout_seconds=embed_timeout_seconds,
         )
 
         # 5. Hierarchical Class-to-Method and Enclosing Scope Inferred Linkage
@@ -1150,20 +1677,22 @@ class CodeDocLinker:
 
         q_mat = _encode(0, nq)
         t_mat = _encode(nq, nt)
-        sim = q_mat @ t_mat.T
+        t_mat_t = t_mat.T
 
         k_lim = min(top_k, nt)
         results: List[List[Tuple[int, float]]] = []
-        for i in range(nq):
-            row = sim[i]
-            if k_lim <= 0:
-                results.append([])
-                continue
-            cand_idx = np.argpartition(row, -k_lim)[-k_lim:]
-            cand_idx = cand_idx[np.argsort(row[cand_idx])[::-1]]
-            results.append(
-                [(int(j), float(row[j])) for j in cand_idx if float(row[j]) >= min_similarity]
-            )
+        batch_size = 256
+        for start_i in range(0, nq, batch_size):
+            sim_batch = q_mat[start_i:start_i + batch_size] @ t_mat_t
+            for row in sim_batch:
+                if k_lim <= 0:
+                    results.append([])
+                    continue
+                cand_idx = np.argpartition(row, -k_lim)[-k_lim:]
+                cand_idx = cand_idx[np.argsort(row[cand_idx])[::-1]]
+                results.append(
+                    [(int(j), float(row[j])) for j in cand_idx if float(row[j]) >= min_similarity]
+                )
         return results
 
     def _link_semantic_similarity(
@@ -1176,12 +1705,15 @@ class CodeDocLinker:
         semantic_engine: str = "auto",
         top_k: int = 5,
         min_similarity: float = 0.60,
+        cancel_event: Optional[threading.Event] = None,
+        embed_timeout_seconds: float = DEFAULT_EMBED_TIMEOUT_SECONDS,
     ) -> None:
         """
         Accelerate INFERRED `conceptually_related_to` linking across large chunk/symbol sets
         using GraphGPUAccelerator (`embed_texts` + `cosine_similarity_topk`) with fast
-        vectorized NumPy BLAS TF-IDF fallback.
+        vectorized NumPy BLAS TF-IDF fallback and bounded embedding timeouts.
         """
+        _check_cancelled(cancel_event, "semantic_linking")
         if not chunks or not symbol_index:
             return
 
@@ -1219,76 +1751,110 @@ class CodeDocLinker:
         matches: Optional[List[List[Tuple[int, float]]]] = None
         used_gpu_embeddings = False
         backend_tag = "numpy-blas-tfidf"
-        if device != "cpu" or eff_engine not in ("auto", "tfidf", "numpy", "blas"):
-            try:
+
+        emb_kind = (
+            os.getenv("PB_EMBED_KIND")
+            or os.getenv("OM_EMBED_KIND")
+            or getattr(env, "emb_kind", "synthetic")
+            or "synthetic"
+        ).strip().lower()
+
+        skip_heavy_embed = (
+            eff_engine in ("tfidf", "numpy", "blas")
+            or (eff_engine == "auto" and (device == "cpu" or emb_kind == "synthetic"))
+        )
+
+        if not skip_heavy_embed:
+            def _run_gpu_embed() -> Tuple[Optional[List[List[Tuple[int, float]]]], str, bool]:
                 from projectbrain.graphify_engine.gpu_accelerator import GraphGPUAccelerator  # type: ignore
 
-                if hasattr(GraphGPUAccelerator, "embed_texts") and hasattr(GraphGPUAccelerator, "cosine_similarity_topk"):
-                    n_chunks = len(chunk_texts)
-                    joint_texts = chunk_texts + sym_texts
-                    try:
-                        joint_res = GraphGPUAccelerator.embed_texts(
-                            joint_texts,
-                            engine=semantic_engine,
-                            device=device,
-                        )
-                    except TypeError:
-                        joint_res = GraphGPUAccelerator.embed_texts(joint_texts)
+                if not (hasattr(GraphGPUAccelerator, "embed_texts") and hasattr(GraphGPUAccelerator, "cosine_similarity_topk")):
+                    return None, "numpy-blas-tfidf", False
 
-                    emb_meta: Dict[str, Any] = {}
-                    if isinstance(joint_res, tuple) and len(joint_res) == 2 and isinstance(joint_res[1], dict):
-                        joint_vecs, emb_meta = joint_res
-                    else:
-                        joint_vecs = joint_res
+                n_chunks = len(chunk_texts)
+                joint_texts = chunk_texts + sym_texts
+                try:
+                    joint_res = GraphGPUAccelerator.embed_texts(
+                        joint_texts,
+                        engine=semantic_engine,
+                        device=device,
+                    )
+                except TypeError:
+                    joint_res = GraphGPUAccelerator.embed_texts(joint_texts)
 
-                    if emb_meta.get("disabled"):
-                        return
+                emb_meta: Dict[str, Any] = {}
+                if isinstance(joint_res, tuple) and len(joint_res) == 2 and isinstance(joint_res[1], dict):
+                    joint_vecs, emb_meta = joint_res
+                else:
+                    joint_vecs = joint_res
 
-                    q_vecs = joint_vecs[:n_chunks]
-                    t_vecs = joint_vecs[n_chunks:]
+                if emb_meta.get("disabled"):
+                    return [], "disabled", True
 
+                q_vecs = joint_vecs[:n_chunks]
+                t_vecs = joint_vecs[n_chunks:]
+
+                try:
+                    raw_sim = GraphGPUAccelerator.cosine_similarity_topk(
+                        q_vecs,
+                        t_vecs,
+                        top_k=min(top_k, len(unique_symbols)),
+                        min_score=min_similarity,
+                        device=device,
+                    )
+                except TypeError:
                     try:
                         raw_sim = GraphGPUAccelerator.cosine_similarity_topk(
                             q_vecs,
                             t_vecs,
                             top_k=min(top_k, len(unique_symbols)),
-                            min_score=min_similarity,
-                            device=device,
+                            threshold=min_similarity,
                         )
                     except TypeError:
-                        try:
-                            raw_sim = GraphGPUAccelerator.cosine_similarity_topk(
-                                q_vecs,
-                                t_vecs,
-                                top_k=min(top_k, len(unique_symbols)),
-                                threshold=min_similarity,
-                            )
-                        except TypeError:
-                            raw_sim = GraphGPUAccelerator.cosine_similarity_topk(
-                                q_vecs,
-                                t_vecs,
-                                top_k=min(top_k, len(unique_symbols)),
-                            )
+                        raw_sim = GraphGPUAccelerator.cosine_similarity_topk(
+                            q_vecs,
+                            t_vecs,
+                            top_k=min(top_k, len(unique_symbols)),
+                        )
 
-                    sim_meta: Dict[str, Any] = {}
-                    if isinstance(raw_sim, tuple) and len(raw_sim) == 2 and isinstance(raw_sim[1], dict):
-                        raw_pairs, sim_meta = raw_sim
-                    else:
-                        raw_pairs = raw_sim
-                    matches = self._normalize_bipartite_topk(raw_pairs, len(chunks))
+                sim_meta: Dict[str, Any] = {}
+                if isinstance(raw_sim, tuple) and len(raw_sim) == 2 and isinstance(raw_sim[1], dict):
+                    raw_pairs, sim_meta = raw_sim
+                else:
+                    raw_pairs = raw_sim
+                norm = self._normalize_bipartite_topk(raw_pairs, len(chunks))
+                tag = str(sim_meta.get("backend_used") or emb_meta.get("engine_used") or "gpu-embeddings")
+                return norm, tag, False
+
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                fut = executor.submit(_run_gpu_embed)
+                res_matches, res_tag, disabled = fut.result(timeout=max(0.1, float(embed_timeout_seconds)))
+                if disabled:
+                    return
+                if res_matches is not None:
+                    matches = res_matches
+                    backend_tag = res_tag
                     used_gpu_embeddings = True
-                    backend_tag = str(sim_meta.get("backend_used") or emb_meta.get("engine_used") or "gpu-embeddings")
+            except concurrent.futures.TimeoutError:
+                logger.warning(
+                    "GraphGPUAccelerator.embed_texts timed out after %.1fs; falling back to fast BLAS TF-IDF linker.",
+                    embed_timeout_seconds,
+                )
             except ImportError as exc:
                 logger.debug("GraphGPUAccelerator unavailable (%s); using BLAS TF-IDF linker.", exc)
             except Exception as exc:
                 logger.debug("GraphGPUAccelerator semantic linking failed (%s); falling back to BLAS.", exc)
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
+        _check_cancelled(cancel_event, "semantic_linking")
         if matches is None:
             matches = self._vectorized_bipartite_tfidf_topk(
                 chunk_texts,
                 sym_texts,
                 top_k=min(top_k, len(unique_symbols)),
-                min_similarity=max(0.62, min_similarity),
+                min_similarity=max(0.62, min_similarity) if eff_engine == "auto" and min_similarity >= 0.60 else min_similarity,
             )
             backend_tag = "numpy-blas-tfidf"
         for c_idx, neighs in enumerate(matches):
@@ -1326,10 +1892,12 @@ class CodeDocLinker:
         self,
         graph_data: Union[GraphDelta, Dict[str, Any]],
         chunks: List[DocChunk],
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[CrossLinkEdge]:
         """
         Emit verifies_symbol and verifies_requirement edges from test AST nodes.
         """
+        _check_cancelled(cancel_event, "test_linking")
         test_edges: List[CrossLinkEdge] = []
         seen_edges: Set[Tuple[str, str, str]] = set()
 
@@ -1370,6 +1938,7 @@ class CodeDocLinker:
         ]
 
         for tnode in test_nodes:
+            _check_cancelled(cancel_event, "test_linking")
             tnid = tnode.get("id") or ""
             tlabel = tnode.get("label") or ""
             tfile = tnode.get("source_file") or ""
@@ -1436,6 +2005,280 @@ class CodeDocLinker:
                             )
 
         return test_edges
+
+    @staticmethod
+    def _normalize_route_path(prefix: str, path: str, controller_name: str = "") -> str:
+        raw_p = (prefix or "").strip()
+        sub_p = (path or "").strip()
+        if controller_name:
+            ctrl_slug = re.sub(r"Controller$", "", controller_name, flags=re.IGNORECASE).lower()
+            raw_p = re.sub(r"\[controller\]", ctrl_slug, raw_p, flags=re.IGNORECASE)
+            sub_p = re.sub(r"\[controller\]", ctrl_slug, sub_p, flags=re.IGNORECASE)
+        combined = "/".join(p.strip("/") for p in (raw_p, sub_p) if p and p.strip("/"))
+        return "/" + combined if combined else "/"
+
+    @classmethod
+    def _extract_multilang_symbols(
+        cls,
+        rel_file: str,
+        content: str,
+        ext: str,
+        file_mtime: float,
+        file_sha: str,
+        raw_node_ids: Set[str],
+        node_id_map: Dict[Tuple[str, str], str],
+        is_test_file: bool = False,
+    ) -> List[CodeSymbolRef]:
+        """Lightweight O(N) line-based regex symbol & REST route extraction for non-Python stacks."""
+        extracted: List[CodeSymbolRef] = []
+        file_slug = re.sub(r"[^a-z0-9_]+", "_", rel_file.lower()).strip("_") or Path(rel_file).stem.lower()
+        lines = content.splitlines()
+        seen_keys: Set[Tuple[str, str]] = set()
+
+        def _emit(
+            sym_name: str,
+            sym_type: str,
+            line_no: int,
+            signature: str,
+            fallback_nid: str,
+        ) -> None:
+            k = (sym_type, sym_name)
+            if not sym_name or k in seen_keys:
+                return
+            seen_keys.add(k)
+            nid = (
+                fallback_nid if fallback_nid in raw_node_ids
+                else (
+                    node_id_map.get((rel_file, sym_name))
+                    or node_id_map.get((rel_file, sym_name.split(".")[-1]))
+                    or node_id_map.get(("", sym_name))
+                    or fallback_nid
+                )
+            )
+            extracted.append(
+                CodeSymbolRef(
+                    node_id=nid,
+                    symbol_name=sym_name,
+                    symbol_type=sym_type,
+                    file_path=rel_file,
+                    start_line=line_no,
+                    end_line=line_no,
+                    signature=signature[:200],
+                    docstring=None,
+                    mtime=file_mtime,
+                    sha256=file_sha,
+                )
+            )
+
+        current_class = ""
+        current_route_prefix = ""
+        pending_route: Optional[Tuple[str, str, int]] = None
+
+        # Precompile per-family line regexes (no nested quantifiers to avoid backtracking)
+        if ext in (".ts", ".tsx", ".js", ".jsx"):
+            ctrl_re = re.compile(r"@Controller\s*\(\s*(?:['\"`]([^'\"`]*)['\"`])?\s*\)")
+            cls_re = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+            iface_re = re.compile(r"^\s*(?:export\s+)?(?:interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+            type_re = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
+            fn_re = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+            arrow_re = re.compile(r"^\s*(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*(?::[^=]+)?=>")
+            nest_route_re = re.compile(r"@(Get|Post|Put|Delete|Patch|Options|Head)\s*\(\s*(?:['\"`]([^'\"`]*)['\"`])?\s*\)")
+            express_route_re = re.compile(r"\b(?:app|router|server)\s*\.\s*(get|post|put|delete|patch|options|head)\s*\(\s*['\"`]([^'\"`]+)['\"`]")
+            method_re = re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+|override\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?::\s*[^{;=]+)?\{")
+
+            for lineno, line in enumerate(lines, start=1):
+                m = ctrl_re.search(line)
+                if m:
+                    current_route_prefix = m.group(1) or ""
+                    continue
+                m = nest_route_re.search(line)
+                if m:
+                    pending_route = (m.group(1).upper(), m.group(2) or "", lineno)
+                    r_path = cls._normalize_route_path(current_route_prefix, m.group(2) or "")
+                    r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                    _emit(f"{m.group(1).upper()} {r_path}", "route", lineno, f"{m.group(1).upper()} {r_path}", f"route_{file_slug}_{m.group(1).lower()}_{r_slug}")
+                    continue
+                m = express_route_re.search(line)
+                if m:
+                    rmethod = m.group(1).upper()
+                    r_path = cls._normalize_route_path(current_route_prefix, m.group(2))
+                    r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                    _emit(f"{rmethod} {r_path}", "route", lineno, f"{rmethod} {r_path}", f"route_{file_slug}_{rmethod.lower()}_{r_slug}")
+                m = cls_re.match(line)
+                if m:
+                    current_class = m.group(1)
+                    ctype = "test" if is_test_file else "class"
+                    _emit(current_class, ctype, lineno, f"class {current_class}", f"cls_{file_slug}_{current_class.lower()}")
+                    continue
+                m = iface_re.match(line) or type_re.match(line)
+                if m:
+                    iname = m.group(1)
+                    _emit(iname, "interface", lineno, f"interface {iname}", f"iface_{file_slug}_{iname.lower()}")
+                    continue
+                m = fn_re.match(line) or arrow_re.match(line)
+                if m:
+                    fname, params = m.group(1), m.group(2).strip()
+                    ftype = "test" if (is_test_file or fname.startswith("test")) else "function"
+                    _emit(fname, ftype, lineno, f"({params})", f"fn_{file_slug}_{fname.lower()}")
+                    pending_route = None
+                    continue
+                if current_class:
+                    m = method_re.match(line)
+                    if m:
+                        mname, params = m.group(1), m.group(2).strip()
+                        if mname not in _CONTROL_KEYWORDS and mname != "constructor":
+                            qname = f"{current_class}.{mname}"
+                            mtype = "test" if is_test_file else "method"
+                            _emit(qname, mtype, lineno, f"({params})", f"meth_{file_slug}_{current_class.lower()}_{mname.lower()}")
+                            pending_route = None
+
+        elif ext == ".cs":
+            cs_route_attr_re = re.compile(r"\[\s*Route\s*\(\s*\"([^\"]+)\"\s*\)\s*\]")
+            cs_http_attr_re = re.compile(r"\[\s*Http(Get|Post|Put|Delete|Patch|Head|Options)\s*(?:\(\s*\"([^\"]*)\"\s*\))?\s*\]")
+            cs_map_re = re.compile(r"\b(?:app|endpoints|group|routes)\s*\.\s*Map(Get|Post|Put|Delete|Patch)\s*\(\s*\"([^\"]+)\"")
+            cs_cls_re = re.compile(r"^\s*(?:public|internal|private|protected|static|abstract|sealed|partial|\s)+(class|record|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+            cs_meth_re = re.compile(r"^\s*(?:public|internal|private|protected|static|virtual|override|async|new|\s)+[A-Za-z_][A-Za-z0-9_<>,\.\[\]\?]*(?:\s+[A-Za-z_][A-Za-z0-9_<>,\.\[\]\?]*)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:\{|=>|where\b|$)")
+
+            deferred_http_attrs: List[Tuple[str, str, int]] = []
+            for lineno, line in enumerate(lines, start=1):
+                m = cs_route_attr_re.search(line)
+                if m:
+                    current_route_prefix = m.group(1)
+                    continue
+                m = cs_http_attr_re.search(line)
+                if m:
+                    deferred_http_attrs.append((m.group(1).upper(), m.group(2) or "", lineno))
+                    continue
+                m = cs_map_re.search(line)
+                if m:
+                    rmethod = m.group(1).upper()
+                    r_path = cls._normalize_route_path("", m.group(2))
+                    r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                    _emit(f"{rmethod} {r_path}", "route", lineno, f"{rmethod} {r_path}", f"route_{file_slug}_{rmethod.lower()}_{r_slug}")
+                m = cs_cls_re.match(line)
+                if m:
+                    kind, cname = m.group(1), m.group(2)
+                    current_class = cname
+                    if deferred_http_attrs:
+                        for h_method, h_sub, h_line in deferred_http_attrs:
+                            r_path = cls._normalize_route_path(current_route_prefix, h_sub, cname)
+                            r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                            _emit(f"{h_method} {r_path}", "route", h_line, f"{h_method} {r_path}", f"route_{file_slug}_{h_method.lower()}_{r_slug}")
+                        deferred_http_attrs.clear()
+                    sym_type = "interface" if kind == "interface" else ("test" if is_test_file else "class")
+                    prefix_tag = "iface" if kind == "interface" else "cls"
+                    _emit(cname, sym_type, lineno, f"{kind} {cname}", f"{prefix_tag}_{file_slug}_{cname.lower()}")
+                    continue
+                m = cs_meth_re.match(line)
+                if m:
+                    mname, params = m.group(1), m.group(2).strip()
+                    if mname not in _CONTROL_KEYWORDS and mname != current_class:
+                        qname = f"{current_class}.{mname}" if current_class else mname
+                        mtype = "test" if is_test_file else ("method" if current_class else "function")
+                        _emit(qname, mtype, lineno, f"({params})", f"meth_{file_slug}_{current_class.lower()}_{mname.lower()}" if current_class else f"fn_{file_slug}_{mname.lower()}")
+                        if deferred_http_attrs:
+                            for h_method, h_sub, h_line in deferred_http_attrs:
+                                r_path = cls._normalize_route_path(current_route_prefix, h_sub, current_class)
+                                r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                                _emit(f"{h_method} {r_path}", "route", h_line, f"{h_method} {r_path}", f"route_{file_slug}_{h_method.lower()}_{r_slug}")
+                            deferred_http_attrs.clear()
+
+            for h_method, h_sub, h_line in deferred_http_attrs:
+                r_path = cls._normalize_route_path(current_route_prefix, h_sub, current_class)
+                r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                _emit(f"{h_method} {r_path}", "route", h_line, f"{h_method} {r_path}", f"route_{file_slug}_{h_method.lower()}_{r_slug}")
+
+        elif ext == ".go":
+            go_type_re = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b")
+            go_func_re = re.compile(r"^func\s+(?:\(\s*[A-Za-z0-9_]+\s+\*?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+            go_route_re = re.compile(r"\b(?:r|router|mux|app|e|g|v\d+|group)\s*\.\s*(GET|POST|PUT|DELETE|PATCH|HandleFunc|Handle)\s*\(\s*\"([^\"]+)\"")
+
+            for lineno, line in enumerate(lines, start=1):
+                m = go_type_re.match(line)
+                if m:
+                    tname, tkind = m.group(1), m.group(2)
+                    stype = "interface" if tkind == "interface" else "class"
+                    _emit(tname, stype, lineno, f"type {tname} {tkind}", f"{'iface' if stype == 'interface' else 'cls'}_{file_slug}_{tname.lower()}")
+                    continue
+                m = go_func_re.match(line)
+                if m:
+                    recv, fname, params = m.group(1), m.group(2), m.group(3).strip()
+                    qname = f"{recv}.{fname}" if recv else fname
+                    ftype = "test" if (is_test_file or fname.startswith("Test")) else ("method" if recv else "function")
+                    _emit(qname, ftype, lineno, f"({params})", f"{'meth' if recv else 'fn'}_{file_slug}_{qname.lower().replace('.', '_')}")
+                m = go_route_re.search(line)
+                if m:
+                    raw_m = m.group(1).upper()
+                    rmethod = "ANY" if raw_m in ("HANDLEFUNC", "HANDLE") else raw_m
+                    r_path = cls._normalize_route_path("", m.group(2))
+                    r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                    _emit(f"{rmethod} {r_path}", "route", lineno, f"{rmethod} {r_path}", f"route_{file_slug}_{rmethod.lower()}_{r_slug}")
+
+        elif ext == ".java":
+            jv_cls_re = re.compile(r"^\s*(?:public|protected|private|abstract|final|static|\s)*(class|interface|record|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+            jv_req_map_re = re.compile(r"@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\s*\(\s*(?:(?:value|path)\s*=\s*)?[\"']([^\"']*)[\"'][^)]*\))?")
+            jv_meth_re = re.compile(r"^\s*(?:public|protected|private)\s+(?:static\s+|final\s+|synchronized\s+|abstract\s+)*[A-Za-z_][A-Za-z0-9_<>,\.\[\]\?]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+
+            pending_java_route: Optional[Tuple[str, str, int]] = None
+            for lineno, line in enumerate(lines, start=1):
+                m = jv_req_map_re.search(line)
+                if m:
+                    rm = m.group(1).upper()
+                    rp = m.group(2) or ""
+                    if rm == "REQUEST" and not current_class:
+                        current_route_prefix = rp
+                    else:
+                        rm_norm = "ANY" if rm == "REQUEST" else rm
+                        pending_java_route = (rm_norm, rp, lineno)
+                    continue
+                m = jv_cls_re.match(line)
+                if m:
+                    kind, cname = m.group(1), m.group(2)
+                    current_class = cname
+                    if pending_java_route and pending_java_route[0] == "ANY":
+                        current_route_prefix = pending_java_route[1]
+                        pending_java_route = None
+                    sym_type = "interface" if kind == "interface" else ("test" if is_test_file else "class")
+                    _emit(cname, sym_type, lineno, f"{kind} {cname}", f"{'iface' if sym_type == 'interface' else 'cls'}_{file_slug}_{cname.lower()}")
+                    continue
+                m = jv_meth_re.match(line)
+                if m:
+                    mname, params = m.group(1), m.group(2).strip()
+                    if mname not in _CONTROL_KEYWORDS and mname != current_class:
+                        qname = f"{current_class}.{mname}" if current_class else mname
+                        _emit(qname, "test" if is_test_file else "method", lineno, f"({params})", f"meth_{file_slug}_{current_class.lower()}_{mname.lower()}" if current_class else f"fn_{file_slug}_{mname.lower()}")
+                        if pending_java_route:
+                            rm_norm, rp, rl = pending_java_route
+                            r_path = cls._normalize_route_path(current_route_prefix, rp)
+                            r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                            _emit(f"{rm_norm} {r_path}", "route", rl, f"{rm_norm} {r_path}", f"route_{file_slug}_{rm_norm.lower()}_{r_slug}")
+                            pending_java_route = None
+
+        elif ext == ".rb":
+            rb_cls_re = re.compile(r"^\s*(class|module)\s+([A-Za-z_][A-Za-z0-9_:]*)\b")
+            rb_def_re = re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_?!]*)(?:\s*\(([^)]*)\))?")
+            rb_route_re = re.compile(r"^\s*(get|post|put|patch|delete)\s+['\"]([^'\"]+)['\"]")
+
+            for lineno, line in enumerate(lines, start=1):
+                m = rb_cls_re.match(line)
+                if m:
+                    current_class = m.group(2)
+                    _emit(current_class, "test" if is_test_file else "class", lineno, f"{m.group(1)} {current_class}", f"cls_{file_slug}_{current_class.lower().replace(':', '_')}")
+                    continue
+                m = rb_def_re.match(line)
+                if m:
+                    mname, params = m.group(1), (m.group(2) or "").strip()
+                    qname = f"{current_class}.{mname}" if current_class else mname
+                    _emit(qname, "test" if is_test_file else ("method" if current_class else "function"), lineno, f"({params})", f"meth_{file_slug}_{qname.lower().replace('.', '_').replace(':', '_')}")
+                    continue
+                m = rb_route_re.match(line)
+                if m:
+                    rmethod = m.group(1).upper()
+                    r_path = cls._normalize_route_path("", m.group(2))
+                    r_slug = re.sub(r"[^a-z0-9]+", "_", r_path.lower()).strip("_") or "root"
+                    _emit(f"{rmethod} {r_path}", "route", lineno, f"{rmethod} {r_path}", f"route_{file_slug}_{rmethod.lower()}_{r_slug}")
+
+        return extracted
 
     # Helper methods for AST inspection
     @staticmethod
@@ -1591,6 +2434,182 @@ class UnifiedKBBuilder:
             logger.debug("doc_exporter plugin resolution skipped: %s", e)
         return exporters_by_fmt
 
+    @staticmethod
+    def _preload_existing_chunk_memories(
+        project_id: str,
+        branch: str,
+        chunk_ids: Set[str],
+    ) -> Dict[str, str]:
+        """Single upfront preload query mapping chunk_id -> memory id (replaces O(N) LIKE scans)."""
+        existing_map: Dict[str, str] = {}
+        if not chunk_ids:
+            return existing_map
+        uid = f"{project_id}:{branch}"
+        try:
+            with tenant_context(project_id, branch):
+                rows = db.fetchall(
+                    "SELECT id, meta FROM memories WHERE user_id IN (?, ?, ?, ?) AND meta IS NOT NULL",
+                    (uid, project_id, "anonymous", "default"),
+                )
+        except Exception as e:
+            logger.debug("Preload existing chunk memories error: %s", e)
+            return existing_map
+
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            raw_meta = row.get("meta")
+            if not raw_meta:
+                continue
+            try:
+                meta_obj = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+            except Exception:
+                continue
+            if not isinstance(meta_obj, dict):
+                continue
+            meta_proj = meta_obj.get("project_id")
+            if meta_proj and str(meta_proj) != project_id:
+                continue
+            cid = meta_obj.get("chunk_id")
+            rid = row.get("id")
+            if cid and rid and cid in chunk_ids and str(cid) not in existing_map:
+                existing_map[str(cid)] = str(rid)
+        return existing_map
+
+    @staticmethod
+    def _upsert_waypoints_batch(
+        project_id: str,
+        branch: str,
+        graph_delta: GraphDelta,
+        cross_edges: List[CrossLinkEdge],
+        chunk_memory_map: Dict[str, str],
+        cancel_event: Optional[threading.Event] = None,
+        max_waypoints: int = DEFAULT_MAX_WAYPOINTS,
+        max_chunks_per_symbol: int = DEFAULT_MAX_CHUNKS_PER_SYMBOL_WP,
+    ) -> int:
+        """Dialect-safe (SQLite + PostgreSQL) deduplicated and capped waypoint upsert."""
+        if max_waypoints <= 0 or not chunk_memory_map:
+            return 0
+        now_ms = int(time.time() * 1000)
+
+        sym_to_chunks: Dict[str, List[str]] = {}
+        sym_to_chunk_seen: Dict[str, Set[str]] = {}
+        for edge in cross_edges:
+            if edge.relation in ("documents_symbol", "conceptually_related_to"):
+                if edge.source_id not in chunk_memory_map:
+                    continue
+                seen_set = sym_to_chunk_seen.setdefault(edge.target_id, set())
+                if edge.source_id in seen_set or len(seen_set) >= max_chunks_per_symbol:
+                    continue
+                seen_set.add(edge.source_id)
+                sym_to_chunks.setdefault(edge.target_id, []).append(edge.source_id)
+
+        upsert_sql = (
+            "INSERT INTO waypoints (src_id, dst_id, dst_sector, user_id, weight, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (src_id, dst_id) DO UPDATE SET "
+            "dst_sector = EXCLUDED.dst_sector, user_id = EXCLUDED.user_id, "
+            "weight = EXCLUDED.weight, updated_at = EXCLUDED.updated_at"
+        )
+        seen_pairs: Set[Tuple[str, str]] = set()
+        inserted = 0
+
+        with tenant_context(project_id, branch):
+            for edge in graph_delta.edges:
+                _check_cancelled(cancel_event, "waypoints")
+                if inserted >= max_waypoints:
+                    break
+                if edge.relation not in ("calls", "imports"):
+                    continue
+                src_sym_chunks = sym_to_chunks.get(edge.source)
+                tgt_sym_chunks = sym_to_chunks.get(edge.target)
+                if not src_sym_chunks or not tgt_sym_chunks:
+                    continue
+                for c1 in src_sym_chunks:
+                    if inserted >= max_waypoints:
+                        break
+                    m1 = chunk_memory_map.get(c1)
+                    if not m1:
+                        continue
+                    for c2 in tgt_sym_chunks:
+                        if inserted >= max_waypoints:
+                            break
+                        if c1 == c2:
+                            continue
+                        m2 = chunk_memory_map.get(c2)
+                        if not m2 or m1 == m2:
+                            continue
+                        pk = (m1, m2)
+                        if pk in seen_pairs:
+                            continue
+                        seen_pairs.add(pk)
+                        try:
+                            db.execute(
+                                upsert_sql,
+                                (m1, m2, "semantic", "system", 1.0, now_ms, now_ms),
+                            )
+                            inserted += 1
+                        except Exception as e:
+                            logger.debug("Failed to upsert waypoint %s -> %s: %s", m1, m2, e)
+        return inserted
+
+    def build_unified_kb_sync(
+        self,
+        project_id: str = "project-brain",
+        branch: str = "main",
+        persist_memory: bool = True,
+        output_dir: Optional[str] = None,
+        generate_office_exports: bool = True,
+        store: Optional[GraphStore] = None,
+        db_path: Optional[str] = None,
+        registry: Optional[Any] = None,
+        device: str = "auto",
+        ocr_device: str = "auto",
+        ocr_engine: str = "auto",
+        workers: Optional[int] = None,
+        semantic_engine: str = "auto",
+        kb_layout: Optional[Dict[str, Any]] = None,
+        folder_mapping: Optional[Dict[str, str]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        progress_callback: Optional[Callable[[int, str, str], None]] = None,
+        skip_heavy_ocr: bool = True,
+        per_file_timeout_seconds: float = 20.0,
+        max_doc_files: int = DEFAULT_MAX_DOC_FILES,
+        max_source_files: int = DEFAULT_MAX_SOURCE_FILES,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    ) -> Dict[str, Any]:
+        """Synchronous entry point safe to invoke from background worker threads."""
+        coro = self.build_unified_kb(
+            project_id=project_id,
+            branch=branch,
+            persist_memory=persist_memory,
+            output_dir=output_dir,
+            generate_office_exports=generate_office_exports,
+            store=store,
+            db_path=db_path,
+            registry=registry,
+            device=device,
+            ocr_device=ocr_device,
+            ocr_engine=ocr_engine,
+            workers=workers,
+            semantic_engine=semantic_engine,
+            kb_layout=kb_layout,
+            folder_mapping=folder_mapping,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+            skip_heavy_ocr=skip_heavy_ocr,
+            per_file_timeout_seconds=per_file_timeout_seconds,
+            max_doc_files=max_doc_files,
+            max_source_files=max_source_files,
+            max_file_bytes=max_file_bytes,
+        )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
     async def build_unified_kb(
         self,
         project_id: str = "project-brain",
@@ -1606,16 +2625,29 @@ class UnifiedKBBuilder:
         ocr_engine: str = "auto",
         workers: Optional[int] = None,
         semantic_engine: str = "auto",
+        kb_layout: Optional[Dict[str, Any]] = None,
+        folder_mapping: Optional[Dict[str, str]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        progress_callback: Optional[Callable[[int, str, str], None]] = None,
+        skip_heavy_ocr: bool = True,
+        per_file_timeout_seconds: float = 20.0,
+        max_doc_files: int = DEFAULT_MAX_DOC_FILES,
+        max_source_files: int = DEFAULT_MAX_SOURCE_FILES,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ) -> Dict[str, Any]:
         """
-        End-to-end execution:
-        1. Extract AST workspace graph with Leiden clustering (via etl_parser plugins).
-        2. Synthesize Markdown wiki and multimodal Office exports via doc_exporter plugins.
-        3. Ingest and hierarchically chunk all project docs (docs/**, wiki/**, README.md).
-        4. Build symbol index and emit bidirectional cross-linking edges via knowledge_linker plugins.
-        5. Persist chunks to HSG cognitive memory and create waypoints between connected chunks.
-        6. Enrich GraphNode.metadata in GraphStore and persist manifest.
+        Non-hanging end-to-end execution:
+        1. Pruned workspace discovery honoring kb_layout, folder_mapping, symlinks & safety caps.
+        2. Extract AST workspace graph with Leiden clustering (via etl_parser plugins).
+        3. Synthesize Markdown wiki and multimodal Office exports via doc_exporter plugins.
+        4. Ingest and hierarchically chunk project docs with per-file timeouts & skip_heavy_ocr.
+        5. Build multi-language symbol index & emit cross-linking edges (bounded semantic linking).
+        6. Persist chunks to HSG cognitive memory (preloaded idempotency) & dialect-safe waypoints.
+        7. Enrich GraphNode.metadata in GraphStore and persist manifest.
         """
+        _check_cancelled(cancel_event, "startup")
+        _emit_progress(progress_callback, 5, "scanning", "Scanning workspace files...")
+
         eff_device = self.device if (device == "auto" and self.device != "auto") else device
         eff_ocr_device = self.ocr_device if (ocr_device == "auto" and self.ocr_device != "auto") else ocr_device
         eff_ocr_engine = self.ocr_engine if (ocr_engine == "auto" and self.ocr_engine != "auto") else ocr_engine
@@ -1624,9 +2656,13 @@ class UnifiedKBBuilder:
             if (semantic_engine == "auto" and getattr(self, "semantic_engine", "auto") != "auto")
             else semantic_engine
         )
+        eff_max_source_files = max(1, int(max_source_files or DEFAULT_MAX_SOURCE_FILES))
+        eff_max_doc_files = max(1, int(max_doc_files or DEFAULT_MAX_DOC_FILES))
+        eff_max_file_bytes = max(1, int(max_file_bytes or DEFAULT_MAX_FILE_BYTES))
+        eff_per_file_timeout = float(per_file_timeout_seconds) if per_file_timeout_seconds is not None else 20.0
         active_registry = registry if registry is not None else self.registry
 
-        # 1. Resolve storage backends and database isolation
+        # 1. Resolve storage backends and tenant isolation (never mutate global env.database_url / db.conn!)
         if store is not None:
             self.store = store
         else:
@@ -1640,16 +2676,31 @@ class UnifiedKBBuilder:
         if not self.store.is_root_branch(branch):
             self.store.ensure_branch_schema(project_id, branch)
 
-        if db_path:
-            env.database_url = f"sqlite:///{db_path}"
-            db.conn = None
-            db.connect()
+        if persist_memory and getattr(db, "conn", None) is None:
+            try:
+                db.connect()
+            except Exception as conn_exc:
+                logger.warning("Database connection initialization warning: %s", conn_exc)
 
         base_out_dir = Path(output_dir or "docs/kb")
         wiki_dir = base_out_dir / "wiki"
         exports_dir = base_out_dir / "exports"
 
-        # 2. Extract AST workspace graph (code and tests) via ETLParserPlugin
+        layout_info = _parse_kb_layout(kb_layout, folder_mapping=folder_mapping)
+        pruned_rel_prefixes = _build_pruned_rel_prefixes(
+            self.workspace_path,
+            extra_dirs=[wiki_dir, exports_dir, base_out_dir / "GRAPH_REPORT.md"],
+            layout_ignore=layout_info["ignore_prefixes"],
+        )
+
+        # Pruned top-down discovery for source and doc trees
+        if layout_info["has_entries"]:
+            source_entry_paths: Optional[List[str]] = [e["path"] for e in layout_info["source_entries"]]
+            doc_entry_paths: Optional[List[str]] = [e["path"] for e in layout_info["doc_entries"]]
+        else:
+            source_entry_paths = None
+            doc_entry_paths = None
+
         etl_parsers: List[Any] = []
         if active_registry is not None and hasattr(active_registry, "resolve_all"):
             try:
@@ -1657,6 +2708,77 @@ class UnifiedKBBuilder:
             except Exception as e:
                 logger.debug("etl_parser plugin resolution skipped: %s", e)
 
+        extra_etl_parsers = [
+            p
+            for p in etl_parsers
+            if getattr(getattr(p, "metadata", None), "plugin_id", "")
+            not in ("etl.graphify_ast", "etl.multimodal_doc")
+            and not (
+                skip_heavy_ocr
+                and "ocr" in str(getattr(getattr(p, "metadata", None), "plugin_id", "")).lower()
+            )
+        ]
+
+        source_files, source_scan_stats = await asyncio.to_thread(
+            _walk_pruned_files,
+            self.workspace_path,
+            source_entry_paths,
+            SOURCE_EXTENSIONS,
+            pruned_rel_prefixes,
+            eff_max_source_files,
+            eff_max_file_bytes,
+            cancel_event,
+            "scanning",
+        )
+        doc_files, doc_scan_stats = await asyncio.to_thread(
+            _walk_pruned_files,
+            self.workspace_path,
+            doc_entry_paths,
+            DOC_EXTENSIONS,
+            pruned_rel_prefixes,
+            eff_max_doc_files,
+            eff_max_file_bytes,
+            cancel_event,
+            "scanning",
+        )
+
+        extra_etl_files: List[Tuple[Path, str]] = []
+        if extra_etl_parsers:
+            all_extra, _ = await asyncio.to_thread(
+                _walk_pruned_files,
+                self.workspace_path,
+                doc_entry_paths,
+                None,
+                pruned_rel_prefixes | {"docs/kb"},
+                eff_max_doc_files,
+                eff_max_file_bytes,
+                cancel_event,
+                "scanning",
+            )
+            extra_etl_files = [
+                (p, rel) for p, rel in all_extra
+                if not rel.startswith("docs/kb")
+            ]
+
+        skipped_large_files: List[str] = list(
+            dict.fromkeys(
+                list(source_scan_stats.get("skipped_large_files") or [])
+                + list(doc_scan_stats.get("skipped_large_files") or [])
+            )
+        )
+        skipped_timeout_files: List[str] = []
+        ocr_skipped_files: List[str] = []
+
+        source_rel_paths = [rel for _, rel in source_files]
+        _check_cancelled(cancel_event, "scanning")
+        _emit_progress(
+            progress_callback,
+            15,
+            "code_graph",
+            f"Discovered {len(source_files)} source files and {len(doc_files)} documents; extracting code graph...",
+        )
+
+        # 2. Extract AST workspace graph (code and tests) via ETLParserPlugin
         ast_plugin = None
         for p in etl_parsers:
             pid = getattr(getattr(p, "metadata", None), "plugin_id", "")
@@ -1674,6 +2796,7 @@ class UnifiedKBBuilder:
             workers=workers,
             semantic_engine=eff_semantic_engine,
         )
+        _check_cancelled(cancel_event, "code_graph")
         if ast_plugin is not None and (
             getattr(getattr(ast_plugin, "metadata", None), "plugin_id", "") != "etl.graphify_ast"
             or "parse" in getattr(ast_plugin, "__dict__", {})
@@ -1684,16 +2807,23 @@ class UnifiedKBBuilder:
                 source_name=str(self.workspace_path),
                 project_id=project_id,
                 branch=branch,
-                metadata={"include_docs": False, "device": eff_device, "workers": workers},
+                metadata={
+                    "include_docs": False,
+                    "device": eff_device,
+                    "workers": workers,
+                    "scoped_paths": source_rel_paths,
+                },
             )
             graph_delta = GraphDelta(project_id=project_id, branch=branch)
             self._merge_delta_dict(graph_delta, parsed_ast.get("graph_delta"), project_id)
-        elif ast_plugin is not None or active_registry is None:
+        elif (ast_plugin is not None or active_registry is None) and source_rel_paths:
             use_cache = bool(ast_plugin.config.get("use_cache", True)) if ast_plugin else True
-            graph_delta = extractor.extract_workspace(
+            graph_delta = await asyncio.to_thread(
+                extractor.extract_workspace,
                 workspace_path=self.workspace_path,
                 project_id=project_id,
                 branch=branch,
+                scoped_paths=source_rel_paths,
                 include_docs=False,
                 use_cache=use_cache,
                 device=eff_device,
@@ -1702,6 +2832,14 @@ class UnifiedKBBuilder:
             )
         else:
             graph_delta = GraphDelta(project_id=project_id, branch=branch)
+
+        _check_cancelled(cancel_event, "code_graph")
+        _emit_progress(
+            progress_callback,
+            25,
+            "code_graph",
+            f"Code graph ready ({len(graph_delta.nodes)} nodes, {len(graph_delta.edges)} edges)",
+        )
 
         # 3. Initial Doc Exports via DocExporterPlugin (with safe fallback)
         exporters_by_fmt = self._resolve_exporters(active_registry, project_id)
@@ -1719,7 +2857,7 @@ class UnifiedKBBuilder:
             except ImportError:
                 synthesizer = None
 
-        try:
+        def _run_initial_exports() -> None:
             if "wiki" in exporters_by_fmt:
                 exporters_by_fmt["wiki"].export(graph_delta, str(wiki_dir), context=export_ctx)
             elif synthesizer is not None:
@@ -1749,77 +2887,146 @@ class UnifiedKBBuilder:
                         graph_delta,
                         output_path=exports_dir / "ProjectBrain_Architecture_Deck.pptx",
                     )
+
+        try:
+            await asyncio.to_thread(_run_initial_exports)
         except Exception as e:
             logger.warning("DocExporterPlugin initial export warning: %s", e)
 
+        _check_cancelled(cancel_event, "documents")
+
         # 4. Ingest and hierarchically chunk all project documentation + domain ETL parsers
         doc_pipeline = DocumentPipeline(extractor=extractor)
-        ocr_options = doc_pipeline._build_ocr_options(
-            ocr_engine=None if eff_ocr_engine == "auto" else eff_ocr_engine,
-            ocr_device=None if eff_ocr_device == "auto" else eff_ocr_device,
-        )
-        all_chunks: List[DocChunk] = []
+        if skip_heavy_ocr:
+            ocr_options: Optional[Dict[str, Any]] = {"engine": "off"}
+        else:
+            ocr_options = doc_pipeline._build_ocr_options(
+                ocr_engine=None if eff_ocr_engine == "auto" else eff_ocr_engine,
+                ocr_device=None if eff_ocr_device == "auto" else eff_ocr_device,
+            )
 
-        doc_extensions = {".md", ".markdown"} | OFFICE_EXTENSIONS | PAPER_EXTENSIONS
-        extra_etl_parsers = [
-            p
-            for p in etl_parsers
-            if getattr(getattr(p, "metadata", None), "plugin_id", "")
-            not in ("etl.graphify_ast", "etl.multimodal_doc")
-        ]
-
-        for root, _, files in os.walk(self.workspace_path):
-            rel_root = os.path.relpath(root, self.workspace_path).replace("\\", "/")
-            if "docs/kb/exports" in rel_root or any(p.startswith(".") or p in ("node_modules", "venv", ".venv", "tools", "orchestrator", ".agents", ".agent") for p in rel_root.split("/")):
-                continue
-
-            for f in files:
-                abs_file = Path(root) / f
-                rel_file = os.path.relpath(abs_file, self.workspace_path).replace("\\", "/")
-                ext = Path(f).suffix.lower()
-
-                if extra_etl_parsers and not rel_root.startswith("docs/kb"):
-                    preview = ""
-                    if ext not in OFFICE_EXTENSIONS and ext != ".pdf":
-                        try:
-                            preview = abs_file.read_text(encoding="utf-8", errors="replace")[:512]
-                        except Exception:
-                            preview = ""
-                    for ep in extra_etl_parsers:
-                        try:
-                            if ep.can_parse(rel_file, content_preview=preview):
-                                ep_res = await ep.parse(
-                                    str(abs_file),
-                                    source_name=rel_file,
-                                    project_id=project_id,
-                                    branch=branch,
-                                )
-                                self._merge_delta_dict(graph_delta, ep_res.get("graph_delta"), project_id)
-                        except Exception as ep_exc:
-                            logger.debug("Extra ETL parser %s skipped %s: %s", getattr(getattr(ep, "metadata", None), "plugin_id", "?"), rel_file, ep_exc)
-
-                if ext not in doc_extensions:
-                    continue
-
-                try:
-                    if ext in (".md", ".markdown"):
-                        content = abs_file.read_text(encoding="utf-8", errors="replace")
-                    else:
-                        raw_bytes = abs_file.read_bytes()
-                        content = (
-                            await doc_pipeline._extract_content(abs_file, raw_bytes, ocr_options=ocr_options)
-                            if ocr_options is not None
-                            else await doc_pipeline._extract_content(abs_file, raw_bytes)
+        if extra_etl_parsers and extra_etl_files:
+            for abs_file, rel_file in extra_etl_files:
+                _check_cancelled(cancel_event, "documents")
+                ext = abs_file.suffix.lower()
+                preview = ""
+                if ext not in OFFICE_EXTENSIONS and ext != ".pdf":
+                    try:
+                        preview = await asyncio.to_thread(
+                            lambda p=abs_file: p.read_text(encoding="utf-8", errors="replace")[:512]
+                        )
+                    except Exception:
+                        preview = ""
+                for ep in extra_etl_parsers:
+                    try:
+                        if ep.can_parse(rel_file, content_preview=preview):
+                            ep_coro = ep.parse(
+                                str(abs_file),
+                                source_name=rel_file,
+                                project_id=project_id,
+                                branch=branch,
+                            )
+                            ep_res = (
+                                await asyncio.wait_for(ep_coro, timeout=eff_per_file_timeout)
+                                if eff_per_file_timeout > 0
+                                else await ep_coro
+                            )
+                            ep_delta = ep_res.get("graph_delta")
+                            if isinstance(ep_delta, dict):
+                                ep_layout_meta = _resolve_doc_layout_meta(rel_file, layout_info)
+                                for ep_node in ep_delta.get("nodes") or []:
+                                    if isinstance(ep_node, dict) and ep_node.get("file_type") == "document":
+                                        ep_meta = ep_node.setdefault("metadata", {})
+                                        if isinstance(ep_meta, dict):
+                                            for lk, lv in ep_layout_meta.items():
+                                                ep_meta.setdefault(lk, lv)
+                            self._merge_delta_dict(graph_delta, ep_delta, project_id)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        logger.warning("Extra ETL parser timed out on %s", rel_file)
+                        if rel_file not in skipped_timeout_files:
+                            skipped_timeout_files.append(rel_file)
+                    except Exception as ep_exc:
+                        logger.debug(
+                            "Extra ETL parser %s skipped %s: %s",
+                            getattr(getattr(ep, "metadata", None), "plugin_id", "?"),
+                            rel_file,
+                            ep_exc,
                         )
 
-                    chunks = self.linker.chunk_markdown_document(
-                        doc_path=rel_file,
-                        content=content,
-                        doc_node_id=f"doc:{rel_file}",
-                    )
-                    all_chunks.extend(chunks)
-                except Exception as e:
-                    logger.debug("Failed to ingest doc %s: %s", rel_file, e)
+        all_chunks: List[DocChunk] = []
+        total_docs = len(doc_files)
+        if total_docs == 0:
+            _emit_progress(progress_callback, 55, "documents", "No documents matched for indexing")
+
+        for d_idx, (abs_file, rel_file) in enumerate(doc_files, start=1):
+            _check_cancelled(cancel_event, "documents")
+            pct = 30 + int((d_idx / max(1, total_docs)) * 25)
+            _emit_progress(
+                progress_callback,
+                pct,
+                "documents",
+                f"Indexing document {d_idx}/{total_docs}: {abs_file.name}",
+            )
+
+            ext = abs_file.suffix.lower()
+            doc_layout_meta = _resolve_doc_layout_meta(rel_file, layout_info)
+
+            async def _extract_single_doc(
+                _path: Path = abs_file,
+                _ext: str = ext,
+                _opts: Optional[Dict[str, Any]] = ocr_options,
+            ) -> str:
+                if _ext in DOC_TEXT_EXTENSIONS or _ext in (".md", ".markdown", ".txt", ".rst", ".adoc"):
+                    return await asyncio.to_thread(_path.read_text, encoding="utf-8", errors="replace")
+                raw_bytes = await asyncio.to_thread(_path.read_bytes)
+                if _opts is not None:
+                    return await doc_pipeline._extract_content(_path, raw_bytes, ocr_options=_opts)
+                return await doc_pipeline._extract_content(_path, raw_bytes)
+
+            try:
+                content = (
+                    await asyncio.wait_for(_extract_single_doc(), timeout=eff_per_file_timeout)
+                    if eff_per_file_timeout > 0
+                    else await _extract_single_doc()
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                logger.warning(
+                    "Timed out after %.1fs extracting document %s; skipping.",
+                    eff_per_file_timeout,
+                    rel_file,
+                )
+                if rel_file not in skipped_timeout_files:
+                    skipped_timeout_files.append(rel_file)
+                continue
+            except Exception as e:
+                logger.debug("Failed to ingest doc %s: %s", rel_file, e)
+                continue
+
+            if ext == ".pdf" and skip_heavy_ocr and _is_blank_or_boilerplate_pdf_text(content):
+                ocr_skipped_files.append(rel_file)
+                logger.info("Skipping heavy OCR for image-only/scanned PDF: %s", rel_file)
+                continue
+
+            try:
+                chunks = await asyncio.to_thread(
+                    self.linker.chunk_markdown_document,
+                    doc_path=rel_file,
+                    content=content,
+                    doc_node_id=f"doc:{rel_file}",
+                )
+                for c in chunks:
+                    c.metadata.update(doc_layout_meta)
+                all_chunks.extend(chunks)
+            except Exception as e:
+                logger.debug("Failed to chunk doc %s: %s", rel_file, e)
+
+        _check_cancelled(cancel_event, "linking")
+        _emit_progress(
+            progress_callback,
+            60,
+            "linking",
+            f"Building symbol index and linking {len(all_chunks)} document chunks...",
+        )
 
         # 5. Build symbol index and emit cross-linking edges & drift via KnowledgeLinkerPlugin
         linker_plugins: List[Any] = []
@@ -1843,7 +3050,8 @@ class UnifiedKBBuilder:
                 "link" in getattr(code_doc_plugin, "__dict__", {})
                 or type(code_doc_plugin).__name__ != "CodeDocLinkerPlugin"
             ):
-                custom_res = code_doc_plugin.link(
+                custom_res = await asyncio.to_thread(
+                    code_doc_plugin.link,
                     project_id=project_id,
                     branch=branch,
                     graph_data=graph_delta,
@@ -1855,22 +3063,41 @@ class UnifiedKBBuilder:
                 for d_dict in custom_res.get("drift_items") or []:
                     drift_items.append(d_dict if isinstance(d_dict, CodeDocDrift) else CodeDocDrift(**d_dict))
             else:
-                symbol_index = self.linker.build_symbol_index(graph_delta)
-                cross_edges, drift_items = self.linker.link_chunks_to_code(
+                symbol_index = await asyncio.to_thread(
+                    self.linker.build_symbol_index,
+                    graph_delta,
+                    kb_layout=kb_layout,
+                    max_source_files=eff_max_source_files,
+                    max_file_bytes=eff_max_file_bytes,
+                    cancel_event=cancel_event,
+                    pruned_rel_prefixes=pruned_rel_prefixes,
+                )
+                _check_cancelled(cancel_event, "linking")
+                cross_edges, drift_items = await asyncio.to_thread(
+                    self.linker.link_chunks_to_code,
                     all_chunks,
                     symbol_index,
                     graph_delta,
                     device=eff_device,
                     semantic_engine=eff_semantic_engine,
+                    cancel_event=cancel_event,
                 )
-                test_edges = self.linker.link_tests_to_code(graph_delta, all_chunks)
+                _check_cancelled(cancel_event, "linking")
+                test_edges = await asyncio.to_thread(
+                    self.linker.link_tests_to_code,
+                    graph_delta,
+                    all_chunks,
+                    cancel_event=cancel_event,
+                )
 
         for lp in linker_plugins:
+            _check_cancelled(cancel_event, "linking")
             lpid = getattr(getattr(lp, "metadata", None), "plugin_id", "")
             if lpid == "linker.code_doc":
                 continue
             try:
-                lp_res = lp.link(
+                lp_res = await asyncio.to_thread(
+                    lp.link,
                     project_id=project_id,
                     branch=branch,
                     graph_data=graph_delta,
@@ -1890,9 +3117,17 @@ class UnifiedKBBuilder:
         all_link_edges = cross_edges + test_edges
         self.last_drift_items = list(drift_items)
 
+        _check_cancelled(cancel_event, "linking")
+        _emit_progress(
+            progress_callback,
+            75,
+            "linking",
+            f"Linked {len(all_link_edges)} cross-domain edges ({len(drift_items)} drift alerts)",
+        )
+
         # 6. Post-link trace matrix export via DocExporterPlugin
         if generate_office_exports and ("xlsx" in exporters_by_fmt or synthesizer is not None):
-            try:
+            def _export_mid_matrix() -> None:
                 matrix_path = exports_dir / "ProjectBrain_Traceability_Matrix.xlsx"
                 xlsx_linker_index = {
                     "links": [e.model_dump() for e in all_link_edges],
@@ -1912,76 +3147,82 @@ class UnifiedKBBuilder:
                         output_path=matrix_path,
                         linker_index=xlsx_linker_index,
                     )
+            try:
+                await asyncio.to_thread(_export_mid_matrix)
             except Exception as e:
                 logger.warning("Traceability matrix export warning: %s", e)
 
-        # 7. HSG Cognitive Memory & Waypoints Associative Graph Persistence
-        chunk_memory_map: Dict[str, str] = {}
-        if persist_memory:
-            for chunk in all_chunks:
-                mem_id: Optional[str] = None
-                try:
-                    existing = db.fetchone(
-                        "SELECT id, meta FROM memories WHERE meta LIKE ? LIMIT 1",
-                        (f'%"{chunk.chunk_id}"%',),
-                    )
-                    if existing:
-                        mem_id = existing["id"]
-                except Exception as e:
-                    logger.debug("Existing memory check error: %s", e)
+        _check_cancelled(cancel_event, "syncing")
+        _emit_progress(
+            progress_callback,
+            82,
+            "syncing",
+            "Persisting HSG memories and associative waypoints...",
+        )
 
-                if not mem_id:
-                    linked_code_ids = [
-                        e.target_id
-                        for e in cross_edges
-                        if e.source_id == chunk.chunk_id and e.relation in ("documents_symbol", "specifies_endpoint", "conceptually_related_to")
-                    ]
+        # 7. HSG Cognitive Memory & Waypoints Associative Graph Persistence (Preloaded + Dialect-Safe)
+        chunk_memory_map: Dict[str, str] = {}
+        if persist_memory and all_chunks:
+            all_chunk_ids = {c.chunk_id for c in all_chunks}
+            chunk_memory_map = await asyncio.to_thread(
+                self._preload_existing_chunk_memories,
+                project_id,
+                branch,
+                all_chunk_ids,
+            )
+
+            linked_by_chunk: Dict[str, List[str]] = {}
+            for e in cross_edges:
+                if e.relation in ("documents_symbol", "specifies_endpoint", "conceptually_related_to"):
+                    linked_by_chunk.setdefault(e.source_id, []).append(e.target_id)
+
+            tenant_uid = f"{project_id}:{branch}"
+            with tenant_context(project_id, branch):
+                for chunk in all_chunks:
+                    _check_cancelled(cancel_event, "syncing")
+                    if chunk.chunk_id in chunk_memory_map:
+                        continue
+                    linked_code_ids = linked_by_chunk.get(chunk.chunk_id, [])
+                    mem_meta = {
+                        "chunk_id": chunk.chunk_id,
+                        "doc_path": chunk.doc_path,
+                        "heading": chunk.heading_breadcrumb,
+                        "sha256": chunk.sha256,
+                        "doc_node_id": chunk.doc_node_id,
+                        "linked_code_node_ids": linked_code_ids,
+                        "project_id": project_id,
+                        "branch": branch,
+                        "doc_group": chunk.metadata.get("doc_group", ""),
+                        "custom_label": chunk.metadata.get("custom_label", ""),
+                        "kb_layer": chunk.metadata.get("kb_layer", "docs"),
+                        "folder_path": chunk.metadata.get("folder_path", ""),
+                    }
                     try:
                         mem_res = await add_hsg_memory(
                             content=chunk.content,
                             tags=f"doc,{chunk.doc_path}",
-                            metadata={
-                                "chunk_id": chunk.chunk_id,
-                                "doc_path": chunk.doc_path,
-                                "heading": chunk.heading_breadcrumb,
-                                "sha256": chunk.sha256,
-                                "doc_node_id": chunk.doc_node_id,
-                                "linked_code_node_ids": linked_code_ids,
-                            },
+                            metadata=mem_meta,
+                            user_id=tenant_uid,
                         )
                         mem_id = mem_res.get("id")
+                        if mem_id:
+                            chunk_memory_map[chunk.chunk_id] = mem_id
                     except Exception as e:
                         logger.debug("add_hsg_memory error for chunk %s: %s", chunk.chunk_id, e)
 
-                if mem_id:
-                    chunk_memory_map[chunk.chunk_id] = mem_id
+            _check_cancelled(cancel_event, "syncing")
+            await asyncio.to_thread(
+                self._upsert_waypoints_batch,
+                project_id,
+                branch,
+                graph_delta,
+                cross_edges,
+                chunk_memory_map,
+                cancel_event,
+            )
 
-            # Waypoints: create directed associative edges connecting memories of related chunks
-            now_ms = int(time.time() * 1000)
-
-            sym_to_chunks: Dict[str, Set[str]] = {}
-            for edge in cross_edges:
-                if edge.relation in ("documents_symbol", "conceptually_related_to"):
-                    sym_to_chunks.setdefault(edge.target_id, set()).add(edge.source_id)
-
-            for edge in graph_delta.edges:
-                if edge.relation in ("calls", "imports"):
-                    src_sym_chunks = sym_to_chunks.get(edge.source, set())
-                    tgt_sym_chunks = sym_to_chunks.get(edge.target, set())
-
-                    for c1 in src_sym_chunks:
-                        for c2 in tgt_sym_chunks:
-                            if c1 != c2:
-                                m1 = chunk_memory_map.get(c1)
-                                m2 = chunk_memory_map.get(c2)
-                                if m1 and m2:
-                                    try:
-                                        db.execute(
-                                            "INSERT OR REPLACE INTO waypoints (src_id, dst_id, dst_sector, user_id, weight, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                            (m1, m2, "semantic", "system", 1.0, now_ms, now_ms),
-                                        )
-                                    except Exception as e:
-                                        logger.debug("Failed to insert waypoint %s -> %s: %s", m1, m2, e)
+        _check_cancelled(cancel_event, "syncing")
+        _emit_progress(progress_callback, 90, "syncing", "Syncing enriched graph store and computing coverage...")
 
         # 8. Enrich GraphNode.metadata in GraphStore
         doc_by_sym: Dict[str, List[str]] = {}
@@ -2001,10 +3242,13 @@ class UnifiedKBBuilder:
         for d in drift_items:
             drift_by_sym.setdefault(d.symbol_id, []).append(d.detail)
 
-        # Add route, mcp_tool, and cli symbols into graph_delta.nodes so they are tracked in graph store and coverage
+        # Add route, mcp_tool, cli, and missing multi-language symbols into graph_delta.nodes
         existing_node_ids = {n.id for n in graph_delta.nodes}
         for s in getattr(self.linker, "last_symbols", []):
-            if s.node_id not in existing_node_ids and s.symbol_type in ("route", "mcp_tool", "cli"):
+            is_ml_sym = Path(s.file_path).suffix.lower() in MULTILANG_SOURCE_EXTENSIONS
+            if s.node_id not in existing_node_ids and (
+                s.symbol_type in ("route", "mcp_tool", "cli") or is_ml_sym
+            ):
                 graph_delta.nodes.append(
                     GraphNode(
                         id=s.node_id,
@@ -2046,13 +3290,28 @@ class UnifiedKBBuilder:
                     "drift_alerts": drifts,
                 })
 
-        # Add DocChunks as document nodes into graph_delta
+        # Add DocChunks as document nodes into graph_delta (preserving layout metadata)
         for chunk in all_chunks:
             linked_syms = [
                 e.target_id
                 for e in cross_edges
                 if e.source_id == chunk.chunk_id and e.relation == "documents_symbol"
             ]
+            doc_node_meta: Dict[str, Any] = {
+                "chunk_id": chunk.chunk_id,
+                "heading_breadcrumb": chunk.heading_breadcrumb,
+                "memory_id": chunk_memory_map.get(chunk.chunk_id),
+                "documents_symbols": linked_syms,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "sha256": chunk.sha256,
+                "tokens": chunk.tokens,
+                "snippet": chunk.content[:300],
+                "content": chunk.content,
+            }
+            for k in ("doc_group", "custom_label", "kb_layer", "folder_path", "rel_path", "entry_path"):
+                if k in chunk.metadata:
+                    doc_node_meta[k] = chunk.metadata[k]
             doc_node = GraphNode(
                 id=chunk.chunk_id,
                 project_id=project_id,
@@ -2060,18 +3319,7 @@ class UnifiedKBBuilder:
                 file_type="document",
                 source_file=chunk.doc_path,
                 source_location=f"L{chunk.start_line}-L{chunk.end_line}",
-                metadata={
-                    "chunk_id": chunk.chunk_id,
-                    "heading_breadcrumb": chunk.heading_breadcrumb,
-                    "memory_id": chunk_memory_map.get(chunk.chunk_id),
-                    "documents_symbols": linked_syms,
-                    "start_line": chunk.start_line,
-                    "end_line": chunk.end_line,
-                    "sha256": chunk.sha256,
-                    "tokens": chunk.tokens,
-                    "snippet": chunk.content[:300],
-                    "content": chunk.content,
-                },
+                metadata=doc_node_meta,
             )
             graph_delta.nodes.append(doc_node)
 
@@ -2091,7 +3339,9 @@ class UnifiedKBBuilder:
             )
 
         # Persist into GraphStore
-        self.store.sync_branch_delta(
+        _check_cancelled(cancel_event, "syncing")
+        await asyncio.to_thread(
+            self.store.sync_branch_delta,
             project_id=project_id,
             branch_name=branch,
             delta=graph_delta,
@@ -2099,13 +3349,18 @@ class UnifiedKBBuilder:
         )
 
         # 9. Compute repository coverage report & write manifest
-        coverage_report = self.get_kb_coverage_report(project_id=project_id, branch=branch)
+        _check_cancelled(cancel_event, "syncing")
+        coverage_report = await asyncio.to_thread(
+            self.get_kb_coverage_report,
+            project_id=project_id,
+            branch=branch,
+        )
         coverage_report.drift_items = list(drift_items)
         coverage_report.orphan_docs = list(set([d.symbol_id for d in drift_items if d.drift_type == "removed_symbol_in_doc"]))
 
         # Export full traceability matrix workbook with populated real coverage stats
         if generate_office_exports and ("xlsx" in exporters_by_fmt or synthesizer is not None):
-            try:
+            def _export_final_matrix() -> None:
                 matrix_path = exports_dir / "ProjectBrain_Traceability_Matrix.xlsx"
                 final_linker_index = {
                     "links": [e.model_dump() for e in all_link_edges],
@@ -2125,6 +3380,8 @@ class UnifiedKBBuilder:
                         output_path=matrix_path,
                         linker_index=final_linker_index,
                     )
+            try:
+                await asyncio.to_thread(_export_final_matrix)
             except Exception as e:
                 logger.warning("Traceability matrix export warning: %s", e)
 
@@ -2134,7 +3391,8 @@ class UnifiedKBBuilder:
                 continue
             try:
                 custom_out = exports_dir / f"ProjectBrain_Export.{fmt}"
-                exp_plugin.export(
+                await asyncio.to_thread(
+                    exp_plugin.export,
                     graph_delta,
                     str(custom_out),
                     linker_index={
@@ -2147,7 +3405,7 @@ class UnifiedKBBuilder:
             except Exception as e:
                 logger.warning("Custom DocExporterPlugin (%s) warning: %s", fmt, e)
 
-        base_out_dir.mkdir(parents=True, exist_ok=True)
+        _check_cancelled(cancel_event, "finalizing")
         manifest_path = base_out_dir / "kb_manifest.json"
         manifest_data = {
             "project_id": project_id,
@@ -2155,13 +3413,28 @@ class UnifiedKBBuilder:
             "build_timestamp": int(time.time()),
             "stats": coverage_report.model_dump(),
             "drift_count": len(drift_items),
+            "scan_stats": {
+                "source_files_scanned": source_scan_stats.get("scanned", 0),
+                "doc_files_scanned": doc_scan_stats.get("scanned", 0),
+                "source_cap_hit": bool(source_scan_stats.get("cap_hit", False)),
+                "doc_cap_hit": bool(doc_scan_stats.get("cap_hit", False)),
+                "skipped_large_files": skipped_large_files,
+                "skipped_timeout_files": skipped_timeout_files,
+                "ocr_skipped_files": ocr_skipped_files,
+            },
             "artifacts": {
                 "wiki_dir": str(wiki_dir),
                 "exports_dir": str(exports_dir),
                 "manifest_path": str(manifest_path),
             },
         }
-        manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+        def _write_manifest() -> None:
+            base_out_dir.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+        await asyncio.to_thread(_write_manifest)
+        _emit_progress(progress_callback, 100, "completed", "Unified KB build complete")
 
         return {
             "status": "success",
@@ -2174,6 +3447,14 @@ class UnifiedKBBuilder:
             "cross_source_drifted_count": coverage_report.cross_source_drifted_count,
             "coverage": coverage_report.model_dump(),
             "manifest_path": str(manifest_path),
+            "source_files_scanned": source_scan_stats.get("scanned", 0),
+            "doc_files_scanned": doc_scan_stats.get("scanned", 0),
+            "source_cap_hit": bool(source_scan_stats.get("cap_hit", False)),
+            "doc_cap_hit": bool(doc_scan_stats.get("cap_hit", False)),
+            "skipped_large_files": skipped_large_files,
+            "skipped_timeout_files": skipped_timeout_files,
+            "ocr_skipped_files": ocr_skipped_files,
+            "cancelled": False,
         }
 
     def _resolve_default_store(self) -> GraphStore:
@@ -2423,7 +3704,7 @@ class UnifiedKBBuilder:
             if n.get("file_type") == "code"
             and not (n.get("source_file") or "").startswith("tests/")
             and not (n.get("label") or "").startswith("test_")
-            and not (n.get("label") or "").endswith(".py")
+            and not (n.get("label") or "").endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".cs", ".go", ".java", ".rb"))
             and (n.get("metadata") or {}).get("kind") not in ("module", "file", "rationale")
             and not (n.get("id") or "").startswith(("import_", "rationale_"))
             and "_rationale_" not in (n.get("id") or "")

@@ -808,6 +808,46 @@ async def delete_doc_build_target(
 # ---------------------------------------------------------------------------
 
 
+def _extract_kb_layout_summary(
+    project_id: str,
+    binding: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Best-effort extraction of saved ``kb_layout_json`` summary from binding or ``master_projects``."""
+    raw: Any = None
+    if isinstance(binding.get("kb_layout"), dict) and binding["kb_layout"]:
+        raw = binding["kb_layout"]
+    elif binding.get("kb_layout_json"):
+        raw = binding["kb_layout_json"]
+    else:
+        try:
+            with tenant_manager._lock:
+                tenant_manager._get_master_context()
+                if tenant_manager._master_table_exists("master_projects"):
+                    row = tenant_manager._master_fetchone(
+                        "SELECT * FROM master_projects WHERE project_id = ?",
+                        (project_id,),
+                    )
+                    if isinstance(row, dict) and row.get("kb_layout_json"):
+                        raw = row.get("kb_layout_json")
+        except Exception:
+            raw = None
+
+    if raw is None:
+        return None
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or stripped == "{}":
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            return None
+    if not isinstance(parsed, dict) or not parsed:
+        return None
+    return parsed
+
+
 @router.get("/folder-settings")
 async def get_doc_folder_settings(
     request: Request,
@@ -825,12 +865,16 @@ async def get_doc_folder_settings(
         )
 
     taxonomy_payload = export_taxonomy_payload()
-    return {
+    resp: Dict[str, Any] = {
         "project_id": base_proj,
         "strict_fixed_doc_folders": bool(int(binding.get("strict_fixed_doc_folders", 1))),
         "folder_mapping": dict(binding.get("folder_mapping") or {}),
         "taxonomy_groups": taxonomy_payload["groups"],
     }
+    kb_layout = await asyncio.to_thread(_extract_kb_layout_summary, base_proj, binding)
+    if kb_layout is not None:
+        resp["kb_layout"] = kb_layout
+    return resp
 
 
 @router.put("/folder-settings")
@@ -883,12 +927,16 @@ async def update_doc_folder_settings(
         )
 
     taxonomy_payload = export_taxonomy_payload()
-    return {
+    resp: Dict[str, Any] = {
         "project_id": base_proj,
         "strict_fixed_doc_folders": bool(int(updated.get("strict_fixed_doc_folders", 1))),
         "folder_mapping": dict(updated.get("folder_mapping") or {}),
         "taxonomy_groups": taxonomy_payload["groups"],
     }
+    kb_layout = await asyncio.to_thread(_extract_kb_layout_summary, base_proj, updated)
+    if kb_layout is not None:
+        resp["kb_layout"] = kb_layout
+    return resp
 
 
 # ---------------------------------------------------------------------------

@@ -2304,6 +2304,29 @@ def _count_immediate_supported_docs(dir_path: Path, root_path: Path) -> int:
     return count
 
 
+def _load_project_folder_mapping(project_id: Optional[str]) -> Dict[str, str]:
+    """Best-effort lookup of saved custom ``folder_mapping`` for ``project_id``."""
+    proj = str(project_id or "").strip()
+    if not proj:
+        return {}
+    try:
+        from ...graphify_engine.workspace_guard import get_project_workspace_binding
+
+        binding = get_project_workspace_binding(proj)
+        if not isinstance(binding, dict):
+            return {}
+        raw_fm = binding.get("folder_mapping")
+        if isinstance(raw_fm, dict):
+            return {
+                str(k): str(v)
+                for k, v in raw_fm.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+    except Exception:
+        pass
+    return {}
+
+
 def _browse_workspace_docs(
     *,
     root_id: str,
@@ -2364,6 +2387,7 @@ def _browse_workspace_docs(
     if include_files:
         from ...graphify_engine.doc_taxonomy import auto_classify_document
 
+        folder_mapping = _load_project_folder_mapping(project_id)
         candidates: List[Tuple[str, Path, int]] = []
         try:
             with os.scandir(target_dir) as it:
@@ -2391,7 +2415,11 @@ def _browse_workspace_docs(
         for name, resolved_f, size_bytes in candidates[:max_entries]:
             rel_f = resolved_f.relative_to(root.path).as_posix()
             ext = resolved_f.suffix.lower()
-            cls = auto_classify_document(rel_f, name)
+            cls = auto_classify_document(
+                rel_f,
+                name,
+                custom_folder_mappings=folder_mapping,
+            )
             files_out.append(
                 {
                     "name": name,
@@ -2552,6 +2580,7 @@ def _scan_workspace_docs(
     grp_filter = str(doc_group_filter or "").strip()
 
     existing_hashes = _load_existing_active_hashes(project_id, branch, source_id)
+    folder_mapping = _load_project_folder_mapping(project_id)
     seen_scan_keys: set[str] = set()
 
     files_out: List[Dict[str, Any]] = []
@@ -2635,7 +2664,11 @@ def _scan_workspace_docs(
             elif not include_unsupported:
                 continue
 
-            cls = auto_classify_document(rel_posix, name)
+            cls = auto_classify_document(
+                rel_posix,
+                name,
+                custom_folder_mappings=folder_mapping,
+            )
             grp_id = str(cls["suggested_doc_group"])
             if is_supported:
                 group_counts[grp_id] = group_counts.get(grp_id, 0) + 1
@@ -3653,12 +3686,20 @@ def _scan_existing_folder(
     opaque_folder_token: Optional[str] = None,
     workspace_root_id: Optional[str] = None,
     workspace_rel_path: Optional[str] = None,
+    project_id: Optional[str] = None,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Enumerate files under ``root_dir`` for selective checkbox RAG ingestion."""
     from ...graphify_engine.doc_taxonomy import auto_classify_document
     from ...graphify_engine.workspace_guard import (
         _is_forbidden_system_path,
         is_sensitive_filename,
+    )
+
+    folder_mapping = (
+        custom_folder_mappings
+        if custom_folder_mappings is not None
+        else _load_project_folder_mapping(project_id)
     )
 
     max_mb = float(pb_getenv("PB_MAX_UPLOAD_MB", "50"))
@@ -3738,7 +3779,11 @@ def _scan_existing_folder(
             exceeds_limit = st.st_size > max_bytes
             is_empty = st.st_size == 0
 
-            cls = auto_classify_document(rel_posix, name)
+            cls = auto_classify_document(
+                rel_posix,
+                name,
+                custom_folder_mappings=folder_mapping,
+            )
             grp_id = str(cls["suggested_doc_group"])
 
             if is_supported:
@@ -3827,6 +3872,7 @@ async def scan_local_folder(req: FolderScanRequest, request: Request = None):
         opaque_folder_token=opaque_token,
         workspace_root_id=ws_root.root_id,
         workspace_rel_path=rel_clean,
+        project_id=base_proj,
     )
     return {
         "status": "ok",

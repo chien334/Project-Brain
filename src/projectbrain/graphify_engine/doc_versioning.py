@@ -80,6 +80,7 @@ from .doc_taxonomy import (
     normalize_doc_role,
     normalize_virtual_folder_path,
     resolve_doc_group,
+    resolve_group_from_folder_path,
 )
 from .v31_contracts import get_audit_hook, get_learned_rules_provider
 
@@ -1114,7 +1115,7 @@ async def extract_raw_units(filename: str, file_bytes: bytes) -> List[Dict[str, 
 
     if ext in (".xlsx", ".xls"):
         try:
-            sheets = doc_parser.inspect_excel_sheets_raw(file_bytes)
+            sheets = await asyncio.to_thread(doc_parser.inspect_excel_sheets_raw, file_bytes)
             units: List[Dict[str, Any]] = []
             for s in sheets:
                 sheet_name = s["unit_title"]
@@ -1151,7 +1152,7 @@ async def extract_raw_units(filename: str, file_bytes: bytes) -> List[Dict[str, 
 
     if ext == ".pptx":
         try:
-            slides = doc_parser.inspect_pptx_slides_pre_ocr(file_bytes)
+            slides = await asyncio.to_thread(doc_parser.inspect_pptx_slides_pre_ocr, file_bytes)
             units = []
             for s in slides:
                 async def _parse_slide(slide_info=s) -> str:
@@ -1185,7 +1186,7 @@ async def extract_raw_units(filename: str, file_bytes: bytes) -> List[Dict[str, 
 
     if ext == ".pdf":
         try:
-            pages = doc_parser.inspect_pdf_pages_pre_ocr(file_bytes)
+            pages = await asyncio.to_thread(doc_parser.inspect_pdf_pages_pre_ocr, file_bytes)
             if pages:
                 units = []
                 for p in pages:
@@ -5368,6 +5369,29 @@ def search_document_history(
 # =====================================================================
 
 
+def _load_project_folder_mapping(project_id: Optional[str]) -> Dict[str, str]:
+    """Best-effort lookup of saved custom ``folder_mapping`` for ``project_id``."""
+    proj = str(project_id or "").strip()
+    if not proj:
+        return {}
+    try:
+        from .workspace_guard import get_project_workspace_binding
+
+        binding = get_project_workspace_binding(proj)
+        if not isinstance(binding, dict):
+            return {}
+        raw_fm = binding.get("folder_mapping")
+        if isinstance(raw_fm, dict):
+            return {
+                str(k): str(v)
+                for k, v in raw_fm.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+    except Exception:
+        pass
+    return {}
+
+
 async def upload_batch_documents(
     files: List[Tuple[str, bytes]],
     project_id: str = "default",
@@ -5383,6 +5407,7 @@ async def upload_batch_documents(
     preserve_subfolders: bool = True,
     folder_mode: Optional[str] = None,
     file_overrides: Optional[Union[Dict[str, Dict[str, Any]], Sequence[Optional[Dict[str, Any]]]]] = None,
+    custom_folder_mappings: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Safely ingest multiple files or ZIP archives (with ZIP-bomb & magic-byte validation).
 
@@ -5477,6 +5502,11 @@ async def upload_batch_documents(
         project_id, branch=branch, source_id=source_id, scope=scope
     )
     ctx_src = _ctx_source_arg(eff_source)
+    eff_folder_mapping = (
+        custom_folder_mappings
+        if custom_folder_mappings is not None
+        else _load_project_folder_mapping(target_proj)
+    )
 
     uploaded: List[Dict[str, Any]] = []
     skipped_unchanged: List[Dict[str, Any]] = []
@@ -5503,7 +5533,10 @@ async def upload_batch_documents(
                 ov_folder = normalize_virtual_folder_path(ov["folder_path"], strict=True)
 
             if eff_folder_mode == "taxonomy":
-                cls = classify_document_path(rel_hint or fname)
+                cls = classify_document_path(
+                    rel_hint or fname,
+                    custom_folder_mappings=eff_folder_mapping,
+                )
                 if ov_role is not None:
                     eff_file_role = ov_role
                 elif cls.get("matched_rule") != "fallback:general" and cls.get("suggested_doc_role") != "general":
@@ -5544,7 +5577,7 @@ async def upload_batch_documents(
                 d_key = disambig
         batch_used_keys.add(d_key)
         f_sha = hashlib.sha256(fbytes).hexdigest()
-        eff_file_group = resolve_doc_group(eff_file_role)
+        eff_file_group = resolve_group_from_folder_path(f_folder) or resolve_doc_group(eff_file_role)
 
         # Skip if identical file_sha256 is already active on target
         already_same = False

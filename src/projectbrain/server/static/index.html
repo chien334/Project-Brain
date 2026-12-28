@@ -1368,6 +1368,59 @@
 
                 <div id="kbBlindSpotMount" class="section-spacer"></div>
 
+                <!-- Per-Project KB & Document Folder Mapping Panel -->
+                <div class="card section-spacer kb-layout-panel" id="kbLayoutPanel">
+                    <div class="card-header-action kb-layout-header">
+                        <div>
+                            <h3><i class="fa-solid fa-folder-tree" aria-hidden="true"></i> Cấu trúc Tầng KB &amp; Mapping Thư mục Dự án</h3>
+                            <p class="hint kb-layout-subtitle">Tự quét hoặc tùy chỉnh mapping thư mục mã nguồn, tài liệu, kiểm thử và thư mục bỏ qua theo từng dự án.</p>
+                        </div>
+                        <div class="kb-layout-actions">
+                            <button type="button" id="btnKbAutoDiscover" class="btn btn-secondary btn-sm">
+                                <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Tự quét cấu trúc Server
+                            </button>
+                            <button type="button" id="btnKbAddLayoutRow" class="btn btn-secondary btn-sm">
+                                <i class="fa-solid fa-plus" aria-hidden="true"></i> + Thêm thư mục
+                            </button>
+                            <button type="button" id="btnKbSaveLayout" class="btn btn-primary btn-sm">
+                                <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Lưu cấu trúc KB
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="kb-layout-options-bar">
+                        <label class="kb-option-check" for="kbPreserveDocFolders">
+                            <input type="checkbox" id="kbPreserveDocFolders" checked>
+                            <span>Giữ nguyên cấu trúc thư mục tài liệu trên Server (không ép 11 thư mục cứng)</span>
+                        </label>
+                        <label class="kb-option-check" for="kbSkipHeavyOcr">
+                            <input type="checkbox" id="kbSkipHeavyOcr" checked>
+                            <span>Bỏ qua OCR ảnh nặng để build nhanh, chống treo</span>
+                        </label>
+                        <span id="kbLayoutStatusHint" class="kb-layout-status-hint" aria-live="polite"></span>
+                    </div>
+
+                    <div class="kb-layout-table-wrap">
+                        <table class="kb-layout-table" id="kbLayoutTable">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Đường dẫn tương đối</th>
+                                    <th scope="col">Tầng KB</th>
+                                    <th scope="col">Nhóm tài liệu / Nhãn</th>
+                                    <th scope="col" class="kb-col-center">Kích hoạt</th>
+                                    <th scope="col">Thống kê quét</th>
+                                    <th scope="col" class="kb-col-center">Thao tác</th>
+                                </tr>
+                            </thead>
+                            <tbody id="kbLayoutTableBody">
+                                <tr class="kb-layout-empty-row">
+                                    <td colspan="6" class="placeholder-item">Chưa có cấu trúc thư mục tùy chỉnh. Nhấn "Tự quét cấu trúc Server" hoặc "+ Thêm thư mục" để cấu hình.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
                 <div class="two-col-grid">
                     <!-- Build Complete KB Card -->
                     <div class="card">
@@ -1396,7 +1449,7 @@
                                     <input type="number" id="kbWorkersInput" class="mono-num" min="1" max="32" value="4">
                                 </div>
                             </div>
-                            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                            <div class="kb-build-actions-row">
                                 <button type="button" id="btnRunBuildKb" class="btn btn-primary">
                                     <i class="fa-solid fa-play" aria-hidden="true"></i> Build Complete KB
                                 </button>
@@ -1404,6 +1457,7 @@
                                     <i class="fa-solid fa-list-check" aria-hidden="true"></i> Quét &amp; Tick chọn tài liệu RAG
                                 </button>
                             </div>
+                            <div id="kbBuildJobsBar" class="kb-build-jobs-bar" aria-live="polite" hidden></div>
                             <pre id="kbBuildResult" class="code-block">Ready to build unified knowledge base.</pre>
                         </div>
                     </div>

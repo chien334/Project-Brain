@@ -1255,6 +1255,7 @@ class SqliteOverlayGraphStore(GraphStore):
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 15000")
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -3032,12 +3033,22 @@ class PostgresSchemaGraphStore(GraphStore):
         if self._conn and not getattr(self._conn, "closed", False):
             return self._conn
         if self.connection_url:
-            self._conn = psycopg2.connect(self.connection_url)
+            pg_kwargs = (
+                {}
+                if re.search(r"(?:^|[?&\s])connect_timeout\s*=", self.connection_url, re.IGNORECASE)
+                else {"connect_timeout": 10}
+            )
+            self._conn = psycopg2.connect(self.connection_url, **pg_kwargs)
             self._conn.autocommit = True
             return self._conn
         try:
             from ..core.config import env
-            self._conn = psycopg2.connect(env.db_url)
+            pg_kwargs = (
+                {}
+                if re.search(r"(?:^|[?&\s])connect_timeout\s*=", env.db_url, re.IGNORECASE)
+                else {"connect_timeout": 10}
+            )
+            self._conn = psycopg2.connect(env.db_url, **pg_kwargs)
             self._conn.autocommit = True
             return self._conn
         except Exception as e:

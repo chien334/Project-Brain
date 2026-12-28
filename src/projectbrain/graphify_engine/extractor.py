@@ -3492,8 +3492,19 @@ class GraphifyExtractor:
         used_git_diff = False
 
         # 1. Discover Target Files
+        git_dirty_timed_out = False
         if git_dirty_only:
-            target_files, deleted_rel_paths = self._discover_git_dirty(ws_root)
+            try:
+                target_files, deleted_rel_paths = self._discover_git_dirty(
+                    ws_root, raise_on_timeout=True
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "git status --porcelain timed out in %s after 15s; falling back to full scan",
+                    ws_root,
+                )
+                git_dirty_timed_out = True
+                target_files, deleted_rel_paths = [], []
         elif scoped_paths:
             for p in scoped_paths:
                 resolved = _resolve_safe_workspace_path(p, ws_root_resolved, context="extract_workspace")
@@ -3529,7 +3540,7 @@ class GraphifyExtractor:
             except Exception as e:
                 logger.debug("git rev-parse verify failed for %s in %s: %s", base_branch, ws_root, e)
 
-        if not git_dirty_only and not scoped_paths and not used_git_diff:
+        if (not git_dirty_only or git_dirty_timed_out) and not scoped_paths and not used_git_diff:
             # Full workspace walk
             target_files.extend(
                 _walk_workspace_files(
@@ -3895,7 +3906,9 @@ class GraphifyExtractor:
         target_files = [p for rel, p in target_map.items() if p.is_file() and rel not in deleted_set]
         return target_files, sorted(deleted_set)
 
-    def _discover_git_dirty(self, ws_root: Path) -> Tuple[List[Path], List[str]]:
+    def _discover_git_dirty(
+        self, ws_root: Path, *, raise_on_timeout: bool = False
+    ) -> Tuple[List[Path], List[str]]:
         """Run `git status --porcelain` to isolate dirty, added, and deleted files."""
         target_files: List[Path] = []
         deleted_rel_paths: List[str] = []
@@ -3906,6 +3919,7 @@ class GraphifyExtractor:
                 cwd=str(ws_root),
                 capture_output=True,
                 text=True,
+                timeout=15,
                 check=False,
             )
             if res.returncode == 0:
@@ -3926,6 +3940,14 @@ class GraphifyExtractor:
                         target_path = ws_root / raw_rel
                         if target_path.is_file():
                             target_files.append(target_path)
+        except subprocess.TimeoutExpired:
+            if raise_on_timeout:
+                raise
+            logger.warning(
+                "git status --porcelain timed out in %s after 15s; falling back to full scan",
+                ws_root,
+            )
+            return [], []
         except Exception as e:
             logger.debug("git status failed in %s: %s", ws_root, e)
 

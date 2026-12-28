@@ -19,6 +19,7 @@ const MAX_BATCH_REPOS = 20;
 const MAX_CONSOLE_LINES = 200;
 const MAX_SSE_RECONNECTS = 3;
 const RECONNECT_BASE_DELAY_MS = 1000;
+const FALLBACK_POLL_INTERVAL_MS = 2500;
 const SOURCE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 const MODAL_ID = 'gbSourcePickerModal';
@@ -86,7 +87,7 @@ const STATUS_LABELS_VI = {
     failed: 'Thất bại',
 };
 
-const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
+const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'cancelled']);
 const ACTIVE_STATUSES = new Set(['queued', 'running', 'cancelling']);
 
 // ---------------------------------------------------------------------------
@@ -164,10 +165,15 @@ const liveState = {
     autoScroll: true,
     cancelling: false,
     lastEventId: '',
+    lastNonKeepaliveAt: 0,
+    fallbackPolling: false,
     abortController: null,
     reconnectTimer: null,
+    pollTimer: null,
     streamGeneration: 0,
 };
+
+let graphLifecycleListenersBound = false;
 
 const historyState = {
     projectId: '',
@@ -191,6 +197,9 @@ const targetsState = {
 // ---------------------------------------------------------------------------
 
 function esc(val) {
+    if (typeof window !== 'undefined' && typeof window.PBWorkbench?.escapeHTML === 'function') {
+        return window.PBWorkbench.escapeHTML(val);
+    }
     if (val === null || val === undefined) return '';
     return String(val).replace(/[&<>'"]/g, (ch) => ({
         '&': '&amp;',
@@ -1634,12 +1643,18 @@ function handleLivePanelClick(e) {
     }
 }
 
+function normalizeJobStatus(rawStatus) {
+    const clean = String(rawStatus || '').trim().toLowerCase();
+    return clean === 'completed' ? 'done' : clean;
+}
+
 function seedLiveStateFromJob(job) {
     if (!job || typeof job !== 'object') return;
     const isNewJob = job.job_id && job.job_id !== liveState.jobId;
     if (isNewJob) {
         liveState.logs = [];
         liveState.lastEventId = '';
+        liveState.lastNonKeepaliveAt = Date.now();
         liveState.startedAtMs = null;
         liveState.durationMs = null;
         liveState.errorCode = null;
@@ -1650,7 +1665,7 @@ function seedLiveStateFromJob(job) {
     if (job.project_id) liveState.projectId = String(job.project_id);
     if (job.source_id !== undefined) liveState.sourceId = String(job.source_id || '');
     if (job.branch !== undefined) liveState.branch = String(job.branch || 'main');
-    if (job.status) liveState.status = String(job.status);
+    if (job.status) liveState.status = normalizeJobStatus(job.status);
     if (job.phase) {
         liveState.phase = String(job.phase);
         liveState.phaseLabel = getPhaseDisplayLabel(job.phase);
@@ -2062,12 +2077,118 @@ async function cancelActiveJob() {
 // Secure Fetch + ReadableStream SSE Client (INV-WF-12: Header-only Auth)
 // ---------------------------------------------------------------------------
 
-function disconnectJobStream() {
+function stopFallbackPolling() {
+    liveState.fallbackPolling = false;
+    if (liveState.pollTimer) {
+        clearTimeout(liveState.pollTimer);
+        liveState.pollTimer = null;
+    }
+}
+
+function handleGraphBuilderPageHide() {
+    disconnectJobStream();
+}
+
+function handleGraphBuilderVisibilityChange() {
+    if (typeof document === 'undefined' || document.hidden) return;
+    const generation = liveState.streamGeneration;
+    if (!liveState.jobId || TERMINAL_STATUSES.has(normalizeJobStatus(liveState.status))) {
+        stopFallbackPolling();
+        return;
+    }
+    if (liveState.fallbackPolling && !liveState.pollTimer) {
+        runFallbackPollTick(liveState.jobId, generation);
+    }
+}
+
+function ensureGraphLifecycleListeners() {
+    if (graphLifecycleListenersBound) return;
+    graphLifecycleListenersBound = true;
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', handleGraphBuilderPageHide);
+    }
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleGraphBuilderVisibilityChange);
+    }
+}
+
+function scheduleNextFallbackPoll(jobId, generation) {
+    if (!liveState.fallbackPolling || generation !== liveState.streamGeneration) {
+        stopFallbackPolling();
+        return;
+    }
+    if (TERMINAL_STATUSES.has(normalizeJobStatus(liveState.status))) {
+        stopFallbackPolling();
+        return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+        // Visibility-aware: pause while tab is hidden; visibilitychange resumes immediately
+        return;
+    }
+    if (liveState.pollTimer) return;
+    liveState.pollTimer = setTimeout(() => {
+        liveState.pollTimer = null;
+        runFallbackPollTick(jobId, generation);
+    }, FALLBACK_POLL_INTERVAL_MS);
+}
+
+async function runFallbackPollTick(jobId, generation) {
+    if (!liveState.fallbackPolling || generation !== liveState.streamGeneration) {
+        stopFallbackPolling();
+        return;
+    }
+    if (TERMINAL_STATUSES.has(normalizeJobStatus(liveState.status))) {
+        stopFallbackPolling();
+        return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+        return;
+    }
+
+    const result = await hydrateJobMetadata(jobId, { includeStatus: true });
+    if (generation !== liveState.streamGeneration) {
+        stopFallbackPolling();
+        return;
+    }
+    if (result && [401, 403, 404].includes(result.httpStatus)) {
+        stopFallbackPolling();
+        return;
+    }
+
+    const job = result?.job || null;
+    if (job) {
+        const nextStatus = normalizeJobStatus(job.status);
+        if (TERMINAL_STATUSES.has(nextStatus)) {
+            liveState.lastNonKeepaliveAt = Date.now();
+            handleTerminalEvent(nextStatus, job);
+            return;
+        }
+    }
+
+    scheduleNextFallbackPoll(jobId, generation);
+}
+
+function startFallbackPolling(jobId, generation) {
+    if (!jobId || generation !== liveState.streamGeneration) return;
+    if (TERMINAL_STATUSES.has(normalizeJobStatus(liveState.status))) return;
+    ensureGraphLifecycleListeners();
+    if (liveState.fallbackPolling) {
+        if (!liveState.pollTimer && !(typeof document !== 'undefined' && document.hidden)) {
+            scheduleNextFallbackPoll(jobId, generation);
+        }
+        return;
+    }
+    liveState.fallbackPolling = true;
+    scheduleNextFallbackPoll(jobId, generation);
+}
+
+export function disconnectJobStream() {
     liveState.streamGeneration += 1;
     if (liveState.reconnectTimer) {
         clearTimeout(liveState.reconnectTimer);
         liveState.reconnectTimer = null;
     }
+    stopFallbackPolling();
     if (liveState.abortController) {
         try {
             liveState.abortController.abort();
@@ -2086,6 +2207,16 @@ function handleSseFrame(eventName, payload, eventId) {
     }
 
     const evt = String(eventName || payload?.event || 'message').trim().toLowerCase();
+
+    if (evt === 'keepalive' || evt === 'ping' || evt === 'heartbeat') {
+        return false;
+    }
+
+    // Real SSE event received — refresh timestamp & stop fallback polling if active
+    liveState.lastNonKeepaliveAt = Date.now();
+    if (liveState.fallbackPolling) {
+        stopFallbackPolling();
+    }
 
     if (evt === 'phase') {
         if (!liveState.startedAtMs) liveState.startedAtMs = Date.now();
@@ -2152,8 +2283,8 @@ function handleSseFrame(eventName, payload, eventId) {
         return false;
     }
 
-    if (evt === 'done' || evt === 'failed' || evt === 'cancelled') {
-        handleTerminalEvent(evt, payload);
+    if (evt === 'done' || evt === 'completed' || evt === 'failed' || evt === 'cancelled') {
+        handleTerminalEvent(normalizeJobStatus(evt), payload);
         return true;
     }
 
@@ -2241,21 +2372,23 @@ function handleTerminalEvent(terminalStatus, payload = {}) {
     }
 }
 
-async function hydrateJobMetadata(jobId) {
+async function hydrateJobMetadata(jobId, options = {}) {
+    const includeStatus = Boolean(options && options.includeStatus);
     try {
         const res = await performApiFetch(`/graphify/build-jobs/${encodeURIComponent(jobId)}`, {
             method: 'GET',
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+            return includeStatus ? { job: null, httpStatus: res.status } : null;
+        }
         const job = await res.json();
         if (job && job.job_id === liveState.jobId) {
             seedLiveStateFromJob(job);
             renderLiveBuildPanel();
-            return job;
         }
-        return job;
+        return includeStatus ? { job, httpStatus: res.status } : job;
     } catch (_) {
-        return null;
+        return includeStatus ? { job: null, httpStatus: 0 } : null;
     }
 }
 
@@ -2398,9 +2531,12 @@ async function consumeJobSseStream(jobId, generation, attempt = 0) {
         });
     }
 
-    if (sawTerminal || generation !== liveState.streamGeneration || TERMINAL_STATUSES.has(liveState.status)) {
+    if (sawTerminal || generation !== liveState.streamGeneration || TERMINAL_STATUSES.has(normalizeJobStatus(liveState.status))) {
         return;
     }
+
+    // Start visibility-aware fallback polling whenever SSE disconnects on a non-terminal job
+    startFallbackPolling(jobId, generation);
 
     if (attempt < MAX_SSE_RECONNECTS) {
         const nextAttempt = attempt + 1;
@@ -2415,10 +2551,17 @@ async function consumeJobSseStream(jobId, generation, attempt = 0) {
         }, delayMs);
     } else {
         appendLogEntry({
-            level: 'error',
-            message: `Không thể khôi phục kết nối SSE sau ${MAX_SSE_RECONNECTS} lần thử. Đang tải trạng thái cuối cùng...`,
+            level: 'warn',
+            message: `Không thể khôi phục kết nối SSE sau ${MAX_SSE_RECONNECTS} lần thử. Chuyển sang chế độ polling định kỳ trạng thái Build...`,
         });
-        await hydrateJobMetadata(jobId);
+        const snap = await hydrateJobMetadata(jobId);
+        if (generation !== liveState.streamGeneration) return;
+        const snapStatus = normalizeJobStatus(snap?.status);
+        if (snap && TERMINAL_STATUSES.has(snapStatus)) {
+            handleTerminalEvent(snapStatus, snap);
+            return;
+        }
+        startFallbackPolling(jobId, generation);
     }
 }
 
@@ -2427,7 +2570,9 @@ export function attachJobStream(jobId) {
     if (!cleanId) return;
 
     disconnectJobStream();
+    ensureGraphLifecycleListeners();
     const generation = liveState.streamGeneration;
+    liveState.lastNonKeepaliveAt = Date.now();
 
     if (liveState.jobId !== cleanId) {
         seedLiveStateFromJob({
@@ -2443,11 +2588,13 @@ export function attachJobStream(jobId) {
     // Hydrate metadata in parallel and open Fetch SSE stream unless already terminal
     hydrateJobMetadata(cleanId).then((job) => {
         if (generation !== liveState.streamGeneration) return;
-        if (job && TERMINAL_STATUSES.has(String(job.status || ''))) {
+        const hydratedStatus = normalizeJobStatus(job?.status);
+        if (job && TERMINAL_STATUSES.has(hydratedStatus)) {
             removePreviewBadge();
             renderLiveBuildPanel();
             return;
         }
+        liveState.lastNonKeepaliveAt = Date.now();
         consumeJobSseStream(cleanId, generation, 0);
     });
 }
@@ -3114,6 +3261,7 @@ export function initGraphBuilder({
 
     if (!cfg.initialized) {
         cfg.initialized = true;
+        ensureGraphLifecycleListeners();
         if (typeof window !== 'undefined' && typeof window.PBWorkbench?.subscribeAccount === 'function') {
             cfg.unsubAccount = window.PBWorkbench.subscribeAccount(() => {
                 syncRbacVisibility();
@@ -3123,6 +3271,9 @@ export function initGraphBuilder({
         if (typeof window !== 'undefined' && typeof window.PBWorkbench?.subscribeContext === 'function') {
             cfg.unsubContext = window.PBWorkbench.subscribeContext((nextCtx) => {
                 const nextPid = String(nextCtx?.projectId || resolveActiveProjectId() || '').trim();
+                if (nextPid && liveState.jobId && liveState.projectId && nextPid !== liveState.projectId) {
+                    disconnectJobStream();
+                }
                 if (nextPid !== targetsState.projectId) {
                     targetsState.unbound = false;
                     targetsState.unconfigured = false;
@@ -3138,6 +3289,9 @@ export function initGraphBuilder({
                 projSelect.dataset.gbTargetsBound = '1';
                 projSelect.addEventListener('change', () => {
                     const nextPid = resolveActiveProjectId();
+                    if (nextPid && liveState.jobId && liveState.projectId && nextPid !== liveState.projectId) {
+                        disconnectJobStream();
+                    }
                     targetsState.unbound = false;
                     targetsState.unconfigured = false;
                     refreshSavedSourceTargets(nextPid);
@@ -3151,6 +3305,7 @@ export function initGraphBuilder({
                 initGraphBuilder,
                 openSourcePickerModal,
                 attachJobStream,
+                disconnectJobStream,
                 refreshBuildHistory,
                 refreshSavedSourceTargets,
                 triggerTargetRebuild,

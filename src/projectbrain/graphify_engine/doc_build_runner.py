@@ -310,6 +310,14 @@ def _get_max_import_total_mb_cap() -> float:
     return _parse_float_env("PB_MAX_IMPORT_TOTAL_MB_CAP", 10000.0, low=1.0, high=100000.0)
 
 
+def get_doc_build_file_timeout_seconds() -> float:
+    """Return per-file extraction/ingestion timeout in seconds (``PB_DOC_BUILD_FILE_TIMEOUT_SECONDS``).
+
+    Defaults to ``45`` seconds and is clamped to ``[5, 600]`` seconds.
+    """
+    return _parse_float_env("PB_DOC_BUILD_FILE_TIMEOUT_SECONDS", 45.0, low=5.0, high=600.0)
+
+
 def _get_import_limits() -> Tuple[int, int, int, float]:
     """Return ``(max_file_bytes, max_import_files, max_total_bytes, max_total_mb)``."""
     max_file_mb = _parse_float_env("PB_MAX_UPLOAD_MB", 50.0, low=0.1, high=500.0)
@@ -1306,9 +1314,10 @@ def _resolve_target_route(
             else:
                 eff_folder = target_folder_path
 
+        has_custom_folder_match = matched_rule.startswith("custom_folder:")
         grp_from_path = resolve_group_from_folder_path(eff_folder)
-        if strict_fixed_folders and grp_from_path is None:
-            # Fall back to taxonomy folder only when preserving relative root paths outside 01..11.
+        if strict_fixed_folders and grp_from_path is None and not has_custom_folder_match:
+            # Fall back to taxonomy folder only when preserving unmapped relative root paths outside 01..11.
             fallback_grp = resolve_doc_group(eff_role)
             if fallback_grp == "11-general":
                 fallback_grp = str(cls.get("suggested_doc_group") or "11-general")
@@ -1319,9 +1328,16 @@ def _resolve_target_route(
                 strict_fixed=True,
             )
         else:
-            eff_group = grp_from_path or resolve_doc_group(eff_role)
-            if eff_group == "11-general" and cls.get("suggested_doc_group") in ALL_DOC_GROUP_IDS:
+            if (
+                has_custom_folder_match
+                and not ov_role
+                and cls.get("suggested_doc_group") in ALL_DOC_GROUP_IDS
+            ):
                 eff_group = str(cls["suggested_doc_group"])
+            else:
+                eff_group = grp_from_path or resolve_doc_group(eff_role)
+                if eff_group == "11-general" and cls.get("suggested_doc_group") in ALL_DOC_GROUP_IDS:
+                    eff_group = str(cls["suggested_doc_group"])
     else:  # flat
         eff_role = str(ov_role) if ov_role else default_doc_role
         if ov_folder:
@@ -2865,6 +2881,12 @@ class DocBuildRunner:
 
                 max_file_bytes, max_import_files, max_total_bytes, max_total_mb = _get_import_limits()
                 total_budget_label = f"{max_total_mb:g} MB"
+                file_timeout_sec = get_doc_build_file_timeout_seconds()
+                timeout_label = (
+                    f"{int(file_timeout_sec)}s"
+                    if float(file_timeout_sec).is_integer()
+                    else f"{file_timeout_sec:g}s"
+                )
 
                 scan = await asyncio.to_thread(
                     _scan_dir_candidates,
@@ -3001,14 +3023,22 @@ class DocBuildRunner:
                     else:
                         remaining_budget = max_total_bytes - total_bytes
                         try:
-                            data_bytes = await asyncio.to_thread(
-                                _read_file_bytes_nofollow,
-                                cand.resolved_path,
-                                max_file_bytes,
-                                total_budget_remaining=remaining_budget,
-                                total_budget_label=total_budget_label,
+                            data_bytes = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    _read_file_bytes_nofollow,
+                                    cand.resolved_path,
+                                    max_file_bytes,
+                                    total_budget_remaining=remaining_budget,
+                                    total_budget_label=total_budget_label,
+                                ),
+                                timeout=file_timeout_sec,
                             )
                             total_bytes += len(data_bytes)
+                        except (asyncio.TimeoutError, TimeoutError):
+                            read_error = (
+                                f"failed (timeout): reading '{cand.filename}' exceeded "
+                                f"{timeout_label} limit"
+                            )
                         except WorkspacePathError as wp_exc:
                             if wp_exc.code == "symlink_escape_blocked":
                                 skipped_symlinks += 1
@@ -3065,6 +3095,8 @@ class DocBuildRunner:
                     if read_error is not None:
                         error_count += 1
                         file_err = read_error
+                        if read_error.startswith("failed (timeout)"):
+                            file_status = "failed (timeout)"
                         buckets[cand.doc_group]["error_count"] += 1
                         self._emit_log(
                             state,
@@ -3085,21 +3117,25 @@ class DocBuildRunner:
                         if cand.override and cand.override.get("title"):
                             override["title"] = cand.override["title"]
                         try:
-                            batch_res = await upload_batch_documents(
-                                files=[(cand.filename, data_bytes or b"")],
-                                project_id=project_id,
-                                branch=branch,
-                                source_id=source_id,
-                                scope=doc_scope,
-                                doc_role=cand.doc_role,
-                                folder_path=cand.folder_path,
-                                initial_status=initial_status,
-                                actor_username=actor_username,
-                                auth_method="doc_build",
-                                relative_paths=[cand.relative_path],
-                                preserve_subfolders=(folder_mode == "preserve"),
-                                folder_mode=folder_mode,
-                                file_overrides=[override],
+                            batch_res = await asyncio.wait_for(
+                                upload_batch_documents(
+                                    files=[(cand.filename, data_bytes or b"")],
+                                    project_id=project_id,
+                                    branch=branch,
+                                    source_id=source_id,
+                                    scope=doc_scope,
+                                    doc_role=cand.doc_role,
+                                    folder_path=cand.folder_path,
+                                    initial_status=initial_status,
+                                    actor_username=actor_username,
+                                    auth_method="doc_build",
+                                    relative_paths=[cand.relative_path],
+                                    preserve_subfolders=(folder_mode == "preserve"),
+                                    folder_mode=folder_mode,
+                                    file_overrides=[override],
+                                    custom_folder_mappings=custom_folder_mappings,
+                                ),
+                                timeout=file_timeout_sec,
                             )
                             uploaded_list = list(batch_res.get("uploaded") or [])
                             skipped_list = list(batch_res.get("skipped_unchanged") or [])
@@ -3151,6 +3187,20 @@ class DocBuildRunner:
                                 buckets[cand.doc_group]["error_count"] += 1
                         except _DocBuildCancelledError:
                             raise
+                        except (asyncio.TimeoutError, TimeoutError):
+                            error_count += 1
+                            file_status = "failed (timeout)"
+                            file_err = (
+                                f"failed (timeout): document extraction/ingestion exceeded "
+                                f"{timeout_label} limit for '{cand.filename}'"
+                            )
+                            buckets[cand.doc_group]["error_count"] += 1
+                            self._emit_log(
+                                state,
+                                "warning",
+                                f"Timed out indexing '{cand.relative_path}' after {timeout_label}; "
+                                "skipping file and continuing build",
+                            )
                         except Exception as idx_exc:
                             error_count += 1
                             file_err = _mask_str(idx_exc, redact_paths=state.redact_paths, max_len=240)
@@ -3373,6 +3423,7 @@ __all__ = [
     "DocBuildLockConflictError",
     "DocBuildRunner",
     "DocBuildTargetNotFoundError",
+    "get_doc_build_file_timeout_seconds",
     "get_doc_build_runner",
     "recover_stale_doc_build_jobs",
     "redact_doc_job_for_caller",

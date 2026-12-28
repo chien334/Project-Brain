@@ -429,6 +429,31 @@ def clear_ensured_ddl_cache() -> None:
         _ENSURED_DDL_KEYS.clear()
 
 
+def _ensure_kb_layout_column_on_conn(conn: Any, is_pg: bool) -> None:
+    """Idempotently add ``kb_layout_json TEXT DEFAULT '{}'`` to ``master_projects``."""
+    if is_pg:
+        with conn.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE IF EXISTS master_projects "
+                "ADD COLUMN IF NOT EXISTS kb_layout_json TEXT DEFAULT '{}';"
+            )
+        return
+    try:
+        rows = conn.execute("PRAGMA table_info(master_projects)").fetchall()
+        if not rows:
+            return
+        cols = {(r["name"] if hasattr(r, "keys") else r[1]) for r in rows}
+        if "kb_layout_json" not in cols:
+            conn.execute(
+                "ALTER TABLE master_projects ADD COLUMN kb_layout_json TEXT DEFAULT '{}'"
+            )
+    except Exception as exc:
+        logger.debug(
+            "SQLite kb_layout_json column upgrader skipped for master_projects: %s",
+            exc,
+        )
+
+
 def reset_conn_change_tracking(conn_id: Optional[int] = None) -> None:
     """Reset per-connection SQLite mutation counters used by the vector matrix cache."""
     with _CHANGE_TRACK_LOCK:
@@ -480,7 +505,12 @@ class DB:
             self.is_postgres = False
         elif url.startswith("postgresql://") or url.startswith("postgres://"):
             logger.info("[DB] Connecting to PostgreSQL...")
-            self.conn = psycopg2.connect(url)
+            pg_kwargs: Dict[str, Any] = (
+                {}
+                if re.search(r"(?:^|[?&\s])connect_timeout\s*=", url, re.IGNORECASE)
+                else {"connect_timeout": 10}
+            )
+            self.conn = psycopg2.connect(url, **pg_kwargs)
             self.conn.autocommit = True
             self.is_postgres = True
         else:
@@ -597,6 +627,7 @@ class DB:
         tenant_manager._ensure_doc_v2_columns_on_conn(c, self.is_postgres)
         tenant_manager._ensure_v2_project_root_tables_on_conn(c, self.is_postgres)
         tenant_manager._ensure_workspace_and_build_columns_on_conn(c, self.is_postgres)
+        _ensure_kb_layout_column_on_conn(c, self.is_postgres)
         tenant_manager._ensure_template_hub_columns_on_conn(c, self.is_postgres)
         tenant_manager._ensure_perf_indexes_on_conn(c, self.is_postgres)
 

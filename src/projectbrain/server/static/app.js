@@ -521,12 +521,21 @@ function bootWorkbenchApp() {
     const diffOmList = document.getElementById('diffOmList');
 
     // Unified KB & Traceability
+    const kbLayoutPanel = document.getElementById('kbLayoutPanel');
+    const btnKbAutoDiscover = document.getElementById('btnKbAutoDiscover');
+    const btnKbAddLayoutRow = document.getElementById('btnKbAddLayoutRow');
+    const btnKbSaveLayout = document.getElementById('btnKbSaveLayout');
+    const kbPreserveDocFolders = document.getElementById('kbPreserveDocFolders');
+    const kbSkipHeavyOcr = document.getElementById('kbSkipHeavyOcr');
+    const kbLayoutStatusHint = document.getElementById('kbLayoutStatusHint');
+    const kbLayoutTableBody = document.getElementById('kbLayoutTableBody');
     const kbWorkspacePath = document.getElementById('kbWorkspacePath');
     const kbBranchInput = document.getElementById('kbBranchInput');
     const kbDeviceSelect = document.getElementById('kbDeviceSelect');
     const kbWorkersInput = document.getElementById('kbWorkersInput');
     const btnRunBuildKb = document.getElementById('btnRunBuildKb');
     const btnScanKbFolderRag = document.getElementById('btnScanKbFolderRag');
+    const kbBuildJobsBar = document.getElementById('kbBuildJobsBar');
     const kbBuildResult = document.getElementById('kbBuildResult');
     const btnRefreshKbCoverage = document.getElementById('btnRefreshKbCoverage');
     const kbCoveragePanel = document.getElementById('kbCoveragePanel');
@@ -3190,6 +3199,13 @@ function bootWorkbenchApp() {
         if (btnAddProject) btnAddProject.style.display = isReader ? 'none' : 'inline-flex';
         if (btnRunBuildKb) btnRunBuildKb.style.display = isReader ? 'none' : 'inline-flex';
         if (btnScanKbFolderRag) btnScanKbFolderRag.style.display = isReader ? 'none' : 'inline-flex';
+        if (btnKbAutoDiscover) btnKbAutoDiscover.style.display = isReader ? 'none' : 'inline-flex';
+        if (btnKbAddLayoutRow) btnKbAddLayoutRow.style.display = isReader ? 'none' : 'inline-flex';
+        if (btnKbSaveLayout) btnKbSaveLayout.style.display = isReader ? 'none' : 'inline-flex';
+        if (kbPreserveDocFolders) kbPreserveDocFolders.disabled = isReader;
+        if (kbSkipHeavyOcr) kbSkipHeavyOcr.disabled = isReader;
+        renderKbLayoutTable();
+        renderKbBuildJobsBar();
         if (projectRegCard) projectRegCard.classList.toggle('is-hidden', isReader);
         if (projectRegForm) projectRegForm.classList.toggle('is-hidden', isReader);
         document.querySelectorAll('.btn-new-branch-schema, .btn-drop-branch-schema, .btn-drop-project-db').forEach(btn => {
@@ -3460,6 +3476,9 @@ function bootWorkbenchApp() {
             isInitialized = false;
             pendingNextUrl = '';
             stopTopbarGatewayHealthPolling();
+            stopKbBuildJobPolling({ clearJobs: true });
+            kbBuildNotifiedTerminalJobs.clear();
+            kbBuildJobsProjectId = '';
             lastGatewayHealthData = null;
             updateGesSeedTokenBanner(null);
             PBWorkbench.notifyAccountChanged(null);
@@ -4130,6 +4149,8 @@ function bootWorkbenchApp() {
                 }
             }
         } else if (targetTabId === 'kbTab') {
+            loadKbLayout();
+            loadKbBuildJobs();
             loadKbCoverage();
         } else if (targetTabId === 'profileTab') {
             loadProfileView();
@@ -4753,6 +4774,9 @@ function bootWorkbenchApp() {
             loadCodeGraph({ skipUrlSync: true });
             ensureGraphBuilderLoaded({ refreshHistory: true });
         }
+        stopKbBuildJobPolling({ clearJobs: true });
+        loadKbLayout();
+        loadKbBuildJobs();
         const kbTab = document.getElementById('kbTab');
         if (kbTab && kbTab.classList.contains('active')) {
             loadKbCoverage();
@@ -5000,6 +5024,41 @@ function bootWorkbenchApp() {
         }
 
         // Unified KB Listeners
+        if (btnKbAutoDiscover) btnKbAutoDiscover.addEventListener('click', autoDiscoverKbLayout);
+        if (btnKbAddLayoutRow) btnKbAddLayoutRow.addEventListener('click', addKbLayoutRow);
+        if (btnKbSaveLayout) btnKbSaveLayout.addEventListener('click', saveKbLayout);
+        if (kbLayoutTableBody) {
+            kbLayoutTableBody.addEventListener('click', (e) => {
+                const removeBtn = e.target.closest('[data-kb-action="remove-row"]');
+                if (!removeBtn) return;
+                const rowEl = removeBtn.closest('tr[data-kb-row-index]');
+                if (!rowEl) return;
+                const idx = parseInt(rowEl.getAttribute('data-kb-row-index') || '-1', 10);
+                removeKbLayoutRow(idx);
+            });
+            kbLayoutTableBody.addEventListener('input', syncKbLayoutEntriesFromDom);
+            kbLayoutTableBody.addEventListener('change', (e) => {
+                syncKbLayoutEntriesFromDom();
+                if (e.target && e.target.matches && e.target.matches('[data-kb-field="enabled"]')) {
+                    const rowEl = e.target.closest('tr[data-kb-row-index]');
+                    if (rowEl) rowEl.classList.toggle('is-row-disabled', !e.target.checked);
+                }
+            });
+        }
+        if (kbBuildJobsBar) {
+            kbBuildJobsBar.addEventListener('click', (e) => {
+                const actionBtn = e.target.closest('[data-kb-job-action]');
+                if (!actionBtn) return;
+                const action = actionBtn.getAttribute('data-kb-job-action');
+                const jobId = actionBtn.getAttribute('data-job-id') || '';
+                if (!jobId) return;
+                if (action === 'cancel') {
+                    cancelKbBuildJob(jobId);
+                } else if (action === 'dismiss') {
+                    dismissKbBuildJob(jobId);
+                }
+            });
+        }
         if (btnRunBuildKb) btnRunBuildKb.addEventListener('click', buildCompleteKb);
         if (btnScanKbFolderRag) {
             btnScanKbFolderRag.addEventListener('click', async () => {
@@ -9309,19 +9368,745 @@ function bootWorkbenchApp() {
     // =========================================================================
     // 17. Unified KB & Traceability (/kb/*)
     // =========================================================================
+    const KB_BUILD_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+    const KB_LAYER_OPTIONS = [
+        { value: 'source', label: 'Mã nguồn' },
+        { value: 'docs', label: 'Tài liệu' },
+        { value: 'tests', label: 'Kiểm thử' },
+        { value: 'ignore', label: 'Bỏ qua' }
+    ];
+
+    let kbLayoutState = {
+        project_id: '',
+        entries: [],
+        preserve_doc_folders: true,
+        skip_heavy_ocr: true,
+        excluded_dirs: [],
+        max_doc_files: null,
+        max_source_files: null
+    };
+    let kbLastAutoWorkspacePath = '';
+    let kbLayoutRequestSeq = 0;
+
+    const kbBuildJobsState = new Map();
+    const kbBuildNotifiedTerminalJobs = new Set();
+    let kbBuildJobsProjectId = '';
+    let kbBuildPollTimer = null;
+    let kbBuildPollInFlight = false;
+    let kbBuildLifecycleBound = false;
+    let kbBuildJobsRequestSeq = 0;
+
+    function normalizeKbLayoutEntryForUi(raw) {
+        const entry = raw && typeof raw === 'object' ? raw : {};
+        const validLayers = new Set(['source', 'docs', 'tests', 'ignore']);
+        const layerRaw = String(entry.layer || 'source').trim().toLowerCase();
+        const layer = validLayers.has(layerRaw) ? layerRaw : 'source';
+        const hasCounts = (
+            typeof entry.file_count === 'number'
+            || typeof entry.doc_count === 'number'
+            || typeof entry.code_count === 'number'
+        );
+        return {
+            path: String(entry.path ?? '').trim(),
+            layer,
+            doc_group: String(entry.doc_group ?? 'auto').trim() || 'auto',
+            custom_label: String(entry.custom_label ?? '').trim(),
+            preserve_folder: entry.preserve_folder !== false,
+            enabled: entry.enabled !== false,
+            file_count: hasCounts ? Number(entry.file_count ?? 0) : null,
+            doc_count: hasCounts ? Number(entry.doc_count ?? 0) : null,
+            code_count: hasCounts ? Number(entry.code_count ?? 0) : null
+        };
+    }
+
+    function syncKbLayoutEntriesFromDom() {
+        if (!kbLayoutTableBody) return kbLayoutState.entries;
+        const rows = Array.from(kbLayoutTableBody.querySelectorAll('tr[data-kb-row-index]'));
+        if (!rows.length) {
+            return kbLayoutState.entries;
+        }
+        const nextEntries = rows.map((rowEl, fallbackIdx) => {
+            const idx = parseInt(rowEl.getAttribute('data-kb-row-index') || String(fallbackIdx), 10);
+            const prev = (Number.isInteger(idx) && kbLayoutState.entries[idx]) ? kbLayoutState.entries[idx] : {};
+            const pathInput = rowEl.querySelector('[data-kb-field="path"]');
+            const layerSelect = rowEl.querySelector('[data-kb-field="layer"]');
+            const docGroupInput = rowEl.querySelector('[data-kb-field="doc_group"]');
+            const enabledCheck = rowEl.querySelector('[data-kb-field="enabled"]');
+            return {
+                ...prev,
+                path: pathInput ? pathInput.value.trim() : (prev.path || ''),
+                layer: layerSelect ? layerSelect.value : (prev.layer || 'source'),
+                doc_group: docGroupInput ? (docGroupInput.value.trim() || 'auto') : (prev.doc_group || 'auto'),
+                enabled: enabledCheck ? Boolean(enabledCheck.checked) : (prev.enabled !== false)
+            };
+        });
+        kbLayoutState.entries = nextEntries;
+        return nextEntries;
+    }
+
+    function renderKbLayoutTable() {
+        if (!kbLayoutTableBody) return;
+        const entries = Array.isArray(kbLayoutState.entries) ? kbLayoutState.entries : [];
+        const isReadOnly = userRole === 'reader';
+
+        if (!entries.length) {
+            kbLayoutTableBody.innerHTML = `
+                <tr class="kb-layout-empty-row">
+                    <td colspan="6" class="placeholder-item">Chưa có cấu trúc thư mục tùy chỉnh. Nhấn "Tự quét cấu trúc Server" hoặc "+ Thêm thư mục" để cấu hình.</td>
+                </tr>
+            `;
+            return;
+        }
+
+        kbLayoutTableBody.innerHTML = entries.map((entry, idx) => {
+            const norm = normalizeKbLayoutEntryForUi(entry);
+            const layerOptionsHtml = KB_LAYER_OPTIONS.map((opt) => (
+                `<option value="${escapeHTML(opt.value)}"${norm.layer === opt.value ? ' selected' : ''}>${escapeHTML(opt.label)}</option>`
+            )).join('');
+
+            const hasCounts = (
+                norm.file_count !== null
+                || norm.doc_count !== null
+                || norm.code_count !== null
+            );
+            const countsHtml = hasCounts
+                ? `
+                    <div class="kb-discovery-badges">
+                        <span class="kb-count-badge" title="Tổng số file">${escapeHTML(String(norm.file_count ?? 0))} files</span>
+                        <span class="kb-count-badge is-doc" title="Số file tài liệu">${escapeHTML(String(norm.doc_count ?? 0))} docs</span>
+                        <span class="kb-count-badge is-code" title="Số file mã nguồn">${escapeHTML(String(norm.code_count ?? 0))} code</span>
+                    </div>
+                `
+                : '<span class="hint">—</span>';
+
+            const removeBtnHtml = isReadOnly
+                ? '<span class="hint">—</span>'
+                : `
+                    <button type="button" class="btn btn-secondary btn-sm kb-layout-remove-btn" data-kb-action="remove-row" title="Xóa dòng" aria-label="Xóa thư mục">
+                        <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                    </button>
+                `;
+
+            return `
+                <tr data-kb-row-index="${idx}" class="${norm.enabled ? '' : 'is-row-disabled'}">
+                    <td>
+                        <input type="text" class="code-font kb-layout-input" data-kb-field="path" value="${escapeHTML(norm.path)}" placeholder="docs, specs, hospital-be, ."${isReadOnly ? ' disabled' : ''}>
+                    </td>
+                    <td>
+                        <select class="kb-layout-select" data-kb-field="layer"${isReadOnly ? ' disabled' : ''}>
+                            ${layerOptionsHtml}
+                        </select>
+                    </td>
+                    <td>
+                        <input type="text" class="code-font kb-layout-input" data-kb-field="doc_group" value="${escapeHTML(norm.doc_group)}" placeholder="auto / 01-requirements / custom"${isReadOnly ? ' disabled' : ''}>
+                    </td>
+                    <td class="kb-col-center">
+                        <input type="checkbox" class="kb-layout-checkbox" data-kb-field="enabled"${norm.enabled ? ' checked' : ''}${isReadOnly ? ' disabled' : ''} aria-label="Kích hoạt thư mục">
+                    </td>
+                    <td>${countsHtml}</td>
+                    <td class="kb-col-center">${removeBtnHtml}</td>
+                </tr>
+            `;
+        }).join('');
+    }
+
+    function addKbLayoutRow() {
+        syncKbLayoutEntriesFromDom();
+        const preserveDocFolders = Boolean(kbPreserveDocFolders ? kbPreserveDocFolders.checked : true);
+        kbLayoutState.entries.push(normalizeKbLayoutEntryForUi({
+            path: '',
+            layer: 'source',
+            doc_group: 'auto',
+            custom_label: '',
+            preserve_folder: preserveDocFolders,
+            enabled: true
+        }));
+        renderKbLayoutTable();
+        if (kbLayoutTableBody) {
+            const inputs = kbLayoutTableBody.querySelectorAll('input[data-kb-field="path"]');
+            const lastInput = inputs[inputs.length - 1];
+            if (lastInput) lastInput.focus();
+        }
+    }
+
+    function removeKbLayoutRow(rowIndex) {
+        if (!Number.isInteger(rowIndex) || rowIndex < 0) return;
+        syncKbLayoutEntriesFromDom();
+        if (rowIndex >= kbLayoutState.entries.length) return;
+        kbLayoutState.entries.splice(rowIndex, 1);
+        renderKbLayoutTable();
+    }
+
+    async function loadKbLayout() {
+        if (!kbLayoutPanel || PBWorkbench.isPortalOnly()) return;
+        const { baseProject } = getProjectContext();
+        if (!baseProject) return;
+
+        const reqSeq = ++kbLayoutRequestSeq;
+        if (kbLayoutStatusHint) {
+            kbLayoutStatusHint.textContent = 'Đang tải cấu trúc KB...';
+        }
+
+        try {
+            const params = new URLSearchParams({ project_id: baseProject });
+            const res = await fetch(`/kb/layout?${params.toString()}`);
+            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Không thể tải cấu trúc KB.'));
+            const data = await res.json();
+            if (reqSeq !== kbLayoutRequestSeq) return;
+            if (getProjectContext().baseProject !== baseProject) return;
+
+            const returnedWs = typeof data.workspace_path === 'string' ? data.workspace_path.trim() : '';
+            if (kbWorkspacePath) {
+                if (returnedWs) {
+                    kbWorkspacePath.value = returnedWs;
+                    kbLastAutoWorkspacePath = returnedWs;
+                } else if (kbLastAutoWorkspacePath && kbWorkspacePath.value.trim() === kbLastAutoWorkspacePath) {
+                    kbWorkspacePath.value = '';
+                    kbLastAutoWorkspacePath = '';
+                }
+            }
+
+            const rawLayout = (data.kb_layout && typeof data.kb_layout === 'object') ? data.kb_layout : {};
+            const hasSavedLayout = Object.keys(rawLayout).length > 0;
+            const preserveDocFolders = typeof rawLayout.preserve_doc_folders === 'boolean'
+                ? rawLayout.preserve_doc_folders
+                : (hasSavedLayout && typeof data.strict_fixed_doc_folders === 'boolean'
+                    ? !data.strict_fixed_doc_folders
+                    : true);
+            const skipHeavyOcr = typeof rawLayout.skip_heavy_ocr === 'boolean'
+                ? rawLayout.skip_heavy_ocr
+                : true;
+
+            kbLayoutState = {
+                project_id: baseProject,
+                entries: Array.isArray(rawLayout.entries)
+                    ? rawLayout.entries.map(normalizeKbLayoutEntryForUi)
+                    : [],
+                preserve_doc_folders: preserveDocFolders,
+                skip_heavy_ocr: skipHeavyOcr,
+                excluded_dirs: Array.isArray(rawLayout.excluded_dirs) ? rawLayout.excluded_dirs : [],
+                max_doc_files: Number.isInteger(rawLayout.max_doc_files) ? rawLayout.max_doc_files : null,
+                max_source_files: Number.isInteger(rawLayout.max_source_files) ? rawLayout.max_source_files : null
+            };
+
+            if (kbPreserveDocFolders) kbPreserveDocFolders.checked = preserveDocFolders;
+            if (kbSkipHeavyOcr) kbSkipHeavyOcr.checked = skipHeavyOcr;
+
+            renderKbLayoutTable();
+            if (kbLayoutStatusHint) {
+                kbLayoutStatusHint.textContent = kbLayoutState.entries.length
+                    ? `Đã tải ${kbLayoutState.entries.length} mục mapping cho dự án ${baseProject}.`
+                    : `Chưa lưu mapping tùy chỉnh cho dự án ${baseProject}.`;
+            }
+        } catch (err) {
+            if (reqSeq !== kbLayoutRequestSeq) return;
+            if (kbLayoutStatusHint) {
+                kbLayoutStatusHint.textContent = `Lỗi tải cấu trúc KB: ${err.message}`;
+            }
+        }
+    }
+
+    async function autoDiscoverKbLayout() {
+        const { baseProject } = getProjectContext();
+        const workspacePathVal = (kbWorkspacePath?.value || '').trim();
+
+        if (btnKbAutoDiscover) {
+            btnKbAutoDiscover.disabled = true;
+            btnKbAutoDiscover.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang quét...';
+        }
+        if (kbLayoutStatusHint) {
+            kbLayoutStatusHint.textContent = 'Đang tự quét cấu trúc thư mục trên Server...';
+        }
+
+        try {
+            const payload = { project_id: baseProject };
+            if (workspacePathVal) payload.workspace_path = workspacePathVal;
+
+            const res = await fetch('/kb/layout/auto-discover', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Tự quét cấu trúc KB thất bại.'));
+            const data = await res.json();
+            if (getProjectContext().baseProject !== baseProject) return;
+
+            if (kbWorkspacePath && typeof data.workspace_path === 'string' && data.workspace_path.trim()) {
+                kbWorkspacePath.value = data.workspace_path.trim();
+                kbLastAutoWorkspacePath = data.workspace_path.trim();
+            }
+
+            const disc = (data.discovered && typeof data.discovered === 'object') ? data.discovered : {};
+            const entries = Array.isArray(disc.entries) ? disc.entries.map(normalizeKbLayoutEntryForUi) : [];
+            const preserveDocFolders = kbPreserveDocFolders
+                ? Boolean(kbPreserveDocFolders.checked)
+                : (typeof disc.preserve_doc_folders === 'boolean' ? disc.preserve_doc_folders : true);
+            const skipHeavyOcr = kbSkipHeavyOcr
+                ? Boolean(kbSkipHeavyOcr.checked)
+                : (typeof disc.skip_heavy_ocr === 'boolean' ? disc.skip_heavy_ocr : true);
+
+            kbLayoutState = {
+                project_id: baseProject,
+                entries,
+                preserve_doc_folders: preserveDocFolders,
+                skip_heavy_ocr: skipHeavyOcr,
+                excluded_dirs: Array.isArray(disc.excluded_dirs)
+                    ? disc.excluded_dirs
+                    : (Array.isArray(disc.pruned_dirs) ? disc.pruned_dirs : []),
+                max_doc_files: Number.isInteger(disc.max_doc_files) ? disc.max_doc_files : kbLayoutState.max_doc_files,
+                max_source_files: Number.isInteger(disc.max_source_files) ? disc.max_source_files : kbLayoutState.max_source_files
+            };
+
+            renderKbLayoutTable();
+            const discMs = disc.discovery_ms ?? 0;
+            const pruned = Array.isArray(disc.pruned_dirs) ? disc.pruned_dirs : [];
+            if (kbLayoutStatusHint) {
+                const prunedText = pruned.length ? ` · Tự loại trừ: ${pruned.slice(0, 5).join(', ')}` : '';
+                kbLayoutStatusHint.textContent = `Đã quét ${entries.length} thư mục (${discMs}ms)${prunedText}. Nhấn "Lưu cấu trúc KB" để lưu.`;
+            }
+            showToast(`Đã tự quét ${entries.length} thư mục cho dự án ${baseProject} (${discMs}ms).`, 'success', 4000);
+        } catch (err) {
+            if (kbLayoutStatusHint) {
+                kbLayoutStatusHint.textContent = `Lỗi tự quét: ${err.message}`;
+            }
+            showToast(`Tự quét cấu trúc KB thất bại: ${err.message}`, 'error');
+        } finally {
+            if (btnKbAutoDiscover) {
+                btnKbAutoDiscover.disabled = false;
+                btnKbAutoDiscover.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> Tự quét cấu trúc Server';
+            }
+        }
+    }
+
+    async function saveKbLayout() {
+        const { baseProject } = getProjectContext();
+        const syncedEntries = syncKbLayoutEntriesFromDom();
+        const preserveDocFolders = Boolean(kbPreserveDocFolders ? kbPreserveDocFolders.checked : true);
+        const skipHeavyOcr = Boolean(kbSkipHeavyOcr ? kbSkipHeavyOcr.checked : true);
+
+        const countsByPath = new Map();
+        syncedEntries.forEach((entry) => {
+            if (entry.path) {
+                countsByPath.set(entry.path, {
+                    file_count: entry.file_count,
+                    doc_count: entry.doc_count,
+                    code_count: entry.code_count
+                });
+            }
+        });
+
+        const cleanedEntries = syncedEntries
+            .filter((entry) => String(entry.path || '').trim() !== '')
+            .map((entry) => ({
+                path: String(entry.path).trim(),
+                layer: entry.layer || 'source',
+                doc_group: String(entry.doc_group || 'auto').trim() || 'auto',
+                custom_label: String(entry.custom_label || '').trim(),
+                preserve_folder: preserveDocFolders,
+                enabled: entry.enabled !== false
+            }));
+
+        const kbLayoutPayload = {
+            entries: cleanedEntries,
+            preserve_doc_folders: preserveDocFolders,
+            skip_heavy_ocr: skipHeavyOcr,
+            excluded_dirs: Array.isArray(kbLayoutState.excluded_dirs) ? kbLayoutState.excluded_dirs : []
+        };
+        if (Number.isInteger(kbLayoutState.max_doc_files)) {
+            kbLayoutPayload.max_doc_files = kbLayoutState.max_doc_files;
+        }
+        if (Number.isInteger(kbLayoutState.max_source_files)) {
+            kbLayoutPayload.max_source_files = kbLayoutState.max_source_files;
+        }
+
+        if (btnKbSaveLayout) {
+            btnKbSaveLayout.disabled = true;
+            btnKbSaveLayout.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Đang lưu...';
+        }
+
+        try {
+            const res = await fetch('/kb/layout', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: baseProject,
+                    kb_layout: kbLayoutPayload,
+                    sync_doc_folder_mapping: true,
+                    strict_fixed_doc_folders: !preserveDocFolders
+                })
+            });
+            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Lưu cấu trúc KB thất bại.'));
+            const data = await res.json();
+            if (getProjectContext().baseProject !== baseProject) return;
+            const saved = (data.kb_layout && typeof data.kb_layout === 'object') ? data.kb_layout : kbLayoutPayload;
+
+            kbLayoutState = {
+                project_id: baseProject,
+                entries: (Array.isArray(saved.entries) ? saved.entries : cleanedEntries).map((item) => {
+                    const norm = normalizeKbLayoutEntryForUi(item);
+                    const cachedCounts = countsByPath.get(norm.path);
+                    if (cachedCounts && norm.file_count === null) {
+                        norm.file_count = cachedCounts.file_count;
+                        norm.doc_count = cachedCounts.doc_count;
+                        norm.code_count = cachedCounts.code_count;
+                    }
+                    return norm;
+                }),
+                preserve_doc_folders: typeof saved.preserve_doc_folders === 'boolean' ? saved.preserve_doc_folders : preserveDocFolders,
+                skip_heavy_ocr: typeof saved.skip_heavy_ocr === 'boolean' ? saved.skip_heavy_ocr : skipHeavyOcr,
+                excluded_dirs: Array.isArray(saved.excluded_dirs) ? saved.excluded_dirs : kbLayoutState.excluded_dirs,
+                max_doc_files: Number.isInteger(saved.max_doc_files) ? saved.max_doc_files : kbLayoutState.max_doc_files,
+                max_source_files: Number.isInteger(saved.max_source_files) ? saved.max_source_files : kbLayoutState.max_source_files
+            };
+
+            if (kbPreserveDocFolders) kbPreserveDocFolders.checked = kbLayoutState.preserve_doc_folders;
+            if (kbSkipHeavyOcr) kbSkipHeavyOcr.checked = kbLayoutState.skip_heavy_ocr;
+            renderKbLayoutTable();
+
+            if (kbLayoutStatusHint) {
+                kbLayoutStatusHint.textContent = `Đã lưu ${kbLayoutState.entries.length} thư mục mapping cho dự án ${baseProject}.`;
+            }
+            showToast(`Đã lưu cấu trúc tầng KB (${kbLayoutState.entries.length} mục).`, 'success', 3500);
+        } catch (err) {
+            if (kbLayoutStatusHint) {
+                kbLayoutStatusHint.textContent = `Lỗi lưu cấu trúc KB: ${err.message}`;
+            }
+            showToast(`Lưu cấu trúc KB thất bại: ${err.message}`, 'error');
+        } finally {
+            if (btnKbSaveLayout) {
+                btnKbSaveLayout.disabled = false;
+                btnKbSaveLayout.innerHTML = '<i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> Lưu cấu trúc KB';
+            }
+        }
+    }
+
+    function countKbMetricListOrNum(val) {
+        if (Array.isArray(val)) return val.length;
+        const n = Number(val);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    function formatKbBuildSummary(data, jobMeta = null) {
+        const payload = (data && typeof data === 'object') ? data : {};
+        const cov = (payload.coverage && typeof payload.coverage === 'object') ? payload.coverage : {};
+        const timeoutSkipped = countKbMetricListOrNum(payload.skipped_timeout_files);
+        const ocrSkipped = countKbMetricListOrNum(payload.ocr_skipped_files);
+        const projLabel = payload.project_id || jobMeta?.project_id || getProjectContext().baseProject;
+        const branchLabel = payload.branch || jobMeta?.branch || 'main';
+        const lines = [
+            `Status: ${payload.status || jobMeta?.status || 'completed'} (${projLabel}:${branchLabel})`,
+            `Source Scanned: ${payload.source_files_scanned ?? 0} | Doc Scanned: ${payload.doc_files_scanned ?? 0} | Doc Chunks: ${payload.total_chunks ?? 0} | Cross-Edges: ${payload.total_cross_edges ?? 0} | Drift Count: ${payload.drift_count ?? 0}`,
+            `Documented Symbols: ${cov.documented_pct ?? 0}% | Manifest: ${payload.manifest_path || 'N/A'}`
+        ];
+        if (timeoutSkipped > 0 || ocrSkipped > 0) {
+            lines.push(`Skipped Notices: timeout_files=${timeoutSkipped} | ocr_skipped_files=${ocrSkipped}`);
+        }
+        lines.push('---', JSON.stringify(payload, null, 2));
+        return lines.join('\n');
+    }
+
+    function hasActiveKbBuildJobs() {
+        for (const job of kbBuildJobsState.values()) {
+            if (job && !KB_BUILD_TERMINAL_STATUSES.has(String(job.status || '').toLowerCase())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function stopKbBuildJobPolling({ clearJobs = false } = {}) {
+        if (kbBuildPollTimer) {
+            window.clearInterval(kbBuildPollTimer);
+            kbBuildPollTimer = null;
+        }
+        kbBuildPollInFlight = false;
+        if (clearJobs) {
+            kbBuildJobsState.clear();
+            renderKbBuildJobsBar();
+        }
+    }
+
+    function bindKbBuildLifecycleListeners() {
+        if (kbBuildLifecycleBound) return;
+        kbBuildLifecycleBound = true;
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                stopKbBuildJobPolling({ clearJobs: false });
+            } else if (isInitialized && currentAccount && !PBWorkbench.isPortalOnly() && hasActiveKbBuildJobs()) {
+                startKbBuildJobPolling({ immediate: true });
+            }
+        });
+
+        window.addEventListener('pagehide', () => {
+            stopKbBuildJobPolling({ clearJobs: false });
+        });
+    }
+
+    function startKbBuildJobPolling({ immediate = false } = {}) {
+        bindKbBuildLifecycleListeners();
+        if (document.hidden || !hasActiveKbBuildJobs()) return;
+        if (immediate) {
+            pollActiveKbBuildJobs();
+        }
+        if (kbBuildPollTimer) return;
+        kbBuildPollTimer = window.setInterval(() => {
+            pollActiveKbBuildJobs();
+        }, 1200);
+    }
+
+    function renderKbBuildJobsBar() {
+        if (!kbBuildJobsBar) return;
+        const jobs = Array.from(kbBuildJobsState.values()).sort(
+            (a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)
+        );
+        if (!jobs.length) {
+            kbBuildJobsBar.hidden = true;
+            kbBuildJobsBar.innerHTML = '';
+            return;
+        }
+
+        const isReadOnly = userRole === 'reader';
+        kbBuildJobsBar.hidden = false;
+        kbBuildJobsBar.innerHTML = jobs.map((job) => {
+            const status = String(job.status || 'queued').toLowerCase();
+            const rawPct = Number(job.progress ?? (status === 'completed' ? 100 : 0));
+            const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
+            const isTerminal = KB_BUILD_TERMINAL_STATUSES.has(status);
+            const phaseLabel = String(job.phase || status || 'running');
+            const msgText = String(job.message || (status === 'failed' ? (job.error || 'KB build failed.') : 'Đang xử lý...'));
+            const shortId = String(job.job_id || '').slice(0, 14);
+            const branchText = String(job.branch || 'main');
+
+            let statusText = status;
+            if (status === 'queued') statusText = 'Đang chờ';
+            else if (status === 'running') statusText = 'Đang build';
+            else if (status === 'cancelling') statusText = 'Đang dừng...';
+            else if (status === 'completed') statusText = 'Hoàn tất';
+            else if (status === 'cancelled') statusText = 'Đã hủy';
+            else if (status === 'failed') statusText = 'Thất bại';
+
+            const actionBtnHtml = isTerminal
+                ? `<button type="button" class="btn btn-secondary btn-sm kb-job-dismiss-btn" data-kb-job-action="dismiss" data-job-id="${escapeHTML(job.job_id || '')}">Đóng</button>`
+                : (isReadOnly
+                    ? ''
+                    : `<button type="button" class="btn btn-secondary btn-sm kb-job-cancel-btn" data-kb-job-action="cancel" data-job-id="${escapeHTML(job.job_id || '')}"${status === 'cancelling' ? ' disabled' : ''}>Dừng (Cancel)</button>`);
+
+            const errBanner = (status === 'failed' && job.error && job.error !== msgText)
+                ? `<div class="kb-job-error-detail">${escapeHTML(String(job.error))}</div>`
+                : '';
+
+            return `
+                <div class="kb-job-card is-status-${escapeHTML(status)}" data-job-id="${escapeHTML(job.job_id || '')}">
+                    <div class="kb-job-header">
+                        <div class="kb-job-title-group">
+                            <span class="kb-job-status-pill is-status-${escapeHTML(status)}">${escapeHTML(statusText)}</span>
+                            <span class="kb-job-phase-badge code-font">${escapeHTML(phaseLabel)}</span>
+                            <span class="kb-job-meta code-font">${escapeHTML(branchText)} · ${escapeHTML(shortId)}</span>
+                        </div>
+                        <div class="kb-job-actions-group">
+                            <span class="kb-job-pct mono-num">${pct}%</span>
+                            ${actionBtnHtml}
+                        </div>
+                    </div>
+                    <div class="kb-job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                        <div class="kb-job-progress-fill is-status-${escapeHTML(status)}" style="width:${pct}%"></div>
+                    </div>
+                    <div class="kb-job-message">${escapeHTML(msgText)}</div>
+                    ${errBanner}
+                </div>
+            `;
+        }).join('');
+    }
+
+    function handleKbBuildJobTerminal(job) {
+        if (!job || !job.job_id || kbBuildNotifiedTerminalJobs.has(job.job_id)) return;
+        kbBuildNotifiedTerminalJobs.add(job.job_id);
+        const status = String(job.status || '').toLowerCase();
+
+        if (status === 'completed') {
+            const resData = (job.result && typeof job.result === 'object') ? job.result : {};
+            if (kbBuildResult) {
+                kbBuildResult.textContent = formatKbBuildSummary(resData, job);
+            }
+            loadKbCoverage();
+            if ((kbTraceTarget?.value || '').trim()) {
+                runKbTrace();
+            }
+
+            const srcScanned = resData.source_files_scanned ?? 0;
+            const docScanned = resData.doc_files_scanned ?? 0;
+            const crossEdges = resData.total_cross_edges ?? 0;
+            const timeoutSkipped = countKbMetricListOrNum(resData.skipped_timeout_files);
+            const ocrSkipped = countKbMetricListOrNum(resData.ocr_skipped_files);
+            const notices = [];
+            if (timeoutSkipped > 0) notices.push(`${timeoutSkipped} file quá giờ bỏ qua`);
+            if (ocrSkipped > 0) notices.push(`${ocrSkipped} ảnh bỏ qua OCR nặng`);
+            const noticePart = notices.length ? ` (${notices.join(', ')})` : '';
+            showToast(
+                `Build KB hoàn tất: ${srcScanned} source · ${docScanned} docs · ${crossEdges} cross-edges${noticePart}.`,
+                'success',
+                6000
+            );
+        } else if (status === 'cancelled') {
+            const cancelMsg = job.message || 'Đã dừng tác vụ Build KB.';
+            if (kbBuildResult) kbBuildResult.textContent = cancelMsg;
+            showToast(cancelMsg, 'warning', 4500);
+        } else if (status === 'failed') {
+            const errMsg = job.error || job.message || 'Knowledge base build failed.';
+            if (kbBuildResult) kbBuildResult.textContent = `Error: ${errMsg}`;
+            showToast(`Build KB thất bại: ${errMsg}`, 'error', 6000);
+        }
+    }
+
+    async function pollActiveKbBuildJobs() {
+        if (kbBuildPollInFlight || document.hidden) return;
+        const activeProj = getProjectContext().baseProject;
+        const activeJobs = Array.from(kbBuildJobsState.values()).filter(
+            (job) => job && job.project_id === activeProj && !KB_BUILD_TERMINAL_STATUSES.has(String(job.status || '').toLowerCase())
+        );
+        if (!activeJobs.length) {
+            stopKbBuildJobPolling({ clearJobs: false });
+            return;
+        }
+
+        kbBuildPollInFlight = true;
+        try {
+            await Promise.all(activeJobs.map(async (job) => {
+                const targetProj = job.project_id || activeProj;
+                try {
+                    const params = new URLSearchParams({ project_id: targetProj });
+                    const res = await fetch(`/kb/build/jobs/${encodeURIComponent(job.job_id)}?${params.toString()}`);
+                    if (!res.ok) {
+                        if (res.status === 404) {
+                            const missingJob = {
+                                ...job,
+                                status: 'failed',
+                                phase: 'not_found',
+                                message: 'Không tìm thấy tác vụ build trên server.',
+                                error: 'Job not found (404)'
+                            };
+                            if (getProjectContext().baseProject === targetProj) {
+                                kbBuildJobsState.set(job.job_id, missingJob);
+                                handleKbBuildJobTerminal(missingJob);
+                            }
+                        }
+                        return;
+                    }
+                    const updated = await res.json();
+                    if (getProjectContext().baseProject !== targetProj) return;
+                    kbBuildJobsState.set(updated.job_id, updated);
+                    if (KB_BUILD_TERMINAL_STATUSES.has(String(updated.status || '').toLowerCase())) {
+                        handleKbBuildJobTerminal(updated);
+                    }
+                } catch (pollErr) {
+                    console.warn('KB build job poll warning:', pollErr);
+                }
+            }));
+
+            renderKbBuildJobsBar();
+            if (!hasActiveKbBuildJobs()) {
+                stopKbBuildJobPolling({ clearJobs: false });
+            }
+        } finally {
+            kbBuildPollInFlight = false;
+        }
+    }
+
+    async function loadKbBuildJobs() {
+        if (!kbBuildJobsBar || PBWorkbench.isPortalOnly()) return;
+        const { baseProject } = getProjectContext();
+        if (!baseProject) return;
+
+        const reqSeq = ++kbBuildJobsRequestSeq;
+        try {
+            const params = new URLSearchParams({ project_id: baseProject, limit: '10' });
+            const res = await fetch(`/kb/build/jobs?${params.toString()}`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (reqSeq !== kbBuildJobsRequestSeq) return;
+            if (getProjectContext().baseProject !== baseProject) return;
+
+            if (kbBuildJobsProjectId !== baseProject) {
+                kbBuildJobsState.clear();
+                kbBuildJobsProjectId = baseProject;
+            }
+
+            const jobsList = Array.isArray(data.jobs) ? data.jobs : [];
+            const activeFetched = jobsList.filter((j) => !KB_BUILD_TERMINAL_STATUSES.has(String(j?.status || '').toLowerCase()));
+            const terminalFetched = jobsList.filter((j) => KB_BUILD_TERMINAL_STATUSES.has(String(j?.status || '').toLowerCase())).slice(0, 2);
+
+            [...activeFetched, ...terminalFetched].forEach((job) => {
+                if (!job || !job.job_id) return;
+                if (KB_BUILD_TERMINAL_STATUSES.has(String(job.status || '').toLowerCase())) {
+                    kbBuildNotifiedTerminalJobs.add(job.job_id);
+                }
+                kbBuildJobsState.set(job.job_id, job);
+            });
+
+            renderKbBuildJobsBar();
+            if (hasActiveKbBuildJobs()) {
+                startKbBuildJobPolling({ immediate: false });
+            }
+        } catch (err) {
+            console.warn('Failed to load KB build jobs:', err);
+        }
+    }
+
+    async function cancelKbBuildJob(jobId) {
+        const job = kbBuildJobsState.get(jobId);
+        const targetProj = job?.project_id || getProjectContext().baseProject;
+        if (job) {
+            kbBuildJobsState.set(jobId, {
+                ...job,
+                status: 'cancelling',
+                phase: 'cancelling',
+                message: 'Đang gửi yêu cầu dừng tác vụ...'
+            });
+            renderKbBuildJobsBar();
+        }
+        try {
+            const params = new URLSearchParams({ project_id: targetProj });
+            const res = await fetch(`/kb/build/jobs/${encodeURIComponent(jobId)}/cancel?${params.toString()}`, {
+                method: 'POST'
+            });
+            if (!res.ok) throw new Error(await extractErrorMessage(res, 'Không thể dừng tác vụ Build KB.'));
+            const updated = await res.json();
+            if (getProjectContext().baseProject === targetProj) {
+                kbBuildJobsState.set(updated.job_id || jobId, updated);
+                renderKbBuildJobsBar();
+                if (KB_BUILD_TERMINAL_STATUSES.has(String(updated.status || '').toLowerCase())) {
+                    handleKbBuildJobTerminal(updated);
+                } else {
+                    startKbBuildJobPolling({ immediate: false });
+                }
+            }
+            showToast('Đã gửi yêu cầu dừng Build KB.', 'info', 3000);
+        } catch (err) {
+            showToast(`Không thể dừng Build KB: ${err.message}`, 'error');
+            pollActiveKbBuildJobs();
+        }
+    }
+
+    function dismissKbBuildJob(jobId) {
+        kbBuildJobsState.delete(jobId);
+        renderKbBuildJobsBar();
+    }
+
     async function buildCompleteKb() {
         const { baseProject, branch } = getProjectContext();
         const workspacePath = (kbWorkspacePath?.value || '').trim() || '.';
         const targetBranch = (kbBranchInput?.value || '').trim() || branch || 'main';
         const device = kbDeviceSelect ? kbDeviceSelect.value : 'auto';
         const workers = Math.max(1, parseInt(kbWorkersInput?.value || '4', 10) || 4);
+        const skipHeavyOcr = Boolean(kbSkipHeavyOcr ? kbSkipHeavyOcr.checked : true);
 
         if (btnRunBuildKb) {
             btnRunBuildKb.disabled = true;
-            btnRunBuildKb.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Building KB...';
+            btnRunBuildKb.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Starting KB Build...';
         }
         if (kbBuildResult) {
-            kbBuildResult.textContent = 'Building unified Knowledge Base (AST + Docs + Cross-Edges)...';
+            kbBuildResult.textContent = 'Submitting background Knowledge Base build job...';
         }
 
         try {
@@ -9333,25 +10118,56 @@ function bootWorkbenchApp() {
                     branch: targetBranch,
                     workspace_path: workspacePath,
                     device,
-                    workers
+                    workers,
+                    background: true,
+                    skip_heavy_ocr: skipHeavyOcr
                 })
             });
             if (!res.ok) throw new Error(await extractErrorMessage(res, 'KB build failed.'));
             const data = await res.json();
 
-            if (kbBuildResult) {
-                const cov = data.coverage || {};
-                const summaryLines = [
-                    `Status: ${data.status || 'success'} (${data.project_id}:${data.branch})`,
-                    `Doc Chunks: ${data.total_chunks ?? 0} | Cross-Edges: ${data.total_cross_edges ?? 0} | Drift Count: ${data.drift_count ?? 0}`,
-                    `Documented Symbols: ${cov.documented_pct ?? 0}% | Manifest: ${data.manifest_path || 'N/A'}`,
-                    '---',
-                    JSON.stringify(data, null, 2)
-                ];
-                kbBuildResult.textContent = summaryLines.join('\n');
+            if (res.status === 202 || data.job_id) {
+                kbBuildJobsProjectId = baseProject;
+                const jobEntry = {
+                    job_id: data.job_id,
+                    project_id: data.project_id || baseProject,
+                    branch: data.branch || targetBranch,
+                    status: data.status || 'queued',
+                    progress: Number(data.progress ?? 0),
+                    phase: data.phase || 'queued',
+                    message: data.message || 'Queued knowledge base build.',
+                    created_at: Date.now()
+                };
+                kbBuildJobsState.set(jobEntry.job_id, jobEntry);
+                renderKbBuildJobsBar();
+                if (kbBuildResult) {
+                    kbBuildResult.textContent = `Background KB build started (Job: ${jobEntry.job_id}, Branch: ${jobEntry.branch}). Bạn có thể tiếp tục làm việc trong lúc hệ thống xử lý.`;
+                }
+                showToast(`Đã khởi chạy Build KB nền (${jobEntry.branch}).`, 'info', 3500);
+                startKbBuildJobPolling({ immediate: false });
+            } else {
+                if (kbBuildResult) {
+                    kbBuildResult.textContent = formatKbBuildSummary(data);
+                }
+                loadKbCoverage();
+                if ((kbTraceTarget?.value || '').trim()) {
+                    runKbTrace();
+                }
+                const srcScanned = data.source_files_scanned ?? 0;
+                const docScanned = data.doc_files_scanned ?? 0;
+                const crossEdges = data.total_cross_edges ?? 0;
+                const timeoutSkipped = countKbMetricListOrNum(data.skipped_timeout_files);
+                const ocrSkipped = countKbMetricListOrNum(data.ocr_skipped_files);
+                const notices = [];
+                if (timeoutSkipped > 0) notices.push(`${timeoutSkipped} file quá giờ bỏ qua`);
+                if (ocrSkipped > 0) notices.push(`${ocrSkipped} ảnh bỏ qua OCR nặng`);
+                const noticePart = notices.length ? ` (${notices.join(', ')})` : '';
+                showToast(
+                    `Build KB hoàn tất: ${srcScanned} source · ${docScanned} docs · ${crossEdges} cross-edges${noticePart}.`,
+                    'success',
+                    6000
+                );
             }
-            showToast('Unified KB build completed.', 'success');
-            loadKbCoverage();
         } catch (err) {
             if (kbBuildResult) kbBuildResult.textContent = `Error: ${err.message}`;
             showToast('KB build failed: ' + err.message, 'error');
@@ -9887,6 +10703,9 @@ function bootWorkbenchApp() {
         navigateTo,
         onUnauthorized: () => {
             stopTopbarGatewayHealthPolling();
+            stopKbBuildJobPolling({ clearJobs: true });
+            kbBuildNotifiedTerminalJobs.clear();
+            kbBuildJobsProjectId = '';
             lastGatewayHealthData = null;
             if (currentAccount) {
                 setStoredToken('');

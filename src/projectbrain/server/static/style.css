@@ -16006,3 +16006,354 @@ dialog.ges-learning-dialog::backdrop {
         display: none;
     }
 }
+
+/* ==========================================================================
+   Unified KB Per-Project Layout Mapper & Background Build Jobs Bar
+   ========================================================================== */
+#kbLayoutPanel .kb-layout-header {
+    align-items: flex-start;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.75rem;
+}
+
+#kbLayoutPanel .kb-layout-subtitle {
+    margin-top: 0.2rem;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+}
+
+#kbLayoutPanel .kb-layout-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+#kbLayoutPanel .kb-layout-options-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1.25rem;
+    padding: 0.65rem 0.85rem;
+    margin-bottom: 0.75rem;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+}
+
+#kbLayoutPanel .kb-option-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.84rem;
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+}
+
+#kbLayoutPanel .kb-option-check input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--brand);
+    cursor: pointer;
+}
+
+#kbLayoutPanel .kb-layout-status-hint {
+    margin-left: auto;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+
+#kbLayoutPanel .kb-layout-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-surface);
+}
+
+#kbLayoutTable {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.84rem;
+}
+
+#kbLayoutTable thead th {
+    text-align: left;
+    padding: 0.6rem 0.7rem;
+    font-weight: 600;
+    font-size: 0.76rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--text-muted);
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+}
+
+#kbLayoutTable tbody td {
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: middle;
+}
+
+#kbLayoutTable tbody tr:last-child td {
+    border-bottom: none;
+}
+
+#kbLayoutTable tbody tr.is-row-disabled {
+    opacity: 0.58;
+}
+
+#kbLayoutTable .kb-col-center {
+    text-align: center;
+    white-space: nowrap;
+}
+
+#kbLayoutTable .kb-layout-input,
+#kbLayoutTable .kb-layout-select {
+    width: 100%;
+    min-width: 130px;
+    padding: 0.38rem 0.55rem;
+    font-size: 0.82rem;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+}
+
+#kbLayoutTable .kb-layout-input:focus,
+#kbLayoutTable .kb-layout-select:focus {
+    outline: 2px solid var(--brand);
+    outline-offset: 1px;
+    border-color: var(--brand);
+}
+
+#kbLayoutTable .kb-layout-checkbox {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--brand);
+    cursor: pointer;
+}
+
+#kbLayoutTable .kb-discovery-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+}
+
+#kbLayoutTable .kb-count-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.14rem 0.45rem;
+    font-size: 0.73rem;
+    font-weight: 600;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+}
+
+#kbLayoutTable .kb-count-badge.is-doc {
+    background: var(--info-tint);
+    color: var(--info);
+    border-color: transparent;
+}
+
+#kbLayoutTable .kb-count-badge.is-code {
+    background: var(--brand-tint);
+    color: var(--brand);
+    border-color: transparent;
+}
+
+#kbLayoutTable .kb-layout-remove-btn {
+    padding: 0.3rem 0.5rem;
+    color: var(--danger);
+    border-color: var(--border-subtle);
+}
+
+#kbLayoutTable .kb-layout-remove-btn:hover {
+    background: var(--danger-tint);
+    border-color: var(--danger);
+}
+
+.kb-build-actions-row {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+#kbBuildJobsBar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin-top: 0.25rem;
+}
+
+#kbBuildJobsBar[hidden] {
+    display: none;
+}
+
+#kbBuildJobsBar .kb-job-card {
+    padding: 0.75rem 0.9rem;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+#kbBuildJobsBar .kb-job-card.is-status-running,
+#kbBuildJobsBar .kb-job-card.is-status-queued {
+    border-color: var(--brand);
+}
+
+#kbBuildJobsBar .kb-job-card.is-status-completed {
+    border-color: var(--success);
+}
+
+#kbBuildJobsBar .kb-job-card.is-status-failed {
+    border-color: var(--danger);
+}
+
+#kbBuildJobsBar .kb-job-card.is-status-cancelled,
+#kbBuildJobsBar .kb-job-card.is-status-cancelling {
+    border-color: var(--amber);
+}
+
+#kbBuildJobsBar .kb-job-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+}
+
+#kbBuildJobsBar .kb-job-title-group,
+#kbBuildJobsBar .kb-job-actions-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+}
+
+#kbBuildJobsBar .kb-job-status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.16rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+}
+
+#kbBuildJobsBar .kb-job-status-pill.is-status-running,
+#kbBuildJobsBar .kb-job-status-pill.is-status-queued {
+    background: var(--brand-tint);
+    color: var(--brand);
+    border-color: transparent;
+}
+
+#kbBuildJobsBar .kb-job-status-pill.is-status-completed {
+    background: var(--success-tint);
+    color: var(--success);
+    border-color: transparent;
+}
+
+#kbBuildJobsBar .kb-job-status-pill.is-status-cancelled,
+#kbBuildJobsBar .kb-job-status-pill.is-status-cancelling {
+    background: var(--amber-tint);
+    color: var(--amber);
+    border-color: transparent;
+}
+
+#kbBuildJobsBar .kb-job-status-pill.is-status-failed {
+    background: var(--danger-tint);
+    color: var(--danger);
+    border-color: transparent;
+}
+
+#kbBuildJobsBar .kb-job-phase-badge {
+    font-size: 0.74rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: 5px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+}
+
+#kbBuildJobsBar .kb-job-meta {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+#kbBuildJobsBar .kb-job-pct {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+#kbBuildJobsBar .kb-job-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+}
+
+#kbBuildJobsBar .kb-job-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--brand);
+    transition: width 0.2s ease;
+}
+
+#kbBuildJobsBar .kb-job-progress-fill.is-status-completed {
+    background: var(--success);
+}
+
+#kbBuildJobsBar .kb-job-progress-fill.is-status-cancelled,
+#kbBuildJobsBar .kb-job-progress-fill.is-status-cancelling {
+    background: var(--amber);
+}
+
+#kbBuildJobsBar .kb-job-progress-fill.is-status-failed {
+    background: var(--danger);
+}
+
+#kbBuildJobsBar .kb-job-message {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    word-break: break-word;
+}
+
+#kbBuildJobsBar .kb-job-error-detail {
+    font-size: 0.78rem;
+    color: var(--danger);
+    background: var(--danger-tint);
+    padding: 0.35rem 0.55rem;
+    border-radius: 6px;
+    word-break: break-word;
+}
+
+#kbBuildJobsBar .kb-job-cancel-btn {
+    color: var(--danger);
+    border-color: var(--danger);
+}
+
+#kbBuildJobsBar .kb-job-cancel-btn:hover:not(:disabled) {
+    background: var(--danger-tint);
+}
+
+@media (max-width: 768px) {
+    #kbLayoutPanel .kb-layout-status-hint {
+        margin-left: 0;
+        width: 100%;
+    }
+}

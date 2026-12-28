@@ -25,6 +25,9 @@ const MODAL_ID = 'docBuildPanelModal';
 const MAX_CONSOLE_LINES = 200;
 const MAX_SSE_RECONNECTS = 3;
 const RECONNECT_BASE_DELAY_MS = 1000;
+const FALLBACK_POLL_INTERVAL_MS = 2500;
+const IDLE_HINT_THRESHOLD_MS = 90000;
+const IDLE_WATCHDOG_CHECK_INTERVAL_MS = 5000;
 
 const esc = (val) => PBWorkbench.escapeHTML(val);
 
@@ -128,7 +131,7 @@ const PHASE_LABELS = {
 };
 
 const ACTIVE_STATUSES = new Set(['queued', 'running', 'cancelling']);
-const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled']);
+const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'cancelled']);
 
 // ---------------------------------------------------------------------------
 // Inline Air-Gap SVG Icons (Zero External URLs / Zero CDN)
@@ -259,12 +262,20 @@ const liveState = {
     showConsole: true,
     cancelling: false,
     lastEventId: '',
+    lastNonKeepaliveAt: 0,
+    idleHintShown: false,
+    fallbackPolling: false,
     abortController: null,
     reconnectTimer: null,
+    pollTimer: null,
+    watchdogTimer: null,
     streamGeneration: 0,
     onComplete: null,
     onStateChange: null
 };
+
+let docLifecycleListenersBound = false;
+let docContextUnsub = null;
 
 // ---------------------------------------------------------------------------
 // Locale, Formatting & Utility Helpers
@@ -798,12 +809,19 @@ function getPhaseLabel(phase, customLabel = '') {
     return key || t('Đang xử lý...', 'Processing...');
 }
 
+function normalizeDocJobStatus(rawStatus) {
+    const clean = String(rawStatus || '').trim().toLowerCase();
+    return clean === 'completed' ? 'done' : clean;
+}
+
 function seedLiveStateFromJob(job = {}) {
     if (!job || typeof job !== 'object') return;
     const isNewJob = job.job_id && job.job_id !== liveState.jobId;
     if (isNewJob) {
         liveState.logs = [];
         liveState.lastEventId = '';
+        liveState.lastNonKeepaliveAt = Date.now();
+        liveState.idleHintShown = false;
         liveState.startedAtMs = null;
         liveState.durationMs = null;
         liveState.errorCode = '';
@@ -815,7 +833,7 @@ function seedLiveStateFromJob(job = {}) {
     if (job.target_id !== undefined) liveState.targetId = String(job.target_id || '');
     if (job.rel_path !== undefined) liveState.relPath = String(job.rel_path || '');
     if (job.branch !== undefined) liveState.branch = String(job.branch || 'main');
-    if (job.status) liveState.status = String(job.status);
+    if (job.status) liveState.status = normalizeDocJobStatus(job.status);
     if (job.phase) {
         liveState.phase = String(job.phase);
         liveState.phaseLabel = getPhaseLabel(job.phase, job.phase_label || job.label || '');
@@ -884,12 +902,197 @@ function notifyLiveStateChanged() {
     }
 }
 
+function stopDocFallbackPolling() {
+    liveState.fallbackPolling = false;
+    if (liveState.pollTimer) {
+        clearTimeout(liveState.pollTimer);
+        liveState.pollTimer = null;
+    }
+}
+
+function stopDocIdleWatchdog() {
+    if (liveState.watchdogTimer) {
+        clearInterval(liveState.watchdogTimer);
+        liveState.watchdogTimer = null;
+    }
+}
+
+function markDocNonKeepaliveActivity() {
+    liveState.lastNonKeepaliveAt = Date.now();
+    if (liveState.idleHintShown) {
+        liveState.idleHintShown = false;
+        return true;
+    }
+    return false;
+}
+
+function checkDocIdleWatchdog(generation) {
+    if (generation !== liveState.streamGeneration || !liveState.jobId) {
+        stopDocIdleWatchdog();
+        return;
+    }
+    if (TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) {
+        stopDocIdleWatchdog();
+        return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (liveState.status === 'running' && liveState.lastNonKeepaliveAt > 0) {
+        const idleMs = Date.now() - liveState.lastNonKeepaliveAt;
+        if (idleMs > IDLE_HINT_THRESHOLD_MS && !liveState.idleHintShown) {
+            liveState.idleHintShown = true;
+            notifyLiveStateChanged();
+        }
+    }
+}
+
+function startDocIdleWatchdog(generation) {
+    stopDocIdleWatchdog();
+    if (generation !== liveState.streamGeneration || !liveState.jobId) return;
+    liveState.watchdogTimer = setInterval(() => {
+        checkDocIdleWatchdog(generation);
+    }, IDLE_WATCHDOG_CHECK_INTERVAL_MS);
+}
+
+function handleDocPageHide() {
+    disconnectDocBuildJobStream();
+}
+
+function handleDocVisibilityChange() {
+    if (typeof document === 'undefined' || document.hidden) return;
+    const generation = liveState.streamGeneration;
+    if (!liveState.jobId || TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) {
+        stopDocFallbackPolling();
+        stopDocIdleWatchdog();
+        return;
+    }
+    checkDocIdleWatchdog(generation);
+    if (liveState.fallbackPolling && !liveState.pollTimer) {
+        runDocFallbackPollTick(liveState.jobId, generation);
+    }
+}
+
+function ensureDocLifecycleListeners() {
+    if (docLifecycleListenersBound) return;
+    docLifecycleListenersBound = true;
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', handleDocPageHide);
+    }
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleDocVisibilityChange);
+    }
+    if (PBWorkbench && typeof PBWorkbench.subscribeContext === 'function') {
+        docContextUnsub = PBWorkbench.subscribeContext((nextCtx) => {
+            const nextPid = String(nextCtx?.projectId || '').trim();
+            if (nextPid && liveState.jobId && liveState.projectId && nextPid !== liveState.projectId) {
+                disconnectDocBuildJobStream();
+            }
+        });
+    }
+}
+
+function getDocProgressSignature() {
+    return [
+        liveState.status,
+        liveState.phase,
+        liveState.progressPct,
+        liveState.processedFiles,
+        liveState.totalFiles,
+        liveState.currentFile,
+        liveState.importedCount,
+        liveState.updatedCount,
+        liveState.skippedCount,
+        liveState.errorCount,
+        liveState.logs.length
+    ].join('|');
+}
+
+function scheduleNextDocFallbackPoll(jobId, generation) {
+    if (!liveState.fallbackPolling || generation !== liveState.streamGeneration) {
+        stopDocFallbackPolling();
+        return;
+    }
+    if (TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) {
+        stopDocFallbackPolling();
+        return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+        // Visibility-aware: stay paused while hidden; visibilitychange resumes immediately
+        return;
+    }
+    if (liveState.pollTimer) return;
+    liveState.pollTimer = setTimeout(() => {
+        liveState.pollTimer = null;
+        runDocFallbackPollTick(jobId, generation);
+    }, FALLBACK_POLL_INTERVAL_MS);
+}
+
+async function runDocFallbackPollTick(jobId, generation) {
+    if (!liveState.fallbackPolling || generation !== liveState.streamGeneration) {
+        stopDocFallbackPolling();
+        return;
+    }
+    if (TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) {
+        stopDocFallbackPolling();
+        return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+        return;
+    }
+
+    const prevSig = getDocProgressSignature();
+    const result = await hydrateDocBuildJob(jobId, { includeStatus: true });
+    if (generation !== liveState.streamGeneration) {
+        stopDocFallbackPolling();
+        return;
+    }
+
+    if (result && [401, 403, 404].includes(result.httpStatus)) {
+        stopDocFallbackPolling();
+        return;
+    }
+
+    const job = result?.job || null;
+    if (job) {
+        const nextStatus = normalizeDocJobStatus(job.status);
+        if (TERMINAL_STATUSES.has(nextStatus)) {
+            markDocNonKeepaliveActivity();
+            handleDocTerminalEvent(nextStatus, job);
+            return;
+        }
+        const nextSig = getDocProgressSignature();
+        if (nextSig !== prevSig) {
+            if (markDocNonKeepaliveActivity()) {
+                notifyLiveStateChanged();
+            }
+        }
+    }
+
+    scheduleNextDocFallbackPoll(jobId, generation);
+}
+
+function startDocFallbackPolling(jobId, generation) {
+    if (!jobId || generation !== liveState.streamGeneration) return;
+    if (TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) return;
+    ensureDocLifecycleListeners();
+    if (liveState.fallbackPolling) {
+        if (!liveState.pollTimer && !(typeof document !== 'undefined' && document.hidden)) {
+            scheduleNextDocFallbackPoll(jobId, generation);
+        }
+        return;
+    }
+    liveState.fallbackPolling = true;
+    scheduleNextDocFallbackPoll(jobId, generation);
+}
+
 export function disconnectDocBuildJobStream() {
     liveState.streamGeneration += 1;
     if (liveState.reconnectTimer) {
         clearTimeout(liveState.reconnectTimer);
         liveState.reconnectTimer = null;
     }
+    stopDocFallbackPolling();
+    stopDocIdleWatchdog();
+    liveState.idleHintShown = false;
     if (liveState.abortController) {
         try {
             liveState.abortController.abort();
@@ -900,18 +1103,21 @@ export function disconnectDocBuildJobStream() {
     }
 }
 
-async function hydrateDocBuildJob(jobId) {
+async function hydrateDocBuildJob(jobId, options = {}) {
+    const includeStatus = Boolean(options && options.includeStatus);
     try {
         const res = await PBWorkbench.apiFetch(`/sources/doc-build/jobs/${encodeURIComponent(jobId)}`, { method: 'GET' });
-        if (!res.ok) return null;
+        if (!res.ok) {
+            return includeStatus ? { job: null, httpStatus: res.status } : null;
+        }
         const job = await res.json();
         if (job && String(job.job_id || '') === String(liveState.jobId || jobId)) {
             seedLiveStateFromJob(job);
             notifyLiveStateChanged();
         }
-        return job;
+        return includeStatus ? { job, httpStatus: res.status } : job;
     } catch (_) {
-        return null;
+        return includeStatus ? { job: null, httpStatus: 0 } : null;
     }
 }
 
@@ -924,11 +1130,22 @@ function handleDocSseFrame(eventName, payload, eventId) {
 
     const evt = String(eventName || payload?.event || 'message').trim().toLowerCase();
 
+    if (evt === 'keepalive' || evt === 'ping' || evt === 'heartbeat') {
+        return false;
+    }
+
+    // Real non-keepalive SSE event received — reset idle watchdog & pause fallback polling
+    const clearedIdleHint = markDocNonKeepaliveActivity();
+    if (liveState.fallbackPolling) {
+        stopDocFallbackPolling();
+    }
+
     if (evt === 'snapshot') {
         seedLiveStateFromJob(payload);
         notifyLiveStateChanged();
-        if (TERMINAL_STATUSES.has(String(payload?.status || '').toLowerCase())) {
-            handleDocTerminalEvent(String(payload.status).toLowerCase(), payload);
+        const snapStatus = normalizeDocJobStatus(payload?.status);
+        if (TERMINAL_STATUSES.has(snapStatus)) {
+            handleDocTerminalEvent(snapStatus, payload);
             return true;
         }
         return false;
@@ -950,7 +1167,7 @@ function handleDocSseFrame(eventName, payload, eventId) {
         return false;
     }
 
-    if (evt === 'progress') {
+    if (evt === 'progress' || evt === 'file_done') {
         if (!liveState.startedAtMs) liveState.startedAtMs = Date.now();
         if (liveState.status === 'queued' || liveState.status === 'idle') {
             liveState.status = 'running';
@@ -965,11 +1182,14 @@ function handleDocSseFrame(eventName, payload, eventId) {
         return false;
     }
 
-    if (evt === 'done' || evt === 'failed' || evt === 'cancelled') {
-        handleDocTerminalEvent(evt, payload);
+    if (evt === 'done' || evt === 'completed' || evt === 'failed' || evt === 'cancelled') {
+        handleDocTerminalEvent(normalizeDocJobStatus(evt), payload);
         return true;
     }
 
+    if (clearedIdleHint) {
+        notifyLiveStateChanged();
+    }
     return false;
 }
 
@@ -1174,9 +1394,12 @@ async function consumeDocJobSseStream(jobId, generation, attempt = 0) {
         });
     }
 
-    if (sawTerminal || generation !== liveState.streamGeneration || TERMINAL_STATUSES.has(liveState.status)) {
+    if (sawTerminal || generation !== liveState.streamGeneration || TERMINAL_STATUSES.has(normalizeDocJobStatus(liveState.status))) {
         return;
     }
+
+    // Start visibility-aware fallback polling whenever SSE disconnects on a non-terminal job
+    startDocFallbackPolling(jobId, generation);
 
     if (attempt < MAX_SSE_RECONNECTS) {
         const nextAttempt = attempt + 1;
@@ -1194,13 +1417,20 @@ async function consumeDocJobSseStream(jobId, generation, attempt = 0) {
         }, delayMs);
     } else {
         appendLiveLog({
-            level: 'error',
+            level: 'warn',
             message: t(
-                'Không thể khôi phục kết nối SSE. Đang tải snapshot mới nhất...',
-                'Unable to restore SSE stream. Fetching latest job snapshot...'
+                'Không thể khôi phục kết nối SSE. Chuyển sang chế độ polling định kỳ để theo dõi tiến trình...',
+                'Unable to restore SSE stream. Switching to periodic fallback polling for live status...'
             )
         });
-        await hydrateDocBuildJob(jobId);
+        const snap = await hydrateDocBuildJob(jobId);
+        if (generation !== liveState.streamGeneration) return;
+        const snapStatus = normalizeDocJobStatus(snap?.status);
+        if (snap && TERMINAL_STATUSES.has(snapStatus)) {
+            handleDocTerminalEvent(snapStatus, snap);
+            return;
+        }
+        startDocFallbackPolling(jobId, generation);
     }
 }
 
@@ -1209,7 +1439,10 @@ export function attachDocBuildJobStream(jobId, options = {}) {
     if (!cleanId) return;
 
     disconnectDocBuildJobStream();
+    ensureDocLifecycleListeners();
     const generation = liveState.streamGeneration;
+    liveState.lastNonKeepaliveAt = Date.now();
+    liveState.idleHintShown = false;
 
     if (typeof options.onComplete === 'function') liveState.onComplete = options.onComplete;
     if (typeof options.onStateChange === 'function') liveState.onStateChange = options.onStateChange;
@@ -1230,10 +1463,13 @@ export function attachDocBuildJobStream(jobId, options = {}) {
 
     hydrateDocBuildJob(cleanId).then((job) => {
         if (generation !== liveState.streamGeneration) return;
-        if (job && TERMINAL_STATUSES.has(String(job.status || '').toLowerCase())) {
+        const hydratedStatus = normalizeDocJobStatus(job?.status);
+        if (job && TERMINAL_STATUSES.has(hydratedStatus)) {
             notifyLiveStateChanged();
             return;
         }
+        liveState.lastNonKeepaliveAt = Date.now();
+        startDocIdleWatchdog(generation);
         consumeDocJobSseStream(cleanId, generation, 0);
     });
 }
@@ -1411,6 +1647,18 @@ function renderLiveProgressStripHtml({ compact = false } = {}) {
                     ${liveState.currentFile ? esc(liveState.currentFile) : '&nbsp;'}
                 </div>
             </div>
+
+            ${liveState.status === 'running' && liveState.idleHintShown ? `
+                <div class="dbp-banner dbp-banner-info" role="status" aria-live="polite" data-dbp-idle-hint="1">
+                    ${ICONS.warn}
+                    <div class="dbp-banner-body">
+                        <p class="dbp-banner-desc">${esc(t(
+                            'Tiến trình vẫn đang chạy (chưa có tiến độ mới hơn 90 giây — có thể đang xử lý tệp lớn). Nếu cần dừng lại an toàn, bạn có thể nhấn nút "Hủy" (Dừng).',
+                            'Build is still running (no progress update for > 90s — may be processing a large file). You can click "Cancel" cleanly at any time if needed.'
+                        ))}</p>
+                    </div>
+                </div>
+            ` : ''}
 
             ${liveState.errorDetail ? `
                 <div class="dbp-banner dbp-banner-danger" role="alert">
@@ -1891,6 +2139,11 @@ export function renderDocBuildToolbarStrip(containerEl, options = {}) {
             stripRegistry.delete(entry);
             containerEl.removeEventListener('click', handleClick);
             containerEl.removeEventListener('change', handleChange);
+            const modalEl = typeof document !== 'undefined' ? document.getElementById(MODAL_ID) : null;
+            const modalOpen = Boolean(modalEl && modalEl.open);
+            if (stripRegistry.size === 0 && !modalOpen && !liveState.onStateChange) {
+                disconnectDocBuildJobStream();
+            }
         }
     };
 }
@@ -2156,8 +2409,8 @@ function renderProjectFolderSettingsCardHtml() {
                            ${fs.strictFixedDocFolders ? 'checked' : ''}
                            ${isDisabled ? 'disabled' : ''}>
                     <span>${esc(t(
-                        'Bắt buộc gom vào 11 thư mục chuẩn (tắt để giữ nguyên cây thư mục thực tế của dự án)',
-                        'Enforce 11 fixed taxonomy folders (turn off to preserve actual project folder tree)'
+                        'Bắt buộc gom vào 11 thư mục chuẩn (tắt để cho phép giữ nguyên cấu trúc thư mục tùy chỉnh trên Server — không ép về 11 thư mục chuẩn)',
+                        'Enforce 11 fixed taxonomy folders (turn off to allow preserving custom server folder structure without forcing into 11 fixed folders)'
                     ))}</span>
                 </label>
 
@@ -2165,8 +2418,8 @@ function renderProjectFolderSettingsCardHtml() {
                     <div class="dbp-banner dbp-banner-info" role="status" style="padding:0.42rem 0.58rem;font-size:0.74rem;">
                         <div class="dbp-banner-body">
                             <span>${esc(t(
-                                'Chế độ "Giữ cấu trúc thư mục gốc (Preserve)" đã được kích hoạt để giữ nguyên cây thư mục thực tế của dự án.',
-                                '"Preserve source subfolder layout" mode is highlighted to keep the actual project folder tree.'
+                                'Cho phép giữ nguyên cấu trúc thư mục tùy chỉnh trên Server (không ép về 11 thư mục chuẩn). Bạn vẫn có thể thêm ánh xạ thư mục bên dưới nếu muốn gom riêng một số thư mục vào nhóm Taxonomy.',
+                                'Allow preserving custom server folder structure (do not force into 11 fixed folders). You can still add custom folder mappings below for specific project subfolders.'
                             ))}</span>
                         </div>
                     </div>

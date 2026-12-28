@@ -17,9 +17,13 @@ remain valid and are stored in the DB unchanged.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import time
 import unicodedata
-from typing import Any, Dict, FrozenSet, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 __all__ = [
     "DOC_GROUPS",
@@ -46,6 +50,11 @@ __all__ = [
     "classify_document_path",
     "auto_classify_document",
     "normalize_custom_folder_mapping",
+    "VALID_KB_LAYERS",
+    "KB_PRUNED_DIR_NAMES",
+    "normalize_kb_layout_config",
+    "auto_discover_kb_layout",
+    "classify_kb_rel_path",
     "export_taxonomy_payload",
     "get_taxonomy_payload",
 ]
@@ -1080,6 +1089,869 @@ def auto_classify_document(
             combined = f"{rel_path.rstrip('/')}/{name}" if rel_path != "/" else name
         return classify_document_path(combined, custom_folder_mappings=custom_folder_mappings)
     return classify_document_path(relative_path, custom_folder_mappings=custom_folder_mappings)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Flexible Multi-Layer KB & Document Layout
+# ---------------------------------------------------------------------------
+
+VALID_KB_LAYERS: Tuple[str, ...] = ("source", "docs", "tests", "ignore")
+_VALID_KB_LAYERS_SET: FrozenSet[str] = frozenset(VALID_KB_LAYERS)
+
+KB_PRUNED_DIR_NAMES: FrozenSet[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "dist",
+        "build",
+        "out",
+        "out-tsc",
+        "target",
+        "bin",
+        "obj",
+        "vendor",
+        "coverage",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        "worktrees",
+        "graphify-out",
+        "wwwroot",
+        ".idea",
+        ".vscode",
+        ".codegraph",
+    }
+)
+
+_KB_IGNORE_DIR_NAMES: FrozenSet[str] = KB_PRUNED_DIR_NAMES | frozenset(
+    {
+        "test-results",
+        "playwright-report",
+        "tmp",
+        "temp",
+        "logs",
+        "log",
+        "backups",
+        "backup",
+        "cache",
+        ".cache",
+        "artifacts",
+    }
+)
+
+_KB_DOCS_DIR_NAMES: FrozenSet[str] = frozenset(
+    {
+        "doc",
+        "docs",
+        "documentation",
+        "spec",
+        "specs",
+        "design-system",
+        "design",
+        "designs",
+        "adr",
+        "adrs",
+        "rfc",
+        "rfcs",
+        "wiki",
+        "notes",
+        "handbook",
+        "manual",
+        "manuals",
+        "guide",
+        "guides",
+        "requirements",
+        "architecture",
+        "runbook",
+        "runbooks",
+        "tasks",
+        "plans",
+        "reports",
+        "reviews",
+    }
+)
+
+_KB_TESTS_DIR_NAMES: FrozenSet[str] = frozenset(
+    {
+        "test",
+        "tests",
+        "__tests__",
+        "spec-tests",
+        "e2e",
+        "integration-tests",
+        "unit-tests",
+        "qa",
+        "qc",
+        "uat",
+        "cypress",
+    }
+)
+
+_KB_ROOT_DOC_EXTENSIONS: FrozenSet[str] = frozenset(
+    {".md", ".xlsx", ".docx", ".pdf", ".xls", ".doc", ".pptx", ".ppt", ".rst"}
+)
+
+_KB_DOC_EXTENSIONS: FrozenSet[str] = _KB_ROOT_DOC_EXTENSIONS | frozenset(
+    {".mdx", ".txt", ".csv", ".odt", ".ods", ".odp", ".rtf"}
+)
+
+_KB_CODE_EXTENSIONS: FrozenSet[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".cs",
+        ".fs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".rb",
+        ".php",
+        ".c",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".swift",
+        ".scala",
+        ".sql",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".vue",
+        ".svelte",
+        ".dart",
+        ".lua",
+        ".r",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".json",
+        ".xml",
+        ".csproj",
+        ".sln",
+        ".prisma",
+        ".graphql",
+        ".proto",
+        ".css",
+        ".scss",
+        ".less",
+        ".html",
+    }
+)
+
+_KB_CUSTOM_GROUP_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_KB_MAX_ENTRIES = 100
+_KB_MAX_EXCLUDED_DIRS = 100
+_KB_MAX_PATH_LEN = 256
+_KB_MAX_LABEL_LEN = 80
+_KB_DEFAULT_MAX_DOC_FILES = 500
+_KB_DEFAULT_MAX_SOURCE_FILES = 2000
+_KB_MAX_DOC_FILES_LIMIT = 20000
+_KB_MAX_SOURCE_FILES_LIMIT = 50000
+
+
+def _has_forbidden_control_chars(text: str) -> bool:
+    return any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or ch in _FORBIDDEN_UNICODE_CHARS
+        or unicodedata.category(ch) == "Cf"
+        for ch in text
+    )
+
+
+def _normalize_kb_rel_path(raw_path: Any, *, allow_root: bool = True) -> str:
+    """Validate and normalize a relative KB layout path (rejects traversal & abs paths)."""
+    if not isinstance(raw_path, str):
+        raise ValueError(f"Invalid kb_layout path: {raw_path!r}")
+    text = raw_path.strip()
+    if not text:
+        raise ValueError(f"Invalid kb_layout path: {raw_path!r}")
+    if _has_forbidden_control_chars(text):
+        raise ValueError(f"Invalid kb_layout path (control chars): {raw_path!r}")
+
+    text_posix = text.replace("\\", "/")
+    text_nfkc = unicodedata.normalize("NFKC", text_posix)
+    if "\\" in text_nfkc:
+        raise ValueError(f"Invalid kb_layout path: {raw_path!r}")
+    if (
+        text_posix.startswith("/")
+        or text_nfkc.startswith("/")
+        or re.match(r"^[A-Za-z]:", text_posix)
+        or re.match(r"^[A-Za-z]:", text_nfkc)
+    ):
+        raise ValueError(f"Absolute paths are not allowed in kb_layout: {raw_path!r}")
+
+    parts: List[str] = []
+    for raw_seg in text_posix.split("/"):
+        seg = raw_seg.strip()
+        if seg in ("", "."):
+            continue
+        seg_nfkc = unicodedata.normalize("NFKC", seg)
+        if seg == ".." or seg_nfkc in (".", "..") or "/" in seg_nfkc or "\\" in seg_nfkc:
+            raise ValueError(f"Path traversal is not allowed in kb_layout: {raw_path!r}")
+        parts.append(unicodedata.normalize("NFC", seg))
+
+    if not parts:
+        if allow_root:
+            return "."
+        raise ValueError(f"Invalid kb_layout path: {raw_path!r}")
+    normalized = "/".join(parts)
+    if len(normalized) > _KB_MAX_PATH_LEN:
+        raise ValueError(f"kb_layout path exceeds {_KB_MAX_PATH_LEN} chars: {raw_path!r}")
+    return normalized
+
+
+def _normalize_kb_doc_group(raw_group: Any) -> str:
+    if raw_group is None:
+        return "auto"
+    if not isinstance(raw_group, str):
+        raise ValueError(f"Invalid kb_layout doc_group: {raw_group!r}")
+    if _has_forbidden_control_chars(raw_group):
+        raise ValueError(f"Invalid kb_layout doc_group: {raw_group!r}")
+    slug = unicodedata.normalize("NFC", raw_group.strip()).lower()
+    if not slug or slug == "auto":
+        return "auto"
+    if slug in ALL_DOC_GROUP_IDS or _KB_CUSTOM_GROUP_SLUG_RE.match(slug):
+        return slug
+    raise ValueError(
+        f"Invalid kb_layout doc_group {raw_group!r}: must be 'auto', a canonical "
+        "doc group ID, or a slug matching ^[a-z0-9][a-z0-9_-]{0,47}$"
+    )
+
+
+def _coerce_kb_bool(raw_val: Any, default: bool, field_name: str) -> bool:
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, int) and raw_val in (0, 1):
+        return bool(raw_val)
+    raise ValueError(f"kb_layout field {field_name!r} must be a boolean")
+
+
+def _coerce_kb_int(raw_val: Any, default: int, min_val: int, max_val: int, field_name: str) -> int:
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        raise ValueError(f"kb_layout field {field_name!r} must be an integer")
+    if raw_val < min_val or raw_val > max_val:
+        raise ValueError(
+            f"kb_layout field {field_name!r} must be between {min_val} and {max_val}"
+        )
+    return raw_val
+
+
+def normalize_kb_layout_config(raw: Any) -> Dict[str, Any]:
+    """Validate and normalize a flexible multi-layer KB & document layout config.
+
+    Schema::
+
+        {
+            "entries": [
+                {
+                    "path": str,             # "." or safe relative POSIX path
+                    "layer": str,            # "source" | "docs" | "tests" | "ignore"
+                    "doc_group": str,        # "auto", canonical group ID, or custom slug
+                    "custom_label": str,     # optional display label (<= 80 chars)
+                    "preserve_folder": bool,
+                    "enabled": bool,
+                }
+            ],
+            "preserve_doc_folders": bool,
+            "skip_heavy_ocr": bool,
+            "max_doc_files": int,
+            "max_source_files": int,
+            "excluded_dirs": list[str],
+        }
+
+    Raises ``ValueError`` on invalid JSON/types, path traversal (``..``),
+    absolute paths, NUL/control/BiDi characters, invalid layers/doc_groups,
+    or more than 100 entries.
+    """
+    default_cfg: Dict[str, Any] = {
+        "entries": [],
+        "preserve_doc_folders": True,
+        "skip_heavy_ocr": True,
+        "max_doc_files": _KB_DEFAULT_MAX_DOC_FILES,
+        "max_source_files": _KB_DEFAULT_MAX_SOURCE_FILES,
+        "excluded_dirs": [],
+    }
+    if raw is None:
+        return default_cfg
+
+    data: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return default_cfg
+        try:
+            data = json.loads(stripped)
+        except Exception as exc:
+            raise ValueError(f"Invalid kb_layout JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("kb_layout must be a JSON object")
+
+    raw_entries = data.get("entries")
+    if raw_entries is None:
+        raw_entries = []
+    if not isinstance(raw_entries, list):
+        raise ValueError("kb_layout.entries must be a list")
+    if len(raw_entries) > _KB_MAX_ENTRIES:
+        raise ValueError(
+            f"kb_layout.entries exceeds maximum of {_KB_MAX_ENTRIES} entries"
+        )
+
+    preserve_doc_folders = _coerce_kb_bool(
+        data.get("preserve_doc_folders"), True, "preserve_doc_folders"
+    )
+    skip_heavy_ocr = _coerce_kb_bool(
+        data.get("skip_heavy_ocr"), True, "skip_heavy_ocr"
+    )
+    max_doc_files = _coerce_kb_int(
+        data.get("max_doc_files"),
+        _KB_DEFAULT_MAX_DOC_FILES,
+        1,
+        _KB_MAX_DOC_FILES_LIMIT,
+        "max_doc_files",
+    )
+    max_source_files = _coerce_kb_int(
+        data.get("max_source_files"),
+        _KB_DEFAULT_MAX_SOURCE_FILES,
+        1,
+        _KB_MAX_SOURCE_FILES_LIMIT,
+        "max_source_files",
+    )
+
+    entries_by_path: Dict[str, Dict[str, Any]] = {}
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            raise ValueError("Each kb_layout entry must be an object")
+        norm_path = _normalize_kb_rel_path(item.get("path"), allow_root=True)
+        raw_layer = item.get("layer")
+        if not isinstance(raw_layer, str) or _has_forbidden_control_chars(raw_layer):
+            raise ValueError(f"Invalid kb_layout layer for {norm_path!r}: {raw_layer!r}")
+        layer = raw_layer.strip().lower()
+        if layer not in _VALID_KB_LAYERS_SET:
+            raise ValueError(
+                f"Invalid kb_layout layer for {norm_path!r}: {raw_layer!r} "
+                f"(expected one of {VALID_KB_LAYERS})"
+            )
+        doc_group = _normalize_kb_doc_group(item.get("doc_group"))
+        raw_label = item.get("custom_label", "")
+        if raw_label is None:
+            custom_label = ""
+        elif not isinstance(raw_label, str):
+            raise ValueError(f"Invalid kb_layout custom_label for {norm_path!r}")
+        else:
+            if _has_forbidden_control_chars(raw_label):
+                raise ValueError(
+                    f"Invalid kb_layout custom_label for {norm_path!r}: control chars forbidden"
+                )
+            custom_label = unicodedata.normalize("NFC", raw_label.strip())
+            if len(custom_label) > _KB_MAX_LABEL_LEN:
+                raise ValueError(
+                    f"kb_layout custom_label for {norm_path!r} exceeds {_KB_MAX_LABEL_LEN} chars"
+                )
+        preserve_folder = _coerce_kb_bool(
+            item.get("preserve_folder"), preserve_doc_folders, "preserve_folder"
+        )
+        enabled = _coerce_kb_bool(item.get("enabled"), True, "enabled")
+        entries_by_path[norm_path] = {
+            "path": norm_path,
+            "layer": layer,
+            "doc_group": doc_group,
+            "custom_label": custom_label,
+            "preserve_folder": preserve_folder,
+            "enabled": enabled,
+        }
+
+    raw_excluded = data.get("excluded_dirs")
+    if raw_excluded is None:
+        excluded_dirs: List[str] = []
+    elif not isinstance(raw_excluded, list):
+        raise ValueError("kb_layout.excluded_dirs must be a list of strings")
+    else:
+        if len(raw_excluded) > _KB_MAX_EXCLUDED_DIRS:
+            raise ValueError(
+                f"kb_layout.excluded_dirs exceeds maximum of {_KB_MAX_EXCLUDED_DIRS} entries"
+            )
+        seen_excl: Set[str] = set()
+        excluded_dirs = []
+        for raw_dir in raw_excluded:
+            norm_dir = _normalize_kb_rel_path(raw_dir, allow_root=False)
+            key = norm_dir.lower()
+            if key not in seen_excl:
+                seen_excl.add(key)
+                excluded_dirs.append(norm_dir)
+
+    return {
+        "entries": list(entries_by_path.values()),
+        "preserve_doc_folders": preserve_doc_folders,
+        "skip_heavy_ocr": skip_heavy_ocr,
+        "max_doc_files": max_doc_files,
+        "max_source_files": max_source_files,
+        "excluded_dirs": excluded_dirs,
+    }
+
+
+def _classify_kb_dir_name(dir_name: str) -> Optional[str]:
+    low = dir_name.strip().lower()
+    if low in _KB_IGNORE_DIR_NAMES:
+        return "ignore"
+    if (
+        low in _KB_TESTS_DIR_NAMES
+        or low.endswith(".tests")
+        or low.endswith("-tests")
+        or low.endswith("_tests")
+    ):
+        return "tests"
+    if low in _KB_DOCS_DIR_NAMES or low.endswith("-docs") or low.endswith("_docs"):
+        return "docs"
+    return None
+
+
+def _count_dir_files_bounded(
+    dir_path: Path,
+    *,
+    max_subdepth: int = 2,
+    max_files: int = 300,
+) -> Tuple[int, int, int]:
+    """Count (file_count, doc_count, code_count) safely without symlinks or pruned dirs."""
+    file_count = 0
+    doc_count = 0
+    code_count = 0
+    stack: List[Tuple[str, int]] = [(str(dir_path), 0)]
+    while stack and file_count < max_files:
+        cur_dir, cur_depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            file_count += 1
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            if ext in _KB_DOC_EXTENSIONS:
+                                doc_count += 1
+                            elif ext in _KB_CODE_EXTENSIONS:
+                                code_count += 1
+                            if file_count >= max_files:
+                                break
+                        elif (
+                            cur_depth < max_subdepth
+                            and entry.is_dir(follow_symlinks=False)
+                        ):
+                            name = entry.name
+                            if name.startswith(".") or name.lower() in _KB_IGNORE_DIR_NAMES:
+                                continue
+                            stack.append((entry.path, cur_depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return file_count, doc_count, code_count
+
+
+def _suggest_kb_doc_group(rel_path: str, layer: str) -> str:
+    if layer == "tests":
+        return "05-testing-qa"
+    if layer == "docs":
+        match = _match_folder_group(f"{rel_path}/placeholder.md")
+        if match:
+            return match[0]
+    return "auto"
+
+
+def auto_discover_kb_layout(
+    root_path: Path,
+    *,
+    max_depth: int = 2,
+    max_entries: int = 40,
+) -> Dict[str, Any]:
+    """Fast top-down repository layout discovery pruning ``KB_PRUNED_DIR_NAMES`` & symlinks.
+
+    Returns a validated KB layout payload enriched with per-entry counts
+    (``file_count``, ``doc_count``, ``code_count``), ``root_path``,
+    ``pruned_dirs``, and ``discovery_ms``.
+    """
+    t0 = time.perf_counter()
+    root = Path(root_path).resolve()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"KB discovery root is not an existing directory: {root_path}")
+
+    eff_max_depth = max(0, min(int(max_depth), 4))
+    eff_max_entries = max(1, min(int(max_entries), _KB_MAX_ENTRIES))
+
+    root_entry: Optional[Dict[str, Any]] = None
+    top_docs: List[Dict[str, Any]] = []
+    top_source: List[Dict[str, Any]] = []
+    top_tests: List[Dict[str, Any]] = []
+    top_ignore: List[Dict[str, Any]] = []
+    sub_special_docs: List[Dict[str, Any]] = []
+    sub_special_tests: List[Dict[str, Any]] = []
+    sub_docs: List[Dict[str, Any]] = []
+    pruned_dirs: Set[str] = set()
+    top_layer_map: Dict[str, str] = {}
+
+    for dirpath, dirs, filenames in os.walk(str(root), topdown=True, followlinks=False):
+        rel_raw = os.path.relpath(dirpath, str(root))
+        rel_norm = "." if rel_raw == "." else rel_raw.replace("\\", "/")
+        depth = 0 if rel_norm == "." else rel_norm.count("/") + 1
+
+        if depth == 0:
+            root_doc_count = 0
+            root_code_count = 0
+            root_has_qualifying_doc = False
+            for fname in filenames:
+                fpath = os.path.join(dirpath, fname)
+                try:
+                    if os.path.islink(fpath):
+                        continue
+                except OSError:
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in _KB_ROOT_DOC_EXTENSIONS:
+                    root_has_qualifying_doc = True
+                    root_doc_count += 1
+                elif ext in _KB_DOC_EXTENSIONS:
+                    root_doc_count += 1
+                elif ext in _KB_CODE_EXTENSIONS:
+                    root_code_count += 1
+            if root_has_qualifying_doc:
+                root_entry = {
+                    "path": ".",
+                    "layer": "docs",
+                    "doc_group": "auto",
+                    "custom_label": "Root Docs",
+                    "preserve_folder": True,
+                    "enabled": True,
+                    "file_count": root_doc_count,
+                    "doc_count": root_doc_count,
+                    "code_count": root_code_count,
+                }
+
+        next_dirs: List[str] = []
+        for dname in sorted(dirs):
+            full_dpath = os.path.join(dirpath, dname)
+            try:
+                if os.path.islink(full_dpath):
+                    continue
+            except OSError:
+                continue
+            dlow = dname.lower()
+            if dlow in _KB_IGNORE_DIR_NAMES:
+                pruned_dirs.add(dname)
+                if depth == 0 and not dname.startswith(".") and dlow != "__pycache__":
+                    top_ignore.append(
+                        {
+                            "path": dname,
+                            "layer": "ignore",
+                            "doc_group": "auto",
+                            "custom_label": dname,
+                            "preserve_folder": True,
+                            "enabled": True,
+                            "file_count": 0,
+                            "doc_count": 0,
+                            "code_count": 0,
+                        }
+                    )
+                continue
+            if dname.startswith("."):
+                continue
+            if depth < eff_max_depth:
+                next_dirs.append(dname)
+        dirs[:] = next_dirs
+
+        if depth == 0:
+            continue
+
+        dname = os.path.basename(rel_norm)
+        f_count, d_count, c_count = _count_dir_files_bounded(
+            Path(dirpath),
+            max_subdepth=2 if depth == 1 else 1,
+            max_files=300,
+        )
+        name_layer = _classify_kb_dir_name(dname)
+        if name_layer == "docs" and dname.lower() == "spec" and c_count > 0 and c_count > d_count * 4:
+            # Rails/RSpec/Jasmine `spec/` directories overwhelmingly hold test code, not markdown specs.
+            name_layer = "tests"
+        if name_layer is not None:
+            layer = name_layer
+        elif c_count > 0 and d_count <= c_count * 2:
+            layer = "source"
+        elif d_count > 0 and c_count == 0:
+            layer = "docs"
+        else:
+            layer = "source"
+
+        if depth == 1:
+            top_layer_map[rel_norm] = layer
+            item = {
+                "path": rel_norm,
+                "layer": layer,
+                "doc_group": _suggest_kb_doc_group(rel_norm, layer),
+                "custom_label": dname,
+                "preserve_folder": True,
+                "enabled": True,
+                "file_count": f_count,
+                "doc_count": d_count,
+                "code_count": c_count,
+            }
+            if layer == "docs":
+                top_docs.append(item)
+            elif layer == "tests":
+                top_tests.append(item)
+            elif layer == "ignore":
+                top_ignore.append(item)
+            else:
+                top_source.append(item)
+        else:
+            top_seg = rel_norm.split("/", 1)[0]
+            parent_layer = top_layer_map.get(top_seg, "source")
+            if name_layer == "docs" and parent_layer == "source":
+                sub_special_docs.append(
+                    {
+                        "path": rel_norm,
+                        "layer": "docs",
+                        "doc_group": _suggest_kb_doc_group(rel_norm, "docs"),
+                        "custom_label": rel_norm,
+                        "preserve_folder": True,
+                        "enabled": True,
+                        "file_count": f_count,
+                        "doc_count": d_count,
+                        "code_count": c_count,
+                    }
+                )
+            elif name_layer == "tests" and parent_layer == "source":
+                sub_special_tests.append(
+                    {
+                        "path": rel_norm,
+                        "layer": "tests",
+                        "doc_group": _suggest_kb_doc_group(rel_norm, "tests"),
+                        "custom_label": rel_norm,
+                        "preserve_folder": True,
+                        "enabled": True,
+                        "file_count": f_count,
+                        "doc_count": d_count,
+                        "code_count": c_count,
+                    }
+                )
+            elif parent_layer == "docs" and (d_count > 0 or name_layer == "docs"):
+                sub_docs.append(
+                    {
+                        "path": rel_norm,
+                        "layer": "docs",
+                        "doc_group": _suggest_kb_doc_group(rel_norm, "docs"),
+                        "custom_label": rel_norm,
+                        "preserve_folder": True,
+                        "enabled": True,
+                        "file_count": f_count,
+                        "doc_count": d_count,
+                        "code_count": c_count,
+                    }
+                )
+
+    # Assemble deterministic high-signal list bounded by eff_max_entries without
+    # crowding out top-level ignore directories (e.g. worktrees / graphify-out).
+    selected: List[Dict[str, Any]] = []
+    if root_entry is not None and len(selected) < eff_max_entries:
+        selected.append(root_entry)
+
+    reserved_ignore = top_ignore[: min(len(top_ignore), 8)]
+    remaining_budget = max(0, eff_max_entries - len(selected) - len(reserved_ignore))
+
+    for bucket in (top_docs, top_tests, top_source, sub_special_docs, sub_special_tests, sub_docs):
+        if remaining_budget <= 0:
+            break
+        take = bucket[:remaining_budget]
+        selected.extend(take)
+        remaining_budget -= len(take)
+
+    for ign in reserved_ignore:
+        if len(selected) >= eff_max_entries:
+            break
+        selected.append(ign)
+
+    if len(selected) < eff_max_entries:
+        for ign in top_ignore[len(reserved_ignore) :]:
+            if len(selected) >= eff_max_entries:
+                break
+            selected.append(ign)
+
+    discovery_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    sorted_pruned = sorted(pruned_dirs)
+    return {
+        "entries": selected,
+        "preserve_doc_folders": True,
+        "skip_heavy_ocr": True,
+        "max_doc_files": _KB_DEFAULT_MAX_DOC_FILES,
+        "max_source_files": _KB_DEFAULT_MAX_SOURCE_FILES,
+        "excluded_dirs": sorted_pruned,
+        "pruned_dirs": sorted_pruned,
+        "root_path": str(root),
+        "discovery_ms": discovery_ms,
+    }
+
+
+def classify_kb_rel_path(
+    rel_path: str,
+    kb_layout: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Classify a relative workspace path using longest-prefix match against ``kb_layout``.
+
+    Enabled ``"ignore"`` entries are respected first. Returns::
+
+        {
+            "layer": "source" | "docs" | "tests" | "ignore",
+            "doc_group": str,
+            "custom_label": str,
+            "preserve_folder": bool,
+            "matched_path": Optional[str],
+        }
+    """
+    default_preserve = True
+    raw_entries: List[Dict[str, Any]] = []
+    excluded_dirs: List[str] = []
+    if isinstance(kb_layout, dict):
+        default_preserve = bool(kb_layout.get("preserve_doc_folders", True))
+        if isinstance(kb_layout.get("entries"), list):
+            raw_entries = [e for e in kb_layout["entries"] if isinstance(e, dict)]
+        if isinstance(kb_layout.get("excluded_dirs"), list):
+            excluded_dirs = [
+                str(d).replace("\\", "/").strip().strip("/").lower()
+                for d in kb_layout["excluded_dirs"]
+                if isinstance(d, str) and d.strip()
+            ]
+
+    try:
+        norm_rel = _normalize_kb_rel_path(rel_path, allow_root=True)
+    except ValueError:
+        return {
+            "layer": "ignore",
+            "doc_group": "auto",
+            "custom_label": "",
+            "preserve_folder": default_preserve,
+            "matched_path": None,
+        }
+
+    norm_rel_low = norm_rel.lower()
+    is_root_item = "/" not in norm_rel_low
+
+    def _entry_matches(entry_path: str) -> bool:
+        ep = entry_path.lower()
+        if ep == ".":
+            return is_root_item
+        return norm_rel_low == ep or norm_rel_low.startswith(ep + "/")
+
+    best_ignore: Optional[Tuple[int, Dict[str, Any], str]] = None
+    best_other: Optional[Tuple[int, Dict[str, Any], str]] = None
+
+    for entry in raw_entries:
+        if not entry.get("enabled", True):
+            continue
+        raw_ep = entry.get("path")
+        try:
+            norm_ep = _normalize_kb_rel_path(raw_ep, allow_root=True)
+        except ValueError:
+            continue
+        layer = str(entry.get("layer") or "").strip().lower()
+        if layer not in _VALID_KB_LAYERS_SET:
+            continue
+        if not _entry_matches(norm_ep):
+            continue
+        score = 0 if norm_ep == "." else len(norm_ep)
+        if layer == "ignore":
+            if best_ignore is None or score > best_ignore[0]:
+                best_ignore = (score, entry, norm_ep)
+        else:
+            if best_other is None or score > best_other[0]:
+                best_other = (score, entry, norm_ep)
+
+    chosen = best_ignore or best_other
+    if chosen is not None:
+        _, entry, matched_path = chosen
+        return {
+            "layer": str(entry.get("layer")).strip().lower(),
+            "doc_group": str(entry.get("doc_group") or "auto").strip().lower() or "auto",
+            "custom_label": str(entry.get("custom_label") or ""),
+            "preserve_folder": bool(entry.get("preserve_folder", default_preserve)),
+            "matched_path": matched_path,
+        }
+
+    rel_segs = [] if norm_rel_low == "." else norm_rel_low.split("/")
+    dir_segs = rel_segs[:-1] if len(rel_segs) > 1 else []
+    pruned_low = {d.lower() for d in KB_PRUNED_DIR_NAMES}
+    if any(seg in pruned_low for seg in dir_segs):
+        return {
+            "layer": "ignore",
+            "doc_group": "auto",
+            "custom_label": "",
+            "preserve_folder": default_preserve,
+            "matched_path": None,
+        }
+    for excl in excluded_dirs:
+        if "/" in excl:
+            if norm_rel_low == excl or norm_rel_low.startswith(excl + "/"):
+                return {
+                    "layer": "ignore",
+                    "doc_group": "auto",
+                    "custom_label": "",
+                    "preserve_folder": default_preserve,
+                    "matched_path": excl,
+                }
+        elif excl in dir_segs or (is_root_item and norm_rel_low == excl):
+            return {
+                "layer": "ignore",
+                "doc_group": "auto",
+                "custom_label": "",
+                "preserve_folder": default_preserve,
+                "matched_path": excl,
+            }
+
+    if any(seg in _KB_TESTS_DIR_NAMES for seg in dir_segs):
+        return {
+            "layer": "tests",
+            "doc_group": "05-testing-qa",
+            "custom_label": "",
+            "preserve_folder": default_preserve,
+            "matched_path": None,
+        }
+    ext = os.path.splitext(norm_rel_low)[1]
+    if ext in _KB_DOC_EXTENSIONS or any(seg in _KB_DOCS_DIR_NAMES for seg in dir_segs):
+        return {
+            "layer": "docs",
+            "doc_group": "auto",
+            "custom_label": "",
+            "preserve_folder": default_preserve,
+            "matched_path": None,
+        }
+    return {
+        "layer": "source",
+        "doc_group": "auto",
+        "custom_label": "",
+        "preserve_folder": default_preserve,
+        "matched_path": None,
+    }
 
 
 # ---------------------------------------------------------------------------
