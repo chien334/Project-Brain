@@ -1,3 +1,5 @@
+# Copyright (c) 2025-2026 LE QUYET CHIEN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,7 +33,7 @@ from ..graphify_engine.mistake_consolidator import (
     mistake_consolidation_loop,
 )
 from ..workflows.artifacts import purge_expired_artifacts
-from .routes import memory, health, sources, doc_build, doc_cross_project, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
+from .routes import memory, health, legal, sources, doc_build, doc_cross_project, pm, mcp_registry, codegraph, auth, graphify, kb, plugins_v3, master_topology, project_sources, client_kit, oauth_broker, gateway_v1, pm_team, admin_gateway, workflows
 from .routes.auth import (
     get_current_request_auth_context,
     request_allowed_projects_ctx,
@@ -163,6 +165,7 @@ _PROTECTED_REST_PREFIXES = (
     "/workflows",
     "/templates",
     "/translate",
+    "/legal",
 )
 
 _PROJECT_SCOPED_PREFIXES = (
@@ -1380,6 +1383,16 @@ def create_app() -> FastAPI:
             or path.startswith("/oauth/")
             or normalized_path == "/device"
             or path.startswith("/device/")
+            or (
+                method == "GET"
+                and (
+                    normalized_path == "/legal/info"
+                    or (
+                        normalized_path.startswith("/legal/document/")
+                        and "/" not in normalized_path[len("/legal/document/") :]
+                    )
+                )
+            )
         ):
             return await call_next(request)
 
@@ -1765,6 +1778,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health.router)
+    app.include_router(legal.router)
     app.include_router(memory.router, prefix="/memory", tags=["memory"])
     app.include_router(mcp_registry.router, prefix="/memory/mcp", tags=["mcp"])
     app.include_router(codegraph.router, prefix="/codegraph", tags=["codegraph"])

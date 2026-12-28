@@ -220,3 +220,20 @@ curl -fsSL "http://<SERVER_IP>:8090/client-kit/install.sh?ide=codevista" | \
 | **[docs/WORKFLOWS_AND_ARCHITECTURE.md](docs/WORKFLOWS_AND_ARCHITECTURE.md)** | Tham chiếu kiến trúc 4 tầng & luồng nghiệp vụ. |
 | **[docs/OCR_LOCAL.md](docs/OCR_LOCAL.md)** | Cấu hình OCR offline (PaddleOCR, RapidOCR ONNX, Local VLM). |
 | **[docs/USER_GUIDE_VI.md](docs/USER_GUIDE_VI.md)** | Hướng dẫn sử dụng theo vai trò PM, Tech Lead, BA, QC, Admin. |
+
+---
+
+## Bản Quyền, Giấy Phép & Tuân Thủ Pháp Luật Việt Nam
+
+**Bản quyền © 2025–2026 LÊ QUYẾT CHIẾN — Độc quyền lưu hành / All Rights Reserved.**
+
+Project-Brain / Project-Brain GES là phần mềm độc quyền thuộc quyền sở hữu của **LÊ QUYẾT CHIẾN**, được bảo hộ theo **Luật Sở hữu trí tuệ số 50/2005/QH11** (sửa đổi, bổ sung theo **Luật số 07/2022/QH15**, Điều 14 & Điều 22), đồng thời bảo toàn đầy đủ thông báo ghi nhận nguồn mở bên thứ ba theo **Apache License 2.0** (bao gồm `OpenMemory / Copyright 2025 nullure`). Mọi hoạt động sao chép, dịch ngược, tái phân phối hoặc gỡ bỏ thông báo bản quyền khi chưa có chấp thuận bằng văn bản đều bị nghiêm cấm.
+
+| Tài liệu pháp lý & bảo mật | Nội dung chính |
+| :--- | :--- |
+| **[LICENSE](LICENSE)** | Giấy phép Bản quyền Độc quyền song ngữ (bản tiếng Việt ưu tiên) & luật điều chỉnh Việt Nam. |
+| **[NOTICE](NOTICE)** | Thông báo bản quyền **LÊ QUYẾT CHIẾN** & ghi nhận bắt buộc **OpenMemory** (Apache-2.0 Điều 4(d)). |
+| **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** | Danh mục đầy đủ giấy phép thư viện Python, extras tùy chọn & tài nguyên offline `static/vendor/`. |
+| **[SECURITY.md](SECURITY.md)** | Chính sách an toàn thông tin, SLA phản hồi lỗ hổng & kênh liên hệ cấu hình qua `PB_LEGAL_*`. |
+| **[docs/legal/VIETNAM_SECURITY_AND_DATA_COMPLIANCE.md](docs/legal/VIETNAM_SECURITY_AND_DATA_COMPLIANCE.md)** | Ánh xạ tuân thủ Luật ATTT mạng, Luật An ninh mạng, Luật BVDLCN `91/2025/QH15`, Luật CNCNS `71/2025/QH15` & checklist triển khai. |
+| **[docs/legal/LIABILITY_AND_CIRCULATION_TERMS.md](docs/legal/LIABILITY_AND_CIRCULATION_TERMS.md)** | Phân định trách nhiệm RACI & hướng dẫn hồ sơ COV, cấp độ ATTT (NĐ 85/2016) và DPIA. |

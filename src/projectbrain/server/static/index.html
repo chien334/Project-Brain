@@ -645,6 +645,22 @@
                         </ul>
                     </details>
                 </div>
+
+                <div id="loginLegalBar" class="login-legal-bar" aria-label="Thông tin bản quyền và bảo mật Việt Nam">
+                    <div class="login-legal-owner">
+                        <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                        <span id="loginLegalOwnerText">© 2025–2026 LÊ QUYẾT CHIẾN · Bản quyền độc quyền</span>
+                    </div>
+                    <div class="login-legal-links">
+                        <button type="button" class="legal-link-btn" data-legal-open="license">Giấy phép</button>
+                        <span aria-hidden="true">·</span>
+                        <button type="button" class="legal-link-btn" data-legal-open="vn_compliance">Bảo mật VN</button>
+                        <span aria-hidden="true">·</span>
+                        <button type="button" class="legal-link-btn" data-legal-open="security">Báo cáo lỗ hổng</button>
+                        <span aria-hidden="true">·</span>
+                        <button type="button" class="legal-link-btn" data-legal-open="notice">Nguồn mở</button>
+                    </div>
+                </div>
             </section>
         </div>
     </div>
@@ -903,6 +919,11 @@
                 <i id="gesSidebarRoleBadgeIcon" class="fa-solid fa-user-tag" aria-hidden="true"></i>
                 <span id="gesSidebarRoleBadgeText"></span>
             </div>
+
+            <button type="button" id="btnOpenLegalModal" class="ges-sidebar-legal-btn" data-legal-open="license" title="Giấy phép bản quyền &amp; Tuân thủ Bảo mật Việt Nam">
+                <i class="fa-solid fa-scale-balanced" aria-hidden="true"></i>
+                <span id="sidebarLegalLabel">© LÊ QUYẾT CHIẾN · Bảo mật VN</span>
+            </button>
         </aside>
 
         <!-- Main Content Area -->
@@ -2110,7 +2131,11 @@
     </main>
 
     <footer class="app-footer" inert aria-hidden="true">
-        <p>ProjectBrain GES · Không gian Tri thức &amp; AI Nội bộ ODC</p>
+        <p class="app-footer-inner">
+            <span>© 2025–2026 LÊ QUYẾT CHIẾN · ProjectBrain GES · Tuân thủ ATTTM &amp; BVDLCN Việt Nam</span>
+            <span aria-hidden="true">·</span>
+            <button type="button" class="legal-link-btn" data-legal-open="license">Giấy phép &amp; Bảo mật</button>
+        </p>
     </footer>
 
     <!-- Native Modal Dialogs -->
@@ -2535,6 +2560,75 @@
         </form>
     </dialog>
 
+    <dialog id="legalComplianceDialog" closedby="any" aria-labelledby="legalDialogTitle" class="wb-dialog legal-dialog">
+        <div class="legal-dialog-inner">
+            <div class="dialog-header legal-dialog-header">
+                <div class="legal-dialog-heading">
+                    <h2 id="legalDialogTitle">
+                        <i class="fa-solid fa-scale-balanced" aria-hidden="true"></i>
+                        <span>Giấy phép Bản quyền &amp; Tuân thủ Bảo mật Việt Nam</span>
+                    </h2>
+                    <p id="legalDialogSubtitle" class="legal-dialog-subtitle">Chủ sở hữu: LÊ QUYẾT CHIẾN · Phạm vi pháp lý: Việt Nam</p>
+                </div>
+                <button type="button" id="btnCloseLegalDialog" class="btn-icon-only" aria-label="Đóng hộp thoại pháp lý">
+                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+
+            <section id="legalMetaSummary" class="legal-meta-summary" aria-label="Tóm tắt bản quyền và tuân thủ bảo mật">
+                <div class="legal-meta-grid">
+                    <div class="legal-meta-item">
+                        <span class="legal-meta-label">Chủ sở hữu bản quyền</span>
+                        <span class="legal-meta-value">LÊ QUYẾT CHIẾN</span>
+                    </div>
+                    <div class="legal-meta-item">
+                        <span class="legal-meta-label">Loại giấy phép</span>
+                        <span class="legal-meta-value">Bản quyền độc quyền (Proprietary)</span>
+                    </div>
+                    <div class="legal-meta-item">
+                        <span class="legal-meta-label">Phạm vi pháp lý</span>
+                        <span class="legal-meta-value">Cộng hòa Xã hội Chủ nghĩa Việt Nam</span>
+                    </div>
+                    <div class="legal-meta-item">
+                        <span class="legal-meta-label">Liên hệ sự cố / DPO</span>
+                        <span class="legal-meta-value">Đang tải thông tin liên hệ…</span>
+                    </div>
+                </div>
+                <div class="legal-badges-group">
+                    <span class="legal-badges-label">Chốt kỹ thuật bảo mật đang bật</span>
+                    <div class="legal-badges-row">
+                        <span class="legal-badge is-control">Air-Gap Local ODC</span>
+                        <span class="legal-badge is-control">DLP chặn secret</span>
+                        <span class="legal-badge is-control">Audit metadata-only</span>
+                        <span class="legal-badge is-control">Workspace Jail</span>
+                    </div>
+                </div>
+            </section>
+
+            <div id="legalDocTabs" class="legal-tabs" role="tablist" aria-label="Danh mục tài liệu pháp lý và bảo mật">
+                <button type="button" role="tab" class="legal-tab-btn is-active" data-legal-tab="license" aria-selected="true">Giấy phép</button>
+                <button type="button" role="tab" class="legal-tab-btn" data-legal-tab="vn_compliance" aria-selected="false">Bảo mật VN</button>
+                <button type="button" role="tab" class="legal-tab-btn" data-legal-tab="circulation" aria-selected="false">Lưu hành</button>
+                <button type="button" role="tab" class="legal-tab-btn" data-legal-tab="security" aria-selected="false">Báo cáo lỗ hổng</button>
+                <button type="button" role="tab" class="legal-tab-btn" data-legal-tab="notice" aria-selected="false">Nguồn mở (NOTICE)</button>
+                <button type="button" role="tab" class="legal-tab-btn" data-legal-tab="third_party" aria-selected="false">Bên thứ ba</button>
+            </div>
+
+            <div class="legal-doc-toolbar">
+                <div class="legal-doc-meta">
+                    <span id="legalDocTitle" class="legal-doc-title">Giấy phép sử dụng phần mềm</span>
+                    <code id="legalDocChecksum" class="legal-doc-checksum" title="Mã kiểm tra toàn vẹn SHA-256">SHA-256: —</code>
+                </div>
+                <button type="button" id="btnCopyLegalDoc" class="btn btn-secondary btn-sm legal-copy-btn">
+                    <i class="fa-solid fa-copy" aria-hidden="true"></i>
+                    <span id="legalCopyLabel">Sao chép</span>
+                </button>
+            </div>
+
+            <pre id="legalDocContent" class="legal-doc-viewer" tabindex="0" aria-live="polite">Đang tải nội dung tài liệu…</pre>
+        </div>
+    </dialog>
+
     <!-- Accessible Popover Toast Stack & Screen Reader Announcer -->
     <div id="toastRegion" role="region" aria-label="Notifications" class="toast-region"></div>
     <div id="srAnnouncer" aria-live="polite" class="visually-hidden"></div>
@@ -2543,5 +2637,6 @@
     <script type="module" src="/static/app.js?v=3.5.0"></script>
     <script type="module" src="/static/modules/help_guide.js?v=3.3.3"></script>
     <script type="module" src="/static/modules/kb_blind_spots.js?v=3.3.3"></script>
+    <script type="module" src="/static/modules/legal_modal.js?v=3.5.0"></script>
 </body>
 </html>

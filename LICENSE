@@ -1,213 +1,94 @@
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
+# GIẤY PHÉP BẢN QUYỀN ĐỘC QUYỀN PHẦN MỀM — PROJECT-BRAIN / PROJECT-BRAIN GES
+# PROPRIETARY SOFTWARE LICENSE AGREEMENT (ALL RIGHTS RESERVED)
 
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+**Bản quyền © 2025–2026 LÊ QUYẾT CHIẾN — Độc quyền lưu hành / All Rights Reserved.**
 
-1.  Definitions.
-
-    "License" shall mean the terms and conditions for use, reproduction,
-    and distribution as defined by Sections 1 through 9 of this document.
-
-    "Licensor" shall mean the copyright owner or entity authorized by
-    the copyright owner that is granting the License.
-
-    "Legal Entity" shall mean the union of the acting entity and all
-    other entities that control, are controlled by, or are under common
-    control with that entity. For the purposes of this definition,
-    "control" means (i) the power, direct or indirect, to cause the
-    direction or management of such entity, whether by contract or
-    otherwise, or (ii) ownership of fifty percent (50%) or more of the
-    outstanding shares, or (iii) beneficial ownership of such entity.
-
-    "You" (or "Your") shall mean an individual or Legal Entity
-    exercising permissions granted by this License.
-
-    "Source" form shall mean the preferred form for making modifications,
-    including but not limited to software source code, documentation
-    source, and configuration files.
-
-    "Object" form shall mean any form resulting from mechanical
-    transformation or translation of a Source form, including but not
-    limited to compiled object code, generated documentation, and
-    conversions to other media types.
-
-    "Work" shall mean the work of authorship, whether in Source or
-    Object form, made available under the License, as indicated by a
-    copyright notice that is included in or attached to the work
-    (an example is provided in the Appendix below).
-
-    "Derivative Works" shall mean any work, whether in Source or Object
-    form, that is based on (or derived from) the Work and for which the
-    editorial revisions, annotations, elaborations, or other modifications
-    represent, as a whole, an original work of authorship. For the purposes
-    of this License, Derivative Works shall not include works that remain
-    separable from, or merely link (or bind by name) to the interfaces of,
-    the Work and Derivative Works thereof.
-
-    "Contribution" shall mean any work of authorship, including
-    the original version of the Work and any modifications or additions
-    to that Work or Derivative Works thereof, that is intentionally
-    submitted to Licensor for inclusion in the Work by the copyright owner
-    or by an individual or Legal Entity authorized to submit on behalf of
-    the copyright owner. For the purposes of this definition, "submitted"
-    means any form of electronic, verbal, or written communication sent
-    to the Licensor or its representatives, including but not limited to
-    communication on electronic mailing lists, source code control systems,
-    and issue tracking systems that are managed by, or on behalf of, the
-    Licensor for the purpose of discussing and improving the Work, but
-    excluding communication that is conspicuously marked or otherwise
-    designated in writing by the copyright owner as "Not a Contribution."
-
-    "Contributor" shall mean Licensor and any individual or Legal Entity
-    on behalf of whom a Contribution has been received by Licensor and
-    subsequently incorporated within the Work.
-
-2.  Grant of Copyright License. Subject to the terms and conditions of
-    this License, each Contributor hereby grants to You a perpetual,
-    worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-    copyright license to reproduce, prepare Derivative Works of,
-    publicly display, publicly perform, sublicense, and distribute the
-    Work and such Derivative Works in Source or Object form.
-
-3.  Grant of Patent License. Subject to the terms and conditions of
-    this License, each Contributor hereby grants to You a perpetual,
-    worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-    (except as stated in this section) patent license to make, have made,
-    use, offer to sell, sell, import, and otherwise transfer the Work,
-    where such license applies only to those patent claims licensable
-    by such Contributor that are necessarily infringed by their
-    Contribution(s) alone or by combination of their Contribution(s)
-    with the Work to which such Contribution(s) was submitted. If You
-    institute patent litigation against any entity (including a
-    cross-claim or counterclaim in a lawsuit) alleging that the Work
-    or a Contribution incorporated within the Work constitutes direct
-    or contributory patent infringement, then any patent licenses
-    granted to You under this License for that Work shall terminate
-    as of the date such litigation is filed.
-
-4.  Redistribution. You may reproduce and distribute copies of the Work
-    or Derivative Works thereof in any medium, with or without
-    modifications, and in Source or Object form, provided that You
-    meet the following conditions:
-
-    (a) You must give any other recipients of the Work or Derivative
-    Works a copy of this License; and
-
-    (b) You must cause any modified files to carry prominent notices
-    stating that You changed the files; and
-
-    (c) You must retain, in the Source form of any Derivative Works
-    that You distribute, all copyright, patent, trademark, and
-    attribution notices from the Source form of the Work,
-    excluding those notices that do not pertain to any part of
-    the Derivative Works; and
-
-    (d) If the Work includes a "NOTICE" text file as part of its
-    distribution, then any Derivative Works that You distribute must
-    include a readable copy of the attribution notices contained
-    within such NOTICE file, excluding those notices that do not
-    pertain to any part of the Derivative Works, in at least one
-    of the following places: within a NOTICE text file distributed
-    as part of the Derivative Works; within the Source form or
-    documentation, if provided along with the Derivative Works; or,
-    within a display generated by the Derivative Works, if and
-    wherever such third-party notices normally appear. The contents
-    of the NOTICE file are for informational purposes only and
-    do not modify the License. You may add Your own attribution
-    notices within Derivative Works that You distribute, alongside
-    or as an addendum to the NOTICE text from the Work, provided
-    that such additional attribution notices cannot be construed
-    as modifying the License.
-
-    You may add Your own copyright statement to Your modifications and
-    may provide additional or different license terms and conditions
-    for use, reproduction, or distribution of Your modifications, or
-    for any such Derivative Works as a whole, provided Your use,
-    reproduction, and distribution of the Work otherwise complies with
-    the conditions stated in this License.
-
-5.  Submission of Contributions. Unless You explicitly state otherwise,
-    any Contribution intentionally submitted for inclusion in the Work
-    by You to the Licensor shall be under the terms and conditions of
-    this License, without any additional terms or conditions.
-    Notwithstanding the above, nothing herein shall supersede or modify
-    the terms of any separate license agreement you may have executed
-    with Licensor regarding such Contributions.
-
-6.  Trademarks. This License does not grant permission to use the trade
-    names, trademarks, service marks, or product names of the Licensor,
-    except as required for reasonable and customary use in describing the
-    origin of the Work and reproducing the content of the NOTICE file.
-
-7.  Disclaimer of Warranty. Unless required by applicable law or agreed
-    to in writing, Licensor provides the Work (and each Contributor
-    provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES
-    OR CONDITIONS OF ANY KIND, either express or implied, including,
-    without limitation, any warranties or conditions of TITLE,
-    NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR
-    PURPOSE. You are solely responsible for determining the
-    appropriateness of using or redistributing the Work and assume any
-    risks associated with Your exercise of permissions under this License.
-
-8.  Limitation of Liability. In no event and under no legal theory,
-    whether in tort (including negligence), contract, or otherwise,
-    unless required by applicable law (such as deliberate and grossly
-    negligent acts) or agreed to in writing, shall any Contributor be
-    liable to You for damages, including any direct, indirect, special,
-    incidental, or consequential damages of any character arising as a
-    result of this License or out of the use or inability to use the
-    Work (including but not limited to damages for loss of goodwill,
-    work stoppage, computer failure or malfunction, or any and all
-    other commercial damages or losses), even if such Contributor
-    has been advised of the possibility of such damages.
-
-9.  Accepting Warranty or Additional Liability. While redistributing
-    the Work or Derivative Works thereof, You may choose to offer,
-    and charge a fee for, acceptance of support, warranty, indemnity,
-    or other liability obligations and/or rights consistent with this
-    License. However, in accepting such obligations, You may act only
-    on Your own behalf and on Your sole responsibility, not on behalf
-    of any other Contributor, and only if You agree to indemnify,
-    defend, and hold each Contributor harmless for any liability
-    incurred by, or claims asserted against, such Contributor by reason
-    of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "{}"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-Copyright 2025 nullure
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+- **Tên phần mềm:** Project-Brain / Project-Brain GES (bao gồm mã nguồn, mã thực thi, giao diện, kiến trúc, mô-đun mở rộng, cấu hình triển khai và tài liệu đi kèm — sau đây gọi chung là **"Phần mềm"**).
+- **Chủ sở hữu quyền tác giả / Bên cấp phép:** **LÊ QUYẾT CHIẾN** (sau đây gọi là **"Chủ sở hữu"**).
+- **Mã định danh SPDX:** `LicenseRef-ProjectBrain-Proprietary`
+- **Phạm vi hiệu lực:** Bản tiếng Việt là **bản gốc có giá trị pháp lý ưu tiên cao nhất** theo pháp luật nước Cộng hòa Xã hội Chủ nghĩa Việt Nam. Bản tóm lược tiếng Anh ở cuối văn bản chỉ nhằm mục đích tham khảo và đối chiếu.
 
 ---
 
-NOTICE
+## PHẦN I — ĐIỀU KHOẢN BẢN QUYỀN & LƯU HÀNH (BẢN TIẾNG VIỆT)
+
+### Điều 1. Quyền sở hữu trí tuệ và Quyền tác giả chương trình máy tính
+
+1. Phần mềm **Project-Brain / Project-Brain GES** (trừ các thành phần nguồn mở của bên thứ ba được liệt kê riêng tại `NOTICE` và `THIRD_PARTY_NOTICES.md`) là tài sản trí tuệ thuộc quyền sở hữu độc quyền và duy nhất của **LÊ QUYẾT CHIẾN**.
+2. Quyền tác giả và quyền liên quan đối với Phần mềm (bao gồm chương trình máy tính, cơ sở dữ liệu, cấu trúc tri thức, mã nguồn, tài liệu kỹ thuật, giao diện người dùng và các bộ sưu tập dữ liệu do Chủ sở hữu tạo lập) được bảo hộ đầy đủ theo **Luật Sở hữu trí tuệ số 50/2005/QH11**, được sửa đổi, bổ sung theo **Luật số 07/2022/QH15** (đặc biệt là **Điều 14** về các loại hình tác phẩm được bảo hộ và **Điều 22** về quyền tác giả đối với chương trình máy tính và bộ sưu tập dữ liệu), cùng các điều ước quốc tế về quyền tác giả mà Việt Nam là thành viên.
+3. Không có bất kỳ quy định nào trong Giấy phép này hoặc hành vi bàn giao bản cài đặt nào được hiểu là chuyển nhượng quyền sở hữu trí tuệ đối với Phần mềm cho Bên sử dụng hoặc bất kỳ bên thứ ba nào.
+
+### Điều 2. Điều kiện lưu hành hợp pháp và Cấp phép sử dụng
+
+1. Phần mềm chỉ được phép cài đặt, triển khai, lưu hành hoặc sử dụng thương mại/nội bộ khi có **hợp đồng cấp phép, văn bản chấp thuận, hoặc phụ lục triển khai bằng văn bản** do **LÊ QUYẾT CHIẾN** (hoặc đại diện được ủy quyền hợp pháp bằng văn bản) ký kết, trong phạm vi đúng đối tượng, thời hạn, số lượng máy chủ/người dùng và dự án được cấp phép.
+2. Trong thời hạn được cấp phép hợp lệ, Bên được cấp phép được quyền:
+   - Cài đặt và vận hành Phần mềm trong hạ tầng máy chủ nội bộ (on-premise) hoặc môi trường ODC/mạng cô lập (air-gapped) được chỉ định;
+   - Thực hiện bản sao dự phòng hợp lý phục vụ khôi phục sự cố (disaster recovery) và kiểm toán an toàn thông tin nội bộ;
+   - Cấu hình biến môi trường, chính sách phân quyền RBAC và quy trình nghiệp vụ theo tài liệu hướng dẫn chính thức.
+
+### Điều 3. Các hành vi bị nghiêm cấm
+
+Khi chưa có **chấp thuận trước bằng văn bản** của **LÊ QUYẾT CHIẾN**, mọi tổ chức, cá nhân bị nghiêm cấm thực hiện các hành vi sau:
+
+1. **Sao chép, trích xuất hoặc nhân bản trái phép** toàn bộ hay một phần mã nguồn, mã biên dịch, kiến trúc hệ thống, mô hình dữ liệu hoặc tài liệu độc quyền của Phần mềm vượt quá phạm vi bản sao dự phòng hợp pháp;
+2. **Dịch ngược (reverse engineering), giải biên dịch (decompiling), tháo rời (disassembling)** hoặc tìm cách tái tạo mã nguồn gốc, thuật toán lõi, cơ chế cấp phép hoặc bảo mật của Phần mềm (trừ trường hợp pháp luật Việt Nam bắt buộc cho phép);
+3. **Tái phân phối, cho thuê, cho mượn, chuyển nhượng lại, cấp phép lại (sublicense), bán lại (resell)** hoặc cung cấp Phần mềm dưới dạng dịch vụ (SaaS/PaaS/API thương mại) cho bên thứ ba;
+4. **Sửa đổi, tạo tác phẩm phái sinh** từ các thành phần độc quyền của Chủ sở hữu nhằm mục đích thương mại hóa hoặc lưu hành ngoài phạm vi hợp đồng;
+5. **Gỡ bỏ, che khuất, làm sai lệch hoặc thay thế** thông báo bản quyền (`Copyright`), định danh chủ sở hữu (**LÊ QUYẾT CHIẾN**), tệp `LICENSE`, tệp `NOTICE`, tệp `THIRD_PARTY_NOTICES.md` hoặc các siêu dữ liệu nhận diện pháp lý (`PB_LEGAL_*`);
+6. Sử dụng Phần mềm vào các hành vi vi phạm pháp luật Việt Nam về an toàn thông tin mạng, an ninh mạng, bảo vệ dữ liệu cá nhân hoặc quyền sở hữu trí tuệ.
+
+### Điều 4. Bảo toàn nghĩa vụ ghi nhận nguồn mở bên thứ ba (Apache License 2.0 & OSS)
+
+1. Phần mềm có kế thừa và/hoặc tích hợp một số thành phần nguồn mở hợp pháp của bên thứ ba (đặc biệt là các thành phần dựa trên **OpenMemory — Copyright 2025 nullure**, phát hành theo **Apache License 2.0**).
+2. Chủ sở hữu cam kết tuân thủ đầy đủ nghĩa vụ ghi nhận bản quyền, giữ nguyên thông báo gốc và công bố danh mục giấy phép theo **Điều 4 của Apache License 2.0** (bao gồm mục 4(a), 4(b), 4(c), 4(d)) cũng như các giấy phép MIT, BSD, PSFL, LGPL tương ứng của từng thư viện phụ thuộc.
+3. Chi tiết thông báo ghi nhận bắt buộc được lưu giữ nguyên vẹn tại tệp **`NOTICE`** và danh mục đầy đủ thư viện bên thứ ba được trình bày tại tệp **`THIRD_PARTY_NOTICES.md`** đi kèm bản phân phối Phần mềm này.
+4. Giấy phép Độc quyền này **không** hạn chế bất kỳ quyền nào mà các giấy phép nguồn mở gốc trao riêng cho phần mã nguồn mở nguyên bản của bên thứ ba đó; ngược lại, toàn bộ kiến trúc mở rộng, mô-đun nghiệp vụ và cải tiến gốc do **LÊ QUYẾT CHIẾN** phát triển thuộc phạm vi bản quyền độc quyền của Giấy phép này.
+
+### Điều 5. Cam kết an toàn thông tin và Minh bạch kỹ thuật
+
+1. **Chủ sở hữu** cam kết phát triển Phần mềm theo nguyên tắc bảo mật mặc định (security-by-design), **không cố ý cài cắm mã độc (malware), phần mềm gián điệp (spyware), cửa hậu (backdoor)** hoặc cơ chế tự ý trích xuất dữ liệu khách hàng ra máy chủ bên ngoài mà không có cấu hình và sự cho phép rõ ràng của Đơn vị triển khai.
+2. Phần mềm hỗ trợ chế độ vận hành nội bộ khép kín (air-gap, `PB_ODC_LOCAL_ONLY=true`), ngăn chặn rò rỉ khóa bí mật (`PB_GATEWAY_BLOCK_SECRETS=true`), nhật ký kiểm toán tối thiểu hóa dữ liệu (`PB_GATEWAY_AUDIT_MODE=metadata_only`), cô lập thư mục làm việc (`PB_PROJECT_WORKSPACE_ROOT`) và giao diện không phụ thuộc CDN bên ngoài.
+
+### Điều 6. Phân định trách nhiệm pháp lý và Giới hạn bảo hành
+
+1. **Trách nhiệm của Chủ sở hữu (`LÊ QUYẾT CHIẾN`):**
+   - Bảo đảm tính hợp pháp về quyền tác giả đối với các thành phần độc quyền của Phần mềm và duy trì ghi nhận nguồn mở bên thứ ba trong `NOTICE` / `THIRD_PARTY_NOTICES.md`;
+   - Công bố chính sách tiếp nhận và phối hợp khắc phục lỗ hổng bảo mật theo tệp `SECURITY.md` trong phạm vi thỏa thuận bảo trì/hỗ trợ (nếu có).
+2. **Trách nhiệm của Đơn vị triển khai / Vận hành (`Deployer` / `Bên Kiểm soát dữ liệu`):**
+   - Chịu trách nhiệm toàn diện về hạ tầng máy chủ, tường lửa mạng, chứng chỉ TLS, quản trị tài khoản, đổi mật khẩu/token mặc định, phân quyền người dùng (RBAC), sao lưu dữ liệu và bảo vệ khóa bí mật (`PB_SECRET_KEY`, mật khẩu CSDL);
+   - Thực hiện vai trò **Bên Kiểm soát dữ liệu** (hoặc **Bên Kiểm soát và Xử lý dữ liệu cá nhân**) theo quy định của **Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15** và **Nghị định số 13/2023/NĐ-CP**, bao gồm thu thập sự đồng ý, lập hồ sơ đánh giá tác động xử lý dữ liệu cá nhân (DPIA) và thực hiện nghĩa vụ đăng ký/phê duyệt cấp độ an toàn hệ thống thông tin theo **Nghị định số 85/2016/NĐ-CP** và **Thông tư số 12/2022/TT-BTTTT** (nếu thuộc diện áp dụng);
+   - Kiểm soát tính hợp pháp của dữ liệu, mã nguồn, tài liệu và cấu hình mô hình AI nội bộ/bên ngoài được kết nối vào Phần mềm; mọi kết quả đầu ra do trí tuệ nhân tạo (AI) tạo ra phải có sự rà soát của con người trước khi đưa vào quyết định nghiệp vụ quan trọng.
+3. **Giới hạn trách nhiệm:** Trừ trường hợp hợp đồng thương mại riêng có quy định khác hoặc pháp luật Việt Nam không cho phép loại trừ, Phần mềm được cung cấp trên cơ sở **"NGUYÊN TRẠNG" ("AS IS")**. Chủ sở hữu không chịu trách nhiệm đối với các thiệt hại gián tiếp, mất mát dữ liệu do lỗi vận hành, cấu hình sai trái (`PB_ODC_LOCAL_ONLY=false`, mở cổng ra Internet không bảo vệ), rò rỉ thông tin từ hệ thống mô hình AI bên thứ ba do Đơn vị triển khai tự kết nối, hoặc sử dụng sai mục đích được cấp phép.
+
+### Điều 7. Chấm dứt giấy phép
+
+Giấy phép này tự động chấm dứt hiệu lực mà không cần thông báo trước nếu Bên sử dụng vi phạm nghiêm trọng bất kỳ điều khoản nào tại Điều 2 hoặc Điều 3 và không khắc phục trong thời hạn hợp lý do Chủ sở hữu yêu cầu bằng văn bản. Khi chấm dứt, Bên sử dụng phải ngừng ngay việc sử dụng và xóa bỏ/tiêu hủy toàn bộ bản sao Phần mềm không được phép lưu trữ. Các điều khoản về quyền sở hữu trí tuệ, bảo mật, giới hạn trách nhiệm và giải quyết tranh chấp vẫn tiếp tục có hiệu lực sau khi chấm dứt.
+
+### Điều 8. Luật điều chỉnh và Giải quyết tranh chấp
+
+1. Giấy phép này được giải thích, điều chỉnh và thi hành theo **pháp luật nước Cộng hòa Xã hội Chủ nghĩa Việt Nam**.
+2. Mọi tranh chấp phát sinh từ hoặc liên quan đến Giấy phép này trước hết được giải quyết thông qua thương lượng, hòa giải thiện chí trong vòng ba mươi (30) ngày kể từ ngày một bên thông báo bằng văn bản.
+3. Trường hợp không đạt được thỏa thuận, tranh chấp sẽ được đưa ra giải quyết tại **Tòa án nhân dân có thẩm quyền tại Việt Nam** hoặc **Trung tâm Trọng tài Quốc tế Việt Nam (VIAC)** theo Quy tắc tố tụng trọng tài của Trung tâm này, tùy theo thỏa thuận trong hợp đồng thương mại ký kết giữa các bên (nếu không có thỏa thuận chọn trọng tài riêng, Tòa án nhân dân có thẩm quyền tại Việt Nam là cơ quan giải quyết).
+
+### Điều 9. Liên hệ pháp lý
+
+Mọi yêu cầu cấp phép thương mại, xác minh bản quyền hoặc thông báo pháp lý xin liên hệ **LÊ QUYẾT CHIẾN** qua thông tin cấu hình chính thức tại hệ thống (`PB_LEGAL_OWNER`, `PB_LEGAL_EMAIL`, `PB_LEGAL_PHONE`, `PB_LEGAL_ADDRESS`) hoặc trong hợp đồng cấp phép ký kết trực tiếp.
 
 ---
 
-OpenMemory: Long-Term Memory Engine for AI Systems  
- Copyright 2025 nullure
+## PART II — CONCISE ENGLISH SUMMARY (FOR REFERENCE ONLY)
 
-This product includes software developed by nullure and contributors.
-For more information, visit: https://github.com/caviraoss/OpenMemory
+> *Note: In the event of any discrepancy between the Vietnamese text above and this English summary, the **Vietnamese version prevails** as the authoritative legal text under the laws of the Socialist Republic of Vietnam.*
+
+**Copyright © 2025–2026 LÊ QUYẾT CHIẾN. All Rights Reserved.**
+
+1. **Ownership & Statutory Protection:** Project-Brain / Project-Brain GES (excluding separately licensed third-party open-source components) is proprietary software owned exclusively by **LÊ QUYẾT CHIẾN** and protected under Vietnam's Law on Intellectual Property (`50/2005/QH11`, as amended by `07/2022/QH15`, Articles 14 & 22).
+2. **Authorized Use Only:** Installation, internal use, commercial deployment, or circulation requires a prior written license agreement or authorization from **LÊ QUYẾT CHIẾN**.
+3. **Restrictions:** Unless expressly authorized in writing, you may not copy (beyond reasonable backup), reverse engineer, decompile, disassemble, redistribute, sublicense, resell, provide as a third-party service, modify proprietary modules for redistribution, or remove any copyright, license, `NOTICE`, or `THIRD_PARTY_NOTICES.md` disclosures.
+4. **Third-Party Open-Source Compliance:** Obligations under **Apache License 2.0 Section 4** and other third-party licenses — including verbatim attribution for **OpenMemory (`Copyright 2025 nullure`)** — are preserved in full in `NOTICE` and `THIRD_PARTY_NOTICES.md`. This proprietary license does not restrict rights granted by upstream licenses to their original open-source portions.
+5. **Security & Allocation of Responsibility:** The Software is developed without intentional malware or backdoors and supports air-gapped on-premise operation. The **Deployer / Data Controller** bears full operational and statutory responsibility for infrastructure hardening, secret protection, RBAC administration, data residency, DPIA, and compliance with Vietnam's cybersecurity and personal data laws (`86/2015/QH13`, `24/2018/QH14`, `91/2025/QH15`, `71/2025/QH15`).
+6. **Disclaimer & Governing Law:** Except as expressly agreed in a separate written contract, the Software is provided **"AS IS"** without warranty of any kind. This License is governed by the **laws of the Socialist Republic of Vietnam**. Unresolved disputes shall be submitted to a competent **People's Court of Vietnam** or, where agreed by contract, the **Vietnam International Arbitration Centre (VIAC)**.
+
+---
+
+**Xác lập bản quyền:** `Copyright © 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.`

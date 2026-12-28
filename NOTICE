@@ -1,0 +1,74 @@
+Project-Brain / Project-Brain GES
+Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+
+==============================================================================
+1. THÔNG BÁO BẢN QUYỀN ĐỘC QUYỀN (PROPRIETARY OWNERSHIP NOTICE)
+==============================================================================
+
+Project-Brain / Project-Brain GES được bảo hộ theo Luật Sở hữu trí tuệ Việt Nam
+(Luật số 50/2005/QH11, sửa đổi, bổ sung theo Luật số 07/2022/QH15, Điều 14 &
+Điều 22) và thuộc quyền sở hữu độc quyền của:
+
+    LÊ QUYẾT CHIẾN
+    Bản quyền © 2025–2026 LÊ QUYẾT CHIẾN — Độc quyền lưu hành / All Rights Reserved.
+
+Các kiến trúc, mô-đun và thành phần nguyên gốc sau đây là tác phẩm độc quyền
+của LÊ QUYẾT CHIẾN và chịu sự điều chỉnh của tệp `LICENSE`:
+
+  - Kiến trúc tổng thể Project-Brain GES (Dedicated ODC Local AI Ecosystem)
+    và mô hình multi-schema branch overlay (SQLite / PostgreSQL);
+  - Local ODC AI Gateway (`/v1`): FairConcurrencyQueue, DLP Secret Blocking,
+    Smart Context Distiller, 64k safety-net compactor, KV-cache telemetry và
+    token-savings audit dashboard;
+  - Unified Hierarchical IAM / RBAC (10 Role Presets, 66 MCP catalog tools,
+    per-user capability overrides, PM non-escalation, centralized auth policy,
+    PBKDF2-HMAC-SHA256 & offline one-time recovery codes);
+  - Document Management System (DMS) theo 11 nhóm SDLC/ODC, `36+1` doc_role,
+    SHA-256 sync, Live Graph Builder và Fail-Closed Workspace Picker;
+  - Các engine nghiệp vụ độc quyền: Business Analysis (BA), Quality Control (QC),
+    Translation, Template, Dynamic Client-Delegated Workflows (`pb_runner`,
+    Kill Switch, Approvals Inbox, Encrypted Session Vault), M8 v2 Living
+    Pitfalls Loop và Lean `pb-*` Client Skills;
+  - Toàn bộ giao diện Web Console air-gap zero-CDN (`/app/*`), hệ thống biểu
+    tượng SVG nội tuyến (`airgap-icons.css`), bộ lọc HTML an toàn nội bộ và
+    mô-đun siêu dữ liệu pháp lý (`legal_metadata.py`);
+  - Tài liệu hướng dẫn, quy trình vận hành, runbook và hồ sơ tuân thủ Việt Nam.
+
+Mọi hành vi sao chép, dịch ngược, tái phân phối hoặc gỡ bỏ thông báo bản quyền
+đối với các thành phần độc quyền nêu trên khi chưa có chấp thuận bằng văn bản
+của LÊ QUYẾT CHIẾN đều bị nghiêm cấm.
+
+==============================================================================
+2. GHI NHẬN BẮT BUỘC THEO APACHE LICENSE 2.0, ĐIỀU 4(d) (UPSTREAM ATTRIBUTION)
+==============================================================================
+
+Sản phẩm này có kế thừa và tích hợp các thành phần nguồn mở phát triển theo
+giấy phép Apache License, Version 2.0. Theo quy định bắt buộc tại Điều 4(d) của
+Apache License 2.0, thông báo bản quyền gốc dưới đây được giữ nguyên văn:
+
+    OpenMemory: Long-Term Memory Engine for AI Systems — Copyright 2025 nullure (Apache License 2.0, https://github.com/caviraoss/OpenMemory).
+
+    OpenMemory: Long-Term Memory Engine for AI Systems
+    Copyright 2025 nullure
+
+    This product includes software developed by nullure and contributors.
+    For more information, visit: https://github.com/caviraoss/OpenMemory
+
+Lưu ý thay đổi theo Điều 4(b) của Apache License 2.0:
+  Mã nguồn tích hợp từ OpenMemory đã được chỉnh sửa, mở rộng đáng kể và đóng
+  gói cùng các hệ thống độc quyền của Project-Brain / Project-Brain GES nêu tại
+  Mục 1. Bản quyền phần gốc OpenMemory vẫn thuộc về nullure và các cộng tác
+  viên theo Apache License 2.0; bản quyền các phần phát triển mới và kiến trúc
+  tổng thể thuộc về LÊ QUYẾT CHIẾN theo tệp `LICENSE`.
+
+==============================================================================
+3. CÁC THÀNH PHẦN NGUỒN MỞ BÊN THỨ BA KHÁC
+==============================================================================
+
+Danh mục đầy đủ các thư viện Python, phụ thuộc tùy chọn (OCR/GPU), gói đóng gói
+và tài nguyên giao diện nội bộ (bao gồm `vis-network` Apache-2.0 / MIT) được
+công bố tại tệp `THIRD_PARTY_NOTICES.md`.
+
+Để xem điều khoản cấp phép đầy đủ của Project-Brain GES, vui lòng tham chiếu
+tệp `LICENSE`. Để báo cáo lỗ hổng bảo mật, vui lòng tham chiếu `SECURITY.md`.
