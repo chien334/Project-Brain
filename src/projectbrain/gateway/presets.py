@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Canonical ODC role presets, delegation checks, and quota ceiling validators.
 
 Implements INV-01 through INV-04 and plan §2.6 verbatim. Legacy ``client``

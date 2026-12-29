@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """SQLite FTS5 full-text search index over `document_units`.
 
 Provides a fail-safe, multi-DB-aware FTS5 layer for fast candidate retrieval

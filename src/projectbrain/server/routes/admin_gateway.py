@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Admin Gateway management and read-only Auditor routes (``/admin/gateway/*``, ``/audit/*``).
 
 Implements spec §3.4, §3.5, INV-01, INV-02, INV-03, INV-04, INV-09, INV-10, INV-11, INV-12,

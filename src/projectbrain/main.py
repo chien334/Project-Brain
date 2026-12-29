@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 import logging
 import os
 import sys
@@ -3747,6 +3750,71 @@ def cli_main() -> None:
         from .server.password_recovery import run_reset_password_cli
 
         sys.exit(run_reset_password_cli(args))
+    elif len(sys.argv) > 1 and sys.argv[1] == "verify-seal":
+        import argparse
+        import json
+
+        parser = argparse.ArgumentParser(
+            prog="projectbrain verify-seal",
+            description="Verify immutable source ownership and Ed25519 provenance seal.",
+        )
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="Emit verification report as JSON",
+        )
+        parser.add_argument(
+            "--strict",
+            action="store_true",
+            help="Print strict-mode failure message to stderr when seal is not VERIFIED",
+        )
+        args = parser.parse_args(sys.argv[2:])
+        from .core.ownership_seal import verify_source_seal
+
+        report = verify_source_seal()
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print("=== Project-Brain GES — Xác thực Bản quyền & Niêm phong Nguồn (Ed25519) ===")
+            print(f"Trạng thái / Status:          {report['status']}")
+            print(f"Hợp lệ / Verified:            {report['verified']}")
+            print(f"Chủ sở hữu / Owner:           {report['owner']}")
+            print(f"Khóa mã nguồn / Locked:       {report['owner_locked_in_source']}")
+            print(f"Provenance ID:                {report['provenance_id']}")
+            print(f"Thuật toán / Algorithm:       {report['algorithm']}")
+            if report["public_key_fingerprint"]:
+                print(
+                    f"Public Key Fingerprint:       {report['public_key_fingerprint_short']} "
+                    f"({report['public_key_fingerprint']})"
+                )
+            if report["merkle_root"]:
+                print(f"Merkle Root:                  {report['merkle_root']}")
+            if report["signed_at"]:
+                print(f"Thời điểm ký / Signed At:     {report['signed_at']}")
+            print(f"Số tệp niêm phong / Sealed:   {report['sealed_file_count']}")
+            print(f"Tệp bị thay đổi / Mismatched: {report['mismatched_count']}")
+            print(f"Tệp bị thiếu / Missing:       {report['missing_count']}")
+            print(f"Lý do / Reason:               {report['reason']}")
+            if report["env_override_blocked"]:
+                print(
+                    "Cảnh báo / Blocked .env overrides: "
+                    + ", ".join(report["blocked_env_vars"])
+                )
+            if report["mismatched_files"]:
+                print("Danh sách tệp thay đổi / Mismatched files:")
+                for rel in report["mismatched_files"]:
+                    print(f"  - {rel}")
+            if report["missing_files"]:
+                print("Danh sách tệp thiếu / Missing files:")
+                for rel in report["missing_files"]:
+                    print(f"  - {rel}")
+        if not report["verified"] and args.strict:
+            print(
+                f"[STRICT] Source ownership seal verification failed: "
+                f"status={report['status']}, reason={report['reason']}",
+                file=sys.stderr,
+            )
+        sys.exit(0 if report["verified"] else 2)
     else:
         print("ProjectBrain Python SDK / Server")
         print("Usage:")
@@ -3785,6 +3853,7 @@ def cli_main() -> None:
         print("  python -m projectbrain.main working-sets <project_id> [--action list|create|activate|deactivate|delete] [--name N] [--id ID] [--doc-keys a,b,c] [--user U] [--json]")
         print("  python -m projectbrain.main doc-acl <project_id> [--action list|grant|revoke] [--subject-type username|persona|role|all] [--subject S] [--target-type doc_key|folder_prefix|doc_role|source_id] [--target T] [--effect allow|deny] [--rule-id ID] [--json]")
         print("  python -m projectbrain.main reset-password [--username admin] [--generate-recovery-code] [--ttl-minutes 15] [--password-stdin] [--env-file .env.ges]")
+        print("  python -m projectbrain.main verify-seal [--json] [--strict]")
 
 
 if __name__ == "__main__":

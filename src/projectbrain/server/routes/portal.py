@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """M7 Client & Executive Portal REST API routes for Project-Brain v3.1.0.
 
 Exposes strictly client-safe approved project summaries, immutable Client UAT

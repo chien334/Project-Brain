@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Project-Brain v3.0 Plugin Microkernel Registry.
 
 Provides 3-tier plugin discovery (built-ins, local/user directories with hot-reload,

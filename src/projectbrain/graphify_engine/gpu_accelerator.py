@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Graphify GPU/MPS/CUDA Accelerator & GPU/Local-AI Batch Embedding Engine.
 
 Provides hardware-accelerated graph analytics and batch text embedding for

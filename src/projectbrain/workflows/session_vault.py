@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Optional encrypted ``project_session_config`` vault for dynamic workflows.
 
 Gated strictly behind ``PB_WF_ENABLE_SESSION_VAULT`` (default disabled,

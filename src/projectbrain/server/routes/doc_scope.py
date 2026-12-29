@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """M9 Document-Level ACL, Fast Discovery Triage & Scoped Working Sets REST Routes.
 
 Mounted dynamically by `server.api._include_optional_v31_routers(app)` with no extra prefix

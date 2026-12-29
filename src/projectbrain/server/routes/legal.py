@@ -7,7 +7,11 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
-from ...core.legal_metadata import get_legal_document, get_legal_info
+from ...core.legal_metadata import (
+    get_legal_document,
+    get_legal_info,
+    get_legal_seal_report,
+)
 
 router = APIRouter(prefix="/legal", tags=["legal"])
 
@@ -21,6 +25,12 @@ _NO_STORE_HEADERS = {
 def legal_info() -> JSONResponse:
     """Return copyright ownership, license summary, frameworks, and document index."""
     return JSONResponse(content=get_legal_info(), headers=_NO_STORE_HEADERS)
+
+
+@router.get("/seal")
+def legal_seal() -> JSONResponse:
+    """Return the safe public Ed25519 source ownership seal verification report."""
+    return JSONResponse(content=get_legal_seal_report(), headers=_NO_STORE_HEADERS)
 
 
 @router.get("/document/{doc_key}")

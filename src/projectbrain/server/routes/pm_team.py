@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Hierarchical IAM & PM delegated team management routes (``/pm/team/*``).
 
 Implements spec §3.3, INV-01, INV-02, INV-03, INV-04, INV-05, and Plan §2.12:

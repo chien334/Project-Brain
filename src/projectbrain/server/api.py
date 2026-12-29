@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlparse
 
 from ..core.config import env
+from ..core.ownership_seal import enforce_startup_seal
 from ..gateway.project_memberships import (
     build_effective_memberships_map,
     resolve_effective_mcp_tools_for_project,
@@ -1233,6 +1234,7 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        enforce_startup_seal(logger)
         auth.init_auth_system()
         ensure_gateway_schema()
         upstream_registry.reload_from_db()
@@ -1386,7 +1388,7 @@ def create_app() -> FastAPI:
             or (
                 method == "GET"
                 and (
-                    normalized_path == "/legal/info"
+                    normalized_path in ("/legal/info", "/legal/seal")
                     or (
                         normalized_path.startswith("/legal/document/")
                         and "/" not in normalized_path[len("/legal/document/") :]

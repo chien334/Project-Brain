@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Dual-dialect SQLite & PostgreSQL persistence for Dynamic Workflows.
 
 Implements CRUD and state transitions over Migration 019 Master DB tables:

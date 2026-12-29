@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """OpenAI-compatible local LLM gateway proxy, anti-spoofing, DLP, and audit writer.
 
 Implements Plan §2.11, Spec §3.2, and Invariants INV-08 through INV-12.

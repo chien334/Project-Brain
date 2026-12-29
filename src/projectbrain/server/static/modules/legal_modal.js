@@ -2,11 +2,13 @@
  * ProjectBrain GES — Ownership, Software License & Vietnam Security Compliance Modal
  *
  * Self-initializing ES module (Air-Gap offline, zero inline handlers, DOM built via createElement + textContent).
- * Backed by GET /legal/info and GET /legal/document/{doc_key}.
+ * Backed by GET /legal/info, GET /legal/seal, and GET /legal/document/{doc_key}.
  */
 
 const LEGAL_INFO_ENDPOINT = '/legal/info';
+const LEGAL_SEAL_ENDPOINT = '/legal/seal';
 const LEGAL_DOC_ENDPOINT_PREFIX = '/legal/document/';
+const AUTHORITATIVE_OWNER = 'LÊ QUYẾT CHIẾN';
 
 const DEFAULT_DOC_KEY = 'license';
 const ALLOWED_DOC_KEYS = new Set([
@@ -38,18 +40,25 @@ const CONTROL_LABELS = {
     air_gap_local_odc: 'Air-Gap Local ODC',
     air_gap: 'Air-Gap Local ODC',
     local_only: 'Air-Gap Local ODC',
+    odc_local_only: 'Air-Gap Local ODC',
     dlp_secret_redaction: 'DLP chặn secret',
     dlp_enabled: 'DLP chặn secret',
+    gateway_block_secrets: 'DLP chặn secret',
     secret_redaction: 'DLP chặn secret',
     audit_metadata_only: 'Audit metadata-only',
     metadata_only_audit: 'Audit metadata-only',
     workspace_jail: 'Workspace Jail',
+    workspace_jail_enabled: 'Workspace Jail',
     workspace_isolation: 'Workspace Jail',
+    airgap_zero_cdn: 'Zero-CDN Air-Gap',
 };
 
 let initialized = false;
 let legalInfoCache = null;
 let legalInfoPromise = null;
+let legalSealCache = null;
+let legalSealPromise = null;
+let sealReverifyInFlight = false;
 const docCache = new Map();
 let activeDocKey = DEFAULT_DOC_KEY;
 let activeDocText = '';
@@ -65,6 +74,265 @@ function normalizeDocKey(rawKey) {
 function asNonEmptyString(value) {
     if (typeof value !== 'string') return '';
     return value.trim();
+}
+
+function toNonNegativeInt(value, fallbackList) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return Math.floor(value);
+    }
+    if (typeof value === 'string' && value.trim() !== '') {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+            return Math.floor(parsed);
+        }
+    }
+    if (Array.isArray(fallbackList)) {
+        return fallbackList.length;
+    }
+    return 0;
+}
+
+function shortFingerprint(raw, length = 16) {
+    const clean = asNonEmptyString(raw);
+    if (!clean) return '—';
+    return clean.slice(0, length);
+}
+
+function extractSealObject(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.seal && typeof payload.seal === 'object') {
+        return payload.seal;
+    }
+    if (
+        'verified' in payload
+        || 'status' in payload
+        || 'provenance_id' in payload
+        || 'merkle_root' in payload
+        || 'public_key_fingerprint' in payload
+    ) {
+        return payload;
+    }
+    return null;
+}
+
+function resolveAuthoritativeOwner(info, seal) {
+    return (
+        asNonEmptyString(
+            info?.owner
+            || seal?.owner
+            || info?.copyright_owner
+            || info?.copyright_holder
+            || info?.author
+        ) || AUTHORITATIVE_OWNER
+    );
+}
+
+function updateOwnerLabels(info, seal) {
+    const owner = resolveAuthoritativeOwner(info, seal);
+    const years = asNonEmptyString(
+        info?.copyright_year || info?.copyright_years || info?.years
+    ) || '2025–2026';
+    const licenseShort = asNonEmptyString(
+        info?.license_short || info?.license_type || info?.license_name || info?.license
+    ) || 'Bản quyền độc quyền';
+    const jurisdiction = asNonEmptyString(
+        info?.jurisdiction || info?.governing_law || info?.country
+    ) || 'Cộng hòa Xã hội Chủ nghĩa Việt Nam';
+    const isVerified = Boolean(seal && seal.verified === true);
+
+    const loginOwnerEl = document.getElementById('loginLegalOwnerText');
+    if (loginOwnerEl) {
+        loginOwnerEl.textContent = isVerified
+            ? `© ${years} ${owner} · ${licenseShort} · Ed25519 đã xác thực`
+            : `© ${years} ${owner} · ${licenseShort}`;
+    }
+
+    const sidebarLabelEl = document.getElementById('sidebarLegalLabel');
+    if (sidebarLabelEl) {
+        sidebarLabelEl.textContent = isVerified
+            ? `© ${owner} · Bảo mật VN · Đã xác thực`
+            : `© ${owner} · Bảo mật VN`;
+    }
+
+    const sidebarBtnEl = document.getElementById('btnOpenLegalModal');
+    if (sidebarBtnEl) {
+        sidebarBtnEl.setAttribute(
+            'title',
+            isVerified
+                ? `Giấy phép bản quyền (${owner}) · Chữ ký nguồn Ed25519: ĐÃ XÁC THỰC`
+                : `Giấy phép bản quyền (${owner}) & Tuân thủ Bảo mật Việt Nam`
+        );
+    }
+
+    const subtitleEl = document.getElementById('legalDialogSubtitle');
+    if (subtitleEl) {
+        subtitleEl.textContent = `Chủ sở hữu: ${owner} · Phạm vi pháp lý: ${jurisdiction}`;
+    }
+}
+
+function buildSealBanner(seal, options = {}) {
+    const { isChecking = false, fetchFailed = false, envOverrideBlockedFallback = false } = options;
+    const status = asNonEmptyString(seal?.status).toUpperCase();
+    const isVerified = Boolean(seal && seal.verified === true);
+    const isTampered = Boolean(seal && !isVerified && status === 'TAMPERED');
+    const isUnsigned = Boolean(seal && !isVerified && status === 'UNSIGNED');
+    const isOtherFailure = Boolean(seal && !isVerified && !isTampered && !isUnsigned);
+
+    const banner = document.createElement('div');
+    banner.setAttribute('data-legal-seal-banner', 'true');
+
+    let stateClass = 'is-unsigned';
+    let roleValue = 'status';
+    let iconClass = 'fa-solid fa-circle-exclamation legal-seal-icon';
+    let headlineText = 'Đang kiểm tra chữ ký nguồn Ed25519…';
+    let metaText = '';
+    let metaTitle = '';
+
+    const provenanceId = asNonEmptyString(seal?.provenance_id) || '—';
+    const fullMerkle = asNonEmptyString(seal?.merkle_root);
+    const fullPubKey = asNonEmptyString(seal?.public_key_fingerprint);
+    const merkleShort = shortFingerprint(fullMerkle, 16);
+    const pubKeyShort = shortFingerprint(fullPubKey, 16);
+    const sealedFileCount = toNonNegativeInt(
+        seal?.sealed_file_count ?? seal?.file_count ?? seal?.files_sealed,
+        null
+    );
+    const mismatchedCount = toNonNegativeInt(
+        seal?.mismatched_count,
+        seal?.mismatched_files || seal?.modified_files
+    );
+    const missingCount = toNonNegativeInt(
+        seal?.missing_count,
+        seal?.missing_files
+    );
+
+    if (isVerified) {
+        stateClass = 'is-verified';
+        roleValue = 'status';
+        iconClass = 'fa-solid fa-shield-halved legal-seal-icon';
+        headlineText = 'Chữ ký nguồn Ed25519: ĐÃ XÁC THỰC · Bản quyền khóa cứng trong mã nguồn';
+        metaText = `Mã nguồn gốc (Provenance): ${provenanceId} · Merkle: ${merkleShort} · Khóa công khai: ${pubKeyShort} · ${sealedFileCount} tệp được niêm phong`;
+        if (fullMerkle || fullPubKey) {
+            metaTitle = `Provenance: ${provenanceId} | Merkle: ${fullMerkle || '—'} | Public Key: ${fullPubKey || '—'}`;
+        }
+    } else if (isTampered) {
+        stateClass = 'is-tampered';
+        roleValue = 'alert';
+        iconClass = 'fa-solid fa-triangle-exclamation legal-seal-icon';
+        headlineText = `CẢNH BÁO TOÀN VẸN: Phát hiện chỉnh sửa trái phép mã nguồn hoặc giấy phép (${mismatchedCount} tệp thay đổi, ${missingCount} tệp thiếu)!`;
+        if (provenanceId !== '—' || fullMerkle || fullPubKey) {
+            metaText = `Mã nguồn gốc (Provenance): ${provenanceId} · Merkle: ${merkleShort} · Khóa công khai: ${pubKeyShort}`;
+        }
+    } else if (isUnsigned) {
+        stateClass = 'is-unsigned';
+        roleValue = 'status';
+        iconClass = 'fa-solid fa-circle-exclamation legal-seal-icon';
+        headlineText = 'Chưa ký niêm phong mã nguồn (UNSIGNED) — chạy scripts/stamp_and_sign_source.py --sign.';
+        if (provenanceId !== '—' || sealedFileCount > 0) {
+            metaText = `Mã nguồn gốc (Provenance): ${provenanceId} · ${sealedFileCount} tệp trong danh mục niêm phong`;
+        }
+    } else if (isOtherFailure) {
+        stateClass = 'is-tampered';
+        roleValue = 'alert';
+        iconClass = 'fa-solid fa-triangle-exclamation legal-seal-icon';
+        const reason = asNonEmptyString(seal?.error || seal?.reason || status) || 'UNKNOWN';
+        headlineText = `CẢNH BÁO TOÀN VẸN: Xác thực chữ ký nguồn Ed25519 không đạt (${reason})!`;
+    } else if (fetchFailed) {
+        stateClass = 'is-unsigned';
+        roleValue = 'status';
+        iconClass = 'fa-solid fa-circle-exclamation legal-seal-icon';
+        headlineText = 'Không thể truy xuất trạng thái chữ ký nguồn Ed25519 — nhấn "Kiểm tra lại chữ ký" để thử lại.';
+    }
+
+    banner.className = `legal-seal-banner ${stateClass}`;
+    banner.setAttribute('role', roleValue);
+
+    const header = document.createElement('div');
+    header.className = 'legal-seal-header';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'legal-seal-title-row';
+
+    const icon = document.createElement('i');
+    icon.className = iconClass;
+    icon.setAttribute('aria-hidden', 'true');
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'legal-seal-title';
+    titleSpan.textContent = headlineText;
+
+    titleRow.appendChild(icon);
+    titleRow.appendChild(titleSpan);
+
+    const reverifyBtn = document.createElement('button');
+    reverifyBtn.type = 'button';
+    reverifyBtn.className = 'legal-seal-reverify-btn';
+    reverifyBtn.setAttribute('data-legal-reverify', 'true');
+    reverifyBtn.disabled = Boolean(isChecking);
+
+    const btnIcon = document.createElement('i');
+    btnIcon.className = 'fa-solid fa-rotate';
+    btnIcon.setAttribute('aria-hidden', 'true');
+
+    const btnText = document.createElement('span');
+    btnText.textContent = isChecking ? 'Đang kiểm tra…' : 'Kiểm tra lại chữ ký';
+
+    reverifyBtn.appendChild(btnIcon);
+    reverifyBtn.appendChild(btnText);
+
+    header.appendChild(titleRow);
+    header.appendChild(reverifyBtn);
+    banner.appendChild(header);
+
+    if (metaText) {
+        const metaEl = document.createElement('div');
+        metaEl.className = 'legal-seal-meta';
+        metaEl.textContent = metaText;
+        if (metaTitle) {
+            metaEl.setAttribute('title', metaTitle);
+        }
+        banner.appendChild(metaEl);
+    }
+
+    const envOverrideBlocked = Boolean(
+        seal?.env_override_blocked === true || envOverrideBlockedFallback === true
+    );
+    if (envOverrideBlocked) {
+        const chipsRow = document.createElement('div');
+        chipsRow.className = 'legal-seal-chips';
+
+        const chip = document.createElement('span');
+        chip.className = 'legal-seal-chip is-warning';
+
+        const chipIcon = document.createElement('i');
+        chipIcon.className = 'fa-solid fa-lock';
+        chipIcon.setAttribute('aria-hidden', 'true');
+
+        const chipText = document.createElement('span');
+        chipText.textContent = 'Đã chặn nỗ lực ghi đè chủ sở hữu qua .env';
+
+        chip.appendChild(chipIcon);
+        chip.appendChild(chipText);
+        chipsRow.appendChild(chip);
+        banner.appendChild(chipsRow);
+    }
+
+    return banner;
+}
+
+function mountSealBanner(summaryEl, seal, options = {}) {
+    if (!summaryEl) return null;
+    const banner = buildSealBanner(seal, {
+        ...options,
+        envOverrideBlockedFallback: Boolean(legalInfoCache?.env_override_blocked === true),
+    });
+    const existing = summaryEl.querySelector('[data-legal-seal-banner="true"]');
+    if (existing) {
+        summaryEl.replaceChild(banner, existing);
+    } else {
+        summaryEl.insertBefore(banner, summaryEl.firstChild);
+    }
+    return banner;
 }
 
 function normalizeFrameworks(raw) {
@@ -189,14 +457,14 @@ function createBadgesGroup(titleText, items, badgeClass) {
     return group;
 }
 
-function hydrateLegalInfo(info) {
+function hydrateLegalInfo(info, sealOverride = undefined) {
     if (!info || typeof info !== 'object') return;
 
-    const owner = asNonEmptyString(
-        info.owner || info.copyright_owner || info.copyright_holder || info.author
-    ) || 'LÊ QUYẾT CHIẾN';
+    const seal = sealOverride !== undefined
+        ? sealOverride
+        : (extractSealObject(info.seal) || legalSealCache);
 
-    const years = asNonEmptyString(info.copyright_years || info.years) || '2025–2026';
+    const owner = resolveAuthoritativeOwner(info, seal);
     const licenseShort = asNonEmptyString(
         info.license_short || info.license_type || info.license_name || info.license
     ) || 'Bản quyền độc quyền';
@@ -204,25 +472,16 @@ function hydrateLegalInfo(info) {
         info.jurisdiction || info.governing_law || info.country
     ) || 'Cộng hòa Xã hội Chủ nghĩa Việt Nam';
 
-    const loginOwnerEl = document.getElementById('loginLegalOwnerText');
-    if (loginOwnerEl) {
-        loginOwnerEl.textContent = `© ${years} ${owner} · ${licenseShort}`;
-    }
-
-    const sidebarLabelEl = document.getElementById('sidebarLegalLabel');
-    if (sidebarLabelEl) {
-        sidebarLabelEl.textContent = `© ${owner} · Bảo mật VN`;
-    }
-
-    const subtitleEl = document.getElementById('legalDialogSubtitle');
-    if (subtitleEl) {
-        subtitleEl.textContent = `Chủ sở hữu: ${owner} · Phạm vi pháp lý: ${jurisdiction}`;
-    }
+    updateOwnerLabels(info, seal);
 
     const summaryEl = document.getElementById('legalMetaSummary');
     if (!summaryEl) return;
 
     clearElement(summaryEl);
+
+    mountSealBanner(summaryEl, seal, {
+        isChecking: !seal && Boolean(legalSealPromise),
+    });
 
     const grid = document.createElement('div');
     grid.className = 'legal-meta-grid';
@@ -247,8 +506,100 @@ function hydrateLegalInfo(info) {
     }
 }
 
+async function fetchLegalSeal({ force = false } = {}) {
+    if (!force && legalSealCache) return legalSealCache;
+    if (!force && legalSealPromise) return legalSealPromise;
+
+    const request = (async () => {
+        try {
+            const resp = await fetch(LEGAL_SEAL_ENDPOINT, {
+                method: 'GET',
+                headers: { Accept: 'application/json' },
+                credentials: 'same-origin',
+                cache: 'no-store',
+            });
+            if (!resp.ok) {
+                const summaryEl = document.getElementById('legalMetaSummary');
+                mountSealBanner(summaryEl, legalSealCache, {
+                    isChecking: false,
+                    fetchFailed: !legalSealCache,
+                });
+                return null;
+            }
+            const payload = await resp.json();
+            const seal = extractSealObject(payload);
+            if (seal) {
+                legalSealCache = seal;
+                if (legalInfoCache && typeof legalInfoCache === 'object') {
+                    legalInfoCache.seal = seal;
+                }
+                updateOwnerLabels(legalInfoCache, seal);
+                const summaryEl = document.getElementById('legalMetaSummary');
+                mountSealBanner(summaryEl, seal, {
+                    isChecking: false,
+                    fetchFailed: false,
+                });
+                return seal;
+            }
+            const summaryEl = document.getElementById('legalMetaSummary');
+            mountSealBanner(summaryEl, legalSealCache, {
+                isChecking: false,
+                fetchFailed: !legalSealCache,
+            });
+            return null;
+        } catch (_) {
+            const summaryEl = document.getElementById('legalMetaSummary');
+            mountSealBanner(summaryEl, legalSealCache, {
+                isChecking: false,
+                fetchFailed: !legalSealCache,
+            });
+            return null;
+        } finally {
+            if (legalSealPromise === request) {
+                legalSealPromise = null;
+            }
+        }
+    })();
+
+    legalSealPromise = request;
+    return request;
+}
+
+async function handleReverifySeal() {
+    if (sealReverifyInFlight) return;
+    sealReverifyInFlight = true;
+
+    const summaryEl = document.getElementById('legalMetaSummary');
+    const hadFocusOnReverify = Boolean(
+        document.activeElement instanceof Element
+        && document.activeElement.closest('[data-legal-reverify="true"]')
+    );
+
+    mountSealBanner(summaryEl, legalSealCache, {
+        isChecking: true,
+        fetchFailed: false,
+    });
+
+    try {
+        await fetchLegalSeal({ force: true });
+    } finally {
+        sealReverifyInFlight = false;
+        if (hadFocusOnReverify && summaryEl) {
+            const nextBtn = summaryEl.querySelector('[data-legal-reverify="true"]');
+            if (nextBtn && typeof nextBtn.focus === 'function') {
+                nextBtn.focus();
+            }
+        }
+    }
+}
+
 async function fetchLegalInfo() {
-    if (legalInfoCache) return legalInfoCache;
+    if (legalInfoCache) {
+        if (!legalSealCache) {
+            fetchLegalSeal({ force: false });
+        }
+        return legalInfoCache;
+    }
     if (legalInfoPromise) return legalInfoPromise;
 
     legalInfoPromise = (async () => {
@@ -258,15 +609,26 @@ async function fetchLegalInfo() {
                 headers: { Accept: 'application/json' },
                 credentials: 'same-origin',
             });
-            if (!resp.ok) return null;
+            if (!resp.ok) {
+                fetchLegalSeal({ force: false });
+                return null;
+            }
             const data = await resp.json();
             if (data && typeof data === 'object') {
                 legalInfoCache = data;
-                hydrateLegalInfo(data);
+                const infoSeal = extractSealObject(data.seal);
+                if (infoSeal) {
+                    legalSealCache = infoSeal;
+                    hydrateLegalInfo(data, infoSeal);
+                } else {
+                    hydrateLegalInfo(data, legalSealCache);
+                    fetchLegalSeal({ force: false });
+                }
                 return data;
             }
             return null;
         } catch (_) {
+            fetchLegalSeal({ force: false });
             return null;
         } finally {
             legalInfoPromise = null;
@@ -522,6 +884,19 @@ function initLegalModal() {
     const closeBtn = document.getElementById('btnCloseLegalDialog');
     const tabsContainer = document.getElementById('legalDocTabs');
     const copyBtn = document.getElementById('btnCopyLegalDoc');
+    const summaryEl = document.getElementById('legalMetaSummary');
+
+    if (summaryEl) {
+        summaryEl.addEventListener('click', (event) => {
+            const reverifyBtn = event.target instanceof Element
+                ? event.target.closest('[data-legal-reverify="true"]')
+                : null;
+            if (!reverifyBtn) return;
+
+            event.preventDefault();
+            handleReverifySeal();
+        });
+    }
 
     if (closeBtn) {
         closeBtn.addEventListener('click', () => {

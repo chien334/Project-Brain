@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """CodeVista-compatible OAuth 2.0 PKCE S256 & RFC 8628 Device Flow broker routes.
 
 Implements spec §3.1, INV-05, INV-06, INV-07, and Plan §2.12:

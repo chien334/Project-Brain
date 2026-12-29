@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Zero-LLM-call, pure-CPU 4-stage Smart Context Distillation engine for GES Gateway.
 
 Optimizes outbound OpenAI ``/v1/chat/completions`` payloads for weak / low-VRAM

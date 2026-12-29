@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Fail-closed filesystem security boundary & repository metadata inspector.
 
 Responsibilities (GES Live Graph & Workflows — Phase 1, P1-02):

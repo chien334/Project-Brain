@@ -12,7 +12,7 @@
 
 Để lưu hành, bàn giao hoặc triển khai **Project-Brain / Project-Brain GES** hợp pháp tại Việt Nam:
 
-1. **Quyền tác giả rõ ràng:** Mọi bản phát hành giữ nguyên thông báo bản quyền của **LÊ QUYẾT CHIẾN** tại `LICENSE`, `NOTICE`, `pyproject.toml`, các biến `PB_LEGAL_*` và thông tin pháp lý trên giao diện `/legal`.
+1. **Quyền tác giả rõ ràng:** Mọi bản phát hành giữ nguyên thông báo bản quyền của **LÊ QUYẾT CHIẾN** tại `LICENSE`, `NOTICE`, `pyproject.toml`, mô-đun khóa cứng `src/projectbrain/core/ownership_seal.py` (niêm phong bằng chữ ký số Ed25519, không thể ghi đè qua `.env`) và thông tin pháp lý trên giao diện `/legal`.
 2. **Sạch giấy phép nguồn mở (Clean OSS Hygiene):** Giữ nguyên `NOTICE` (thông báo gốc **Apache License 2.0 Điều 4(d)** cho `OpenMemory / Copyright 2025 nullure`) và `THIRD_PARTY_NOTICES.md` (đặc biệt lưu ý phạm vi `LGPL` đối với `psycopg2-binary`, `PyGithub` và cảnh báo `AGPL-3.0`/thương mại đối với extra tùy chọn `pymupdf`).
 3. **Văn bản cấp phép:** Có hợp đồng cấp phép sử dụng nội bộ/thương mại hoặc biên bản giao nhận quyền sử dụng bằng văn bản do **LÊ QUYẾT CHIẾN** ký kết.
 4. **Cấu hình an toàn tối thiểu:** Hoàn thành checklist tiền triển khai trong [`VIETNAM_SECURITY_AND_DATA_COMPLIANCE.md`](VIETNAM_SECURITY_AND_DATA_COMPLIANCE.md) (bật `PB_ODC_LOCAL_ONLY=true`, `PB_REQUIRE_REST_AUTH=true`, `PB_GATEWAY_BLOCK_SECRETS=true`, thay `PB_SECRET_KEY`, đổi mật khẩu mặc định và cấu hình `PB_LEGAL_EMAIL`).
@@ -90,3 +90,44 @@ Khi ký kết hợp đồng triển khai Project-Brain GES với khách hàng/đ
 - **Phụ lục An toàn thông tin & DPA:** Phân định Bên Kiểm soát dữ liệu (Khách hàng) và phạm vi hỗ trợ kỹ thuật của Chủ sở hữu, SLA xử lý lỗ hổng bảo mật (`SECURITY.md`), quy định không nạp dữ liệu mật khi chưa mã hóa hạ tầng;
 - **Phụ lục Nguồn mở (OSS Disclosure):** Đính kèm `NOTICE` và `THIRD_PARTY_NOTICES.md` (ghi rõ trạng thái `pymupdf` nếu có hoặc không kích hoạt extra `ocr`);
 - **Luật điều chỉnh & giải quyết tranh chấp:** Pháp luật nước Cộng hòa Xã hội Chủ nghĩa Việt Nam; chọn rõ Tòa án nhân dân có thẩm quyền tại Việt Nam hoặc Trung tâm Trọng tài Quốc tế Việt Nam (VIAC).
+
+---
+
+## Niêm Phong Mã Nguồn Bằng Chữ Ký Số Ed25519 & Chống Sao Chép Trái Phép
+
+Để ngăn chặn việc sửa đổi thông tin bản quyền, giả mạo chủ sở hữu hoặc chỉnh sửa trái phép mã nguồn khi bàn giao và vận hành, **Project-Brain / Project-Brain GES** áp dụng cơ chế khóa cứng quyền sở hữu kết hợp niêm phong mật mã **Ed25519**:
+
+### 1. Khóa Cứng Quyền Sở Hữu Trong Mã Nguồn (Chống Ghi Đè Qua `.env`)
+- Thông tin chủ sở hữu (**LÊ QUYẾT CHIẾN**), năm bản quyền, tên giấy phép độc quyền và thẩm quyền tài phán tại Cộng hòa Xã hội Chủ nghĩa Việt Nam được **khóa cứng trực tiếp trong mã nguồn** tại `src/projectbrain/core/ownership_seal.py` (không đọc từ biến môi trường).
+- Mọi hành vi thiết lập `PB_LEGAL_OWNER` (hoặc các biến cũ `PB_LEGAL_COPYRIGHT_YEAR`, `PB_LEGAL_LICENSE_NAME`, `PB_LEGAL_JURISDICTION`) trong tệp `.env` sẽ **bị bỏ qua hoàn toàn** và được ghi nhận vào nhật ký hệ thống như một **cảnh báo hành vi cố ý can thiệp/giả mạo (tamper attempt)**.
+- Tệp `.env` chỉ còn phục vụ thông tin liên hệ vận hành tại điểm triển khai (`PB_LEGAL_EMAIL`, `PB_LEGAL_PHONE`, `PB_LEGAL_ADDRESS`) và cờ cưỡng chế kiểm tra niêm phong (`PB_SEAL_ENFORCE_STRICT`).
+
+### 2. Quản Lý Khóa Bí Mật Ed25519 Ngoại Tuyến & Phạm Vi Niêm Phong
+- Chủ sở hữu (**LÊ QUYẾT CHIẾN**) nắm giữ khóa bí mật Ed25519 ngoại tuyến tại máy phát hành được bảo vệ riêng:
+  - Đường dẫn khuyến nghị: `~/.projectbrain-keys/le_quyet_chien_ed25519.pem`
+  - Phân quyền bắt buộc: `chmod 600 ~/.projectbrain-keys/le_quyet_chien_ed25519.pem`
+  - **Tuyệt đối không commit lên Git**, không đưa vào Docker image và không sao chép lên máy chủ khách hàng (đã bổ sung quy tắc chặn cứng tại `.gitignore`: `*.ed25519.pem`, `*.signing.key`, `.projectbrain-keys/`, `le_quyet_chien_*.pem`).
+- Khóa bí mật này ký số tệp bảng kê nguồn gốc `_provenance_manifest.json`, ghi nhận mã băm mật mã của toàn bộ **tệp mã nguồn Python**, **tài liệu pháp lý** (`LICENSE`, `NOTICE`, `docs/legal/*`) và **giao diện lõi (core UI)**. Khóa công khai tương ứng được nhúng cố định trong `src/projectbrain/core/ownership_seal.py` để xác minh độc lập.
+
+### 3. Xác Minh Tính Toàn Vẹn Ngoại Tuyến & Chế Độ Khởi Động Fail-Closed
+- **Xác minh bằng CLI (ngoại tuyến, không cần kết nối mạng):**
+  ```bash
+  projectbrain verify-seal
+  ```
+- **Xác minh trực tiếp qua HTTP API trên hệ thống đang chạy:**
+  ```text
+  GET /legal/seal
+  ```
+- **Chế độ từ chối khởi động khi bị chỉnh sửa (Fail-Closed):** Thiết lập `PB_SEAL_ENFORCE_STRICT=true` trong `.env` tại môi trường production để máy chủ **tự động từ chối khởi động** nếu phát hiện chữ ký Ed25519 không hợp lệ hoặc bất kỳ tệp mã nguồn, giấy phép hay giao diện lõi nào bị chỉnh sửa ngoài bản phát hành chính thức.
+
+### 4. Quy Trình Ký Lại Sau Mỗi Bản Phát Hành Hợp Lệ
+Sau khi **LÊ QUYẾT CHIẾN** hoàn tất cập nhật mã nguồn cho một bản phát hành được ủy quyền, thực hiện đóng dấu tiêu đề nguồn gốc và ký lại manifest bằng khóa bí mật ngoại tuyến:
+```bash
+python scripts/stamp_and_sign_source.py --stamp-headers --sign ~/.projectbrain-keys/le_quyet_chien_ed25519.pem
+```
+Chỉ commit các tệp mã nguồn đã đóng dấu và tệp `_provenance_manifest.json` đã ký; kiểm tra `git status` để chắc chắn không có tệp khóa `.pem` nào bị đưa vào kho lưu trữ.
+
+### 5. Lưu Ý Kỹ Thuật Trung Thực (Phạm Vi Bảo Vệ & Khuyến Nghị Phân Phối Thương Mại)
+- Chữ ký số **Ed25519** kết hợp với tiêu đề nguồn gốc nhúng trong từng tệp mã nguồn cung cấp **cơ chế phát hiện chỉnh sửa bằng mật mã (cryptographic tamper detection)** và tạo **chứng cứ pháp lý kỹ thuật số (forensic evidence) có giá trị cao** phục vụ đăng ký tại **Cục Bản quyền tác giả (COV)** cũng như giải quyết tranh chấp xâm phạm quyền tác giả theo Luật Sở hữu trí tuệ và Luật Giao dịch điện tử.
+- Tuy nhiên, chữ ký số không mã hóa hay ẩn nội dung văn bản của tệp `.py` nếu bàn giao trực tiếp mã nguồn mở đọc. Đối với các gói bàn giao thương mại cho khách hàng bên ngoài có yêu cầu **ngăn đọc trực tiếp mã nguồn `.py`**, khuyến nghị kết hợp niêm phong Ed25519 với hình thức **phân phối nhị phân đã biên dịch (compiled binary distribution)** bằng **Cython (`.so` / `.pyd`)** hoặc **Nuitka**.
+

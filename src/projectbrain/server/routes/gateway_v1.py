@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Pure-ASGI middleware serving OpenAI-compatible ``/v1/*`` gateway endpoints.
 
 Implements Plan §2.12 and Spec §3.2 outside Starlette's ``BaseHTTPMiddleware``

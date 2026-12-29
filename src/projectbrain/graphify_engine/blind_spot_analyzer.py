@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """Cold-Start Blind-Spot Audit & Code-to-Doc Synthesizer (Project-Brain v3.2.0, M5).
 
 Provides static architecture discovery without executing target source code:

@@ -48,3 +48,10 @@ graphify-out/
 .pytest_cache/
 *.sqlite
 *.sqlite3
+
+# Owner offline cryptographic signing keys (NEVER commit)
+*.ed25519.pem
+*.signing.key
+.projectbrain-keys/
+le_quyet_chien_*.pem
+

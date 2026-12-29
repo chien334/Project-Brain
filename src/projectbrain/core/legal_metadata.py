@@ -14,6 +14,17 @@ from pathlib import Path
 from typing import Any, Dict, Final, List, Optional
 
 from .config import env
+from .ownership_seal import (
+    PROVENANCE_ID,
+    SEALED_COPYRIGHT_NOTICE,
+    SEALED_COPYRIGHT_YEAR,
+    SEALED_JURISDICTION,
+    SEALED_LICENSE_NAME,
+    SEALED_LICENSE_TYPE,
+    SEALED_OWNER,
+    SEALED_PRODUCT_NAME,
+    verify_source_seal,
+)
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _MAX_DOC_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB hard cap for static legal docs
@@ -232,14 +243,53 @@ def _read_regular_file_bytes(path: Path) -> Optional[bytes]:
 
 
 def _get_live_ownership() -> Dict[str, str]:
-    owner = _clean_env_text("PB_LEGAL_OWNER", "LÊ QUYẾT CHIẾN", max_len=160)
-    copyright_year = _clean_env_text("PB_LEGAL_COPYRIGHT_YEAR", "2025-2026", max_len=32)
-    copyright_notice = f"Copyright © {copyright_year} {owner}. All Rights Reserved."
+    """Return immutable source-locked copyright, license, and jurisdiction metadata."""
     return {
-        "owner": owner,
-        "copyright_year": copyright_year,
-        "copyright_notice": copyright_notice,
+        "owner": SEALED_OWNER,
+        "copyright_year": SEALED_COPYRIGHT_YEAR,
+        "copyright_notice": SEALED_COPYRIGHT_NOTICE,
+        "license_type": SEALED_LICENSE_TYPE,
+        "license_name": SEALED_LICENSE_NAME,
+        "jurisdiction": SEALED_JURISDICTION,
     }
+
+
+def _build_public_seal_summary(raw_seal: Dict[str, Any]) -> Dict[str, Any]:
+    """Build an unauthenticated-safe seal summary without raw file lists or env names."""
+    return {
+        "verified": bool(raw_seal.get("verified", False)),
+        "status": str(raw_seal.get("status", "UNSIGNED")),
+        "algorithm": str(raw_seal.get("algorithm", "Ed25519")),
+        "owner": SEALED_OWNER,
+        "owner_locked_in_source": True,
+        "provenance_id": str(raw_seal.get("provenance_id", PROVENANCE_ID)),
+        "public_key_fingerprint": str(raw_seal.get("public_key_fingerprint", "")),
+        "public_key_fingerprint_short": str(
+            raw_seal.get("public_key_fingerprint_short", "")
+        ),
+        "merkle_root": str(raw_seal.get("merkle_root", "")),
+        "signed_at": str(raw_seal.get("signed_at", "")),
+        "sealed_file_count": int(raw_seal.get("sealed_file_count", 0)),
+        "mismatched_count": int(raw_seal.get("mismatched_count", 0)),
+        "missing_count": int(raw_seal.get("missing_count", 0)),
+        "env_override_blocked": bool(raw_seal.get("env_override_blocked", False)),
+        "reason": str(raw_seal.get("reason", "unknown")),
+    }
+
+
+def get_legal_seal_report() -> Dict[str, Any]:
+    """Return the safe public Ed25519 source ownership seal verification report."""
+    summary = _build_public_seal_summary(verify_source_seal())
+    summary.update(
+        {
+            "product_name": SEALED_PRODUCT_NAME,
+            "copyright_notice": SEALED_COPYRIGHT_NOTICE,
+            "license_type": SEALED_LICENSE_TYPE,
+            "license_name": SEALED_LICENSE_NAME,
+            "jurisdiction": SEALED_JURISDICTION,
+        }
+    )
+    return summary
 
 
 def _get_technical_controls() -> Dict[str, Any]:
@@ -279,19 +329,11 @@ def _get_technical_controls() -> Dict[str, Any]:
 
 
 def get_legal_info() -> Dict[str, Any]:
-    """Return live legal ownership, license, Vietnam frameworks, controls, and doc index."""
+    """Return source-locked ownership, license, seal status, frameworks, controls, and doc index."""
     ownership = _get_live_ownership()
-    license_name = _clean_env_text(
-        "PB_LEGAL_LICENSE_NAME",
-        "Giấy phép Bản quyền Độc quyền — All Rights Reserved",
-        max_len=200,
-    )
-    jurisdiction = _clean_env_text(
-        "PB_LEGAL_JURISDICTION",
-        "Cộng hòa Xã hội Chủ nghĩa Việt Nam",
-        max_len=160,
-    )
+    seal_summary = _build_public_seal_summary(verify_source_seal())
 
+    # Only operational deployment contact info may be configured via environment variables.
     email = _clean_env_text("PB_LEGAL_EMAIL", "", max_len=160)
     phone = _clean_env_text("PB_LEGAL_PHONE", "", max_len=64)
     address = _clean_env_text("PB_LEGAL_ADDRESS", "Việt Nam", max_len=240)
@@ -313,14 +355,17 @@ def get_legal_info() -> Dict[str, Any]:
         )
 
     return {
-        "product_name": "Project-Brain GES",
+        "product_name": SEALED_PRODUCT_NAME,
         "version": _get_package_version(),
         "owner": ownership["owner"],
+        "owner_locked_in_source": True,
+        "provenance_id": PROVENANCE_ID,
         "copyright_year": ownership["copyright_year"],
         "copyright_notice": ownership["copyright_notice"],
-        "license_type": "Proprietary",
-        "license_name": license_name,
-        "jurisdiction": jurisdiction,
+        "license_type": ownership["license_type"],
+        "license_name": ownership["license_name"],
+        "jurisdiction": ownership["jurisdiction"],
+        "seal": seal_summary,
         "contact": {
             "email": email,
             "phone": phone,

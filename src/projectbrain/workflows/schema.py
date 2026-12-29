@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 LÊ QUYẾT CHIẾN. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-ProjectBrain-Proprietary
+# Provenance-ID: PB-LQC-1B84CA5BC61D750F
 """JSON Schema Draft 2020-12 & DAG validation for Project-Brain Dynamic Workflows.
 
 Enforces strict security and structural bounds on:

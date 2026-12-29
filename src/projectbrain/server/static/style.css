@@ -16735,3 +16735,160 @@ dialog.ges-learning-dialog::backdrop {
         grid-template-columns: 1fr;
     }
 }
+
+/* ==========================================================================
+   Ed25519 Cryptographic Source Provenance Seal Banner
+   ========================================================================== */
+
+.legal-seal-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.72rem 0.9rem;
+    border-radius: 9px;
+    border: 1px solid var(--ges-border, var(--border-subtle));
+    background: var(--ges-surface, var(--bg-surface));
+    color: var(--ges-text, var(--text-primary));
+}
+
+.legal-seal-banner.is-verified {
+    background: var(--success-tint);
+    border-color: color-mix(in oklab, var(--success) 42%, var(--ges-border, var(--border-subtle)));
+}
+
+.legal-seal-banner.is-verified .legal-seal-title,
+.legal-seal-banner.is-verified .legal-seal-icon {
+    color: var(--success);
+}
+
+.legal-seal-banner.is-tampered {
+    background: var(--danger-tint);
+    border-color: color-mix(in oklab, var(--danger) 50%, var(--ges-border, var(--border-subtle)));
+}
+
+.legal-seal-banner.is-tampered .legal-seal-title,
+.legal-seal-banner.is-tampered .legal-seal-icon {
+    color: var(--danger);
+}
+
+.legal-seal-banner.is-unsigned {
+    background: var(--amber-tint);
+    border-color: color-mix(in oklab, var(--amber) 45%, var(--ges-border, var(--border-subtle)));
+}
+
+.legal-seal-banner.is-unsigned .legal-seal-title,
+.legal-seal-banner.is-unsigned .legal-seal-icon {
+    color: var(--amber);
+}
+
+.legal-seal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+}
+
+.legal-seal-title-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.48rem;
+    flex: 1 1 240px;
+    min-width: 0;
+}
+
+.legal-seal-icon {
+    font-size: 0.88rem;
+    margin-top: 0.14rem;
+    flex: 0 0 auto;
+}
+
+.legal-seal-title {
+    font-family: var(--font-sans);
+    font-size: 0.82rem;
+    font-weight: 700;
+    line-height: 1.35;
+    word-break: break-word;
+}
+
+.legal-seal-meta {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    line-height: 1.45;
+    color: var(--ges-muted, var(--text-muted));
+    padding: 0.34rem 0.55rem;
+    border-radius: 6px;
+    border: 1px solid var(--ges-border, var(--border-subtle));
+    background: var(--ges-surface, var(--bg-surface));
+    word-break: break-word;
+    user-select: text;
+}
+
+.legal-seal-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.legal-seal-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.18rem 0.58rem;
+    border-radius: 999px;
+    font-family: var(--font-sans);
+    font-size: 0.71rem;
+    font-weight: 600;
+    line-height: 1.25;
+    border: 1px solid var(--ges-border, var(--border-subtle));
+    background: var(--ges-surface, var(--bg-surface));
+    color: var(--ges-text, var(--text-primary));
+}
+
+.legal-seal-chip.is-warning {
+    background: var(--amber-tint);
+    color: var(--amber);
+    border-color: color-mix(in oklab, var(--amber) 45%, transparent);
+}
+
+.legal-seal-reverify-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.28rem 0.62rem;
+    border-radius: 7px;
+    border: 1px solid var(--ges-border-strong, var(--border-strong));
+    background: var(--ges-surface, var(--bg-surface));
+    color: var(--ges-text, var(--text-primary));
+    font-family: var(--font-sans);
+    font-size: 0.73rem;
+    font-weight: 600;
+    line-height: 1.25;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 0 auto;
+    transition: background-color var(--transition), border-color var(--transition), color var(--transition);
+}
+
+.legal-seal-reverify-btn:hover:not(:disabled),
+.legal-seal-reverify-btn:focus-visible {
+    background: var(--ges-subtle, var(--bg-elevated));
+    border-color: var(--ges-accent, var(--brand));
+    color: var(--ges-accent, var(--brand));
+}
+
+.legal-seal-reverify-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+@media (max-width: 720px) {
+    .legal-seal-header {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .legal-seal-reverify-btn {
+        align-self: flex-start;
+    }
+}
